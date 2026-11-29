@@ -772,10 +772,11 @@ pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) !*In
     return inst;
 }
 
-/// Tears the run down: cancels its coroutines, lets them exit, and frees everything. A
-/// coroutine that refuses to exit keeps its stack mapped (it is never resumed), unless a
-/// coroutine start of the run failed (see `teardown`); the rest of the run, including that
-/// coroutine's Task block, is freed.
+/// Tears the run down: cancels every coroutine, lets them exit, and frees everything. A
+/// coroutine that refuses to exit keeps its stack mapped (it is never resumed), and so does
+/// every coroutine held behind it, one that started it directly or through coroutines that
+/// have since finished (see `teardown`), unless a coroutine start of the run failed; the rest
+/// of the run, including those coroutines' Task blocks, is freed.
 pub fn destroy(inst: *Instance) void {
     const stuck = inst.teardown();
     const gpa = inst.gpa;
@@ -795,11 +796,23 @@ pub fn destroy(inst: *Instance) void {
     gpa.destroy(inst);
 }
 
+/// `teardown` stops when a round changes nothing, or after this many rounds in a row with no
+/// new low of `sched.live`.
+const max_eviction_rounds = 16;
+
 /// The first half of `destroy`: marks the run evicting, so `emit` drops every command from
-/// here on, cancels the root and handler coroutines, wakes waits that ignore cancellation,
-/// and runs the scheduler so they exit and their defers run. Returns how many coroutines are
-/// still alive, which is always 0 for a run whose coroutine start failed (see the end). Calling
-/// it again returns that count without doing anything else.
+/// here on, cancels every unfinished coroutine (the root, handlers, and the futures, group
+/// members and Select cases nobody awaited), wakes waits that ignore cancellation, and runs
+/// the scheduler so they exit and their defers run. Children go first: no coroutine goes on
+/// from a wait while coroutines it started are unfinished (`WorkflowIo.evicting`), so none
+/// returns from under them, and one held behind a child that never exits is never resumed;
+/// both are counted. A group member whose Group was in a frame that is gone (a Select on the
+/// stack of a function that returned without canceling it) is freed without running its
+/// defers, with a warning. This takes rounds: it stops when a round changes nothing (no
+/// coroutine exited, none was started and no wait took a cancel), or after
+/// `max_eviction_rounds` rounds in a row with no new low of `sched.live`. Returns how many
+/// coroutines are still alive, which is always 0 for a run whose coroutine start failed (see
+/// the end). Calling it again returns that count without doing anything else.
 pub fn teardown(inst: *Instance) usize {
     if (inst.evicting) return inst.sched.live;
     inst.evicting = true;
@@ -807,26 +820,54 @@ pub fn teardown(inst: *Instance) usize {
     inst.commands.clearRetainingCapacity();
     inst.command_codec_fields.clearRetainingCapacity();
     inst.update_response_contexts.clearRetainingCapacity();
-    // The root and handler coroutines may still be blocked even after the workflow finished
-    // (a handler's error finishes it, and handlers outlive the root).
-    if (inst.root) |root| inst.wio.cancelTask(root);
-    for (inst.handlers.items) |run| inst.wio.cancelTask(run.task);
-    // Coroutines already waiting for an operation's cancellation to complete don't see the
-    // cancel above, and neither do coroutines it doesn't reach (one waiter of several on a
-    // shared future); wake every waiter. The order doesn't matter: nothing they do is sent to
-    // the core.
-    var pending = inst.activities.valueIterator();
-    while (pending.next()) |state| state.*.waiters.wakeAll(&inst.wio);
-    var backing_off = inst.backoffs.valueIterator();
-    while (backing_off.next()) |state| state.*.waiters.wakeAll(&inst.wio);
-    var children = inst.children.valueIterator();
-    while (children.next()) |state| state.*.wake(&inst.wio);
-    var operations = inst.nexus_operations.valueIterator();
-    while (operations.next()) |state| state.*.wake(&inst.wio);
-    var externals = inst.externals.valueIterator();
-    while (externals.next()) |state| state.*.waiters.wakeAll(&inst.wio);
-    inst.wio.run();
+    // Any coroutine may still be blocked, even after the workflow finished: the root and
+    // handlers (a handler's error finishes it, and handlers outlive the root), and futures,
+    // group members and Select cases their starter never awaited or canceled. A round cancels
+    // them all and lets them act on it; the next reaches the ones that took the cancel and
+    // wait again, or were started meanwhile. A coroutine may also swallow the cancel and
+    // start its work again forever, hence the stale-round limit.
+    inst.wio.evicting = true;
+    var fewest = inst.sched.live;
+    var stale_rounds: usize = 0;
+    while (inst.sched.live > inst.sched.parked and stale_rounds < max_eviction_rounds) {
+        const live_before = inst.sched.live;
+        const id_before = inst.sched.next_id;
+        const delivered_before = inst.wio.cancels_delivered;
+        const parked_before = inst.sched.parked;
+        inst.wio.cancelAll();
+        // Coroutines already waiting for an operation's cancellation to complete don't see
+        // the cancel, and neither do coroutines it doesn't reach (one waiter of several on a
+        // shared future); wake every waiter. The order doesn't matter: nothing they do is sent
+        // to the core.
+        var pending = inst.activities.valueIterator();
+        while (pending.next()) |state| state.*.waiters.wakeAll(&inst.wio);
+        var backing_off = inst.backoffs.valueIterator();
+        while (backing_off.next()) |state| state.*.waiters.wakeAll(&inst.wio);
+        var children = inst.children.valueIterator();
+        while (children.next()) |state| state.*.wake(&inst.wio);
+        var operations = inst.nexus_operations.valueIterator();
+        while (operations.next()) |state| state.*.wake(&inst.wio);
+        var externals = inst.externals.valueIterator();
+        while (externals.next()) |state| state.*.waiters.wakeAll(&inst.wio);
+        inst.wio.run();
+        const spawned: usize = inst.sched.next_id - id_before;
+        // Parked coroutines still count in `live`, so a park is not an exit, but it is a change:
+        // it can let the coroutine that started the parked one go on.
+        const exited = live_before + spawned - inst.sched.live;
+        // A coroutine started in this round hasn't been sent a cancel yet; the next round's
+        // `cancelAll` does that.
+        if (exited == 0 and spawned == 0 and inst.wio.cancels_delivered == delivered_before and
+            inst.sched.parked == parked_before) break;
+        if (inst.sched.live < fewest) {
+            fewest = inst.sched.live;
+            stale_rounds = 0;
+        } else stale_rounds += 1;
+    }
     std.debug.assert(inst.commands.items.len == 0);
+    // Nothing runs any more, so nothing follows a pointer into a parked coroutine's stack
+    // (its futex wait, timer or waiter entry): `destroy` frees the run without following them.
+    const freed = inst.sched.abandonParked();
+    if (freed > 0) inst.logger.warn("workflow coroutines of a std.Io.Select or Group that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; cancel or await the Select or Group (Select.cancelDiscard, Group.cancel) before the function that holds it returns", .{ .count = freed });
     if (inst.wio.start_failure != null and inst.sched.live > 0) {
         // A failed coroutine start ran its function inline in the coroutine that started it,
         // which can leave that coroutine waiting, uncancelably, on itself: a Select case's
@@ -6294,6 +6335,539 @@ test "a timer that wins the race runs the fallback activity" {
     try testing.expectEqualStrings("\"slow\"", done[1].variant.?.complete_workflow_execution.result.?.data);
 }
 
+// Coroutines the workflow starts and never awaits or cancels, left blocked at eviction.
+const Abandoned = struct {
+    /// Returns while an io.async sleeper and a Select case still sleep.
+    fn returns(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        _ = io.async(std.Io.sleep, .{ io, .fromSeconds(60), .awake });
+        // The Select must outlive its case, which puts its result into it.
+        const select = try ctx.allocator().create(std.Io.Select(TimerRace.Done));
+        const buf = try ctx.allocator().alloc(TimerRace.Done, 1);
+        select.* = .init(io, buf);
+        select.async(.timer, std.Io.sleep, .{ io, .fromSeconds(90), .awake });
+        return "left";
+    }
+
+    /// Waits for an activity beside an io.concurrent sleeper it never awaits.
+    fn waits(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        _ = try io.concurrent(std.Io.sleep, .{ io, .fromSeconds(60), .awake });
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+
+    /// Restarts its sleeping child whenever it ends, the cancel included, forever.
+    fn supervises(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        while (true) {
+            var child = io.async(std.Io.sleep, .{ io, .fromSeconds(60), .awake });
+            child.await(io) catch {};
+        }
+    }
+};
+const AbandonedReturnsWf = workflow.Def("AbandonedReturns", Abandoned.returns);
+const AbandonedWaitsWf = workflow.Def("AbandonedWaits", Abandoned.waits);
+const AbandonedSupervisesWf = workflow.Def("AbandonedSupervises", Abandoned.supervises);
+
+test "eviction cancels the coroutines a finished workflow never awaited" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, AbandonedReturnsWf.registered, .{ .logger = recorder.sink() });
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "AbandonedReturns", .{}), a));
+    try testing.expectEqual(@as(usize, 3), cmds.len);
+    try testing.expect(cmds[2].variant.? == .complete_workflow_execution);
+    try testing.expectEqual(@as(usize, 2), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+}
+
+test "eviction mid-wait cancels the coroutines the workflow never awaited" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cases = .{
+        // Blocked in select.await: the cancel returns from the root, leaving the timer case.
+        .{ TimerRaceWf.registered, "TimerRace", .{@as(i64, 3)}, 3 },
+        .{ AbandonedWaitsWf.registered, "AbandonedWaits", .{}, 2 },
+    };
+    inline for (cases) |case| {
+        var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+        defer recorder.arena.deinit();
+        const inst = try create(testing.allocator, case[0], .{ .logger = recorder.sink() });
+        _ = try inst.activate(&try initActivation(a, case[1], case[2]), a);
+        try testing.expectEqual(@as(usize, case[3]), inst.sched.live);
+        try testing.expectEqual(@as(usize, 0), inst.teardown());
+        inst.destroy();
+        try testing.expectEqual(@as(usize, 0), recorder.count);
+    }
+}
+
+test "eviction stops canceling a coroutine that restarts its work after max_eviction_rounds" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, AbandonedSupervisesWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "AbandonedSupervises", .{}), a);
+    const first_id = inst.sched.next_id;
+    // The supervisor and its newest child stay; each round let one child exit.
+    try testing.expectEqual(@as(usize, 2), inst.teardown());
+    try testing.expect(inst.sched.next_id - first_id >= max_eviction_rounds);
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqualStrings("2", recorder.get("count").?);
+}
+
+// A Select case whose cleanup waits again after the cancel, in a workflow that, like
+// TimerRace, returns from a canceled `select.await()` without canceling its cases. The first
+// eviction round ends the root and frees its stack, which holds the Select; the second round
+// must not let the case put its result into that stack.
+const SelectCleanup = struct {
+    const Done = union(enum) { slept: std.Io.Cancelable!void };
+
+    fn case(io: std.Io) std.Io.Cancelable!void {
+        io.sleep(.fromSeconds(60), .awake) catch |err| {
+            io.sleep(.fromSeconds(1), .awake) catch {};
+            return err;
+        };
+    }
+
+    fn noop() void {}
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [1]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &buf);
+        select.async(.slept, case, .{io});
+        // Coroutines that finish fill the stack pool, as a run that has done some work has,
+        // so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(noop, .{});
+        for (&fill) |*f| f.await(io);
+        _ = try select.await();
+        return "done";
+    }
+};
+const SelectCleanupWf = workflow.Def("SelectCleanup", SelectCleanup.run);
+
+test "eviction does not let a Select case that waits again write into its returned starter's stack" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, SelectCleanupWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "SelectCleanup", .{}), a);
+    try testing.expectEqual(@as(usize, 2), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+}
+
+// A Select case in an uncancelable wait that its sibling case's defer ends, in a workflow
+// that returns from a canceled `select.await()`. Both cases use the root's stack (the Select
+// and the event), so the root must not return before they exit.
+const SelectSibling = struct {
+    const Done = union(enum) { waited: void, slept: std.Io.Cancelable!void };
+
+    fn waiter(io: std.Io, event: *std.Io.Event) void {
+        event.waitUncancelable(io);
+    }
+
+    fn sleeper(io: std.Io, event: *std.Io.Event) std.Io.Cancelable!void {
+        defer event.set(io);
+        try io.sleep(.fromSeconds(60), .awake);
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var event: std.Io.Event = .unset;
+        var buf: [2]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &buf);
+        select.async(.waited, waiter, .{ io, &event });
+        select.async(.slept, sleeper, .{ io, &event });
+        // Fill the stack pool, so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        _ = try select.await();
+        return "done";
+    }
+};
+const SelectSiblingWf = workflow.Def("SelectSibling", SelectSibling.run);
+
+test "eviction does not let a Select case its sibling wakes write into its returned starter's stack" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, SelectSiblingWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "SelectSibling", .{}), a);
+    try testing.expectEqual(@as(usize, 3), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+}
+
+// A workflow that, like TimerRace, returns from `select.await()` without canceling its cases,
+// but here the await returns normally: the eviction cancel ends one case, whose result wakes
+// the root, while the other case takes the cancel and waits again. The root then returns and
+// frees its stack, which holds the Select, before the second case puts its result into it.
+const SelectWokenByCase = struct {
+    const Done = union(enum) { quick: std.Io.Cancelable!void, slow: std.Io.Cancelable!void };
+
+    fn quick(io: std.Io) std.Io.Cancelable!void {
+        try io.sleep(.fromSeconds(60), .awake);
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [2]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &buf);
+        select.async(.quick, quick, .{io});
+        select.async(.slow, SelectCleanup.case, .{io});
+        // Fill the stack pool, so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        _ = try select.await();
+        return "done";
+    }
+};
+const SelectWokenByCaseWf = workflow.Def("SelectWokenByCase", SelectWokenByCase.run);
+
+test "eviction does not let a Select case write into the stack of a starter its sibling's result woke" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, SelectWokenByCaseWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "SelectWokenByCase", .{}), a);
+    try testing.expectEqual(@as(usize, 3), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+}
+
+// A coroutine that writes through a pointer into its starter's stack after taking the cancel
+// and waiting once more, started by a root that waits on an activity and returns without
+// awaiting it. Eviction's wake of the activity's waiters must not let the root go on, and
+// return, while the coroutine runs.
+const StackWriter = struct {
+    fn write(io: std.Io, slot: *u64) void {
+        io.sleep(.fromSeconds(60), .awake) catch {
+            io.sleep(.fromSeconds(1), .awake) catch {};
+        };
+        slot.* += 1;
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var slot: u64 = 0;
+        _ = io.async(write, .{ io, &slot });
+        // Fill the stack pool, so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+};
+const StackWriterWf = workflow.Def("StackWriter", StackWriter.run);
+
+test "eviction does not let a starter that an operation's waiters wake return while its child still uses its stack" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, StackWriterWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "StackWriter", .{}), a);
+    try testing.expectEqual(@as(usize, 2), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+}
+
+// A coroutine whose cleanup, after the eviction cancel, waits without a cancel point for
+// something its starter does as it unwinds: a lock its starter holds across a wait, or an
+// event its starter sets in a defer. Both live in the run's arena, so the starter could
+// return first, but eviction ends children first: holding the starter in its wait until the
+// coroutine exits leaves both blocked.
+const StarterReleases = struct {
+    fn locker(io: std.Io, mutex: *std.Io.Mutex, count: *u32) void {
+        defer {
+            mutex.lockUncancelable(io);
+            count.* += 1;
+            mutex.unlock(io);
+        }
+        io.sleep(.fromSeconds(60), .awake) catch {};
+    }
+
+    fn lockHeld(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        const mutex = try ctx.allocator().create(std.Io.Mutex);
+        mutex.* = .init;
+        const count = try ctx.allocator().create(u32);
+        count.* = 0;
+        try mutex.lock(io);
+        defer mutex.unlock(io);
+        _ = io.async(locker, .{ io, mutex, count });
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+
+    fn waiter(io: std.Io, stop: *std.Io.Event) void {
+        io.sleep(.fromSeconds(60), .awake) catch {};
+        stop.waitUncancelable(io);
+    }
+
+    fn eventSet(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        const stop = try ctx.allocator().create(std.Io.Event);
+        stop.* = .unset;
+        defer stop.set(io);
+        _ = io.async(waiter, .{ io, stop });
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+};
+const StarterReleasesLockWf = workflow.Def("StarterReleasesLock", StarterReleases.lockHeld);
+const StarterReleasesEventWf = workflow.Def("StarterReleasesEvent", StarterReleases.eventSet);
+
+// The starter is held and never resumed while the coroutine it started runs, so both are
+// reported and leaked.
+test "eviction lets a coroutine whose cleanup waits on its starter's unwinding exit" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cases = .{
+        .{ StarterReleasesLockWf.registered, "StarterReleasesLock" },
+        .{ StarterReleasesEventWf.registered, "StarterReleasesEvent" },
+    };
+    inline for (cases) |case| {
+        var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+        defer recorder.arena.deinit();
+        const inst = try create(testing.allocator, case[0], .{ .logger = recorder.sink() });
+        _ = try inst.activate(&try initActivation(a, case[1], .{}), a);
+        try testing.expectEqual(@as(usize, 2), inst.sched.live);
+        const left = inst.teardown();
+        inst.destroy();
+        // The starter is never resumed while the coroutine it started runs, and that one
+        // waits for the starter: both are left, reported once and leaked.
+        try testing.expectEqual(@as(usize, 2), left);
+        try testing.expectEqual(@as(usize, 1), recorder.count);
+        try testing.expectEqualStrings("2", recorder.get("count").?);
+    }
+}
+
+// A root waiting on an activity beside a child that sleeps with cancel protection on, so
+// eviction can't end it. The root is held while the child runs, so both are left.
+const ProtectedChild = struct {
+    fn sleepProtected(io: std.Io) void {
+        _ = io.swapCancelProtection(.blocked);
+        io.sleep(.fromSeconds(60), .awake) catch {};
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        _ = io.async(sleepProtected, .{io});
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+};
+const ProtectedChildWf = workflow.Def("ProtectedChild", ProtectedChild.run);
+
+test "a child that refuses to exit on eviction keeps its starter, and both are reported" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, ProtectedChildWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "ProtectedChild", .{}), a);
+    try testing.expectEqual(@as(usize, 2), inst.sched.live);
+    try testing.expectEqual(@as(usize, 2), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqualStrings("2", recorder.get("count").?);
+}
+
+// A Select case whose cleanup locks a mutex its starter holds across `select.await()`, so it
+// can't exit before its starter unwinds, and which then puts its result into the Select on
+// its starter's stack. The starter is itself a Select case of the root. Letting the held
+// starter go would let it return, and what runs after it on its stack (the end of its
+// coroutine) would overwrite the Select before the case puts its result into it.
+const SelectCaseNeedsStarterUnlock = struct {
+    const Inner = union(enum) { worked: u64 };
+    const Outer = union(enum) { started: std.Io.Cancelable!void };
+
+    fn worker(io: std.Io, mutex: *std.Io.Mutex) u64 {
+        defer {
+            mutex.lockUncancelable(io);
+            mutex.unlock(io);
+        }
+        io.sleep(.fromSeconds(60), .awake) catch {};
+        return 7;
+    }
+
+    fn starter(io: std.Io, mutex: *std.Io.Mutex) std.Io.Cancelable!void {
+        try mutex.lock(io);
+        defer mutex.unlock(io);
+        var buf: [1]Inner = undefined;
+        var select: std.Io.Select(Inner) = .init(io, &buf);
+        select.async(.worked, worker, .{ io, mutex });
+        _ = try select.await();
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        const mutex = try ctx.allocator().create(std.Io.Mutex);
+        mutex.* = .init;
+        const outer = try ctx.allocator().create(std.Io.Select(Outer));
+        outer.* = .init(io, try ctx.allocator().alloc(Outer, 1));
+        outer.async(.started, starter, .{ io, mutex });
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"}).get();
+    }
+};
+const SelectCaseNeedsStarterUnlockWf = workflow.Def("SelectCaseNeedsStarterUnlock", SelectCaseNeedsStarterUnlock.run);
+
+test "eviction does not let a held starter go while its Select case still puts into its stack" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, SelectCaseNeedsStarterUnlockWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "SelectCaseNeedsStarterUnlock", .{}), a);
+    try testing.expectEqual(@as(usize, 3), inst.sched.live);
+    // Whatever eviction can't end safely is reported and leaked, not resumed into a dead frame.
+    const left = inst.teardown();
+    inst.destroy();
+    try testing.expectEqual(@as(usize, if (left == 0) 0 else 1), recorder.count);
+}
+
+// A Select on the root's stack whose case a helper coroutine (an io.async future, or another
+// case of the same Select) adds before it returns: the case's starter has finished, so
+// nothing ties the case to the root, whose stack holds the Select. The root, like TimerRace,
+// returns from a canceled `select.await()` without canceling the case; eviction must not let
+// the case put its result into the root's stack once the root has returned.
+const SelectCaseAddedByHelper = struct {
+    const Done = union(enum) { slept: std.Io.Cancelable!void };
+
+    fn addCase(io: std.Io, select: *std.Io.Select(Done)) void {
+        select.async(.slept, SelectCleanup.case, .{io});
+    }
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [1]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &buf);
+        var helper = io.async(addCase, .{ io, &select });
+        helper.await(io);
+        // Fill the stack pool, so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        _ = try select.await();
+        return "done";
+    }
+
+    const FanOut = union(enum) { added: void, slept: std.Io.Cancelable!void };
+
+    /// A case that adds a sibling case to its own Select (which `Select.async` allows from
+    /// any coroutine) and returns.
+    fn fanOut(io: std.Io, select: *std.Io.Select(FanOut)) void {
+        select.async(.slept, SelectCleanup.case, .{io});
+    }
+
+    fn runFanOut(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [2]FanOut = undefined;
+        var select: std.Io.Select(FanOut) = .init(io, &buf);
+        select.async(.added, fanOut, .{ io, &select });
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        // The first result is the fan-out case's; the root then waits for the sleeper.
+        _ = try select.await();
+        _ = try select.await();
+        return "done";
+    }
+};
+const SelectCaseAddedByHelperWf = workflow.Def("SelectCaseAddedByHelper", SelectCaseAddedByHelper.run);
+const SelectCaseAddedByCaseWf = workflow.Def("SelectCaseAddedByCase", SelectCaseAddedByHelper.runFanOut);
+
+test "eviction does not let a Select case added by a helper that returned write into its owner's stack" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cases = .{
+        .{ SelectCaseAddedByHelperWf.registered, "SelectCaseAddedByHelper" },
+        .{ SelectCaseAddedByCaseWf.registered, "SelectCaseAddedByCase" },
+    };
+    inline for (cases) |case| {
+        var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+        defer recorder.arena.deinit();
+        const inst = try create(testing.allocator, case[0], .{ .stack_size = hog_stack, .logger = recorder.sink() });
+        _ = try inst.activate(&try initActivation(a, case[1], .{}), a);
+        try testing.expectEqual(@as(usize, 2), inst.sched.live);
+        try testing.expectEqual(@as(usize, 0), inst.teardown());
+        inst.destroy();
+        try testing.expectEqual(@as(usize, 0), recorder.count);
+    }
+}
+
+// A workflow that completes normally from `select.await()` with the first result and forgets
+// `select.cancelDiscard()`, leaving the other case blocked, with the Select on the root's
+// stack as TimerRace keeps it. The root returned before the eviction began, and the SDK's own
+// work has since overwritten its frame, so the case must not put its result into it: it is
+// parked when it resumes and freed without running its defers, with a warning.
+const SelectForgotten = struct {
+    const Done = union(enum) { quick: std.Io.Cancelable!void, slow: std.Io.Cancelable!void };
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [2]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &buf);
+        select.async(.quick, std.Io.sleep, .{ io, .fromSeconds(0), .awake });
+        select.async(.slow, std.Io.sleep, .{ io, .fromSeconds(60), .awake });
+        // Fill the stack pool, so a stack released from here on is unmapped.
+        var fill: [16]std.Io.Future(void) = undefined;
+        for (&fill) |*f| f.* = io.async(SelectCleanup.noop, .{});
+        for (&fill) |*f| f.await(io);
+        _ = try select.await();
+        return "done";
+    }
+};
+const SelectForgottenWf = workflow.Def("SelectForgotten", SelectForgotten.run);
+
+test "eviction does not let a Select case write into the stack of a workflow that completed before it" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, SelectForgottenWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "SelectForgotten", .{}), a));
+    try testing.expect(cmds[cmds.len - 1].variant.? == .complete_workflow_execution);
+    // Only the slow case is left; the root has returned, and its stack is kept for the case.
+    try testing.expectEqual(@as(usize, 1), inst.sched.live);
+    try testing.expectEqual(@as(usize, 1), inst.sched.retained);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    try testing.expectEqual(@as(usize, 0), inst.sched.retained);
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqualStrings("workflow coroutines of a std.Io.Select or Group that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; cancel or await the Select or Group (Select.cancelDiscard, Group.cancel) before the function that holds it returns", recorder.message);
+    try testing.expectEqualStrings("1", recorder.get("count").?);
+    // A second call does nothing more.
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+}
+
 // ctx.sleep with a summary: alone, as an io.async coroutine that is canceled, and racing an
 // activity in a Select.
 const SummaryTimers = struct {
@@ -6978,6 +7552,39 @@ test "eviction ends a wait for an activity's cancellation to complete" {
     const running = try create(testing.allocator, WaitCancelWf.registered, .{});
     _ = try running.activate(&try initActivation(a, "WaitCancel", .{mode}), a);
     running.destroy();
+}
+
+// A workflow canceled while its activity's cancellation has yet to complete, whose error path
+// starts a cleanup coroutine and awaits it. At eviction, the wake of the activity's waiters
+// (not a cancel) ends that wait, so the workflow starts the cleanup with eviction's cancel
+// still pending, and its await must pass that cancel on, or a later round must cancel the
+// cleanup: nothing else ever does.
+const CancelCleanup = struct {
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10), .cancellation_type = .wait_cancellation_completed }, .{"x"}).get() catch |err| {
+            var cleanup = io.async(std.Io.sleep, .{ io, .fromSeconds(1), .awake });
+            cleanup.await(io) catch {};
+            return err;
+        };
+    }
+};
+const CancelCleanupWf = workflow.Def("CancelCleanup", CancelCleanup.run);
+
+test "eviction cancels a cleanup coroutine a canceled workflow starts once its activity's waiters are woken" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, CancelCleanupWf.registered, .{ .stack_size = hog_stack, .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, "CancelCleanup", .{}), a);
+    _ = try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{} }), a);
+    try testing.expectEqual(@as(usize, 1), inst.sched.live);
+    const left = inst.teardown();
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), left);
+    try testing.expectEqual(@as(usize, 0), recorder.count);
 }
 
 // Two coroutines wait on one future: first a coroutine started with `io.async`, which nothing
