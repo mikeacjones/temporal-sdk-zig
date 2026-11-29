@@ -5,6 +5,11 @@ on:
     branches:
       - main
 
+# The arm64 jobs run on the project's self-hosted runners (macOS, and Linux in a container on
+# the same Mac); the x86_64 jobs run on GitHub's. A self-hosted runner keeps its workspace
+# between runs, so its jobs check out with `clean: false` and build on the .zig-cache the last
+# run left instead of restoring one. See .github/runners/README.md.
+
 permissions:
   contents: read
 
@@ -15,12 +20,13 @@ defaults:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          clean: false
 
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -41,12 +47,13 @@ jobs:
 
   # changelog/README.md has the rules. A pull request needs the full history for its range.
   changelog:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          clean: false
 
       - name: Test the changelog scripts
         run: scripts/changelog-test.sh
@@ -71,14 +78,15 @@ jobs:
       fail-fast: false
       matrix:
         # Rows without a target test the runner's native target. The musl rows build for musl
-        # on a glibc runner and run the static test binary natively.
+        # on a glibc runner and run the static test binary natively. A `local` row runs on a
+        # self-hosted runner and keeps its caches in the workspace.
         platform:
           - { name: x86_64-linux-gnu, os: ubuntu-latest }
-          - { name: aarch64-linux-gnu, os: ubuntu-24.04-arm }
-          - { name: aarch64-macos, os: macos-latest }
+          - { name: aarch64-linux-gnu, os: [self-hosted, Linux, ARM64], local: true }
+          - { name: aarch64-macos, os: [self-hosted, macOS, ARM64], local: true }
           - { name: x86_64-macos, os: macos-26-intel }
           - { name: x86_64-linux-musl, os: ubuntu-latest, target: x86_64-linux-musl, rust-target: x86_64-unknown-linux-musl }
-          - { name: aarch64-linux-musl, os: ubuntu-24.04-arm, target: aarch64-linux-musl, rust-target: aarch64-unknown-linux-musl }
+          - { name: aarch64-linux-musl, os: [self-hosted, Linux, ARM64], local: true, target: aarch64-linux-musl, rust-target: aarch64-unknown-linux-musl }
         # Fiber code has broken only under optimization before, so test both.
         optimize: [Debug, ReleaseSafe]
     runs-on: ${{ matrix.platform.os }}
@@ -89,6 +97,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          clean: ${{ !matrix.platform.local }}
 
       # setup-zig points the global and local Zig caches at .zig-cache in the workspace. Its own
       # caching saves that directory, cargo build included, and empties it past 2 GiB, so the
@@ -120,6 +129,7 @@ jobs:
 
       - name: Restore the sdk-core cargo build
         id: cargo-cache
+        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -134,6 +144,7 @@ jobs:
       # a new cache when the Zig version or a dependency changes.
       - name: Restore the Zig cache
         id: zig-cache
+        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -170,7 +181,7 @@ jobs:
       # Saved even when the tests fail, so the next run doesn't rebuild the core. A cargo build
       # that didn't finish isn't saved: its key would stay taken by a partial build.
       - name: Save the sdk-core cargo build
-        if: always() && steps.core.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: always() && steps.core.outcome == 'success' && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -198,3 +209,14 @@ jobs:
             !.zig-cache/cargo-target
             zig-pkg
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+
+      # A self-hosted runner's .zig-cache is never restored or saved, only added to, so empty
+      # it (but not the cargo build) once it has grown past 20 GiB.
+      - name: Empty a self-hosted runner's Zig cache when it has grown too large
+        if: always() && matrix.platform.local
+        run: |
+          kib=$(find .zig-cache -mindepth 1 -maxdepth 1 ! -name cargo-target -print0 | xargs -0 du -sk | awk '{ n += $1 } END { print n + 0 }')
+          echo "Zig cache without the cargo build: $((kib / 1024)) MiB"
+          if [ "$kib" -gt 20971520 ]; then
+            find .zig-cache -mindepth 1 -maxdepth 1 ! -name cargo-target -exec rm -rf {} +
+          fi
