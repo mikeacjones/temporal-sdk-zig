@@ -27,6 +27,9 @@ on:
         type: boolean
         default: false
 
+# Every job but the x86_64 Linux smoke test runs on the project's self-hosted macOS runner
+# (see .github/runners/README.md). Every checkout here cleans the workspace.
+
 permissions:
   contents: read
 
@@ -41,7 +44,7 @@ defaults:
 
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: read
       actions: read
@@ -89,7 +92,7 @@ jobs:
 
   package:
     needs: gate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64]
     env:
       VERSION: ${{ inputs.version }}
       TAG: ${{ needs.gate.outputs.tag }}
@@ -133,13 +136,15 @@ jobs:
           compression-level: 0
 
   smoke:
-    name: smoke (${{ matrix.os }})
+    name: smoke (${{ matrix.platform.name }})
     needs: [gate, package]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        platform:
+          - { name: ubuntu-latest, os: ubuntu-latest }
+          - { name: macos-latest, os: [self-hosted, macOS, ARM64] }
+    runs-on: ${{ matrix.platform.os }}
     env:
       VERSION: ${{ inputs.version }}
     steps:
@@ -164,12 +169,12 @@ jobs:
         run: |
           scripts/smoke-release.sh "dist/temporal-sdk-zig-$VERSION.tar.gz" | tee "$RUNNER_TEMP/smoke.txt"
           glibc=$(sed -n 's/^glibc: //p' "$RUNNER_TEMP/smoke.txt")
-          if [ -n "$glibc" ]; then echo "${{ matrix.os }}: the smoke test program needs $glibc" >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -n "$glibc" ]; then echo "${{ matrix.platform.name }}: the smoke test program needs $glibc" >> "$GITHUB_STEP_SUMMARY"; fi
 
   publish:
     needs: [gate, package, smoke]
     if: inputs.dry_run == false
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: write
     env:
