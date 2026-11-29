@@ -7,7 +7,9 @@
 //! The fields are rendered as text when the call is made and passed, together with the
 //! logger's context fields (workflow ID, run ID, and so on), to a `Sink`. The default sink,
 //! `Sink.std_log`, writes them to `std.log` under the `temporal` scope in logfmt style:
-//! `HelloWorld workflow started name=Temporal WorkflowType=Workflow WorkflowID=...`.
+//! `HelloWorld workflow started name=Temporal WorkflowType=Workflow WorkflowID=...`. Each
+//! record is one line: a value holding a space, `"`, `\` or a control character is quoted and
+//! escaped (see `escaped`), and control characters in the message are escaped.
 //!
 //! A workflow logger stays silent while the workflow replays history, so each message is
 //! logged once, not once per replay (see `worker.Options.log_during_replay`).
@@ -22,7 +24,7 @@
 //! shutting down" records) goes to the client's sink, or to the worker's for a worker's
 //! lines, and `testing.WorkflowReplayer`'s go to its `Options.logger`. The lifecycle records
 //! carry their values as fields; the other lines arrive through `Logger.print` as a finished
-//! message. Lines logged before any client or option exists (`client.loadOptions`), and those
+//! message, with the workflow IDs, task queues, names and server messages in it escaped. Lines logged before any client or option exists (`client.loadOptions`), and those
 //! of propagators, schedules, search attributes, payload converters and codecs, and the test
 //! servers, still go to `std.log`.
 //!
@@ -88,14 +90,17 @@ pub const Sink = struct {
         s.vtable.log(s.ptr, level, message, fields);
     }
 
-    /// Writes to `std.log` under the `temporal` scope: the message, then ` key=value` per
-    /// field, with values quoted when they contain spaces, tabs, or quotes.
+    /// Writes to `std.log` under the `temporal` scope, one line per record: the message, with
+    /// control characters escaped as `escaped` does (quotes and backslashes are left as they
+    /// are), then ` key=value` per field. A value holding a space, `"`, `\` or a control
+    /// character is written as ` key="..."`, escaped as `escaped` does.
     pub const std_log: Sink = .{ .ptr = null, .vtable = &.{ .log = stdLog } };
 
     fn stdLog(_: ?*anyopaque, level: Level, message: []const u8, fields: []const Field) void {
         const scoped = std.log.scoped(.temporal);
+        const text: ControlsEscaped = .{ .bytes = message };
         switch (level) {
-            inline else => |l| @field(scoped, @tagName(l))("{s}{f}", .{ message, Logfmt{ .fields = fields } }),
+            inline else => |l| @field(scoped, @tagName(l))("{f}{f}", .{ text, Logfmt{ .fields = fields } }),
         }
     }
 };
@@ -217,15 +222,93 @@ fn isString(comptime V: type) bool {
     };
 }
 
-/// Renders fields as ` key=value key=value`, quoting values that contain spaces, tabs, or
-/// quotes.
+/// Returns `bytes` for a log line, with `{f}`: `"` as `\"`, `\` as `\\`, newline, carriage
+/// return and tab as `\n`, `\r`, `\t`, and every other control character as `\xNN` per byte
+/// (two lowercase hex digits). No surrounding quotes. Borrowed: `bytes` must outlive the
+/// formatting.
+///
+/// Control characters are Unicode category Cc: bytes 0x00 to 0x1F, 0x7F, and U+0080 to U+009F
+/// in their UTF-8 form (0xC2 followed by 0x80 to 0x9F, written as `\xc2\xNN`). Every other byte
+/// passes through, so undoing the escapes gives the original bytes. The SDK's own log lines
+/// write workflow IDs, task queues, type names and server messages through it, so such a
+/// value cannot split or forge a line.
+pub fn escaped(bytes: []const u8) Escaped {
+    return .{ .bytes = bytes };
+}
+
+/// `bytes` escaped for a log line; see `escaped`.
+pub const Escaped = struct {
+    bytes: []const u8,
+
+    pub fn format(e: Escaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return writeEscaped(w, e.bytes, true);
+    }
+};
+
+/// `bytes` with only control characters escaped, as `escaped` does: `Sink.std_log`'s message.
+const ControlsEscaped = struct {
+    bytes: []const u8,
+
+    pub fn format(e: ControlsEscaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return writeEscaped(w, e.bytes, false);
+    }
+};
+
+/// Writes `bytes` with control characters escaped, and `"` and `\` too when `quotes` is set.
+fn writeEscaped(w: *std.Io.Writer, bytes: []const u8, quotes: bool) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const len = controlLen(bytes[i..]);
+        const b = bytes[i];
+        if (len == 0 and !(quotes and (b == '"' or b == '\\'))) {
+            i += 1;
+            continue;
+        }
+        try w.writeAll(bytes[start..i]);
+        if (len == 0) {
+            try w.writeAll(&.{ '\\', b });
+            i += 1;
+        } else {
+            for (bytes[i..][0..len]) |c| switch (c) {
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                else => try w.print("\\x{x:0>2}", .{c}),
+            };
+            i += len;
+        }
+        start = i;
+    }
+    try w.writeAll(bytes[start..]);
+}
+
+/// The length of the control character `bytes` starts with (1 for a C0 control or DEL, 2 for
+/// a C1 control in UTF-8), or 0 when it starts with none.
+fn controlLen(bytes: []const u8) usize {
+    const b = bytes[0];
+    if (b < 0x20 or b == 0x7f) return 1;
+    if (b == 0xc2 and bytes.len > 1 and bytes[1] >= 0x80 and bytes[1] <= 0x9f) return 2;
+    return 0;
+}
+
+/// Whether a logfmt value must be quoted: it holds a space, `"`, `\` or a control character.
+fn needsQuotes(value: []const u8) bool {
+    for (value, 0..) |b, i| {
+        if (b == ' ' or b == '"' or b == '\\' or controlLen(value[i..]) > 0) return true;
+    }
+    return false;
+}
+
+/// Renders fields as ` key=value key=value`, quoting values that hold a space, `"`, `\` or a
+/// control character, with those escaped inside the quotes as `escaped` does.
 const Logfmt = struct {
     fields: []const Field,
 
     pub fn format(self: Logfmt, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for (self.fields) |f| {
-            if (std.mem.indexOfAny(u8, f.value, " \t\"") != null)
-                try w.print(" {s}=\"{s}\"", .{ f.key, f.value })
+            if (needsQuotes(f.value))
+                try w.print(" {s}=\"{f}\"", .{ f.key, escaped(f.value) })
             else
                 try w.print(" {s}={s}", .{ f.key, f.value });
         }
@@ -370,4 +453,121 @@ test "print on the default sink compiles for every level" {
     const l: Logger = .{};
     l.print(.debug, "print on the default sink: {d}", .{1});
     l.print(.info, "print on the default sink: {s}", .{"two"});
+}
+
+/// Undoes `escaped`: the inverse the tests check it against.
+fn unescape(out: *std.Io.Writer, text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '\\') {
+            try out.writeByte(text[i]);
+            continue;
+        }
+        i += 1;
+        if (i >= text.len) return error.TestUnexpectedResult;
+        switch (text[i]) {
+            'n' => try out.writeByte('\n'),
+            'r' => try out.writeByte('\r'),
+            't' => try out.writeByte('\t'),
+            '"', '\\' => try out.writeByte(text[i]),
+            'x' => {
+                if (i + 2 >= text.len) return error.TestUnexpectedResult;
+                try out.writeByte(try std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16));
+                i += 2;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+/// Parses ` key=value` or ` key="escaped"` at the start of `line` the way a logfmt reader
+/// does, writing the value to `out`; returns the rest of the line.
+fn parseLogfmtField(line: []const u8, key: []const u8, out: *std.Io.Writer) ![]const u8 {
+    if (!std.mem.startsWith(u8, line, " ")) return error.TestUnexpectedResult;
+    const rest = line[1..];
+    if (!std.mem.startsWith(u8, rest, key) or rest.len == key.len or rest[key.len] != '=') return error.TestUnexpectedResult;
+    const value = rest[key.len + 1 ..];
+    if (value.len == 0 or value[0] != '"') {
+        const end = std.mem.indexOfScalar(u8, value, ' ') orelse value.len;
+        try out.writeAll(value[0..end]);
+        return value[end..];
+    }
+    var i: usize = 1;
+    while (i < value.len and value[i] != '"') : (i += 1) {
+        if (value[i] == '\\') i += 1;
+    }
+    if (i >= value.len) return error.TestUnexpectedResult;
+    try unescape(out, value[1..i]);
+    return value[i + 1 ..];
+}
+
+test "escaped escapes quotes, backslashes and control characters and undoes to the original" {
+    const original = "a\"b\\c\nd\re\tf\x1b[31mg\x00h\x7fi\xc2\x85j\xc2\xa0k\xc3\xa9l";
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{escaped(original)});
+    try testing.expectEqualStrings("a\\\"b\\\\c\\nd\\re\\tf\\x1b[31mg\\x00h\\x7fi\\xc2\\x85j\xc2\xa0k\xc3\xa9l", w.buffered());
+    for (w.buffered()) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+
+    var back_buf: [256]u8 = undefined;
+    var back: std.Io.Writer = .fixed(&back_buf);
+    try unescape(&back, w.buffered());
+    try testing.expectEqualStrings(original, back.buffered());
+}
+
+test "escaped passes plain text and a trailing lone 0xc2 through" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}|{f}", .{ escaped("wf-1 plain"), escaped("x\xc2") });
+    try testing.expectEqualStrings("wf-1 plain|x\xc2", w.buffered());
+}
+
+test "a logfmt value with a quote, a backslash, a newline and ESC renders as one line that parses back" {
+    const value = "say \"hi\"\\now\nnext\x1b[2Jend";
+    const fields = [_]Field{ .{ .key = "WorkflowID", .value = value }, .{ .key = "RunID", .value = "run-1" } };
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Logfmt{ .fields = &fields }});
+    const line = w.buffered();
+    try testing.expect(std.mem.indexOfAny(u8, line, "\r\n\x1b") == null);
+    try testing.expectEqualStrings(" WorkflowID=\"say \\\"hi\\\"\\\\now\\nnext\\x1b[2Jend\" RunID=run-1", line);
+
+    var parsed_buf: [128]u8 = undefined;
+    var parsed: std.Io.Writer = .fixed(&parsed_buf);
+    const rest = try parseLogfmtField(line, "WorkflowID", &parsed);
+    try testing.expectEqualStrings(value, parsed.buffered());
+    var run_buf: [16]u8 = undefined;
+    var run: std.Io.Writer = .fixed(&run_buf);
+    try testing.expectEqualStrings("", try parseLogfmtField(rest, "RunID", &run));
+    try testing.expectEqualStrings("run-1", run.buffered());
+}
+
+test "logfmt quotes a value only when it holds a space, quote, backslash or control character" {
+    const fields = [_]Field{
+        .{ .key = "a", .value = "plain" },
+        .{ .key = "b", .value = "back\\slash" },
+        .{ .key = "c", .value = "tab\there" },
+        .{ .key = "d", .value = "c1\xc2\x9b" },
+        .{ .key = "e", .value = "" },
+        .{ .key = "f", .value = "caf\xc3\xa9" },
+    };
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Logfmt{ .fields = &fields }});
+    try testing.expectEqualStrings(" a=plain b=\"back\\\\slash\" c=\"tab\\there\" d=\"c1\\xc2\\x9b\" e= f=caf\xc3\xa9", w.buffered());
+}
+
+test "the default sink's message escapes control characters but not quotes or backslashes" {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{ControlsEscaped{ .bytes = "workflow \"a\\b\"\nForged line\x1b[0m" }});
+    try testing.expectEqualStrings("workflow \"a\\b\"\\nForged line\\x1b[0m", w.buffered());
+}
+
+test "print with an escaped argument hands a custom sink a one-line message" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    (Logger{ .sink = recorder.sink() }).print(.warn, "resetting workflow {f} failed", .{escaped("wf\nINFO forged")});
+    const rec = try lastRecord(&recorder);
+    try testing.expectEqualStrings("resetting workflow wf\\nINFO forged failed", rec.message);
 }

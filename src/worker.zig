@@ -514,12 +514,12 @@ pub const Worker = struct {
     /// and pass `.registered` or `.with(receiver)`.
     pub fn registerActivityImpl(w: *Worker, registered: activity.Registered) RegisterActivityError!void {
         if (std.mem.startsWith(u8, registered.name, Instance.reserved_activity_prefix)) {
-            w.logger().print(.warn, "registering activity type \"{s}\" failed: activity types starting with \"{s}\" are reserved for the SDK; rename the activity", .{ registered.name, Instance.reserved_activity_prefix });
+            w.logger().print(.warn, "registering activity type \"{f}\" failed: activity types starting with \"{s}\" are reserved for the SDK; rename the activity", .{ log_mod.escaped(registered.name), Instance.reserved_activity_prefix });
             return error.ReservedActivityName;
         }
         const gop = try w.activities.getOrPut(w.gpa, registered.name);
         if (gop.found_existing) {
-            w.logger().print(.warn, "registering activity type \"{s}\" failed: the worker already has an activity registered under that name; register each name once (registerActivities names each method as its prefix plus the method name)", .{registered.name});
+            w.logger().print(.warn, "registering activity type \"{f}\" failed: the worker already has an activity registered under that name; register each name once (registerActivities names each method as its prefix plus the method name)", .{log_mod.escaped(registered.name)});
             return error.AlreadyRegistered;
         }
         gop.value_ptr.* = registered;
@@ -598,7 +598,7 @@ pub const Worker = struct {
     fn registerNexusServiceImpl(w: *Worker, registered: nexus.Registered) RegisterNexusServiceError!void {
         const gop = try w.nexus_services.getOrPut(w.gpa, registered.name);
         if (gop.found_existing) {
-            w.logger().print(.warn, "registering Nexus service \"{s}\" failed: the worker already has a handler for that service; register each service once", .{registered.name});
+            w.logger().print(.warn, "registering Nexus service \"{f}\" failed: the worker already has a handler for that service; register each service once", .{log_mod.escaped(registered.name)});
             return error.AlreadyRegistered;
         }
         gop.value_ptr.* = registered;
@@ -726,7 +726,7 @@ pub const Worker = struct {
                 w.logger().info("Worker stopped before its client connected", .{ .TaskQueue = w.task_queue });
                 return;
             }
-            w.logger().print(.warn, "starting the worker for task queue {s} failed: the client couldn't connect ({t})", .{ w.task_queue, err });
+            w.logger().print(.warn, "starting the worker for task queue {f} failed: the client couldn't connect ({t})", .{ log_mod.escaped(w.task_queue), err });
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.InvalidOptions => error.InvalidOptions,
@@ -854,7 +854,7 @@ pub const Worker = struct {
         for (cores) |c| {
             w.client.untrackWorker(c.core.ptr);
             c.core.finalizeShutdown(w.gpa, w.io, &message) catch |err| {
-                w.logger().print(.err, "worker shutdown for task queue {s} failed: {s}", .{ c.task_queue, message orelse @errorName(err) });
+                w.logger().print(.err, "worker shutdown for task queue {f} failed: {f}", .{ log_mod.escaped(c.task_queue), log_mod.escaped(message orelse @errorName(err)) });
                 shutdown_failed = shutdown_failed orelse err;
                 // The next core's failure would overwrite it.
                 if (message) |m| w.gpa.free(m);
@@ -909,7 +909,7 @@ pub const Worker = struct {
     /// Reports a poll loop that couldn't start while others already poll, and shuts every
     /// core down so they drain.
     fn startFailed(w: *Worker, cores: []const ActivityCore, comptime what: []const u8, task_queue: []const u8, err: RunError) void {
-        w.logger().print(.warn, "starting " ++ what ++ " for task queue {s} failed, stopping the worker: {t}", .{ task_queue, err });
+        w.logger().print(.warn, "starting " ++ what ++ " for task queue {f} failed, stopping the worker: {t}", .{ log_mod.escaped(task_queue), err });
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
         w.notifyActivitiesOfStop();
@@ -932,30 +932,30 @@ pub const Worker = struct {
         // A coroutine's arguments and header go at the top of its stack; a stack too small
         // for them would be written outside its mapping.
         if (o.workflow_stack_size < min_workflow_stack_size) {
-            sdk_log.print(.warn, "worker for task queue {s}: workflow_stack_size is {d}; it must be at least {d} (worker.min_workflow_stack_size)", .{ task_queue, o.workflow_stack_size, min_workflow_stack_size });
+            sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it must be at least {d} (worker.min_workflow_stack_size)", .{ log_mod.escaped(task_queue), o.workflow_stack_size, min_workflow_stack_size });
             return error.InvalidOptions;
         }
         if (Scheduler.stackMappingLen(o.workflow_stack_size) == null) {
-            sdk_log.print(.warn, "worker for task queue {s}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ task_queue, o.workflow_stack_size });
+            sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ log_mod.escaped(task_queue), o.workflow_stack_size });
             return error.InvalidOptions;
         }
         if (o.sessions) |s| {
             if (s.max_concurrent_sessions == 0) {
-                sdk_log.print(.warn, "worker for task queue {s}: sessions.max_concurrent_sessions must be positive", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: sessions.max_concurrent_sessions must be positive", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             }
             if (!o.poll_activity_tasks) {
-                sdk_log.print(.warn, "worker for task queue {s}: poll_activity_tasks = false can't be combined with sessions, whose activities arrive through task queues", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: poll_activity_tasks = false can't be combined with sessions, whose activities arrive through task queues", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             }
         }
         if (!o.poll_activity_tasks and registered.activities and !registered.workflows) {
-            sdk_log.print(.warn, "worker for task queue {s}: poll_activity_tasks = false runs activities only as local activities of this worker's workflows, and no workflow is registered", .{task_queue});
+            sdk_log.print(.warn, "worker for task queue {f}: poll_activity_tasks = false runs activities only as local activities of this worker's workflows, and no workflow is registered", .{log_mod.escaped(task_queue)});
             return error.InvalidOptions;
         }
         inline for (.{ "max_activities_per_second", "max_task_queue_activities_per_second" }) |name| {
             if (@field(o, name)) |rate| if (!(rate > 0) or !std.math.isNormal(rate)) {
-                sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ " is {d}; it must be a positive, finite number, or null for no limit", .{ task_queue, rate });
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {d}; it must be a positive, finite number, or null for no limit", .{ log_mod.escaped(task_queue), rate });
                 return error.InvalidOptions;
             };
         }
@@ -964,22 +964,22 @@ pub const Worker = struct {
         // overflow panics its activity poller, and no activity ever starts. A spacing below
         // 2^61 seconds keeps now + 2/rate under 2^62 seconds plus the uptime.
         if (o.max_activities_per_second) |rate| if (1 / rate >= max_poll_spacing_seconds) {
-            sdk_log.print(.warn, "worker for task queue {s}: max_activities_per_second is {e}; it must be at least one activity per 2^61 seconds (about 4.4e-19 per second), or null for no limit", .{ task_queue, rate });
+            sdk_log.print(.warn, "worker for task queue {f}: max_activities_per_second is {e}; it must be at least one activity per 2^61 seconds (about 4.4e-19 per second), or null for no limit", .{ log_mod.escaped(task_queue), rate });
             return error.InvalidOptions;
         };
         inline for (.{ "sticky_schedule_to_start_timeout", "default_heartbeat_throttle_interval", "max_heartbeat_throttle_interval" }) |name| {
             const d: Io.Duration = @field(o, name);
             if (d.nanoseconds < 0) {
-                sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ " is {f}; it must not be negative", .{ task_queue, d });
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {f}; it must not be negative", .{ log_mod.escaped(task_queue), d });
                 return error.InvalidOptions;
             }
         }
         if (o.deadlock_detection_timeout) |d| if (d.nanoseconds <= 0) {
-            sdk_log.print(.warn, "worker for task queue {s}: deadlock_detection_timeout is {f}; it must be positive, or null to turn deadlock detection off", .{ task_queue, d });
+            sdk_log.print(.warn, "worker for task queue {f}: deadlock_detection_timeout is {f}; it must be positive, or null to turn deadlock detection off", .{ log_mod.escaped(task_queue), d });
             return error.InvalidOptions;
         };
         if (o.default_heartbeat_throttle_interval.nanoseconds > o.max_heartbeat_throttle_interval.nanoseconds) {
-            sdk_log.print(.warn, "worker for task queue {s}: default_heartbeat_throttle_interval ({f}) must not be above max_heartbeat_throttle_interval ({f})", .{ task_queue, o.default_heartbeat_throttle_interval, o.max_heartbeat_throttle_interval });
+            sdk_log.print(.warn, "worker for task queue {f}: default_heartbeat_throttle_interval ({f}) must not be above max_heartbeat_throttle_interval ({f})", .{ log_mod.escaped(task_queue), o.default_heartbeat_throttle_interval, o.max_heartbeat_throttle_interval });
             return error.InvalidOptions;
         }
         inline for (.{ "workflow_task_poller_behavior", "activity_task_poller_behavior", "nexus_task_poller_behavior" }) |name| {
@@ -987,7 +987,7 @@ pub const Worker = struct {
         }
         const ratio = o.nonsticky_to_sticky_poll_ratio;
         if (!(ratio >= 0 and ratio <= 1)) {
-            sdk_log.print(.warn, "worker for task queue {s}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ task_queue, ratio });
+            sdk_log.print(.warn, "worker for task queue {f}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), ratio });
             return error.InvalidOptions;
         }
     }
@@ -995,20 +995,20 @@ pub const Worker = struct {
     fn checkPollerBehavior(sdk_log: log_mod.Logger, behavior: PollerBehavior, comptime name: []const u8, task_queue: []const u8) error{InvalidOptions}!void {
         switch (behavior) {
             .simple_maximum => |m| if (m == 0) {
-                sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ ".simple_maximum is 0; it must be positive", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".simple_maximum is 0; it must be positive", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             },
             .autoscaling => |a| {
                 if (a.minimum == 0) {
-                    sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ ".autoscaling.minimum is 0; it must be positive", .{task_queue});
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.minimum is 0; it must be positive", .{log_mod.escaped(task_queue)});
                     return error.InvalidOptions;
                 }
                 if (a.maximum < a.minimum) {
-                    sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ ".autoscaling.maximum is {d}; it must be at least minimum ({d})", .{ task_queue, a.maximum, a.minimum });
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.maximum is {d}; it must be at least minimum ({d})", .{ log_mod.escaped(task_queue), a.maximum, a.minimum });
                     return error.InvalidOptions;
                 }
                 if (a.initial < a.minimum or a.initial > a.maximum) {
-                    sdk_log.print(.warn, "worker for task queue {s}: " ++ name ++ ".autoscaling.initial is {d}; it must be from minimum ({d}) to maximum ({d})", .{ task_queue, a.initial, a.minimum, a.maximum });
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.initial is {d}; it must be from minimum ({d}) to maximum ({d})", .{ log_mod.escaped(task_queue), a.initial, a.minimum, a.maximum });
                     return error.InvalidOptions;
                 }
             },
@@ -1114,12 +1114,12 @@ pub const Worker = struct {
     /// Creates and validates a core worker; logs and returns the error on failure.
     fn createCore(w: *Worker, connection: bridge.Connection, options: bridge.Worker.Options, message: *?[]u8) RunError!bridge.Worker {
         const core = bridge.Worker.init(w.gpa, connection, options, message) catch |err| {
-            w.logger().print(.err, "creating the worker for task queue {s} failed: {s}", .{ options.task_queue, message.* orelse @errorName(err) });
+            w.logger().print(.err, "creating the worker for task queue {f} failed: {f}", .{ log_mod.escaped(options.task_queue), log_mod.escaped(message.* orelse @errorName(err)) });
             return err;
         };
         errdefer w.freeUnpolledCore(core, options.task_queue, options.task_types);
         core.validate(w.gpa, w.io, message) catch |err| {
-            w.logger().print(.err, "worker validation for task queue {s} failed: {s}", .{ options.task_queue, message.* orelse @errorName(err) });
+            w.logger().print(.err, "worker validation for task queue {f} failed: {f}", .{ log_mod.escaped(options.task_queue), log_mod.escaped(message.* orelse @errorName(err)) });
             return err;
         };
         return core;
@@ -1153,7 +1153,7 @@ pub const Worker = struct {
             polled.deinit();
         };
         core.finalizeShutdown(w.gpa, w.io, &message) catch |err| {
-            w.logger().print(.warn, "shutting down the unstarted worker for task queue {s} failed: {s}", .{ task_queue, message orelse @errorName(err) });
+            w.logger().print(.warn, "shutting down the unstarted worker for task queue {f} failed: {f}", .{ log_mod.escaped(task_queue), log_mod.escaped(message orelse @errorName(err)) });
         };
         core.deinit();
     }
@@ -1184,13 +1184,13 @@ pub const Worker = struct {
         const d = o.deployment orelse {
             if (!o.use_build_id_versioning) return .{ .none = .{ .build_id = o.build_id } };
             if (o.build_id.len == 0) {
-                w.logger().print(.warn, "worker for task queue {s}: use_build_id_versioning requires a build_id", .{w.task_queue});
+                w.logger().print(.warn, "worker for task queue {f}: use_build_id_versioning requires a build_id", .{log_mod.escaped(w.task_queue)});
                 return error.InvalidOptions;
             }
             return .{ .legacy_build_id = .{ .build_id = o.build_id } };
         };
         if (o.build_id.len > 0 or o.use_build_id_versioning) {
-            w.logger().print(.warn, "worker for task queue {s}: build_id and use_build_id_versioning must be unset with deployment; set the build ID in deployment.build_id", .{w.task_queue});
+            w.logger().print(.warn, "worker for task queue {f}: build_id and use_build_id_versioning must be unset with deployment; set the build ID in deployment.build_id", .{log_mod.escaped(w.task_queue)});
             return error.InvalidOptions;
         }
         if (d.use_worker_versioning and d.default_versioning_behavior == .unspecified) {
@@ -1202,7 +1202,7 @@ pub const Worker = struct {
                 try missing.appendSlice(w.gpa, kv.key_ptr.*);
             };
             if (missing.items.len > 0) {
-                w.logger().print(.warn, "worker for task queue {s} in deployment {s}: workflows {s} declare no versioning behavior; declare one with temporal.workflow.DefWithOptions or set deployment.default_versioning_behavior", .{ w.task_queue, d.deployment_name, missing.items });
+                w.logger().print(.warn, "worker for task queue {f} in deployment {f}: workflows {f} declare no versioning behavior; declare one with temporal.workflow.DefWithOptions or set deployment.default_versioning_behavior", .{ log_mod.escaped(w.task_queue), log_mod.escaped(d.deployment_name), log_mod.escaped(missing.items) });
                 return error.InvalidOptions;
             }
         }
@@ -1276,7 +1276,7 @@ pub const Worker = struct {
     /// Reports a failed poll from a poll loop: the core has already retried what it considers
     /// transient, so the worker logs it, records it for `run` to return, and shuts the run down.
     fn pollFailed(w: *Worker, kind: PollKind, task_queue: []const u8, err: PollError, detail: ?[]const u8) void {
-        w.logger().print(.err, "polling for {t} tasks on task queue {s} failed: {s}; stopping the worker", .{ kind, task_queue, detail orelse @errorName(err) });
+        w.logger().print(.err, "polling for {t} tasks on task queue {f} failed: {f}; stopping the worker", .{ kind, log_mod.escaped(task_queue), log_mod.escaped(detail orelse @errorName(err)) });
         w.recordPollFailure(kind, task_queue, err, detail);
     }
 
@@ -1865,7 +1865,9 @@ pub const WorkflowRunner = struct {
         var limit_buf: [64]u8 = undefined;
         const limit = std.fmt.bufPrint(&limit_buf, "{f}", .{w.limit}) catch unreachable;
         const message = deadlockMessage(a, workflow_type, limit) catch "workflow code ran longer than worker.Options.deadlock_detection_timeout without returning to the workflow scheduler";
-        r.logger.log(.err, message, &.{
+        // A dynamic workflow runs whatever type a client names, so the logged text escapes it.
+        const logged = deadlockText(a, "{f}", log_mod.escaped(workflow_type), limit) catch message;
+        r.logger.log(.err, logged, &.{
             .{ .key = "workflow_id", .value = workflow_id },
             .{ .key = "run_id", .value = w.run_id },
             .{ .key = "workflow_type", .value = workflow_type },
@@ -1875,8 +1877,15 @@ pub const WorkflowRunner = struct {
         w.sender.send(w.sender.ctx, w.run_id, response);
     }
 
+    /// The failure message of a deadlocked task, naming `workflow_type` as it is.
     fn deadlockMessage(a: Allocator, workflow_type: []const u8, limit: []const u8) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(a, "potential deadlock: workflow code of type \"{s}\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
+        return deadlockText(a, "{s}", workflow_type, limit);
+    }
+
+    /// The deadlock message with `workflow_type` written with `spec`: `{s}` for the failure,
+    /// `{f}` with `log_mod.escaped` for the log record.
+    fn deadlockText(a: Allocator, comptime spec: []const u8, workflow_type: anytype, limit: []const u8) error{OutOfMemory}![]const u8 {
+        return std.fmt.allocPrint(a, "potential deadlock: workflow code of type \"" ++ spec ++ "\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
     }
 
     fn deadlockResponse(r: *WorkflowRunner, a: Allocator, run_id: []const u8, message: []const u8) error{OutOfMemory}!Response {
@@ -2150,7 +2159,7 @@ fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Conte
 }
 
 fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
-    sdk_log.print(.warn, "failing workflow task: {s}", .{message});
+    sdk_log.print(.warn, "failing workflow task: {f}", .{log_mod.escaped(message)});
     return .{ .run_id = run_id, .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{ .message = message }) } } };
 }
 
@@ -2179,7 +2188,7 @@ fn activityLoop(w: *Worker, core: bridge.Worker, task_queue: []const u8) void {
         // One loop per core, and a `run` has at most as many cores as slots; only `run`
         // called again while running fills them.
         const i = std.mem.indexOfScalar(?*RunningActivities, &w.activity_runs, null) orelse {
-            w.logger().print(.warn, "worker for task queue {s}: more activity loops than expected (is run called twice at once?); activities on {s} won't see the worker stop", .{ w.task_queue, task_queue });
+            w.logger().print(.warn, "worker for task queue {f}: more activity loops than expected (is run called twice at once?); activities on {f} won't see the worker stop", .{ log_mod.escaped(w.task_queue), log_mod.escaped(task_queue) });
             break :slot null;
         };
         w.activity_runs[i] = &running;
@@ -2311,7 +2320,7 @@ fn sendActivityCompletion(w: *Worker, core: bridge.Worker, completion: []const u
             core.completeActivityTask(fba.allocator(), w.io, completion, null) catch |e|
                 w.logger().print(.err, "completing an activity task failed: {t}", .{e});
         },
-        error.CompletionFailed => w.logger().print(.err, "completing an activity task failed: {s}", .{message orelse @errorName(err)}),
+        error.CompletionFailed => w.logger().print(.err, "completing an activity task failed: {f}", .{log_mod.escaped(message orelse @errorName(err))}),
     };
 }
 
@@ -2335,9 +2344,9 @@ fn deliverActivityCancel(w: *Worker, running: *RunningActivities, token: []const
         return;
     };
     if (target.ctx.setCancelReason(r)) {
-        w.logger().print(.debug, "activity {s}: cancel task received ({t}); waking its supervisor", .{ target.start.activity_id, r });
+        w.logger().print(.debug, "activity {f}: cancel task received ({t}); waking its supervisor", .{ log_mod.escaped(target.start.activity_id), r });
         target.wake.set(w.io);
-    } else w.logger().print(.debug, "activity {s}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ target.start.activity_id, r, target.ctx.cancelReason().? });
+    } else w.logger().print(.debug, "activity {f}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ log_mod.escaped(target.start.activity_id), r, target.ctx.cancelReason().? });
 }
 
 /// Takes a polled activity task. Returns a new run for a Start task, tracked in `running` so
@@ -2456,9 +2465,9 @@ fn superviseActivity(w: *Worker, core: bridge.Worker, running: *RunningActivitie
         var task = io_tasks.concurrent(w.io, callActivity, .{ w, core, run }) catch break :blk noThreadForActivity(w.logger(), run);
         run.wake.waitUncancelable(w.io);
         const reason = run.ctx.cancelReason() orelse break :blk task.await(w.io);
-        w.logger().print(.debug, "activity {s}: canceling its task ({t})", .{ run.start.activity_id, reason });
+        w.logger().print(.debug, "activity {f}: canceling its task ({t})", .{ log_mod.escaped(run.start.activity_id), reason });
         const outcome = task.cancel(w.io);
-        w.logger().print(.debug, "activity {s}: its task returned after the cancel", .{run.start.activity_id});
+        w.logger().print(.debug, "activity {f}: its task returned after the cancel", .{log_mod.escaped(run.start.activity_id)});
         break :blk outcome;
     };
     finishActivity(w, core, running, run, outcome);
@@ -2471,7 +2480,7 @@ const no_thread_failure_type = "NoThreadAvailable";
 /// The result of an activity attempt the worker's Io has no thread for: a retryable failure,
 /// so the activity's retry policy runs it again.
 fn noThreadForActivity(sdk_log: log_mod.Logger, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
-    sdk_log.print(.warn, "no thread available for activity {s}; failing the attempt so it is retried", .{run.start.activity_id});
+    sdk_log.print(.warn, "no thread available for activity {f}; failing the attempt so it is retried", .{log_mod.escaped(run.start.activity_id)});
     const a = run.arena.allocator();
     return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
         .message = try std.fmt.allocPrint(a, "the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
@@ -2570,7 +2579,7 @@ const Heartbeats = struct {
         var message: ?[]u8 = null;
         defer if (message) |m| h.w.gpa.free(m);
         h.core.recordActivityHeartbeat(h.w.gpa, encoded.written(), &message) catch {
-            h.w.logger().print(.warn, "recording an activity heartbeat failed: {s}", .{message orelse "unknown error"});
+            h.w.logger().print(.warn, "recording an activity heartbeat failed: {f}", .{log_mod.escaped(message orelse "unknown error")});
         };
     }
 
@@ -2632,7 +2641,7 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
     ctx.arena = a;
     ctx.info_ = activityInfo(start, run.task_queue, run.task_token);
     ctx.info_.session_id = if (ctx.header_.value([]const u8, a, Instance.session_id_header)) |id| id orelse "" else |err| blk: {
-        w.logger().print(.warn, "activity {s}: its session ID header doesn't decode: {t}", .{ start.activity_id, err });
+        w.logger().print(.warn, "activity {f}: its session ID header doesn't decode: {t}", .{ log_mod.escaped(start.activity_id), err });
         break :blk "";
     };
     ctx.logger_ = try (log_mod.Logger{ .sink = w.logSink() }).with(a, .{
@@ -2971,7 +2980,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
     const sink_logger: log_mod.Logger = .{ .sink = w.logSink() };
     // `head.token` borrows `polled`: every failure below that uses it comes before the free.
     const head = NexusTaskHead.read(polled.bytes()) orelse {
-        w.logger().print(.err, "a Nexus task on task queue {s} with no task token; it can't be completed", .{w.task_queue});
+        w.logger().print(.err, "a Nexus task on task queue {f} with no task token; it can't be completed", .{log_mod.escaped(w.task_queue)});
         polled.deinit();
         return null;
     };
@@ -2984,7 +2993,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .task => {},
     }
     const req = w.gpa.create(NexusRequest) catch {
-        w.logger().print(.err, "out of memory receiving a Nexus task on task queue {s}; failing the request as retryable", .{w.task_queue});
+        w.logger().print(.err, "out of memory receiving a Nexus task on task queue {f}; failing the request as retryable", .{log_mod.escaped(w.task_queue)});
         failNexusTask(w, core, head.token, .{ .type = .internal, .retry = .retryable, .message = "the worker ran out of memory receiving the Nexus request" }, sink_logger);
         polled.deinit();
         return null;
@@ -3009,7 +3018,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .cancel_task => null,
     } else null;
     const polled_task = request_task orelse {
-        w.logger().print(.err, "a Nexus task on task queue {s} read as a request decoded as something else; failing it as a bad request", .{w.task_queue});
+        w.logger().print(.err, "a Nexus task on task queue {f} read as a request decoded as something else; failing it as a bad request", .{log_mod.escaped(w.task_queue)});
         failNexusTask(w, core, head.token, .{ .type = .bad_request, .retry = .non_retryable, .message = "the worker couldn't decode the Nexus request: it holds no request" }, sink_logger);
         return null;
     };
@@ -3042,7 +3051,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
     }
     // Untracked, the request couldn't be reached by a cancel from the core or the worker's
     // shutdown, so it doesn't run at all.
-    w.logger().print(.err, "out of memory tracking a Nexus request on task queue {s} for cancellation; failing it as retryable", .{w.task_queue});
+    w.logger().print(.err, "out of memory tracking a Nexus request on task queue {f} for cancellation; failing it as retryable", .{log_mod.escaped(w.task_queue)});
     failNexusTask(w, core, head.token, .{ .type = .internal, .retry = .retryable, .message = "the worker ran out of memory tracking the Nexus request for cancellation" }, req.ctx.logger_);
     return null;
 }
@@ -3054,11 +3063,11 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
 /// internal error, so the caller retries it. Uses no heap, since it may run out of memory.
 fn failUndecodableNexusTask(w: *Worker, core: bridge.Worker, bytes: []const u8, err: anyerror) void {
     const token = if (runId(bytes)) |response| runId(response) else null;
-    const t = token orelse return w.logger().print(.err, "decoding a Nexus task on task queue {s} failed: {t}; it has no task token to complete it with", .{ w.task_queue, err });
+    const t = token orelse return w.logger().print(.err, "decoding a Nexus task on task queue {f} failed: {t}; it has no task token to complete it with", .{ log_mod.escaped(w.task_queue), err });
     if (err == error.OutOfMemory)
-        w.logger().print(.err, "out of memory decoding a Nexus task on task queue {s}; failing the request as retryable", .{w.task_queue})
+        w.logger().print(.err, "out of memory decoding a Nexus task on task queue {f}; failing the request as retryable", .{log_mod.escaped(w.task_queue)})
     else
-        w.logger().print(.warn, "decoding a Nexus task on task queue {s} failed: {t}; failing the request as a bad request", .{ w.task_queue, err });
+        w.logger().print(.warn, "decoding a Nexus task on task queue {f} failed: {t}; failing the request as a bad request", .{ log_mod.escaped(w.task_queue), err });
     var message_buf: [512]u8 = undefined;
     const e = undecodableNexusError(err, w.task_queue, &message_buf);
     failNexusTask(w, core, t, e, .{ .sink = w.logSink() });
@@ -8176,6 +8185,46 @@ test "workflow code stuck past the deadlock limit fails its task once, and its r
     try testing.expectEqual(1, sent.count());
     // The replayed copy of A is untouched by the stuck code's teardown.
     _ = try ParallelTest.timerSeq((try runner.handle(try ParallelTest.fireTimer(a, "A", 1), a, testing.io)).completion);
+}
+
+test "the deadlock record of a workflow type holding a newline and ESC hands a custom sink a one-line message" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As a dynamic workflow would run it: the type is whatever the client started.
+    const hostile_type = "Order\nERROR forged record\x1b[2K";
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, hostile_type, ParallelTest.Hold.registered);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    runner.deadlock_timeout = .fromMilliseconds(50);
+    defer runner.deinit();
+    var sent: DeadlockTest.Sent = .{};
+    defer sent.deinit();
+    ParallelTest.Gate.reset();
+    ParallelTest.hook = ParallelTest.Gate.hook;
+    defer ParallelTest.hook = ParallelTest.noHook;
+
+    var run_a: DeadlockTest.Watched = .{ .r = &runner, .bytes = try ParallelTest.start(a, "A", hostile_type, "A"), .sender = sent.sender() };
+    defer run_a.deinit();
+    const thread = try std.Thread.spawn(.{}, DeadlockTest.Watched.run, .{&run_a});
+    defer {
+        ParallelTest.Gate.release.set(testing.io);
+        thread.join();
+    }
+    try sent.received.wait(testing.io);
+
+    sink.mutex.lockUncancelable(testing.io);
+    defer sink.mutex.unlock(testing.io);
+    var deadlock_records: usize = 0;
+    for (sink.records.items) |rec| {
+        if (!std.mem.startsWith(u8, rec.message, "potential deadlock")) continue;
+        deadlock_records += 1;
+        for (rec.message) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+    }
+    try testing.expectEqual(1, deadlock_records);
 }
 
 test "time with Scheduler.sdk_work set doesn't count toward the deadlock limit, and time in workflow code still does" {
