@@ -9,12 +9,13 @@
 #   runner.sh remove    down, then unregister the runner and delete its volume
 #
 # It needs Docker and a `gh` signed in with admin access to the repository. RUNNER_REPO
-# (mikeacjones/temporal-sdk-zig unless set) is the repository; RUNNER_MEMORY (12g unless set)
-# is the most memory a job may use: a ReleaseSafe unit-test build has been measured near 7 GiB.
+# (mikeacjones/temporal-sdk-zig unless set) is the repository; RUNNER_MEMORY (16g unless set,
+# what GitHub's ubuntu-24.04-arm runners have) is the most memory a job may use: at 12g the
+# kernel killed the ReleaseSafe unit-test compile.
 set -eu
 
 repo=${RUNNER_REPO:-mikeacjones/temporal-sdk-zig}
-memory=${RUNNER_MEMORY:-12g}
+memory=${RUNNER_MEMORY:-16g}
 name=temporal-sdk-zig-runner-linux-arm64
 image=$name
 volume=$name-home
