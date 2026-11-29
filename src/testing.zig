@@ -1635,6 +1635,14 @@ pub const WorkflowReplayer = struct {
         /// returning one of them fails with `error.ReplayFailed` as its task would, not by
         /// failing the workflow, which the history doesn't record.
         workflow_task_failure_errors: []const anyerror = &.{},
+        /// Where replayed workflows' loggers, the runner's own records and the replayer's
+        /// own diagnostics ("replay failed: ...") write. Null uses `log.Sink.std_log`.
+        /// Borrowed: it must outlive every replay call. Thread-safe.
+        logger: ?log_mod.Sink = null,
+        /// Keep workflow loggers on during replay (`worker.Options.log_during_replay`).
+        /// Every task of a replay is a replay, so `ctx.logger()` writes nothing unless this
+        /// is true.
+        log_during_replay: bool = false,
     };
 
     pub fn init(gpa: Allocator, io: Io) WorkflowReplayer {
@@ -1647,6 +1655,12 @@ pub const WorkflowReplayer = struct {
 
     pub fn deinit(r: *WorkflowReplayer) void {
         r.workflows.deinit(r.gpa);
+    }
+
+    /// The logger the replayer's own diagnostics go through: `Options.logger`, or the
+    /// default sink.
+    fn sdkLog(r: *const WorkflowReplayer) log_mod.Logger {
+        return .{ .sink = r.options.logger orelse .std_log };
     }
 
     pub fn registerWorkflow(r: *WorkflowReplayer, comptime Workflow: type) !void {
@@ -1694,7 +1708,7 @@ pub const WorkflowReplayer = struct {
     /// Replays the history in a JSON file (a Temporal CLI or UI export).
     pub fn replayHistoryFromJsonFile(r: *WorkflowReplayer, path: []const u8) !void {
         const json = Io.Dir.cwd().readFileAlloc(r.io, path, r.gpa, .limited(256 * 1024 * 1024)) catch |err| {
-            log.err("reading history file {s} failed: {t}", .{ path, err });
+            r.sdkLog().print(.err, "reading history file {s} failed: {t}", .{ path, err });
             return err;
         };
         defer r.gpa.free(json);
@@ -1717,7 +1731,7 @@ pub const WorkflowReplayer = struct {
         const history = history_mod.History.decode(&reader, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.warn("replay failed: the bytes are not a serialized history ({t})", .{err});
+                r.sdkLog().print(.warn, "replay failed: the bytes are not a serialized history ({t})", .{err});
                 return error.InvalidHistory;
             },
         };
@@ -1734,7 +1748,7 @@ pub const WorkflowReplayer = struct {
         defer session.deinit();
         const result = try session.replay(arena_state.allocator(), r.workflow_id, history);
         if (result.err) |err| {
-            log.warn("replay failed: {s}", .{result.message});
+            r.sdkLog().print(.warn, "replay failed: {s}", .{result.message});
             return err;
         }
     }
@@ -1828,12 +1842,12 @@ pub const WorkflowReplayer = struct {
             _ = scratch.reset(.retain_capacity);
             const s = scratch.allocator();
             const info = executions.next(s) catch |err| {
-                log.err("listing the workflows to replay for query \"{s}\" failed: {t}", .{ query, err });
+                r.sdkLog().print(.err, "listing the workflows to replay for query \"{s}\" failed: {t}", .{ query, err });
                 return err;
             } orelse break;
             // The listed run ID, so a run started since the listing isn't read instead.
             const history = client.fetchHistory(s, info.workflow_id, info.run_id) catch |err| {
-                log.err("fetching the history of workflow {s} run {s} to replay (query \"{s}\") failed: {t}", .{ info.workflow_id, info.run_id, query, err });
+                r.sdkLog().print(.err, "fetching the history of workflow {s} run {s} to replay (query \"{s}\") failed: {t}", .{ info.workflow_id, info.run_id, query, err });
                 return err;
             };
             if (!started) try session.init(r);
@@ -1859,13 +1873,13 @@ pub const WorkflowReplayer = struct {
 
         fn init(s: *Session, r: *const WorkflowReplayer) error{ReplayFailed}!void {
             if (r.options.deadlock_detection_timeout) |d| if (d.nanoseconds <= 0) {
-                log.warn("WorkflowReplayer.Options.deadlock_detection_timeout is {f}; it must be positive, or null to replay unwatched", .{d});
+                r.sdkLog().print(.warn, "WorkflowReplayer.Options.deadlock_detection_timeout is {f}; it must be positive, or null to replay unwatched", .{d});
                 return error.ReplayFailed;
             };
             var message: ?[]u8 = null;
             defer if (message) |m| r.gpa.free(m);
             const runtime = bridge.Runtime.init(r.gpa, .{}, &message) catch {
-                log.err("creating the core runtime for replay failed: {s}", .{message orelse "unknown error"});
+                r.sdkLog().print(.err, "creating the core runtime for replay failed: {s}", .{message orelse "unknown error"});
                 return error.ReplayFailed;
             };
             errdefer runtime.deinit();
@@ -1875,7 +1889,7 @@ pub const WorkflowReplayer = struct {
                 .task_types = .{ .local_activities = false, .remote_activities = false, .nexus = false },
                 .max_cached_workflows = 1,
             }, &message) catch {
-                log.err("creating the replay worker for namespace {s}, task queue {s} failed: {s}", .{ r.options.namespace, r.options.task_queue, message orelse "unknown error" });
+                r.sdkLog().print(.err, "creating the replay worker for namespace {s}, task queue {s} failed: {s}", .{ r.options.namespace, r.options.task_queue, message orelse "unknown error" });
                 return error.ReplayFailed;
             };
             s.* = .{
@@ -1898,6 +1912,8 @@ pub const WorkflowReplayer = struct {
                     .failure_converter = r.options.failure_converter,
                     .propagators = r.options.propagators,
                     .interceptors = r.options.interceptors,
+                    .logger = r.options.logger orelse .std_log,
+                    .log_during_replay = r.options.log_during_replay,
                     .on_evict = Outcome.record,
                     .on_evict_ctx = undefined,
                 },
@@ -4051,6 +4067,54 @@ test "WorkflowReplayer replays a matching history and catches a nondeterministic
     defer changed.deinit();
     try changed.registerWorkflow(Fixtures.Different);
     try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(hello_history));
+}
+
+test "WorkflowReplayer.Options.logger receives replayed workflows' records when log_during_replay is set, and the replayer's own" {
+    const Logged = struct {
+        fn hello(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+            ctx.logger().info("replayed workflow started", .{ .name = name });
+            return Fixtures.hello(ctx, name);
+        }
+        const Hello = workflow.Def("HelloWorld", hello);
+    };
+    for ([_]bool{ true, false }) |log_during_replay| {
+        var recorder: LogRecorder = .init(testing.allocator, testing.io);
+        defer recorder.deinit();
+        var r: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .logger = recorder.sink(), .log_during_replay = log_during_replay });
+        defer r.deinit();
+        try r.registerWorkflow(Logged.Hello);
+        try r.replayHistoryJson(hello_history);
+        if (!log_during_replay) {
+            try testing.expectEqual(0, recorder.count(.info, "replayed workflow started"));
+            continue;
+        }
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var found = false;
+        for (try recorder.records(arena.allocator())) |rec| {
+            if (!std.mem.eql(u8, rec.message, "replayed workflow started")) continue;
+            try testing.expectEqual(log_mod.Level.info, rec.level);
+            try testing.expectEqualStrings("HelloWorld", rec.get("WorkflowType").?);
+            try testing.expectEqualStrings(r.workflow_id, rec.get("WorkflowID").?);
+            try testing.expect(rec.get("name") != null);
+            found = true;
+        }
+        try testing.expect(found);
+    }
+
+    // The replayer's own "replay failed" line goes to the logger too.
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var changed: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .logger = recorder.sink() });
+    defer changed.deinit();
+    try changed.registerWorkflow(Fixtures.Different);
+    try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(hello_history));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const failed = for (try recorder.records(arena.allocator())) |rec| {
+        if (rec.level == .warn and std.mem.startsWith(u8, rec.message, "replay failed: ")) break true;
+    } else false;
+    try testing.expect(failed);
 }
 
 test "WorkflowReplayer applies workflow_memory_limit: a history fits a generous limit and fails a tiny one" {

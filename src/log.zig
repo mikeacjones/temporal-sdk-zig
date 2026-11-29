@@ -14,7 +14,19 @@
 //!
 //! Set `client.Options.logger` (inherited by every worker on the client) or
 //! `worker.Options.logger` to send logs elsewhere. The client's sink also receives sdk-core's
-//! own logs (see `client.Options.core_log_level`). A sink that writes JSON lines:
+//! own logs (see `client.Options.core_log_level`).
+//!
+//! The SDK's own lines go to the same sinks. Everything `client.Client` and `worker.Worker`
+//! log (connection, option, and RPC failures, poll and shutdown failures, a failing workflow
+//! task, and the "Started Worker", "Stopped Worker", and "Worker received a stop signal,
+//! shutting down" records) goes to the client's sink, or to the worker's for a worker's
+//! lines, and `testing.WorkflowReplayer`'s go to its `Options.logger`. The lifecycle records
+//! carry their values as fields; the other lines arrive through `Logger.print` as a finished
+//! message. Lines logged before any client or option exists (`client.loadOptions`), and those
+//! of propagators, schedules, search attributes, payload converters and codecs, and the test
+//! servers, still go to `std.log`.
+//!
+//! A sink that writes JSON lines:
 //!
 //!     const JsonLines = struct {
 //!         mutex: std.Io.Mutex = .init,
@@ -92,6 +104,10 @@ pub const Sink = struct {
 /// `max_context_fields` are logged.
 pub const max_context_fields = 32;
 
+/// The most bytes of a `Logger.print` message a sink other than `Sink.std_log` receives; the
+/// rest is cut.
+pub const max_print_len = 2048;
+
 pub const Logger = struct {
     sink: Sink = .std_log,
     /// Fields added to every message, after the call's own.
@@ -150,6 +166,27 @@ pub const Logger = struct {
         const context = l.context[0..@min(l.context.len, max_context_fields)];
         @memcpy(all[names.len..][0..context.len], context);
         l.sink.log(level, message, all[0 .. names.len + context.len]);
+    }
+
+    /// Logs a message formatted from `format` and `args`, with the logger's context fields.
+    /// For the SDK's own diagnostics, whose text interpolates values. With the default sink
+    /// the line goes to `std.log` as it is, so levels disabled at compile time cost nothing;
+    /// any other sink receives the message rendered on the caller's stack, cut at
+    /// `max_print_len` bytes, and no fields but the context's.
+    pub fn print(l: Logger, level: Level, comptime format: []const u8, args: anytype) void {
+        if (l.silenced()) return;
+        const context = l.context[0..@min(l.context.len, max_context_fields)];
+        if (l.sink.ptr == null and l.sink.vtable.log == Sink.std_log.vtable.log) {
+            const scoped = std.log.scoped(.temporal);
+            switch (level) {
+                inline else => |lv| @field(scoped, @tagName(lv))(format ++ "{f}", args ++ .{Logfmt{ .fields = context }}),
+            }
+            return;
+        }
+        var text: [max_print_len]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&text);
+        w.print(format, args) catch {};
+        l.sink.log(level, w.buffered(), context);
     }
 
     fn silenced(l: Logger) bool {
@@ -290,4 +327,47 @@ test "values longer than the render buffer are truncated" {
     const rec = try lastRecord(&recorder);
     try testing.expectEqual(1024, rec.get("a").?.len);
     try testing.expectEqualStrings("", rec.get("b").?);
+}
+
+test "print renders the message for a custom sink, with the context fields" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const l = try (Logger{ .sink = recorder.sink() }).with(arena.allocator(), .{ .TaskQueue = "q" });
+    l.print(.warn, "polling {s} failed: {d} times", .{ "q", @as(u32, 3) });
+    const rec = try lastRecord(&recorder);
+    try testing.expectEqual(Level.warn, rec.level);
+    try testing.expectEqualStrings("polling q failed: 3 times", rec.message);
+    try testing.expectEqual(1, rec.fields.len);
+    try testing.expectEqualStrings("q", rec.get("TaskQueue").?);
+}
+
+test "print cuts a long message at max_print_len for a custom sink" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    const long: [max_print_len + 100]u8 = @splat('x');
+    (Logger{ .sink = recorder.sink() }).print(.info, "long: {s}", .{@as([]const u8, &long)});
+    const rec = try lastRecord(&recorder);
+    try testing.expectEqual(max_print_len, rec.message.len);
+    try testing.expect(std.mem.startsWith(u8, rec.message, "long: xxx"));
+}
+
+test "print is silent while the logger replays" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var replaying = true;
+    const l: Logger = .{ .sink = recorder.sink(), .replaying = &replaying };
+    l.print(.info, "dropped {d}", .{1});
+    try testing.expectEqual(0, recorder.count(.info, "dropped 1"));
+    replaying = false;
+    l.print(.info, "kept {d}", .{1});
+    try testing.expectEqual(1, recorder.count(.info, "kept 1"));
+}
+
+test "print on the default sink compiles for every level" {
+    // Debug and info lines are the only ones the test runner doesn't count as failures.
+    const l: Logger = .{};
+    l.print(.debug, "print on the default sink: {d}", .{1});
+    l.print(.info, "print on the default sink: {s}", .{"two"});
 }

@@ -2804,6 +2804,7 @@ Notes:
 - `replayHistories` replays many histories and returns a result for each instead of stopping at the first failure.
 - `replayListedWorkflows(arena, client, query)` replays every run a visibility query lists, such as `WorkflowType='greeting' AND ExecutionStatus='Completed'`, through one replay worker. It pages through the listing and fetches each run's history itself, and returns a result per run with its workflow ID, run ID, and any error and message; a listing or fetch failure ends the batch with an error. Only the results are allocated from `arena`; the histories are fetched one at a time into memory the call reuses and frees, so a batch holds the results, one listing page, and about twice the largest single history. A run with no workflow task yet, such as a cron run waiting for its next fire, gets a clean result.
 - Set `workflow_id` and `initWithOptions` to the original values when the workflow's commands depend on them.
+- `Options.logger` takes a `log.Sink` for the replayer's own lines (such as "replay failed: ...") and the replayed workflows' loggers; the default is `std.log`. Every task of a replay replays, so `ctx.logger()` writes nothing unless `Options.log_during_replay` is also set.
 
 #### Log recorder
 
@@ -2843,7 +2844,7 @@ Notes:
 - `count(level, message)` counts the records with that level and exactly that message.
 - A workflow's logger is silent while the workflow replays, so a message logged once is recorded once, although `getResult` replays the run.
 - The recorder is thread-safe: workflows, activities, and sdk-core log from threads of their own. It is borrowed, so declare it before the environment and `deinit` it after; it must not move once `sink()` was called. A record it can't copy for lack of memory is dropped whole and counted in `dropped`.
-- The SDK's own error logs, such as a worker's poll or shutdown failures or a lost time-skipping lock, go to `std.log` and not to the sink, so they still fail the test that causes them.
+- The SDK's own lines from the client and worker, such as a worker's poll or shutdown failures, also go to the environment's sink. Lines from the test servers and the environment itself, such as a lost time-skipping lock, go to `std.log`, so an error among them still fails the test that causes it.
 
 #### Metrics recorder
 
@@ -2924,6 +2925,7 @@ Notes:
 - A sink is called concurrently from workflow, activity, and sdk-core threads and must outlive its clients and workers.
 - A workflow's logger drops records while it replays history, and while its run is evicted from the worker's cache (its code unwinding with `error.Canceled` after the worker stops or drops the run, though nothing failed), unless `worker.Options.log_during_replay` is set. The SDK's own warning about coroutines that did not exit at eviction is not silenced by eviction: it follows the replay rule only, so it is dropped when the run's last activation replayed, unless `worker.Options.log_during_replay` is set.
 - `Logger.with` allocates from the arena it is given: in a workflow, build the logger once.
+- The SDK's own lines go to the same sink: everything the client and worker log (connection, option and RPC failures, poll and shutdown failures, a failing workflow task, the "Started Worker", "Stopped Worker" and "Worker received a stop signal, shutting down" records) goes to the client's sink, or to the worker's for a worker's lines, and `testing.WorkflowReplayer`'s go to its `Options.logger`. The lifecycle records carry their values as fields (`Namespace`, `TaskQueue`); the other lines arrive as a finished message, cut at `log.max_print_len` bytes for a sink other than the default. With the default sink each line reads as before. Lines logged before any client or option exists (`client.loadOptions`), and those of propagators, schedules, search attributes, payload converters and codecs, and the test servers, still go to `std.log`.
 - A worker logs each workflow run it evicts from its cache, with `run_id`, `reason`, `message`, and, for a run it had cached, `workflow_id` and `workflow_type`: at error for nondeterminism or a fatal core error, at warn when fetching history failed, and at debug for routine cache evictions.
 
 #### Metrics
