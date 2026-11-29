@@ -7,6 +7,13 @@
 //! threads, clocks, or randomness, so the same sequence of spawns and wakes always produces
 //! the same interleaving. That is the property workflow replay depends on.
 //!
+//! A fiber spawned from another fiber is that fiber's child (`Fiber.parent`). A finished
+//! fiber's stack is kept mapped, not pooled, while any of its children is unfinished, so a
+//! child that still points into its parent's frames (a `std.Io.Select` on the parent's stack)
+//! writes into memory nothing else uses. Eviction uses `joinChildren` and `park` to end every
+//! coroutine child first; neither is reached while a run goes on normally, so the order in
+//! which fibers run doesn't depend on any of this.
+//!
 //! The deterministic `std.Io` implementation for workflow code is built on top of this.
 
 const Scheduler = @This();
@@ -36,13 +43,20 @@ tsan_thread: tsan.Handle = undefined,
 current: ?*Fiber = null,
 ready_head: ?*Fiber = null,
 ready_tail: ?*Fiber = null,
-/// Stacks of finished fibers, reused by later spawns.
+/// Stacks of finished fibers that no unfinished fiber can point into, reused by later spawns.
 free_stacks: std.ArrayList(Stack) = .empty,
-/// Fibers spawned and not yet finished.
+/// Fibers spawned and not yet finished, parked ones included until `abandonParked`.
 live: usize = 0,
 /// The unfinished fibers in spawn order, linked through `Fiber.live_next`.
 live_head: ?*Fiber = null,
 live_tail: ?*Fiber = null,
+/// Finished fibers whose stacks stay mapped because fibers they spawned are unfinished,
+/// linked through `Fiber.live_prev`/`live_next` (a fiber is in the live list or this one, never both).
+retained_head: ?*Fiber = null,
+retained_tail: ?*Fiber = null,
+retained: usize = 0,
+/// Fibers that called `park` and were not yet freed by `abandonParked`. They are still counted in `live`.
+parked: usize = 0,
 next_id: u32 = 1,
 /// How many times a fiber has returned control to `run`. With `sdk_work`, one of the only two
 /// fields another thread may read (atomically) while the scheduler's thread works: the
@@ -78,35 +92,45 @@ pub const Fiber = struct {
     name: []const u8,
     state: State,
     queue_next: ?*Fiber = null,
-    /// Links in the scheduler's list of unfinished fibers (`firstLive`).
+    /// Links in the scheduler's list of unfinished fibers (`firstLive`), or of retained ones.
     live_prev: ?*Fiber = null,
     live_next: ?*Fiber = null,
     /// Owned by the layer that spawned the fiber (the workflow `std.Io` keeps its task here).
     user: ?*anyopaque = null,
     /// Thread Sanitizer's fiber for this stack; `void` without the sanitizer.
     tsan_fiber: tsan.Handle,
+    /// The fiber that was running when `spawn` created this one; null for a fiber spawned outside
+    /// any fiber, by `spawnDetached`, or after `park`. Valid while this fiber is unfinished: a
+    /// finished parent's stack (which holds its header) stays mapped until its children are gone.
+    parent: ?*Fiber = null,
+    /// Fibers with `parent == this` that are unfinished, or finished and retained.
+    children: usize = 0,
+    /// Blocked in `joinChildren`: the scheduler wakes it when `children` reaches 0.
+    joining: bool = false,
 
-    pub const State = enum { ready, running, blocked, done };
+    pub const State = enum { ready, running, blocked, parked, done };
 };
 
 pub fn init(gpa: Allocator, options: Options) Scheduler {
     return .{ .gpa = gpa, .options = options };
 }
 
-/// All spawned fibers must have finished. Tearing down blocked fibers is the caller's job
-/// (cancel them and `run` until they exit).
+/// All spawned fibers must have finished, so none is retained either. Tearing down blocked
+/// fibers is the caller's job (cancel them and `run` until they exit).
 pub fn deinit(s: *Scheduler) void {
     assert(s.live == 0);
+    assert(s.retained == 0);
     assert(s.current == null);
     for (s.free_stacks.items) |stack| stack.unmap();
     s.free_stacks.deinit(s.gpa);
     s.* = undefined;
 }
 
-/// Unmaps the stacks of every unfinished fiber, as if each had finished, and returns how many
-/// there were. Only for fibers that can never be resumed or woken again: none may be ready,
-/// and the caller must free, without following them, every pointer into those stacks (the
-/// Fiber headers and anything the fibers' frames held), since no defer of theirs runs.
+/// Unmaps the stacks of every unfinished fiber (blocked or parked), as if each had finished,
+/// and of every retained one, and returns how many unfinished fibers there were. Only for
+/// fibers that can never be resumed or woken again: none may be ready, and the caller must
+/// free, without following them, every pointer into those stacks (the Fiber headers and
+/// anything the fibers' frames held), since no defer of theirs runs.
 pub fn abandonLive(s: *Scheduler) usize {
     assert(s.current == null);
     assert(s.ready_head == null);
@@ -116,7 +140,7 @@ pub fn abandonLive(s: *Scheduler) usize {
         // The header lives on the stack it describes: read it before unmapping.
         const next = f.live_next;
         const stack = f.stack;
-        assert(f.state == .blocked);
+        assert(f.state == .blocked or f.state == .parked);
         tsan.destroy(f.tsan_fiber);
         stack.unmap();
         it = next;
@@ -124,40 +148,56 @@ pub fn abandonLive(s: *Scheduler) usize {
     s.live = 0;
     s.live_head = null;
     s.live_tail = null;
+    s.parked = 0;
+    s.unmapRetained();
     return count;
 }
 
-/// Like `deinit`, for fibers that refuse to exit: frees the pooled stacks and the pool's
-/// list, and leaves the stacks of unfinished fibers mapped. Those fibers (their headers live
-/// on their stacks) must never be resumed or woken afterwards.
+/// Like `deinit`, for fibers that refuse to exit: frees the pooled stacks, the pool's list
+/// and the retained stacks, and leaves the stacks of unfinished fibers mapped. Those fibers
+/// (their headers live on their stacks) must never be resumed or woken afterwards.
 pub fn deinitLeakingLive(s: *Scheduler) void {
     assert(s.current == null);
     if (builtin.sanitize_thread) {
         var it = s.live_head;
         while (it) |f| : (it = f.live_next) tsan.destroy(f.tsan_fiber);
     }
+    // A fiber in the live list may still name a retained parent; nothing reads it again.
+    s.unmapRetained();
     for (s.free_stacks.items) |stack| stack.unmap();
     s.free_stacks.deinit(s.gpa);
     s.* = undefined;
 }
 
 /// Stack bytes the scheduler holds, counted at the configured size: one stack per
-/// unfinished fiber plus the pooled ones. Depends only on the spawns and exits, not on
-/// how many pages were touched.
+/// unfinished or retained fiber plus the pooled ones. Depends only on the spawns and exits,
+/// not on how many pages were touched.
 pub fn stackBytes(s: *const Scheduler) usize {
     return s.stackCount() * s.options.stack_size;
 }
 
-/// Stacks the scheduler holds: unfinished fibers plus pooled stacks.
+/// Stacks the scheduler holds: unfinished fibers, retained finished fibers, and pooled stacks.
 pub fn stackCount(s: *const Scheduler) usize {
-    return s.live + s.free_stacks.items.len;
+    return s.live + s.retained + s.free_stacks.items.len;
 }
 
 /// Creates a fiber that will call `func` with `args` and puts it at the back of the ready
-/// queue. `func` must return `void`. Can be called from `run`'s caller or from a fiber.
-/// Returns `error.StackTooSmall`, before it takes a stack, when `options.stack_size` can't
-/// hold the arguments, the Fiber header and the first frame it writes at the stack's top.
+/// queue. `func` must return `void`. Can be called from `run`'s caller or from a fiber; the
+/// fiber running then is the new fiber's parent, whose stack stays mapped until the new fiber
+/// has finished or parked. Returns `error.StackTooSmall`, before it takes a stack, when
+/// `options.stack_size` can't hold the arguments, the Fiber header and the first frame it
+/// writes at the stack's top.
 pub fn spawn(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Fiber {
+    return s.spawnWithParent(name, func, args, s.current);
+}
+
+/// `spawn`, but the new fiber has no parent even when called from a fiber: the running fiber's
+/// stack is not kept for it and `joinChildren` does not wait for it.
+pub fn spawnDetached(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Fiber {
+    return s.spawnWithParent(name, func, args, null);
+}
+
+fn spawnWithParent(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func)), spawner: ?*Fiber) !*Fiber {
     const Args = @TypeOf(args);
     if (@typeInfo(@TypeOf(func)).@"fn".return_type.? != void)
         @compileError("fiber functions must return void");
@@ -191,7 +231,9 @@ pub fn spawn(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.
         .name = name,
         .state = .ready,
         .tsan_fiber = tsan.create(),
+        .parent = spawner,
     };
+    if (spawner) |p| p.children += 1;
     s.next_id += 1;
     s.live += 1;
     f.live_prev = s.live_tail;
@@ -202,7 +244,7 @@ pub fn spawn(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.
 }
 
 /// Resumes ready fibers in FIFO order until none are ready. Returns with every live fiber
-/// blocked. Must not be called from a fiber.
+/// blocked or parked. Must not be called from a fiber.
 pub fn run(s: *Scheduler) void {
     assert(s.current == null);
     s.tsan_thread = tsan.current();
@@ -216,12 +258,134 @@ pub fn run(s: *Scheduler) void {
         _ = s.switches.fetchAdd(1, .release);
         const prev = s.current.?;
         s.current = null;
-        if (prev.state == .done) {
-            // The handle lives on the stack, so it goes before the stack can be unmapped.
-            tsan.destroy(prev.tsan_fiber);
-            s.releaseStack(prev.stack);
+        switch (prev.state) {
+            .done => {
+                // The handle lives on the stack, so it goes before the stack can be unmapped.
+                tsan.destroy(prev.tsan_fiber);
+                if (prev.children > 0) {
+                    s.retain(prev);
+                } else {
+                    // The header is on the stack: read it before the stack goes.
+                    const up = prev.parent;
+                    s.releaseStack(prev.stack);
+                    s.childGone(up);
+                }
+            },
+            .parked => {
+                const up = prev.parent;
+                prev.parent = null;
+                s.childGone(up);
+            },
+            .ready, .blocked => {},
+            .running => unreachable,
         }
     }
+}
+
+fn retain(s: *Scheduler, f: *Fiber) void {
+    f.live_prev = s.retained_tail;
+    f.live_next = null;
+    if (s.retained_tail) |t| t.live_next = f else s.retained_head = f;
+    s.retained_tail = f;
+    s.retained += 1;
+}
+
+/// Counts one child of `up` (if any) as gone: a finished parent left with none is
+/// released, and so on upward; an unfinished one left with none is woken if it is joining.
+/// A loop, not recursion: a chain of finished fibers can be long.
+fn childGone(s: *Scheduler, up: ?*Fiber) void {
+    var it = up;
+    while (it) |p| {
+        assert(p.children > 0);
+        p.children -= 1;
+        if (p.children > 0) return;
+        if (p.state != .done) {
+            if (p.joining and p.state == .blocked) s.wake(p);
+            return;
+        }
+        const next = p.parent;
+        const stack = p.stack;
+        if (p.live_prev) |q| q.live_next = p.live_next else s.retained_head = p.live_next;
+        if (p.live_next) |n| n.live_prev = p.live_prev else s.retained_tail = p.live_prev;
+        s.retained -= 1;
+        s.releaseStack(stack);
+        it = next;
+    }
+}
+
+fn unmapRetained(s: *Scheduler) void {
+    var it = s.retained_head;
+    while (it) |f| {
+        const next = f.live_next;
+        f.stack.unmap();
+        it = next;
+    }
+    s.retained_head = null;
+    s.retained_tail = null;
+    s.retained = 0;
+}
+
+/// Suspends the calling fiber until `children` is 0: every fiber it spawned with `spawn` has
+/// finished or parked, and so has every fiber those spawned. Returns at once when it has none.
+/// A `wake` from elsewhere resumes it early; it then blocks again.
+pub fn joinChildren(s: *Scheduler) void {
+    const f = s.current orelse unreachable; // joinChildren called outside a fiber
+    while (f.children > 0) {
+        f.joining = true;
+        s.block();
+    }
+    f.joining = false;
+}
+
+/// Ends the calling fiber where it stands. It is never resumed and none of its defers run.
+/// Asserts `children == 0`. It stops counting as a child at once (`parent` becomes null), but
+/// stays in `live` with its stack mapped and its header readable until `abandonParked`,
+/// `abandonLive` or `deinitLeakingLive`. `wake` must not be called on it.
+pub fn park(s: *Scheduler) noreturn {
+    const f = s.current orelse unreachable; // park called outside a fiber
+    assert(f.children == 0);
+    f.state = .parked;
+    s.parked += 1;
+    s.switchToMain(f);
+    unreachable; // a parked fiber is never resumed
+}
+
+/// Unmaps the stack of every parked fiber, removes each from the live list and from `live`,
+/// and returns how many there were. Must not be called from a fiber. The caller must never
+/// again follow a pointer into those stacks.
+pub fn abandonParked(s: *Scheduler) usize {
+    assert(s.current == null);
+    var count: usize = 0;
+    var it = s.live_head;
+    while (it) |f| {
+        // The header lives on the stack it describes: read it before unmapping.
+        const next = f.live_next;
+        if (f.state == .parked) {
+            if (f.live_prev) |p| p.live_next = f.live_next else s.live_head = f.live_next;
+            if (f.live_next) |n| n.live_prev = f.live_prev else s.live_tail = f.live_prev;
+            const stack = f.stack;
+            tsan.destroy(f.tsan_fiber);
+            stack.unmap();
+            count += 1;
+        }
+        it = next;
+    }
+    assert(count == s.parked);
+    s.live -= count;
+    s.parked = 0;
+    return count;
+}
+
+/// The unfinished or retained fiber whose stack mapping contains `addr`, or null.
+pub fn stackOwner(s: *const Scheduler, addr: usize) ?*Fiber {
+    for ([_]?*Fiber{ s.live_head, s.retained_head }) |head| {
+        var it = head;
+        while (it) |f| : (it = f.live_next) {
+            const start = @intFromPtr(f.stack.memory.ptr);
+            if (addr >= start and addr < start + f.stack.memory.len) return f;
+        }
+    }
+    return null;
 }
 
 /// The fiber currently executing, or null when called outside a fiber.
@@ -229,7 +393,7 @@ pub fn currentFiber(s: *const Scheduler) ?*Fiber {
     return s.current;
 }
 
-/// Whether `addr` lies in the stack of any unfinished fiber (running, ready or blocked).
+/// Whether `addr` lies in the stack of any unfinished fiber (running, ready, blocked or parked).
 /// Callable inside or outside a fiber.
 pub fn onLiveStack(s: *const Scheduler, addr: usize) bool {
     var it = s.live_head;
@@ -349,6 +513,7 @@ fn fiberMain(f: *Fiber) callconv(.c) noreturn {
     const s = f.scheduler;
     assert(s.current == f);
     f.start(f.args);
+    // `run` does the parent and child accounting, once it is off this stack.
     f.state = .done;
     s.live -= 1;
     if (f.live_prev) |p| p.live_next = f.live_next else s.live_head = f.live_next;
@@ -933,4 +1098,262 @@ test "blockedTrace unwinds a blocked fiber's stack through its callers" {
     s.wake(f);
     s.run();
     try testing.expectEqual(@as(?*Fiber, null), s.firstLive());
+}
+
+/// Blocks on `gate`, then writes through `slot`, a local of the fiber that spawned it.
+fn writeParentLocal(s: *Scheduler, gate: *Gate, slot: *u64) void {
+    waitOnGate(s, gate);
+    slot.* +%= 1;
+}
+
+/// Spawns a child that will write one of this fiber's locals, publishes that local and
+/// itself, and returns while the child is still blocked.
+fn leaveWriter(s: *Scheduler, gate: *Gate, slot: **u64, self: *?*Fiber) void {
+    var local: u64 = 41;
+    slot.* = &local;
+    self.* = s.currentFiber();
+    _ = s.spawn("writer", writeParentLocal, .{ s, gate, &local }) catch unreachable;
+}
+
+test "a finished fiber's stack is kept, not pooled or reused, while a fiber it spawned is unfinished" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var log: Log = .{};
+    var gate: Gate = .{ .log = &log };
+    var slot: *u64 = undefined;
+    var parent_fiber: ?*Fiber = null;
+    _ = try s.spawn("parent", leaveWriter, .{ &s, &gate, &slot, &parent_fiber });
+    s.run();
+    const p = parent_fiber.?;
+    try testing.expectEqual(Fiber.State.done, p.state);
+    try testing.expectEqual(@as(usize, 1), p.children);
+    try testing.expectEqual(@as(usize, 1), s.live);
+    try testing.expectEqual(@as(usize, 1), s.retained);
+    try testing.expectEqual(@as(usize, 0), s.free_stacks.items.len);
+    try testing.expectEqual(@as(usize, 2), s.stackCount());
+    try testing.expectEqual(@as(usize, 2 * 64 * 1024), s.stackBytes());
+    // A new fiber gets a stack of its own, not the finished parent's.
+    var other: usize = 0;
+    _ = try s.spawn("other", recordStack, .{&other});
+    s.run();
+    const start = @intFromPtr(p.stack.memory.ptr);
+    try testing.expect(other < start or other >= start + p.stack.memory.len);
+    try testing.expectEqual(@as(usize, 1), s.free_stacks.items.len);
+
+    // The parent's frame is gone, and what ran after it on its stack may have overwritten
+    // the local, but nothing else uses that memory: the child's write lands there alone.
+    const before = slot.*;
+    s.wake(gate.waiter.?);
+    s.run();
+    try testing.expectEqual(before +% 1, slot.*); // the pooled stack is still mapped
+    try testing.expectEqual(@as(usize, 0), s.live);
+    try testing.expectEqual(@as(usize, 0), s.retained);
+    try testing.expectEqual(@as(usize, 3), s.free_stacks.items.len);
+}
+
+fn leaveLeaver(s: *Scheduler, gate: *Gate, slot: **u64, inner: *?*Fiber) void {
+    _ = s.spawn("parent", leaveWriter, .{ s, gate, slot, inner }) catch unreachable;
+}
+
+test "a finished fiber's stack is kept while a fiber spawned by its finished child is unfinished" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var log: Log = .{};
+    var gate: Gate = .{ .log = &log };
+    var slot: *u64 = undefined;
+    var parent_fiber: ?*Fiber = null;
+    const grandparent = try s.spawn("grandparent", leaveLeaver, .{ &s, &gate, &slot, &parent_fiber });
+    s.run();
+    try testing.expectEqual(@as(usize, 1), s.live);
+    try testing.expectEqual(@as(usize, 2), s.retained);
+    try testing.expectEqual(@as(usize, 1), grandparent.children);
+    try testing.expectEqual(grandparent, parent_fiber.?.parent.?);
+    try testing.expectEqual(@as(usize, 0), s.free_stacks.items.len);
+    try testing.expectEqual(@as(usize, 3), s.stackCount());
+
+    const before = slot.*;
+    s.wake(gate.waiter.?);
+    s.run();
+    try testing.expectEqual(before +% 1, slot.*);
+    try testing.expectEqual(@as(usize, 0), s.retained);
+    try testing.expectEqual(@as(usize, 3), s.free_stacks.items.len);
+}
+
+fn leaveDetached(s: *Scheduler, gate: *Gate) void {
+    _ = s.spawnDetached("waiter", waitOnGate, .{ s, gate }) catch unreachable;
+}
+
+test "spawnDetached from a fiber keeps nothing of the spawning fiber" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var log: Log = .{};
+    var gate: Gate = .{ .log = &log };
+    _ = try s.spawn("spawner", leaveDetached, .{ &s, &gate });
+    s.run();
+    try testing.expectEqual(@as(usize, 1), s.live);
+    try testing.expectEqual(@as(usize, 0), s.retained);
+    try testing.expectEqual(@as(usize, 1), s.free_stacks.items.len);
+    try testing.expectEqual(@as(?*Fiber, null), gate.waiter.?.parent);
+    s.wake(gate.waiter.?);
+    s.run();
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+fn spawnLeaf(s: *Scheduler, gate: *Gate) void {
+    _ = s.spawn("leaf", waitOnGate, .{ s, gate }) catch unreachable;
+}
+
+fn joinAfterSpawning(s: *Scheduler, gate: *Gate, log: *Log) void {
+    log.add(1);
+    _ = s.spawn("mid", spawnLeaf, .{ s, gate }) catch unreachable;
+    s.joinChildren();
+    log.add(9);
+}
+
+test "joinChildren returns only after the last descendant finished, and blocks again after an early wake" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var gate_log: Log = .{};
+    var gate: Gate = .{ .log = &gate_log };
+    var log: Log = .{};
+    const joiner = try s.spawn("joiner", joinAfterSpawning, .{ &s, &gate, &log });
+    s.run();
+    // The middle fiber finished; the leaf it spawned waits on the gate.
+    try testing.expectEqualSlices(u32, &.{1}, log.items());
+    try testing.expectEqual(Fiber.State.blocked, joiner.state);
+    try testing.expect(joiner.joining);
+    try testing.expectEqual(@as(usize, 1), joiner.children);
+    try testing.expectEqual(@as(usize, 1), s.retained);
+
+    s.wake(joiner);
+    s.run();
+    try testing.expectEqualSlices(u32, &.{1}, log.items());
+    try testing.expectEqual(Fiber.State.blocked, joiner.state);
+
+    s.wake(gate.waiter.?);
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 1, 9 }, log.items());
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, gate_log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+    try testing.expectEqual(@as(usize, 0), s.retained);
+}
+
+test "joinChildren returns at once when the fiber's only child is detached" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    const Detached = struct {
+        fn run(sched: *Scheduler, l: *Log) void {
+            l.add(1);
+            _ = sched.spawnDetached("y", yielder, .{ sched, l, 5, 0 }) catch unreachable;
+            sched.joinChildren();
+            l.add(9);
+        }
+    };
+    var log: Log = .{};
+    _ = try s.spawn("detached", Detached.run, .{ &s, &log });
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 1, 9, 105 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+fn parkWithDefer(s: *Scheduler, log: *Log) void {
+    defer log.add(99);
+    log.add(2);
+    s.park();
+}
+
+fn joinParker(s: *Scheduler, log: *Log, child_fiber: *?*Fiber) void {
+    log.add(1);
+    child_fiber.* = s.spawn("parker", parkWithDefer, .{ s, log }) catch unreachable;
+    s.joinChildren();
+    log.add(3);
+}
+
+test "park releases a joining parent, and abandonParked frees the parked fiber" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var log: Log = .{};
+    var parker: ?*Fiber = null;
+    _ = try s.spawn("joiner", joinParker, .{ &s, &log, &parker });
+    s.run();
+    // The parked fiber's defer never ran.
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, log.items());
+    try testing.expectEqual(Fiber.State.parked, parker.?.state);
+    try testing.expectEqual(@as(?*Fiber, null), parker.?.parent);
+    try testing.expectEqual(@as(usize, 1), s.live);
+    try testing.expectEqual(@as(usize, 1), s.parked);
+    try testing.expectEqual(@as(usize, 0), s.retained);
+    try testing.expectEqual(parker.?, s.firstLive().?);
+    try testing.expectEqual(@as(usize, 1), s.abandonParked());
+    try testing.expectEqual(@as(usize, 0), s.live);
+    try testing.expectEqual(@as(usize, 0), s.parked);
+    try testing.expectEqual(@as(?*Fiber, null), s.firstLive());
+    try testing.expectEqual(@as(usize, 0), s.abandonParked());
+}
+
+fn parkAfterReturn(s: *Scheduler, log: *Log) void {
+    _ = s.spawn("parker", parkWithDefer, .{ s, log }) catch unreachable;
+}
+
+test "a finished fiber whose last child parks is released, and abandonLive takes parked fibers" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    var log: Log = .{};
+    var gate: Gate = .{ .log = &log };
+    _ = try s.spawn("parent", parkAfterReturn, .{ &s, &log });
+    _ = try s.spawn("waiter", waitOnGate, .{ &s, &gate });
+    s.run();
+    try testing.expectEqual(@as(usize, 0), s.retained);
+    try testing.expectEqual(@as(usize, 2), s.live);
+    try testing.expectEqual(@as(usize, 1), s.parked);
+    try testing.expectEqual(@as(usize, 2), s.abandonLive());
+    try testing.expectEqual(@as(usize, 0), s.parked);
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+/// Publishes a local and spawns a child that publishes one of its own and blocks, then returns.
+fn leaveHolder(s: *Scheduler, parent_local: *usize, child_local: *usize, holder: *?*Fiber) void {
+    var local: u8 = 0;
+    std.mem.doNotOptimizeAway(&local);
+    parent_local.* = @intFromPtr(&local);
+    _ = s.spawn("hold", holdStackLocal, .{ s, child_local, holder }) catch unreachable;
+}
+
+test "stackOwner finds live and retained fibers, and nothing for other memory" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    defer s.deinit();
+    const heap = try testing.allocator.create(u8);
+    defer testing.allocator.destroy(heap);
+    var parent_local: usize = 0;
+    var child_local: usize = 0;
+    var holder: ?*Fiber = null;
+    const p = try s.spawn("parent", leaveHolder, .{ &s, &parent_local, &child_local, &holder });
+    s.run();
+    try testing.expectEqual(@as(?*Fiber, p), s.stackOwner(parent_local));
+    try testing.expectEqual(holder, s.stackOwner(child_local));
+    try testing.expectEqual(@as(?*Fiber, null), s.stackOwner(@intFromPtr(heap)));
+    try testing.expectEqual(@as(?*Fiber, null), s.stackOwner(@intFromPtr(&parent_local)));
+    // The retained parent's stack isn't a live one.
+    try testing.expect(!s.onLiveStack(parent_local));
+    s.wake(holder.?);
+    s.run();
+    try testing.expectEqual(@as(?*Fiber, null), s.stackOwner(parent_local));
+    try testing.expectEqual(@as(?*Fiber, null), s.stackOwner(child_local));
+}
+
+test "deinitLeakingLive unmaps retained stacks and leaves the blocked child's mapped" {
+    var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
+    var log: Log = .{};
+    var gate: Gate = .{ .log = &log };
+    var slot: *u64 = undefined;
+    var parent_fiber: ?*Fiber = null;
+    _ = try s.spawn("parent", leaveWriter, .{ &s, &gate, &slot, &parent_fiber });
+    s.run();
+    try testing.expectEqual(@as(usize, 1), s.retained);
+    const retained = parent_fiber.?.stack.memory;
+    const stuck = gate.waiter.?;
+    s.deinitLeakingLive();
+    try testing.expectError(error.UnmappedMemory, std.posix.msync(retained, std.c.MSF.ASYNC));
+    try testing.expectEqual(Fiber.State.blocked, stuck.state);
+    stuck.stack.unmap();
 }
