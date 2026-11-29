@@ -5,16 +5,24 @@ on:
     branches:
       - main
 
+# The macOS job runs on the project's self-hosted runner, which keeps its workspace between
+# runs: it checks out with `clean: false` and builds on the .zig-cache the last run left
+# instead of restoring one. See .github/runners/README.md.
+
 permissions:
   contents: read
 
 jobs:
   samples-test:
+    name: samples-test (${{ matrix.platform.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        # A `local` row runs on a self-hosted runner and keeps its caches in the workspace.
+        platform:
+          - { name: x86_64-linux, os: ubuntu-latest }
+          - { name: aarch64-macos, os: [self-hosted, macOS, ARM64], local: true }
+    runs-on: ${{ matrix.platform.os }}
     # Compiling every sample's programs and tests takes most of the run, and grows with each
     # sample. The hang dump below fires before this limit.
     timeout-minutes: 50
@@ -23,6 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+          clean: ${{ !matrix.platform.local }}
 
       # setup-zig points the global and local Zig caches at .zig-cache in the workspace. Its own
       # caching saves that directory, cargo build included, and empties it past 2 GiB, so the
@@ -45,6 +54,7 @@ jobs:
 
       - name: Restore the sdk-core cargo build
         id: cargo-cache
+        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -59,6 +69,7 @@ jobs:
       # changes.
       - name: Restore the Zig cache
         id: zig-cache
+        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -86,7 +97,7 @@ jobs:
       # Saved even when the samples fail, so the next run doesn't rebuild the core. A cargo
       # build that didn't finish isn't saved: its key would stay taken by a partial build.
       - name: Save the sdk-core cargo build
-        if: always() && steps.core.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: always() && steps.core.outcome == 'success' && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

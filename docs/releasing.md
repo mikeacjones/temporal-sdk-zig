@@ -28,7 +28,7 @@ Two workflows do the work, both started by hand (`workflow_dispatch`) and both d
   | `aarch64-linux-musl` | yes | yes | |
 
 - Other targets that sdk-core and the workflow fibers support build from a checkout with the submodule, where cargo builds the core. They aren't tested. Windows doesn't build yet: workflow fibers don't support Windows x64.
-- The gnu bundles are built on Ubuntu 24.04 runners and need at least the glibc version that each core-bundles run prints in its summary. Cross-compiling to a gnu target needs a glibc at least that new in the target, as in `-Dtarget=x86_64-linux-gnu.2.39`. The musl builds are static and need no libc on the host.
+- The gnu bundles are built on Ubuntu 24.04 runners (GitHub's for x86_64, the project's own container for aarch64, [.github/runners/README.md](../.github/runners/README.md)) and need at least the glibc version that each core-bundles run prints in its summary. Cross-compiling to a gnu target needs a glibc at least that new in the target, as in `-Dtarget=x86_64-linux-gnu.2.39`. The musl builds are static and need no libc on the host.
 
 ## The workflows
 
@@ -150,4 +150,5 @@ The workflows don't change repository settings. The owner sets these once:
 
 - A tag ruleset on `v*` and `core-*` that blocks updates and deletions, but not creation, so publishing a release can create its tag.
 - Actions: the default `GITHUB_TOKEN` permission is read-only. The publish jobs ask for `contents: write` and release.yml's gate asks for `actions: read` themselves.
+- Actions: approval is required before a workflow from any external contributor runs, because some jobs run on self-hosted runners ([.github/runners/README.md](../.github/runners/README.md)).
 - Branch protection on main requiring the CI and Samples checks, so the commit that release.yml gates has passed them on its way in.
