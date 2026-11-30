@@ -859,10 +859,11 @@ pub const Context = struct {
     /// Records metrics through the client's exporter (`client.Options.metrics`) with
     /// `namespace`, `task_queue`, and `workflow_type` attributes, or records nothing without
     /// one. Nothing is recorded while the workflow replays history, so each value is recorded
-    /// once. Valid while the run is cached; recording doesn't affect determinism. See
+    /// once. Valid while the run is cached; recording doesn't affect determinism. Returned as
+    /// the run's outbound interceptors (`interceptor.WorkflowOutbound.metrics`) return it. See
     /// `temporal.metrics`.
     pub fn metrics(ctx: *const Context) metrics_mod.Handler {
-        var h = ctx.instance.metrics;
+        var h = ctx.instance.currentMetrics();
         h.owned = false;
         return h;
     }

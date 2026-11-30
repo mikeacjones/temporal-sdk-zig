@@ -853,7 +853,12 @@ pub const Context = struct {
         return .{ .chain = ctx.outbound, .root = .{ .ptr = @constCast(ctx), .vtable = &outbound_root } };
     }
 
-    const outbound_root: interceptor.NexusOperationOutbound.VTable = .{ .logger = rootLogger };
+    const outbound_root: interceptor.NexusOperationOutbound.VTable = .{ .logger = rootLogger, .metrics = rootMetrics };
+
+    fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.NexusOperationOutbound.Next) metrics_mod.Handler {
+        const ctx: *const Context = @ptrCast(@alignCast(ptr));
+        return ctx.metrics_;
+    }
 
     fn rootLogger(ptr: *anyopaque, _: interceptor.LoggerInput, _: interceptor.NexusOperationOutbound.Next) log.Logger {
         const ctx: *const Context = @ptrCast(@alignCast(ptr));
@@ -861,9 +866,10 @@ pub const Context = struct {
     }
 
     /// Records metrics through the client's exporter (`client.Options.metrics`); records
-    /// nothing without one. Valid until the handler returns.
+    /// nothing without one. Valid until the handler returns. Returned as the request's outbound
+    /// interceptors (`interceptor.NexusOperationOutbound.metrics`) return it.
     pub fn metrics(ctx: *const Context) metrics_mod.Handler {
-        var h = ctx.metrics_;
+        var h = if (ctx.outbound.len == 0) ctx.metrics_ else ctx.outboundNext().metrics(.{});
         h.owned = false;
         return h;
     }

@@ -527,10 +527,12 @@ fn coreLogFields(a: Allocator, json: []const u8, out: []log_mod.Field) usize {
     return n;
 }
 
-/// The runtime's metrics options for `options`. A custom handler is wrapped in a core custom
-/// meter, which `bridge.Runtime.init` owns from then on. The OpenTelemetry periodicity is
-/// converted in i96, not through `Duration.toMilliseconds`, which panics past i64.
-fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_mod.Logger) InitError!bridge.Runtime.Metrics {
+/// For the SDK's own use (the client and `testing.WorkflowReplayer`): the runtime's metrics
+/// options for `options`. A custom handler is wrapped in a core custom meter, which
+/// `bridge.Runtime.init` owns from then on, and which adds the global tags itself: the core
+/// applies them only in its own exporters. The OpenTelemetry periodicity is converted in
+/// i96, not through `Duration.toMilliseconds`, which panics past i64.
+pub fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_mod.Logger) error{ OutOfMemory, RuntimeInitFailed }!bridge.Runtime.Metrics {
     const exporter: bridge.Runtime.Metrics.Exporter = switch (options.exporter) {
         .prometheus => |p| .{ .prometheus = .{
             .bind_address = p.bind_address,
@@ -554,24 +556,18 @@ fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_mod.
             .durations_as_seconds = o.durations_as_seconds,
             .histogram_bucket_overrides = o.histogram_bucket_overrides,
         } },
-        .custom => |h| blk: {
-            if (options.global_tags.len > 0) {
-                logger.print(.err, "client metrics: global_tags apply only to the prometheus and opentelemetry exporters; add them in the custom handler instead", .{});
-                return error.InvalidOptions;
-            }
-            break :blk .{ .custom = bridge.metric.CustomMeter.create(gpa, h.ptr, h.vtable) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.TooManyCustomMeters => {
-                    logger.print(.err, "creating the core runtime failed: {d} clients in this process already have a custom metrics handler; close one", .{bridge.metric.max_custom_meters});
-                    return error.RuntimeInitFailed;
-                },
-            } };
-        },
+        .custom => |h| .{ .custom = bridge.metric.CustomMeter.create(gpa, h.ptr, h.vtable, options.global_tags) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyCustomMeters => {
+                logger.print(.err, "creating the core runtime failed: {d} clients or replayers in this process already have a custom metrics handler; close one", .{bridge.metric.max_custom_meters});
+                return error.RuntimeInitFailed;
+            },
+        } },
     };
     return .{
         .exporter = exporter,
         .attach_service_name = options.attach_service_name,
-        .global_tags = options.global_tags,
+        .global_tags = if (options.exporter == .custom) &.{} else options.global_tags,
         .prefix = options.metric_prefix,
     };
 }

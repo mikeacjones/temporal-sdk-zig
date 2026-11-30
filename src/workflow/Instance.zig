@@ -94,8 +94,9 @@ entry: workflow.Registered,
 info: workflow.Info = undefined,
 logger: log.Logger = .{},
 /// The worker's handler until initialization, then one with the run's attributes that is
-/// silent while replaying, freed by `destroy`.
+/// silent while replaying (unless `metrics_during_replay`), freed by `destroy`.
 metrics: metrics_mod.Handler = .noop,
+metrics_during_replay: bool = false,
 now_ns: i96 = 0,
 /// How many activations `activate` has begun, for telling whether memory a call borrowed for
 /// the activation it was made in is still valid (see `ActivityState.activity_type`).
@@ -736,6 +737,9 @@ pub const Options = struct {
     /// What the workflow's metrics handler records through. Borrowed: must outlive the
     /// instance.
     metrics: metrics_mod.Handler = .noop,
+    /// For the SDK's use: record through `metrics` while the run replays history too. Only
+    /// the replayer sets it, since every task it runs is a replay.
+    metrics_during_replay: bool = false,
     /// Send the run's versioning behavior with its completions: only a worker whose
     /// deployment uses worker versioning may (the server rejects it from any other).
     send_versioning_behavior: bool = false,
@@ -771,6 +775,7 @@ pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) !*In
     inst.propagators = options.propagators;
     inst.interceptors = options.interceptors;
     inst.metrics = options.metrics;
+    inst.metrics_during_replay = options.metrics_during_replay;
     inst.propagated = .init(inst.arena());
     inst.converter_context = .{ .values = &inst.propagated, .namespace = inst.namespace };
     return inst;
@@ -2124,7 +2129,7 @@ fn initialize(inst: *Instance, init: *const act_pb.InitializeWorkflow, run_id: [
         .task_queue = inst.task_queue,
         .workflow_type = inst.info.workflow_type,
     });
-    inst.metrics.replaying = &inst.replaying;
+    inst.metrics.replaying = if (inst.metrics_during_replay) null else &inst.replaying;
     if (init.memo) |m| {
         const fields = try a.alloc(converter.Field, m.fields.items.len);
         for (m.fields.items, fields) |entry, *f| f.* = .{
@@ -2593,6 +2598,12 @@ fn outboundNext(inst: *Instance) interceptor.WorkflowOutbound.Next {
 pub fn currentLogger(inst: *Instance) log.Logger {
     if (inst.outbound.len == 0) return inst.workflowLogger();
     return inst.outboundNext().logger(.{});
+}
+
+/// The metrics handler workflow code gets: the run's, through the outbound interceptors.
+pub fn currentMetrics(inst: *Instance) metrics_mod.Handler {
+    if (inst.outbound.len == 0) return inst.metrics;
+    return inst.outboundNext().metrics(.{});
 }
 
 /// Encodes `args` and schedules an activity through the outbound interceptors.
@@ -4008,6 +4019,7 @@ const outbound_root: interceptor.WorkflowOutbound.VTable = .{
     .executeNexusOperation = rootExecuteNexusOperation,
     .signalWithStartWorkflow = rootSignalWithStartWorkflow,
     .logger = rootLogger,
+    .metrics = rootMetrics,
 };
 
 fn rootExecuteActivity(ptr: *anyopaque, input: interceptor.ActivityInput, _: interceptor.WorkflowOutbound.Next) workflow.ActivityFuture(converter.Payload) {
@@ -4097,6 +4109,11 @@ fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: 
 fn rootLogger(ptr: *anyopaque, _: interceptor.LoggerInput, _: interceptor.WorkflowOutbound.Next) log.Logger {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
     return inst.workflowLogger();
+}
+
+fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.WorkflowOutbound.Next) metrics_mod.Handler {
+    const inst: *Instance = @ptrCast(@alignCast(ptr));
+    return inst.metrics;
 }
 
 /// The logger workflow code gets before the outbound interceptors: the run's `logger`, gated

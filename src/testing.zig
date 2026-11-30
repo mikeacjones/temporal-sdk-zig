@@ -1643,6 +1643,15 @@ pub const WorkflowReplayer = struct {
         /// Every task of a replay is a replay, so `ctx.logger()` writes nothing unless this
         /// is true.
         log_during_replay: bool = false,
+        /// Where the replay's metrics go, as `client.Options.metrics`: sdk-core's own for the
+        /// replay worker, and what replayed workflows record through `ctx.metrics()`, which
+        /// records during replay here (every task of a replay is a replay). Null records
+        /// none. Borrowed: it must outlive every replay call. With `.custom`, the replayer's
+        /// `gpa` must be thread-safe, and the handler is called from sdk-core's threads.
+        /// A replay call returns `error.ReplayFailed`, logged, when the runtime can't be
+        /// created with it (a bad exporter option, a Prometheus address in use, or
+        /// `bridge.metric.max_custom_meters` custom handlers in use).
+        metrics: ?metrics_mod.Options = null,
     };
 
     pub fn init(gpa: Allocator, io: Io) WorkflowReplayer {
@@ -1865,6 +1874,8 @@ pub const WorkflowReplayer = struct {
     const Session = struct {
         r: *const WorkflowReplayer,
         runtime: bridge.Runtime,
+        /// The runtime's meter, when `Options.metrics` gives it an exporter.
+        meter: ?*bridge.metric.Meter,
         replayer: bridge.Worker.Replayer,
         runner: worker_mod.WorkflowRunner,
         outcome: Outcome,
@@ -1878,11 +1889,25 @@ pub const WorkflowReplayer = struct {
             };
             var message: ?[]u8 = null;
             defer if (message) |m| r.gpa.free(m);
-            const runtime = bridge.Runtime.init(r.gpa, .{}, &message) catch {
-                r.sdkLog().print(.err, "creating the core runtime for replay failed: {s}", .{message orelse "unknown error"});
+            // runtimeMetrics logs its own failures but for running out of memory.
+            const runtime_metrics = if (r.options.metrics) |m| client_mod.runtimeMetrics(r.gpa, m, r.sdkLog()) catch |err| {
+                if (err == error.OutOfMemory) r.sdkLog().print(.err, "creating the metrics of the core runtime for replay failed: out of memory", .{});
+                return error.ReplayFailed;
+            } else null;
+            // From here the runtime owns a custom meter in `runtime_metrics`, also when it fails.
+            const runtime = bridge.Runtime.init(r.gpa, .{ .metrics = runtime_metrics }, &message) catch |err| {
+                if (message) |m|
+                    r.sdkLog().print(.err, "creating the core runtime for replay failed: {f}", .{log_mod.escaped(m)})
+                else
+                    r.sdkLog().print(.err, "creating the core runtime for replay failed: {t}; check WorkflowReplayer.Options.metrics", .{err});
                 return error.ReplayFailed;
             };
             errdefer runtime.deinit();
+            const meter = bridge.metric.Meter.create(r.gpa, runtime) catch {
+                r.sdkLog().print(.err, "creating the metric meter for replay failed: out of memory", .{});
+                return error.ReplayFailed;
+            };
+            errdefer if (meter) |m| m.destroy();
             const replayer = bridge.Worker.initReplayer(r.gpa, runtime, .{
                 .namespace = r.options.namespace,
                 .task_queue = r.options.task_queue,
@@ -1895,6 +1920,7 @@ pub const WorkflowReplayer = struct {
             s.* = .{
                 .r = r,
                 .runtime = runtime,
+                .meter = meter,
                 .replayer = replayer,
                 .outcome = .{ .gpa = r.gpa },
                 .stopped = false,
@@ -1914,6 +1940,8 @@ pub const WorkflowReplayer = struct {
                     .interceptors = r.options.interceptors,
                     .logger = r.options.logger orelse .std_log,
                     .log_during_replay = r.options.log_during_replay,
+                    .metrics = if (meter) |m| .{ .ptr = m, .vtable = &bridge.metric.Meter.vtable } else .noop,
+                    .metrics_during_replay = true,
                     .on_evict = Outcome.record,
                     .on_evict_ctx = undefined,
                 },
@@ -1936,9 +1964,11 @@ pub const WorkflowReplayer = struct {
             // The core sends histories from a background task that uses the pusher, so the
             // pusher is freed only after the worker has shut down (as the .NET SDK does).
             s.replayer.finishPushing();
+            // Runs free their attribute sets in `runner.deinit`, before the meter goes.
             s.runner.deinit();
             s.outcome.deinit();
             s.replayer.worker.deinit();
+            if (s.meter) |m| m.destroy();
             s.runtime.deinit();
             s.* = undefined;
         }
@@ -4115,6 +4145,66 @@ test "WorkflowReplayer.Options.logger receives replayed workflows' records when 
         if (rec.level == .warn and std.mem.startsWith(u8, rec.message, "replay failed: ")) break true;
     } else false;
     try testing.expect(failed);
+}
+
+test "WorkflowReplayer.Options.metrics receives what replayed workflows record, though every task replays" {
+    const Metered = struct {
+        fn hello(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+            const greetings = try ctx.metrics().counter("zig_replayed_greetings", .{});
+            defer greetings.deinit();
+            greetings.add(1, .{ .source = "replay" });
+            return Fixtures.hello(ctx, name);
+        }
+        const Hello = workflow.Def("HelloWorld", hello);
+    };
+    var recorder: MetricsRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    {
+        var r: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .metrics = .{
+            .exporter = .{ .custom = recorder.handler() },
+            .global_tags = &.{.{ .key = "deployment", .value = "replay-test" }},
+        } });
+        defer r.deinit();
+        try r.registerWorkflow(Metered.Hello);
+        try r.replayHistoryJson(hello_history);
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const greetings = try recorder.recordsOf(arena.allocator(), "zig_replayed_greetings");
+    try testing.expectEqual(1, greetings.len);
+    try testing.expectEqual(metrics_mod.Value{ .unsigned = 1 }, greetings[0].value);
+    try testing.expectEqualStrings("HelloWorld", greetings[0].get("workflow_type").?.string);
+    try testing.expectEqualStrings("replay", greetings[0].get("task_queue").?.string);
+    try testing.expectEqualStrings("default", greetings[0].get("namespace").?.string);
+    try testing.expectEqualStrings("replay", greetings[0].get("source").?.string);
+    try testing.expectEqualStrings("replay-test", greetings[0].get("deployment").?.string);
+    // The replay's session freed its meter and everything made from it.
+    try testing.expectEqual(0, recorder.recorder.live_metrics);
+    try testing.expectEqual(0, recorder.recorder.live_attributes);
+
+    // Without the option the same workflow records nowhere and replays as before.
+    var plain: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer plain.deinit();
+    try plain.registerWorkflow(Metered.Hello);
+    try plain.replayHistoryJson(hello_history);
+}
+
+test "WorkflowReplayer fails a replay, logged, when its metrics option can't make a runtime" {
+    var logs: LogRecorder = .init(testing.allocator, testing.io);
+    defer logs.deinit();
+    var r: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{
+        .logger = logs.sink(),
+        .metrics = .{ .exporter = .{ .prometheus = .{ .bind_address = "not an address" } } },
+    });
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+    try testing.expectError(error.ReplayFailed, r.replayHistoryJson(hello_history));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const logged = for (try logs.records(arena.allocator())) |rec| {
+        if (rec.level == .err and std.mem.startsWith(u8, rec.message, "creating the core runtime for replay failed: ")) break true;
+    } else false;
+    try testing.expect(logged);
 }
 
 test "WorkflowReplayer applies workflow_memory_limit: a history fits a generous limit and fails a tiny one" {

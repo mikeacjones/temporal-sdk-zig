@@ -194,6 +194,13 @@ pub const CustomMeter = struct {
     ptr: ?*anyopaque,
     vtable: *const VTable,
     slot: usize,
+    /// The global tags, owned (`tag_bytes` holds their keys and values). Immutable after
+    /// `create`, read from the core's threads.
+    tags: []const Attribute,
+    tag_bytes: []const u8,
+    /// A user attribute set holding only `tags`, for records the core sends with no attribute
+    /// set; null when there are no tags.
+    tags_set: ?*anyopaque,
 
     pub const CreateError = error{
         OutOfMemory,
@@ -204,10 +211,31 @@ pub const CustomMeter = struct {
     /// `ptr` and `vtable` must stay valid until the core frees the meter; they are called
     /// from the core's threads, concurrently. `gpa` must be thread-safe: the adapter
     /// allocates a small wrapper for each metric and attribute set the core creates.
-    pub fn create(gpa: Allocator, ptr: ?*anyopaque, vtable: *const VTable) CreateError!*const c.TemporalCoreCustomMetricMeter {
+    /// `global_tags` are copied and added, as string attributes, first in every attribute set
+    /// the core creates without a base, so a metric's own attribute of the same key replaces
+    /// a tag.
+    pub fn create(gpa: Allocator, ptr: ?*anyopaque, vtable: *const VTable, global_tags: []const bytes.MetadataEntry) CreateError!*const c.TemporalCoreCustomMetricMeter {
         const m = try gpa.create(CustomMeter);
         errdefer gpa.destroy(m);
-        m.* = .{ .core = undefined, .gpa = gpa, .ptr = ptr, .vtable = vtable, .slot = undefined };
+        var len: usize = 0;
+        for (global_tags) |t| len += t.key.len + t.value.len;
+        const tag_bytes = try gpa.alloc(u8, len);
+        errdefer gpa.free(tag_bytes);
+        const tags = try gpa.alloc(Attribute, global_tags.len);
+        errdefer gpa.free(tags);
+        var at: usize = 0;
+        for (global_tags, tags) |t, *out| {
+            const key = tag_bytes[at..][0..t.key.len];
+            @memcpy(key, t.key);
+            at += key.len;
+            const value = tag_bytes[at..][0..t.value.len];
+            @memcpy(value, t.value);
+            at += value.len;
+            out.* = .{ .key = key, .value = .{ .string = value } };
+        }
+        const tags_set: ?*anyopaque = if (tags.len > 0) try vtable.newAttributes(ptr, null, tags) else null;
+        errdefer if (tags_set) |set| vtable.freeAttributes(ptr, set);
+        m.* = .{ .core = undefined, .gpa = gpa, .ptr = ptr, .vtable = vtable, .slot = undefined, .tags = tags, .tag_bytes = tag_bytes, .tags_set = tags_set };
         m.slot = for (&custom_slots, 0..) |*slot, i| {
             if (slot.cmpxchgStrong(null, m, .acq_rel, .monotonic) == null) break i;
         } else return error.TooManyCustomMeters;
@@ -222,6 +250,13 @@ pub const CustomMeter = struct {
             .meter_free = meterFree,
         };
         return &m.core;
+    }
+
+    /// Frees what `create` allocated besides the meter itself.
+    fn freeTags(m: *CustomMeter) void {
+        if (m.tags_set) |set| m.vtable.freeAttributes(m.ptr, set);
+        m.gpa.free(m.tags);
+        m.gpa.free(m.tag_bytes);
     }
 
     fn metricNew(m: *CustomMeter, name: bytes.Ref, description: bytes.Ref, unit: bytes.Ref, raw_kind: c_uint) ?*const anyopaque {
@@ -241,10 +276,14 @@ pub const CustomMeter = struct {
     }
 
     fn attributesNew(m: *CustomMeter, append_from: ?*const anyopaque, raw: [*c]const c.TemporalCoreCustomMetricAttribute, n: usize) ?*const anyopaque {
+        // A set with a base already holds the tags through it.
+        const tags = if (append_from == null) m.tags else &.{};
+        const total = tags.len + n;
         var buf: [16]Attribute = undefined;
-        const list = if (n <= buf.len) buf[0..n] else m.gpa.alloc(Attribute, n) catch return null;
-        defer if (n > buf.len) m.gpa.free(list);
-        for (list, 0..) |*a, i| a.* = zigAttribute(raw[i]) orelse return null;
+        const list = if (total <= buf.len) buf[0..total] else m.gpa.alloc(Attribute, total) catch return null;
+        defer if (total > buf.len) m.gpa.free(list);
+        @memcpy(list[0..tags.len], tags);
+        for (list[tags.len..], 0..) |*a, i| a.* = zigAttribute(raw[i]) orelse return null;
         const set = m.gpa.create(CustomAttributes) catch return null;
         const base: ?*anyopaque = if (append_from) |p| @as(*const CustomAttributes, @ptrCast(@alignCast(p))).user else null;
         const user = m.vtable.newAttributes(m.ptr, base, list) catch {
@@ -253,6 +292,11 @@ pub const CustomMeter = struct {
         };
         set.* = .{ .meter = m, .user = user };
         return set;
+    }
+
+    /// The user set for a record's `attributes`: the tags alone when the core sent none.
+    fn recordAttributes(m: *const CustomMeter, attributes: ?*const anyopaque) ?*anyopaque {
+        return userAttributes(attributes) orelse m.tags_set;
     }
 };
 
@@ -328,18 +372,18 @@ fn recordInteger(metric: ?*const anyopaque, value: u64, attributes: ?*const anyo
     const cm = customMetric(metric) orelse return;
     // Up-down counters pass their signed value through the unsigned callback.
     const v: Value = if (cm.kind == .up_down_counter) .{ .signed = @bitCast(value) } else .{ .unsigned = value };
-    cm.meter.vtable.record(cm.meter.ptr, cm.user, v, userAttributes(attributes));
+    cm.meter.vtable.record(cm.meter.ptr, cm.user, v, cm.meter.recordAttributes(attributes));
 }
 
 fn recordFloat(metric: ?*const anyopaque, value: f64, attributes: ?*const anyopaque) callconv(.c) void {
     const cm = customMetric(metric) orelse return;
-    cm.meter.vtable.record(cm.meter.ptr, cm.user, .{ .float = value }, userAttributes(attributes));
+    cm.meter.vtable.record(cm.meter.ptr, cm.user, .{ .float = value }, cm.meter.recordAttributes(attributes));
 }
 
 fn recordDuration(metric: ?*const anyopaque, value_ms: u64, attributes: ?*const anyopaque) callconv(.c) void {
     const cm = customMetric(metric) orelse return;
     const ns = @as(i96, value_ms) * std.time.ns_per_ms;
-    cm.meter.vtable.record(cm.meter.ptr, cm.user, .{ .duration = .{ .nanoseconds = ns } }, userAttributes(attributes));
+    cm.meter.vtable.record(cm.meter.ptr, cm.user, .{ .duration = .{ .nanoseconds = ns } }, cm.meter.recordAttributes(attributes));
 }
 
 fn attributesFree(attributes: ?*const anyopaque) callconv(.c) void {
@@ -355,6 +399,7 @@ fn meterFree(meter: [*c]const c.TemporalCoreCustomMetricMeter) callconv(.c) void
     // The core calls `metric_new` and `attributes_new` only while it holds the meter, so the
     // slot is free to reuse once this runs.
     custom_slots[m.slot].store(null, .release);
+    m.freeTags();
     m.gpa.destroy(m);
 }
 
@@ -543,7 +588,7 @@ test "a runtime without metrics has no meter" {
 test "the core meter records to a custom meter and back through its callbacks" {
     var recorder: TestRecorder = .init(testing.allocator);
     defer recorder.deinit();
-    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable);
+    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{});
     const rt = try Runtime.init(testing.allocator, .{
         .metrics = .{ .exporter = .{ .custom = custom } },
         .worker_heartbeat_interval_ms = 0,
@@ -613,11 +658,101 @@ test "the core meter records to a custom meter and back through its callbacks" {
 test "a custom meter is freed when the runtime rejects its options" {
     var recorder: TestRecorder = .init(testing.allocator);
     defer recorder.deinit();
-    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable);
+    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{});
     // Rejected before the core sees the meter; the leak check covers the meter's memory.
     try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{
         .metrics = .{ .exporter = .{ .custom = custom } },
         .worker_heartbeat_interval_ms = 1,
     }, null));
     for (custom_slots) |slot| try testing.expect(slot.load(.acquire) == null);
+}
+
+test "a custom meter adds copied global tags to the sets the core creates and to records without one" {
+    var recorder: TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    var key = "deployment".*;
+    var value = "blue".*;
+    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{
+        .{ .key = &key, .value = &value },
+        .{ .key = "region", .value = "west" },
+    });
+    // `create` copied the tags: changing the caller's memory changes nothing recorded.
+    @memset(&key, 'x');
+    @memset(&value, 'x');
+    const rt = try Runtime.init(testing.allocator, .{
+        .metrics = .{ .exporter = .{ .custom = custom } },
+        .worker_heartbeat_interval_ms = 0,
+    }, null);
+    {
+        defer rt.deinit();
+        const meter = (try Meter.create(testing.allocator, rt)).?;
+        defer meter.destroy();
+        const v = &Meter.vtable;
+        const counter = try v.newMetric(meter, .{ .name = "requests", .kind = .counter });
+        defer v.freeMetric(meter, counter);
+        const own = try v.newAttributes(meter, null, &.{.{ .key = "region", .value = .{ .string = "east" } }});
+        defer v.freeAttributes(meter, own);
+        const appended = try v.newAttributes(meter, own, &.{.{ .key = "shard", .value = .{ .int = 3 } }});
+        defer v.freeAttributes(meter, appended);
+        v.record(meter, counter, .{ .unsigned = 1 }, null);
+        v.record(meter, counter, .{ .unsigned = 2 }, own);
+        v.record(meter, counter, .{ .unsigned = 3 }, appended);
+
+        // The core's own callbacks: a record with no attribute set, and a set longer than the
+        // adapter's stack buffer once the tags are added.
+        const name = "direct";
+        const direct = custom.metric_new.?(.{ .data = name.ptr, .size = name.len }, .{ .data = null, .size = 0 }, .{ .data = null, .size = 0 }, @backingInt(Kind.counter)).?;
+        defer custom.metric_free.?(direct);
+        custom.metric_record_integer.?(direct, 4, null);
+        var raw: [15]c.TemporalCoreCustomMetricAttribute = undefined;
+        for (&raw, 0..) |*r, i| r.* = .{ .key = bytes.ref("n"), .value = .{ .int_value = @intCast(i) }, .value_type = c.TemporalCoreMetricAttributeValueType_Int };
+        const long = custom.attributes_new.?(null, &raw, raw.len).?;
+        defer custom.attributes_free.?(long);
+        custom.metric_record_integer.?(direct, 5, long);
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const requests = try recorder.recordsOf(a, "requests");
+        try testing.expectEqual(3, requests.len);
+        for (requests) |r| {
+            try testing.expectEqualStrings("blue", r.get("deployment").?.string);
+            try testing.expectEqualStrings("temporal-core-sdk", r.get("service_name").?.string);
+        }
+        try testing.expectEqualStrings("west", requests[0].get("region").?.string);
+        // A metric's own attribute replaces the tag of the same key, which comes first.
+        try testing.expectEqualStrings("east", requests[1].get("region").?.string);
+        try testing.expectEqualStrings("deployment", requests[1].attributes[0].key);
+        try testing.expectEqualStrings("east", requests[2].get("region").?.string);
+        try testing.expectEqual(3, requests[2].get("shard").?.int);
+        // An appended set gets the tags through its base only.
+        var deployments: usize = 0;
+        for (requests[2].attributes) |attr| deployments += @intFromBool(std.mem.eql(u8, attr.key, "deployment"));
+        try testing.expectEqual(1, deployments);
+
+        const direct_records = try recorder.recordsOf(a, "direct");
+        try testing.expectEqual(2, direct_records.len);
+        try testing.expectEqual(2, direct_records[0].attributes.len);
+        try testing.expectEqualStrings("blue", direct_records[0].get("deployment").?.string);
+        try testing.expectEqualStrings("west", direct_records[0].get("region").?.string);
+        try testing.expectEqual(17, direct_records[1].attributes.len);
+        try testing.expectEqualStrings("blue", direct_records[1].get("deployment").?.string);
+        try testing.expectEqual(14, direct_records[1].get("n").?.int);
+    }
+    // Freeing the runtime freed the tags-only set with the meter.
+    try testing.expectEqual(0, recorder.live_metrics);
+    try testing.expectEqual(0, recorder.live_attributes);
+    for (custom_slots) |slot| try testing.expect(slot.load(.acquire) == null);
+}
+
+test "a custom meter refused for want of a slot frees its tags" {
+    var recorder: TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    var held: [max_custom_meters]*const c.TemporalCoreCustomMetricMeter = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |m| m.meter_free.?(m);
+    while (n < held.len) : (n += 1) held[n] = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{});
+    try testing.expectError(error.TooManyCustomMeters, CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{.{ .key = "k", .value = "v" }}));
+    // The tags-only set was freed; the leak check covers the copied tags.
+    try testing.expectEqual(0, recorder.live_attributes);
 }

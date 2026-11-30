@@ -1432,6 +1432,8 @@ pub const WorkflowRunner = struct {
     log_during_replay: bool = false,
     /// Borrowed; see `Client.metrics`.
     metrics: metrics_mod.Handler = .noop,
+    /// For the SDK's use; see `Instance.Options.metrics_during_replay`. Only the replayer sets it.
+    metrics_during_replay: bool = false,
     /// See `Instance.Options.send_versioning_behavior`.
     send_versioning_behavior: bool = false,
     /// Guards `runs` and each entry's `busy`. Held only to look up, insert, or remove an entry:
@@ -1948,6 +1950,7 @@ pub const WorkflowRunner = struct {
             .propagators = r.propagators,
             .interceptors = r.interceptors,
             .metrics = r.metrics,
+            .metrics_during_replay = r.metrics_during_replay,
             .send_versioning_behavior = r.send_versioning_behavior,
         });
         errdefer inst.destroy();
@@ -2655,12 +2658,14 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
         .WorkflowID = execution.workflow_id,
         .RunID = execution.run_id,
     });
-    ctx.metrics_ = try w.client.metrics().with(.{
-        .namespace = w.client.namespace,
-        .task_queue = run.task_queue,
-        .activity_type = start.activity_type,
-        .workflow_type = start.workflow_type,
-    });
+    // As for the logger, a standalone activity gets no workflow_type attribute.
+    const metric_attributes = [_]metrics_mod.Attribute{
+        .{ .key = "namespace", .value = .{ .string = w.client.namespace } },
+        .{ .key = "task_queue", .value = .{ .string = run.task_queue } },
+        .{ .key = "activity_type", .value = .{ .string = start.activity_type } },
+        .{ .key = "workflow_type", .value = .{ .string = start.workflow_type } },
+    };
+    ctx.metrics_ = try w.client.metrics().with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
     defer ctx.metrics_.deinit();
     var heartbeats: Heartbeats = .{ .w = w, .core = core, .task_token = run.task_token, .codec_context = run.resultCodecContext(), .last = start.heartbeat_details.items, .last_arena = .init(w.gpa) };
     defer heartbeats.deinit();

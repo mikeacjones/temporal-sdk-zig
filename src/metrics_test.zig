@@ -1,6 +1,7 @@
 //! Metrics against a dev server: a workflow and an activity record through the client's
 //! Prometheus exporter and through a custom handler, alongside sdk-core's own metrics, and a
-//! workflow replaying history records nothing again.
+//! workflow replaying history records nothing again. Global tags with a custom handler, the
+//! attributes of a standalone activity, and the `metrics` interceptor entries.
 
 const std = @import("std");
 const activity = @import("activity.zig");
@@ -8,8 +9,13 @@ const workflow = @import("workflow.zig");
 const client_mod = @import("client.zig");
 const worker_mod = @import("worker.zig");
 const metrics = @import("metrics.zig");
+// For the interceptors below, whose `metrics` methods hide the name.
+const metrics_mod = metrics;
 const bridge = @import("bridge.zig");
 const testing_mod = @import("testing.zig");
+const interceptor = @import("interceptor.zig");
+const nexus = @import("nexus.zig");
+const converter = @import("converter.zig");
 const Io = std.Io;
 
 const testing = std.testing;
@@ -292,4 +298,211 @@ test "MetricsRecorder frees everything recorded through both environments" {
         try testing.expectEqual(0, recorder.recorder.live_attributes);
     }
     recorder.deinit();
+}
+
+test "a custom handler receives the global tags on every metric, and a metric's own attribute replaces one" {
+    var recorder: testing_mod.MetricsRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    {
+        // An unconnected client: init used to refuse global tags with a custom handler.
+        var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .metrics = .{
+            .exporter = .{ .custom = recorder.handler() },
+            .global_tags = &.{ .{ .key = "deployment", .value = "test" }, .{ .key = "region", .value = "west" } },
+        } });
+        defer client.close();
+        const gauge = try client.metrics().gauge("zig_tagged", .{});
+        defer gauge.deinit();
+        gauge.set(1, .{});
+        gauge.set(2, .{ .region = "east" });
+        const scoped = try client.metrics().with(.{ .source = "scoped" });
+        defer scoped.deinit();
+        const counter = try scoped.counter("zig_tagged_scoped", .{});
+        defer counter.deinit();
+        counter.add(3, .{});
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gauges = try recorder.recordsOf(a, "zig_tagged");
+    try testing.expectEqual(2, gauges.len);
+    for (gauges) |r| {
+        try testing.expectEqualStrings("test", r.get("deployment").?.string);
+        try testing.expectEqualStrings("temporal-core-sdk", r.get("service_name").?.string);
+    }
+    try testing.expectEqualStrings("west", gauges[0].get("region").?.string);
+    try testing.expectEqualStrings("east", gauges[1].get("region").?.string);
+    const counters = try recorder.recordsOf(a, "zig_tagged_scoped");
+    try testing.expectEqual(1, counters.len);
+    try testing.expectEqualStrings("test", counters[0].get("deployment").?.string);
+    try testing.expectEqualStrings("scoped", counters[0].get("source").?.string);
+    try testing.expectEqual(0, recorder.recorder.live_attributes);
+}
+
+/// Hands each workflow run and activity attempt outbound interceptors whose `metrics` adds
+/// `intercepted`, and inbound ones that free that handler when the run or attempt ends.
+const MetricsTagging = struct {
+    const WorkflowRun = struct {
+        handler: ?metrics_mod.Handler = null,
+        pub fn metrics(r: *WorkflowRun, input: interceptor.MetricsInput, next: interceptor.WorkflowOutbound.Next) metrics_mod.Handler {
+            if (r.handler) |h| return h;
+            const base = next.metrics(input);
+            r.handler = base.with(.{ .intercepted = "workflow" }) catch return base;
+            return r.handler.?;
+        }
+        pub fn executeWorkflow(r: *WorkflowRun, input: interceptor.ExecuteWorkflowInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+            defer if (r.handler) |h| {
+                h.deinit();
+                r.handler = null;
+            };
+            return next.executeWorkflow(input);
+        }
+    };
+    const ActivityRun = struct {
+        handler: ?metrics_mod.Handler = null,
+        pub fn metrics(r: *ActivityRun, input: interceptor.MetricsInput, next: interceptor.ActivityOutbound.Next) metrics_mod.Handler {
+            if (r.handler) |h| return h;
+            const base = next.metrics(input);
+            r.handler = base.with(.{ .intercepted = "activity" }) catch return base;
+            return r.handler.?;
+        }
+        pub fn execute(r: *ActivityRun, input: interceptor.ExecuteActivityInput, next: interceptor.ActivityInbound.Next) anyerror!converter.Payload {
+            defer if (r.handler) |h| {
+                h.deinit();
+                r.handler = null;
+            };
+            return next.execute(input);
+        }
+    };
+
+    pub fn interceptWorkflow(_: *MetricsTagging, ctx: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        const run = try ctx.allocator().create(WorkflowRun);
+        run.* = .{};
+        return .{ .inbound = interceptor.WorkflowInbound.from(WorkflowRun, run), .outbound = interceptor.WorkflowOutbound.from(WorkflowRun, run) };
+    }
+
+    pub fn interceptActivity(_: *MetricsTagging, ctx: *activity.Context) error{OutOfMemory}!interceptor.Activity {
+        const run = try ctx.allocator().create(ActivityRun);
+        run.* = .{};
+        return .{ .inbound = interceptor.ActivityInbound.from(ActivityRun, run), .outbound = interceptor.ActivityOutbound.from(ActivityRun, run) };
+    }
+};
+
+test "a standalone activity's metrics carry no workflow_type, a workflow's activity's do, and interceptors and global tags reach both" {
+    var recorder: testing_mod.MetricsRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    var server = try testing_mod.DevServer.start(testing.allocator, testing.io, .{ .extra_args = &testing_mod.DevServer.standalone_activity_args });
+    defer server.stop(testing.io);
+    {
+        var options = server.clientOptions();
+        options.metrics = .{
+            .exporter = .{ .custom = recorder.handler() },
+            .global_tags = &.{.{ .key = "deployment", .value = "test" }},
+        };
+        var client = try client_mod.Client.connect(testing.allocator, testing.io, options);
+        defer client.close();
+        var tagging: MetricsTagging = .{};
+        const interceptors = [_]interceptor.Worker{interceptor.Worker.from(MetricsTagging, &tagging)};
+        var w = try worker_mod.Worker.init(testing.allocator, testing.io, &client, "metrics-standalone", .{ .interceptors = &interceptors });
+        defer w.deinit();
+        try w.registerWorkflow(Fixtures.Flow);
+        try w.registerActivity(Fixtures.Work);
+        var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
+        defer {
+            w.stop();
+            running.await(testing.io) catch {};
+        }
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var run = try client.executeWorkflow(Fixtures.Flow, .{ .task_queue = "metrics-standalone" }, .{5});
+        defer run.deinit();
+        try testing.expectEqual(10, try run.get(arena.allocator()));
+        var handle = try client.executeActivity(Fixtures.Work, .{ .id = "metrics-standalone-act", .task_queue = "metrics-standalone", .start_to_close_timeout = .fromSeconds(10) }, .{3});
+        defer handle.deinit();
+        try testing.expectEqual(6, try handle.get(arena.allocator()));
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The workflow's activity ran first: its result was awaited before the standalone one started.
+    const calls = try recorder.recordsOf(a, "zig_activity_calls");
+    try testing.expectEqual(2, calls.len);
+    for (calls) |r| {
+        try testing.expectEqualStrings("MetricsWork", r.get("activity_type").?.string);
+        try testing.expectEqualStrings("metrics-standalone", r.get("task_queue").?.string);
+        try testing.expectEqualStrings("default", r.get("namespace").?.string);
+        try testing.expectEqualStrings("test", r.get("deployment").?.string);
+        try testing.expectEqualStrings("activity", r.get("intercepted").?.string);
+        try testing.expectEqualStrings("ok", r.get("outcome").?.string);
+    }
+    try testing.expectEqualStrings("MetricsWorkflow", calls[0].get("workflow_type").?.string);
+    try testing.expectEqual(null, calls[1].get("workflow_type"));
+    for (calls[1].attributes) |attr| try testing.expect(!std.mem.eql(u8, attr.key, "workflow_type"));
+
+    const runs = try recorder.recordsOf(a, "zig_workflow_runs");
+    try testing.expectEqual(1, runs.len);
+    try testing.expectEqualStrings("workflow", runs[0].get("intercepted").?.string);
+    try testing.expectEqualStrings("MetricsWorkflow", runs[0].get("workflow_type").?.string);
+    try testing.expectEqualStrings("test", runs[0].get("deployment").?.string);
+    // sdk-core's own metrics get the global tags too.
+    const completed = try recorder.recordsOf(a, "temporal_workflow_completed");
+    try testing.expectEqual(1, completed.len);
+    try testing.expectEqualStrings("test", completed[0].get("deployment").?.string);
+    // The interceptors freed their handlers: closing the client freed everything else.
+    try testing.expectEqual(0, recorder.recorder.live_metrics);
+    try testing.expectEqual(0, recorder.recorder.live_attributes);
+}
+
+/// Adds `key = "x"` to the Nexus handler's metrics; frees its handler in `deinit`.
+const NexusMetricsTag = struct {
+    key: []const u8,
+    handler: ?metrics_mod.Handler = null,
+    pub fn metrics(t: *NexusMetricsTag, input: interceptor.MetricsInput, next: interceptor.NexusOperationOutbound.Next) metrics_mod.Handler {
+        if (t.handler) |h| return h;
+        const base = next.metrics(input);
+        const attrs = [_]metrics_mod.Attribute{.{ .key = t.key, .value = .{ .string = "x" } }};
+        t.handler = base.with(&attrs) catch return base;
+        return t.handler.?;
+    }
+    fn deinit(t: *NexusMetricsTag) void {
+        if (t.handler) |h| h.deinit();
+    }
+};
+
+test "Nexus outbound interceptors wrap the handler's metrics, the first outermost, and callers get an unowned copy" {
+    var recorder: testing_mod.MetricsRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    var outer: NexusMetricsTag = .{ .key = "outer" };
+    defer outer.deinit();
+    var inner: NexusMetricsTag = .{ .key = "inner" };
+    defer inner.deinit();
+    const Empty = struct {};
+    var empty: Empty = .{};
+    const pass = interceptor.NexusOperationOutbound.from(Empty, &empty);
+    try testing.expect(pass.vtable.metrics == null);
+    const chain = [_]interceptor.NexusOperationOutbound{ interceptor.NexusOperationOutbound.from(NexusMetricsTag, &outer), pass, interceptor.NexusOperationOutbound.from(NexusMetricsTag, &inner) };
+    var ctx: nexus.Context = .{ .arena = testing.allocator, .io_ = testing.io, .info_ = .{ .service = "s", .operation = "op" }, .metrics_ = recorder.handler() };
+    {
+        const c = try ctx.metrics().counter("zig_nexus_plain", .{});
+        defer c.deinit();
+        c.add(1, .{});
+    }
+    ctx.outbound = &chain;
+    const h = ctx.metrics();
+    try testing.expect(!h.owned);
+    h.deinit(); // Does nothing: the interceptor owns it.
+    {
+        const c = try ctx.metrics().counter("zig_nexus_wrapped", .{});
+        defer c.deinit();
+        c.add(1, .{});
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const plain = try recorder.recordsOf(arena.allocator(), "zig_nexus_plain");
+    try testing.expectEqual(0, plain[0].attributes.len);
+    const wrapped = try recorder.recordsOf(arena.allocator(), "zig_nexus_wrapped");
+    try testing.expectEqual(2, wrapped[0].attributes.len);
+    // The innermost interceptor's attribute comes first: it wrapped the root handler first.
+    try testing.expectEqualStrings("inner", wrapped[0].attributes[0].key);
+    try testing.expectEqualStrings("outer", wrapped[0].attributes[1].key);
 }
