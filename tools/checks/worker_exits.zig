@@ -195,6 +195,7 @@ const StopAtIo = struct {
     var count: std.atomic.Value(u64) = .init(0);
     var k: u64 = 0;
     var armed: std.atomic.Value(bool) = .init(false);
+    var stopped_during_launch: std.atomic.Value(bool) = .init(false);
     /// Set when `run`'s thread enters `await`: its poll loops run.
     var parked: Io.Event = .unset;
     /// What main waits on: set by `parked`, by the k-th call, and by the run task's end.
@@ -207,6 +208,7 @@ const StopAtIo = struct {
         count.store(0, .release);
         k = at;
         armed.store(true, .release);
+        stopped_during_launch.store(false, .release);
         parked.reset();
         wake.reset();
         vtable = base.vtable.*;
@@ -222,11 +224,12 @@ const StopAtIo = struct {
         return recorded.load(.acquire) and run_thread.load(.acquire) == std.Thread.getCurrentId();
     }
 
-    fn tick() void {
-        if (count.fetchAdd(1, .acq_rel) + 1 != k) return;
-        if (armed.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) return;
+    fn tick() bool {
+        if (count.fetchAdd(1, .acq_rel) + 1 != k) return false;
+        if (armed.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) return false;
         worker.stop();
         wake.set(inner);
+        return true;
     }
 
     fn concurrent(
@@ -237,13 +240,13 @@ const StopAtIo = struct {
         context_alignment: std.mem.Alignment,
         start: *const fn (context: *const anyopaque, result: *anyopaque) void,
     ) Io.ConcurrentError!*Io.AnyFuture {
-        if (onRunThread()) tick();
+        if (onRunThread() and tick()) stopped_during_launch.store(true, .release);
         return inner.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
     }
 
     fn await(userdata: ?*anyopaque, any_future: *Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
         if (onRunThread()) {
-            tick();
+            _ = tick();
             parked.set(inner);
             wake.set(inner);
         }
@@ -251,17 +254,17 @@ const StopAtIo = struct {
     }
 
     fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
-        if (onRunThread()) tick();
+        if (onRunThread()) _ = tick();
         return inner.vtable.futexWait(userdata, ptr, expected, timeout);
     }
 
     fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
-        if (onRunThread()) tick();
+        if (onRunThread()) _ = tick();
         return inner.vtable.futexWaitUncancelable(userdata, ptr, expected);
     }
 
     fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-        if (onRunThread()) tick();
+        if (onRunThread()) _ = tick();
         return inner.vtable.sleep(userdata, timeout);
     }
 };
@@ -430,6 +433,13 @@ fn runIteration(c: Context, shape: Shape, sweep: Sweep, index: u64) Done {
 
     Watchdog.enter(.@"Worker.run");
     const result = future.await(c.io);
+    if (sweep == .stop and (index == 0 or StopAtIo.stopped_during_launch.load(.acquire))) {
+        Watchdog.enter(.@"Worker.waitUntilRunning");
+        if (w.waitUntilRunning()) |_| {
+            problem(shape, sweep, index, "Worker.waitUntilRunning succeeded after stop during startup", .{});
+        } else |err| if (err != error.WorkerFailedToStart)
+            problem(shape, sweep, index, "Worker.waitUntilRunning returned {t}, expected error.WorkerFailedToStart", .{err});
+    }
     // Read once `run` has returned: a refusal after that point doesn't count.
     const refused = ScarceIo.refused.load(.acquire);
     // `run` ended before its k-th call without parking: nothing later to stop at.
@@ -443,8 +453,12 @@ fn runIteration(c: Context, shape: Shape, sweep: Sweep, index: u64) Done {
 
     switch (sweep) {
         .concurrency => {
-            if (result) |_| {} else |err| if (err != error.ConcurrencyUnavailable or refused == 0)
-                problem(shape, sweep, index, "Worker.run returned {t}, expected {s}", .{ err, if (refused == 0) "success" else "success or error.ConcurrencyUnavailable" });
+            if (result) |_| {} else |err| {
+                if (err != error.ConcurrencyUnavailable or refused == 0)
+                    problem(shape, sweep, index, "Worker.run returned {t}, expected {s}", .{ err, if (refused == 0) "success" else "success or error.ConcurrencyUnavailable" });
+                if (err == error.ConcurrencyUnavailable and started)
+                    problem(shape, sweep, index, "Worker.waitUntilRunning succeeded despite a refused poll-loop launch", .{});
+            }
             // With nothing refused, a larger n changes nothing.
             return if (refused == 0) .end else .more;
         },
