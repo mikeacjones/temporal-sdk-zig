@@ -3,7 +3,11 @@
 # two runs at once; failing probes; and report without start. It checks the shape of the lines
 # (field names and their order, missing=, ended=without-report) and that every sampler is gone
 # afterwards, never the measured values. Everything runs under a fresh temporary directory with
-# one sample a second, so two runs at once don't meet. zig build test runs it.
+# one sample a second, so two runs at once don't meet; and a sampler that starts late, as on a
+# loaded runner. Each case waits for the sampler's own samples (the start-report cases for the
+# second) before it reports or ends the watched process, never for a fixed time from start, and
+# polls for a sampler's exit with a 60 s bound that only guards against a hang. zig build test
+# runs it.
 #
 # Usage: bash scripts/machine-watch-test.sh
 set -uo pipefail
@@ -43,17 +47,40 @@ v='[^ ]+'
 fields="total=$v used_peak=$v used_peak_at=$v swap_peak=$v compressor_peak=$v memorystatus_min=$v load1_peak=$v samples=[0-9]+ span=-?[0-9]+ started_after=$v top=$v missing=$v"
 shape="^machine-watch [^:]+: $fields"
 
-# Fails the case unless the sampler of <dir> has exited and left <dir>/done.
+# Fails the case unless the sampler of <dir> exits and leaves <dir>/done, polling up to 60 s as a
+# hang guard.
 check_gone() { # <case> <dir>
   local pid
   pid=$(cat "$2/pid" 2>/dev/null || true)
   [ -n "$pid" ] || { fail "$1" "start wrote no $2/pid"; return; }
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 600); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
   done
   kill -0 "$pid" 2>/dev/null && fail "$1" "the sampler $pid is still running"
   [ -e "$2/done" ] || fail "$1" "no $2/done"
+}
+
+# Waits until <dir>/samples holds <count> lines. Fails the case if the sampler exits first, or
+# after 60 s: a guard so a stuck sampler can't hang the build, never a wait a passing run needs.
+wait_samples() { # <case> <dir> <count>
+  local pid n=0
+  pid=$(cat "$2/pid" 2>/dev/null || true)
+  [ -n "$pid" ] || { fail "$1" "start wrote no $2/pid"; return 1; }
+  for _ in $(seq 1 600); do
+    # Each sample is one append of one line, so a counted line is complete.
+    n=$(wc -l 2>/dev/null <"$2/samples" | tr -d ' ')
+    [ "${n:-0}" -ge "$3" ] && return 0
+    if ! kill -0 "$pid" 2>/dev/null || [ -e "$2/done" ]; then
+      n=$(wc -l 2>/dev/null <"$2/samples" | tr -d ' ')
+      [ "${n:-0}" -ge "$3" ] && return 0
+      fail "$1" "the sampler exited with ${n:-0} of $3 samples: $(cat "$2/sampler.log" 2>/dev/null)"
+      return 1
+    fi
+    sleep 0.1
+  done
+  fail "$1" "the sampler wrote ${n:-0} of $3 samples in 60 s: $(cat "$2/sampler.log" 2>/dev/null)"
+  return 1
 }
 
 # (a) start, then report.
@@ -62,7 +89,7 @@ base="$work/base-a"
 status=0
 MACHINE_WATCH_LABEL="test a" bash "$watch" start "$base" test $$ 2>"$work/a.err" || status=$?
 [ "$status" -eq 0 ] || fail start-report "start exited $status: $(cat "$work/a.err")"
-sleep 2
+wait_samples start-report "$base/$host-$$-test" 2
 status=0
 line=$(bash "$watch" report "$base" test "test x86_64-macos Debug" $$ 2>>"$work/a.err") || status=$?
 [ "$status" -eq 0 ] || fail start-report "report exited $status: $(cat "$work/a.err")"
@@ -70,7 +97,7 @@ line=$(bash "$watch" report "$base" test "test x86_64-macos Debug" $$ 2>>"$work/
 printf '%s\n' "$line" | grep -qE "^machine-watch test x86_64-macos Debug: $fields\$" ||
   fail start-report "line has the wrong shape: $line"
 case "$line" in *" missing=none") ;; *) fail start-report "a probe is missing on this host: $line" ;; esac
-case "$line" in *" samples=0 "* | *" samples=1 "*) fail start-report "fewer than 2 samples in 2 s: $line" ;; esac
+case "$line" in *" samples=0 "* | *" samples=1 "*) fail start-report "fewer than 2 samples: $line" ;; esac
 case "$(uname)" in
   Linux) case "$line" in *" compressor_peak=n/a memorystatus_min=n/a "*) ;; *) fail start-report "compressor and memorystatus are not n/a on Linux: $line" ;; esac ;;
   Darwin) case "$line" in *"n/a"*) fail start-report "a field reads n/a on macOS: $line" ;; esac ;;
@@ -86,16 +113,16 @@ sleep 300 &
 sleeper=$!
 MACHINE_WATCH_LABEL="test b" bash "$watch" start "$base" test "$sleeper"
 dir="$base/$host-$sleeper-test"
-sleep 1.5
+wait_samples killed-parent "$dir" 1
 kill -KILL "$sleeper" 2>/dev/null
 wait "$sleeper" 2>/dev/null
-for _ in $(seq 1 30); do
+for _ in $(seq 1 600); do
   [ -e "$dir/done" ] && break
   sleep 0.1
 done
 line=$(cat "$dir/summary" 2>/dev/null || true)
 printf '%s\n' "$line" | grep -qE "^machine-watch test b: $fields ended=without-report\$" ||
-  fail killed-parent "no ended=without-report line within 3 s: '$line' $(cat "$dir/sampler.log" 2>/dev/null)"
+  fail killed-parent "no ended=without-report line: '$line' $(cat "$dir/sampler.log" 2>/dev/null)"
 grep -qF -- "- \`$line\`" "$GITHUB_STEP_SUMMARY" || fail killed-parent "not in GITHUB_STEP_SUMMARY"
 check_gone killed-parent "$dir"
 sleeper=""
@@ -108,7 +135,8 @@ sleep 300 &
 sleeper=$!
 bash "$watch" start "$base" test $$
 bash "$watch" start "$base" test "$sleeper"
-sleep 1.5
+wait_samples concurrent "$base/$host-$$-test" 1
+wait_samples concurrent "$base/$host-$sleeper-test" 1
 line1=$(bash "$watch" report "$base" test "test one" $$)
 line2=$(bash "$watch" report "$base" test "test two" "$sleeper")
 kill -KILL "$sleeper" 2>/dev/null
@@ -132,7 +160,7 @@ printf '#!/bin/sh\nexit 1\n' >"$work/stub/ps"
 chmod +x "$work/stub/vm_stat" "$work/stub/ps"
 status=0
 PATH="$work/stub:$PATH" bash "$watch" start "$base" test $$ || status=$?
-sleep 1.5
+wait_samples missing-probes "$base/$host-$$-test" 1
 line=$(PATH="$work/stub:$PATH" bash "$watch" report "$base" test "test d" $$) || status=$?
 [ "$status" -eq 0 ] || fail missing-probes "exited $status"
 printf '%s\n' "$line" | grep -qE "$shape\$" || fail missing-probes "line has the wrong shape: $line"
@@ -168,6 +196,8 @@ cases=$((cases + 1))
 base="$work/base-g"
 MACHINE_WATCH_INTERVAL=08 bash "$watch" start "$base" test $$
 dir="$base/$host-$$-test"
+# The first sample, then ticks of the loop that uses the interval.
+wait_samples leading-zero-interval "$dir" 1
 sleep 1.5
 pid=$(cat "$dir/pid" 2>/dev/null || true)
 { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } ||
@@ -187,6 +217,7 @@ printf '#!/bin/sh\n[ -e "%s" ] && exit 1\nexec "%s" "$@"\n' "$work/ps-fails" "$r
 chmod +x "$work/flaky/ps"
 PATH="$work/flaky:$PATH" bash "$watch" start "$base" test $$
 dir="$base/$host-$$-test"
+wait_samples ps-failure "$dir" 1
 : >"$work/ps-fails"
 sleep 2.5
 rm -f "$work/ps-fails"
@@ -208,13 +239,13 @@ leader=$!
 set +m
 sleeper=$leader
 dir="$base/$host-$leader-test"
-for _ in $(seq 1 30); do [ -s "$dir/pid" ] && break; sleep 0.1; done
-sleep 0.5
+for _ in $(seq 1 600); do [ -s "$dir/pid" ] && break; sleep 0.1; done
+wait_samples group-kill "$dir" 1
 kill -KILL -- -"$leader" 2>/dev/null
 wait "$leader" 2>/dev/null
-for _ in $(seq 1 30); do [ -e "$dir/done" ] && break; sleep 0.1; done
+for _ in $(seq 1 600); do [ -e "$dir/done" ] && break; sleep 0.1; done
 grep -q ' ended=without-report$' "$dir/summary" 2>/dev/null ||
-  fail group-kill "no ended=without-report line within 3 s of the group kill: $(cat "$dir/sampler.log" 2>/dev/null)"
+  fail group-kill "no ended=without-report line after the group kill: $(cat "$dir/sampler.log" 2>/dev/null)"
 check_gone group-kill "$dir"
 sleeper=""
 
@@ -231,18 +262,37 @@ other=$!
 # shellcheck disable=SC2016 # a script for the inner shell
 bash -c 'sleep 300 & echo $! >"$0"; wait' "$work/j-asked.pid" test </dev/null &
 asked=$!
-for _ in $(seq 1 30); do [ -s "$work/j-other.pid" ] && [ -s "$work/j-asked.pid" ] && break; sleep 0.1; done
+for _ in $(seq 1 600); do [ -s "$work/j-other.pid" ] && [ -s "$work/j-asked.pid" ] && break; sleep 0.1; done
 status=0
 MACHINE_WATCH_IF_REQUESTED=1 bash "$watch" start "$base" test "$other" || status=$?
 MACHINE_WATCH_IF_REQUESTED=1 bash "$watch" start "$base" test "$asked" || status=$?
 [ "$status" -eq 0 ] || fail if-requested "start exited $status"
 [ -e "$base/$host-$other-test" ] && fail if-requested "started for a command line without the step"
 [ -s "$base/$host-$asked-test/pid" ] || fail if-requested "did not start for a command line naming the step"
+[ -s "$base/$host-$asked-test/pid" ] && wait_samples if-requested "$base/$host-$asked-test" 1
 line=$(bash "$watch" report "$base" test "test j" "$asked")
 case "$line" in "machine-watch test j: total="*) ;; *) fail if-requested "line: $line" ;; esac
 [ -d "$base/$host-$asked-test" ] && check_gone if-requested "$base/$host-$asked-test"
 kill -KILL "$other" "$asked" "$(cat "$work/j-other.pid")" "$(cat "$work/j-asked.pid")" 2>/dev/null
 wait "$other" "$asked" 2>/dev/null
+
+# (k) The sampler starts 2 s late, as on a runner too loaded to schedule it: report still counts
+# two samples, because the case waits for them rather than for a fixed time.
+cases=$((cases + 1))
+base="$work/base-k"
+mkdir -p "$work/slow"
+real_bash=$(command -v bash)
+# A bash on PATH that sleeps before running the sampler; exec keeps the PID start recorded.
+# shellcheck disable=SC2016 # expanded by the stand-in
+printf '#!/bin/sh\n[ "$2" = sampler ] && sleep 2\nexec "%s" "$@"\n' "$real_bash" >"$work/slow/bash"
+chmod +x "$work/slow/bash"
+PATH="$work/slow:$PATH" bash "$watch" start "$base" test $$
+dir="$base/$host-$$-test"
+wait_samples slow-sampler-start "$dir" 2
+line=$(bash "$watch" report "$base" test "test k" $$)
+printf '%s\n' "$line" | grep -qE "^machine-watch test k: $fields\$" || fail slow-sampler-start "line: $line"
+case "$line" in *" samples=0 "* | *" samples=1 "*) fail slow-sampler-start "fewer than 2 samples: $line" ;; esac
+check_gone slow-sampler-start "$dir"
 
 if [ "$failures" -ne 0 ]; then
   echo "$name: $failures checks failed in $cases cases"
