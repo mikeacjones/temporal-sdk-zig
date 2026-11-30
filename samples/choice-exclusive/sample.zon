@@ -4,4 +4,8 @@
     .expect = .{"Workflow completed"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use task queue `choice` and workflow type `ExclusiveChoiceWorkflow`; the Zig port uses `choice-exclusive` and `ExclusiveChoice`." },
+        .go_worker = .{ .unpaired = "The Go programs use task queue `choice` and workflow type `ExclusiveChoiceWorkflow`; the Zig port uses `choice-exclusive` and `ExclusiveChoice`." },
+    },
 }

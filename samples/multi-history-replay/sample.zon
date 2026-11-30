@@ -11,4 +11,8 @@
     .tests = .{"multi_history_replay_test.zig"},
     .imports = .{"helloworld"},
     .programs = .{"replayer"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use workflow type `Workflow` and replay in a separate `replayer` program; the Zig port uses `HelloWorld` and replays in its starter." },
+        .go_worker = .{ .unpaired = "The Go programs use workflow type `Workflow` and replay in a separate `replayer` program; the Zig port uses `HelloWorld` and replays in its starter." },
+    },
 }

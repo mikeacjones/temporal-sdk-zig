@@ -229,7 +229,7 @@ Sources for the release stages: [Worker Versioning GA](https://temporal.io/blog/
 
 ## Samples
 
-Each Zig sample lives in [samples](samples) and is validated against a dev server, with its tests, by `zig build samples-test`. The table has one row for every top-level directory of [samples-go](https://github.com/temporalio/samples-go) as of 2026-11-19 (commit 79eadc2), except `.github` and `.vscode`, sorted by directory name. **Status** is one of:
+Each Zig sample lives in [samples](samples) and is validated against a dev server, with its tests, by `zig build samples-test`. The table has one row for every top-level directory of [samples-go](https://github.com/temporalio/samples-go) as of 2026-11-19 (commit 79eadc2), except `.github` and `.vscode`, sorted by directory name. `zig build samples-cross` runs the tier 1 and tier 2 samples against their samples-go counterparts at that commit, the Go starter with the Zig worker and the Zig starter with the Go worker; [samples/README.md](samples/README.md) lists the pairings that cannot run and why. **Status** is one of:
 
 - `ported`: the Zig sample linked in **Zig sample** demonstrates the same feature and passes `zig build samples-test`.
 - `planned`: no Zig sample exists yet; the bead that adds it is named, or `unfiled` where none is filed.

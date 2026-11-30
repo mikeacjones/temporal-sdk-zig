@@ -5,4 +5,7 @@
     .expect = .{ "Workflow1 completed", "Workflow2 completed" },
     .timeout_seconds = 60,
     .tests = .{"mutex_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts two `SampleWorkflowWithMutex` workflows and exits without waiting for them; the Zig starter waits for both and checks their order." },
+    },
 }

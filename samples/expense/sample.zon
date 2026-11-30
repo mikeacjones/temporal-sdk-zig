@@ -9,4 +9,7 @@
     .timeout_seconds = 60,
     .tests = .{ "workflow_test.zig", "expense_system_test.zig" },
     .programs = .{"expense_system"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `SampleExpenseWorkflow` and exits, leaving the approval to the separate Go `expense/ui` server and a person; the Zig starter runs the expense system and approves the expense itself." },
+    },
 }

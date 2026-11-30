@@ -7,4 +7,8 @@
     .starter_args = .{ "5", "30", "3" },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs pass `ProcessBatchWorkflowInput` with untagged fields `PageSize`, `SlidingWindowSize` and `Partitions`; the Zig port's fields are `page_size`, `sliding_window_size` and `partitions`." },
+        .go_worker = .{ .unpaired = "The Go programs pass `ProcessBatchWorkflowInput` with untagged fields `PageSize`, `SlidingWindowSize` and `Partitions`; the Zig port's fields are `page_size`, `sliding_window_size` and `partitions`." },
+    },
 }

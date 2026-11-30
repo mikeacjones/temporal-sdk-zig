@@ -9,4 +9,8 @@
     .timeout_seconds = 60,
     .tests = .{ "workflow_test.zig", "swarm_test.zig" },
     .programs = .{"query"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use their own data converter, `pso.NewJSONDataConverter`, which writes payloads as `raw` with several JSON values back to back; the Zig port uses `json/plain` and its own `binary/pso-swarm` and `binary/pso-particle` encodings." },
+        .go_worker = .{ .unpaired = "The Go programs use their own data converter, `pso.NewJSONDataConverter`, which writes payloads as `raw` with several JSON values back to back; the Zig port uses `json/plain` and its own `binary/pso-swarm` and `binary/pso-particle` encodings." },
+    },
 }

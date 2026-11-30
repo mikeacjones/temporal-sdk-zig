@@ -10,4 +10,8 @@
     },
     .timeout_seconds = 60,
     .tests = .{"activity_test.zig"},
+    .cross = .{
+        .go_starter = .{ .run = .{ .package = "standalone-activity/helloworld/starter", .expect = .{ "Activity result: Hello Temporal!", "ListActivity results", "Total activities: " } } },
+        .go_worker = .{ .run = .{ .package = "standalone-activity/helloworld/worker" } },
+    },
 }

@@ -29,7 +29,17 @@
 //! exited, the spans the collector received must include the declared ones, each under its
 //! declared parent (see `checkSpans`). No OTEL_* setting of the caller reaches a sample.
 //!
-//! Usage: samples_runner <build-root> <work-dir> [--only <sample>] [--jobs <n>] [--otlp-collector <exe>] (<sample>:<program> <exe>)...
+//! With `--cross <samples-go-dir> --go <go-exe>` (from `zig build samples-cross`) it runs
+//! cross-language mode instead (see `crossMain`): each selected sample whose sample.zon declares
+//! `.cross` is paired with its samples-go counterpart, the Go starter with the Zig worker and the
+//! Zig starter with the Go worker, with the same checks (see `runPair`). The runner builds the Go
+//! programs into <work-dir>/go/, then runs each direction in a phase of its own against a fresh
+//! dev server on 127.0.0.1:7233, the address samples-go programs dial whatever TEMPORAL_ADDRESS
+//! says; it refuses to start while something else listens there. A direction that can't pair is
+//! skipped with the reason its sample.zon gives, and samples/README.md must list exactly those.
+//!
+//! Usage: samples_runner <build-root> <work-dir> [--only <sample>] [--jobs <n>] [--otlp-collector <exe>]
+//!        [--cross <samples-go-dir> --go <go-exe>] (<sample>:<program> <exe>)...
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -77,7 +87,74 @@ const Manifest = struct {
     /// and the worker have exited. Not empty: the runner starts the collector before the worker
     /// and gives both programs OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:<port>.
     otlp_spans: []const ExpectedSpan = &.{},
+    /// How samples-cross pairs this sample with its samples-go counterpart. Null: the sample is
+    /// not part of samples-cross. samples-test ignores it.
+    cross: ?Cross = null,
 };
+
+/// The two pairings of a sample in samples-cross. The Zig side of each always uses the
+/// manifest's `worker_args`, `starter_args`, `expect` and `timeout_seconds`.
+const Cross = struct {
+    /// The samples-go starter run against this sample's Zig worker.
+    go_starter: Direction = .{ .run = .{} },
+    /// This sample's Zig starter run against the samples-go worker.
+    go_worker: Direction = .{ .run = .{} },
+};
+
+const Direction = union(enum) {
+    run: GoProgram,
+    /// Why this direction cannot pair: one sentence naming what the Go program uses and
+    /// what the Zig port uses instead.
+    unpaired: []const u8,
+};
+
+const GoProgram = struct {
+    /// The program's main package, relative to the samples-go root, such as
+    /// "goroutine/starter". Null: "<sample directory name>/starter" for `go_starter` and
+    /// "<sample directory name>/worker" for `go_worker`.
+    package: ?[]const u8 = null,
+    /// Arguments for the Go program.
+    args: []const []const u8 = &.{},
+    /// `go_starter` only: the lines the Go starter's output must contain, where it prints
+    /// a result in another form than the Zig starter. Null: the manifest's `expect`.
+    expect: ?[]const []const u8 = null,
+};
+
+/// One direction of a samples-cross pairing: which side samples-go supplies.
+const CrossSide = enum {
+    go_starter,
+    go_worker,
+
+    /// The row and log label: "go-starter" or "go-worker".
+    fn label(side: CrossSide) []const u8 {
+        return switch (side) {
+            .go_starter => "go-starter",
+            .go_worker => "go-worker",
+        };
+    }
+
+    /// The program samples-go supplies: "starter" or "worker".
+    fn program(side: CrossSide) []const u8 {
+        return switch (side) {
+            .go_starter => "starter",
+            .go_worker => "worker",
+        };
+    }
+
+    fn of(side: CrossSide, cross: Cross) Direction {
+        return switch (side) {
+            .go_starter => cross.go_starter,
+            .go_worker => cross.go_worker,
+        };
+    }
+};
+
+/// The samples-go main package of `program`: its own `package`, or
+/// "<sample>/<starter|worker>".
+fn goPackage(arena: Allocator, sample: []const u8, side: CrossSide, program: GoProgram) error{OutOfMemory}![]const u8 {
+    if (program.package) |p| return p;
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ sample, side.program() });
+}
 
 /// One span the collector must have received.
 const ExpectedSpan = struct {
@@ -161,6 +238,8 @@ pub fn main(init: std.process.Init) !void {
     var only: ?[]const u8 = null;
     var jobs: usize = 4;
     var otlp_collector: ?[]const u8 = null;
+    var cross_dir: ?[]const u8 = null;
+    var go_exe: ?[]const u8 = null;
     var samples: std.ArrayList(Sample) = .empty;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--only")) {
@@ -175,6 +254,14 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, arg, "--otlp-collector")) {
             otlp_collector = args.next() orelse return usage();
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cross")) {
+            cross_dir = args.next() orelse return usage();
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--go")) {
+            go_exe = args.next() orelse return usage();
             continue;
         }
         const exe = args.next() orelse return usage();
@@ -202,6 +289,9 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         },
     };
+    // --cross and --go come together.
+    if ((cross_dir == null) != (go_exe == null)) return usage();
+    if (cross_dir) |dir| return crossMain(gpa, io, arena, init.environ_map, root_path, work_path, dir, go_exe.?, selected, only, jobs);
 
     const root = try Io.Dir.cwd().openDir(io, root_path, .{});
     const work = try Io.Dir.cwd().openDir(io, work_path, .{});
@@ -230,16 +320,7 @@ pub fn main(init: std.process.Init) !void {
     errdefer server.stop(io);
     createNexusEndpoints(gpa, io, &server, selected, arenas);
 
-    // An empty config file: the children read only TEMPORAL_ADDRESS and TEMPORAL_NAMESPACE.
-    try work.writeFile(io, .{ .sub_path = "empty-temporal-config.toml", .data = "" });
-    const config_path = try std.fs.path.join(arena, &.{ work_path, "empty-temporal-config.toml" });
-    var env = try init.environ_map.clone(arena);
-    var to_remove: std.ArrayList([]const u8) = .empty;
-    for (env.keys()) |key| if (std.mem.startsWith(u8, key, "TEMPORAL_") or std.mem.startsWith(u8, key, "OTEL_")) try to_remove.append(arena, key);
-    for (to_remove.items) |key| _ = env.swapRemove(key);
-    try env.put("TEMPORAL_ADDRESS", server.address());
-    try env.put("TEMPORAL_NAMESPACE", "default");
-    try env.put("TEMPORAL_CONFIG_FILE", config_path);
+    var env = try childEnv(io, arena, init.environ_map, work, work_path, server.address());
 
     const docker: Docker = if (needs_docker) prepareDocker(gpa, io, arena) else .unused;
     var queue: Queue = .{ .samples = selected, .results = results, .arenas = arenas, .root = root, .work = work, .work_path = work_path, .env = &env, .docker = docker, .root_abs = root_abs, .work_abs = work_abs, .otlp_collector = otlp_collector };
@@ -251,23 +332,7 @@ pub fn main(init: std.process.Init) !void {
     };
     try lanes.await(io);
 
-    var buf: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &buf);
-    const out = &stdout.interface;
-    var counts: std.EnumArray(Status, usize) = .initFill(0);
-    try out.print("\n{s:<32} {s:<6} {s:>7}  detail\n", .{ "sample", "result", "seconds" });
-    for (results) |r| {
-        counts.getPtr(r.status).* += 1;
-        const label = switch (r.status) {
-            .pass => "pass",
-            .fail => "FAIL",
-            .skip => "skip",
-        };
-        try out.print("{s:<32} {s:<6} {d:>7.1}  {s}\n", .{ r.name, label, r.seconds, r.detail });
-    }
-    const failures = counts.get(.fail);
-    try out.print("\n{d} samples, {d} passed, {d} failed, {d} skipped\n", .{ results.len, counts.get(.pass), failures, counts.get(.skip) });
-    try out.flush();
+    const failures = try printResults(io, results, "samples", 32);
     // Stop the server before exiting: std.process.exit skips defers, and a dev server left
     // running would hold zig build's output pipe open.
     server.stop(io);
@@ -324,8 +389,376 @@ fn selectSamples(arena: Allocator, samples: []const Sample, only: ?[]const u8) e
 }
 
 fn usage() noreturn {
-    std.log.err("usage: samples_runner <build-root> <work-dir> [--only <sample>] [--jobs <n>] [--otlp-collector <exe>] (<sample>:<program> <exe>)...", .{});
+    std.log.err("usage: samples_runner <build-root> <work-dir> [--only <sample>] [--jobs <n>] [--otlp-collector <exe>] [--cross <samples-go-dir> --go <go-exe>] (<sample>:<program> <exe>)...", .{});
     std.process.exit(2);
+}
+
+/// The environment of every program the runner starts: the caller's without its TEMPORAL_* and
+/// OTEL_* settings, plus TEMPORAL_ADDRESS `address`, TEMPORAL_NAMESPACE "default", and
+/// TEMPORAL_CONFIG_FILE naming an empty file it writes to the work directory, so the programs
+/// read only those two.
+fn childEnv(io: Io, arena: Allocator, caller: *const std.process.Environ.Map, work: Io.Dir, work_path: []const u8, address: []const u8) !std.process.Environ.Map {
+    try work.writeFile(io, .{ .sub_path = "empty-temporal-config.toml", .data = "" });
+    const config_path = try std.fs.path.join(arena, &.{ work_path, "empty-temporal-config.toml" });
+    var env = try caller.clone(arena);
+    var to_remove: std.ArrayList([]const u8) = .empty;
+    for (env.keys()) |key| if (std.mem.startsWith(u8, key, "TEMPORAL_") or std.mem.startsWith(u8, key, "OTEL_")) try to_remove.append(arena, key);
+    for (to_remove.items) |key| _ = env.swapRemove(key);
+    try env.put("TEMPORAL_ADDRESS", address);
+    try env.put("TEMPORAL_NAMESPACE", "default");
+    try env.put("TEMPORAL_CONFIG_FILE", config_path);
+    return env;
+}
+
+/// Prints the results table, `name_width` wide in its first column, and the totals line
+/// "<n> <noun>, <p> passed, <f> failed, <s> skipped". Returns the number of failures.
+fn printResults(io: Io, results: []const Result, noun: []const u8, name_width: usize) !usize {
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &buf);
+    const out = &stdout.interface;
+    var counts: std.EnumArray(Status, usize) = .initFill(0);
+    try out.print("\n{s:<[3]} {s:<6} {s:>7}  detail\n", .{ "sample", "result", "seconds", name_width });
+    for (results) |r| {
+        counts.getPtr(r.status).* += 1;
+        const label = switch (r.status) {
+            .pass => "pass",
+            .fail => "FAIL",
+            .skip => "skip",
+        };
+        try out.print("{s:<[4]} {s:<6} {d:>7.1}  {s}\n", .{ r.name, label, r.seconds, r.detail, name_width });
+    }
+    const failures = counts.get(.fail);
+    try out.print("\n{d} {s}, {d} passed, {d} failed, {d} skipped\n", .{ results.len, noun, counts.get(.pass), failures, counts.get(.skip) });
+    try out.flush();
+    return failures;
+}
+
+/// The port samples-cross's dev servers listen on: samples-go programs that call
+/// `client.Dial(client.Options{})` connect to localhost:7233 whatever TEMPORAL_ADDRESS says.
+const cross_port = 7233;
+
+/// Cross-language mode (`--cross`): pairs each selected sample that declares `.cross` with its
+/// samples-go counterpart, in two phases against a fresh dev server each on 127.0.0.1:7233.
+/// First it builds the samples-go programs; then the samples-go starters run against the Zig
+/// workers; then the Zig starters against the samples-go workers. Exits 1 when a pairing
+/// failed or a refusal stopped the run; returns when every pairing passed or was skipped.
+fn crossMain(
+    gpa: Allocator,
+    io: Io,
+    arena: Allocator,
+    caller_env: *const std.process.Environ.Map,
+    root_path: []const u8,
+    work_path: []const u8,
+    go_root_path: []const u8,
+    go_exe: []const u8,
+    selected: []Sample,
+    only: ?[]const u8,
+    jobs: usize,
+) !void {
+    const root = try Io.Dir.cwd().openDir(io, root_path, .{});
+    const work = try Io.Dir.cwd().openDir(io, work_path, .{});
+    const work_abs = try Io.Dir.cwd().realPathFileAlloc(io, work_path, arena);
+    const go_root = Io.Dir.cwd().realPathFileAlloc(io, go_root_path, arena) catch |err| {
+        std.log.err("--cross {s}: cannot open the samples-go checkout: {t}", .{ go_root_path, err });
+        std.process.exit(1);
+    };
+
+    const arenas = try arena.alloc(std.heap.ArenaAllocator, selected.len);
+    for (arenas) |*a| a.* = .init(gpa);
+    defer for (arenas) |*a| a.deinit();
+    for (selected, arenas) |*sample, *a| {
+        sample.manifest = readManifest(gpa, io, a.allocator(), root, sample.name);
+        if (sample.manifest) |m| sample.setup_failure = checkManifest(a.allocator(), m);
+    }
+
+    const scope = crossScope(arena, selected) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoCrossSample => {
+            if (only) |name|
+                std.log.err("--only {s}: samples/{s}/sample.zon has no .cross, so samples-cross has nothing to pair; add one to pair it with its samples-go counterpart", .{ name, name })
+            else
+                std.log.err("no sample's sample.zon declares .cross, so samples-cross has nothing to pair", .{});
+            std.process.exit(1);
+        },
+    };
+
+    const readme_path = "samples/README.md";
+    const readme = root.readFileAlloc(io, readme_path, arena, .limited(1024 * 1024)) catch |err| {
+        std.log.err("cannot read {s}/{s}, which lists the samples that do not pair: {t}", .{ root_path, readme_path, err });
+        std.process.exit(1);
+    };
+    if (readmeDisagreement(arena, readme, selected, scope)) |problem| {
+        std.log.err("{s}/{s}: {s}", .{ root_path, readme_path, problem });
+        std.process.exit(1);
+    }
+    refuseIfPortInUse(io);
+
+    const pairings = try arena.alloc(Pairing, scope.len * 2);
+    for (scope, 0..) |i, k| for ([_]CrossSide{ .go_starter, .go_worker }, 0..) |side, d| {
+        pairings[2 * k + d] = .{ .sample = &selected[i], .arena = &arenas[i], .side = side };
+    };
+
+    var env = try childEnv(io, arena, caller_env, work, work_path, std.fmt.comptimePrint("127.0.0.1:{d}", .{cross_port}));
+    var queue: CrossQueue = .{
+        .pairings = pairings,
+        .stage = .build,
+        .work = work,
+        .work_path = work_path,
+        .work_abs = work_abs,
+        .go_root = go_root,
+        .go_exe = go_exe,
+        .env = &env,
+    };
+    runCrossStage(gpa, io, &queue, jobs, scope.len);
+    for ([_]CrossSide{ .go_starter, .go_worker }) |side| {
+        refuseIfPortInUse(io);
+        var server = startCrossServer(gpa, io, arena) catch |err| {
+            std.log.err("starting the dev server on 127.0.0.1:{d} for the {s} pairings failed: {t}", .{ cross_port, side.label(), err });
+            std.process.exit(1);
+        };
+        queue.stage = switch (side) {
+            .go_starter => .go_starter,
+            .go_worker => .go_worker,
+        };
+        queue.next = .init(0);
+        runCrossStage(gpa, io, &queue, jobs, pairings.len);
+        // std.process.exit skips defers, and a dev server left running would hold zig build's
+        // output pipe open.
+        server.stop(io);
+    }
+
+    const results = try arena.alloc(Result, pairings.len);
+    for (pairings, results) |p, *r| r.* = p.result;
+    const failures = try printResults(io, results, "pairings", 44);
+    if (failures > 0) std.process.exit(1);
+}
+
+/// The indexes in `samples` of those samples-cross pairs: each that declares `.cross`, and each
+/// whose sample.zon could not be read (both its rows fail). None is an error rather than an
+/// empty run, which would pass.
+fn crossScope(arena: Allocator, samples: []const Sample) error{ OutOfMemory, NoCrossSample }![]const usize {
+    var scope: std.ArrayList(usize) = .empty;
+    for (samples, 0..) |sample, i| {
+        const in = if (sample.manifest) |m| m.cross != null else true;
+        if (in) try scope.append(arena, i);
+    }
+    if (scope.items.len == 0) return error.NoCrossSample;
+    return scope.items;
+}
+
+/// Why samples/README.md's table of samples that do not pair disagrees with the manifests of
+/// `samples[i]` for each i in `scope`, or null. A sample with an unpaired direction needs a
+/// row, a line starting "| [<name>](<name>) |"; a sample whose directions both run must have
+/// none. Samples whose manifest is missing or invalid are not checked.
+fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sample, scope: []const usize) ?[]const u8 {
+    for (scope) |i| {
+        const sample = samples[i];
+        if (sample.setup_failure != null) continue;
+        const cross = (sample.manifest orelse continue).cross.?;
+        const unpaired = cross.go_starter == .unpaired or cross.go_worker == .unpaired;
+        const row = std.fmt.allocPrint(arena, "| [{s}]({s}) |", .{ sample.name, sample.name }) catch return "out of memory";
+        var listed = false;
+        var lines = std.mem.splitScalar(u8, readme, '\n');
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, row)) {
+            listed = true;
+            break;
+        };
+        if (unpaired and !listed)
+            return std.fmt.allocPrint(arena, "sample {s} has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives", .{sample.name}) catch "out of memory";
+        if (!unpaired and listed)
+            return std.fmt.allocPrint(arena, "sample {s} is listed under \"Samples that do not pair\", but both its directions run; remove its row", .{sample.name}) catch "out of memory";
+    }
+    return null;
+}
+
+/// Exits 1 with the reason when something accepts connections on port 7233 of 127.0.0.1 or
+/// ::1, or a connect there fails other than as to a free port: the samples-go programs would
+/// connect to it rather than to the runner's dev server. Only a refused (or unroutable) connect
+/// counts as free. The connects have no timeout of their own (`Io.Threaded` has none for
+/// connect), so a listener that never answers holds the check for the kernel's connect timeout.
+fn refuseIfPortInUse(io: Io) void {
+    const addresses = [_]Io.net.IpAddress{ .{ .ip4 = .loopback(cross_port) }, .{ .ip6 = .loopback(cross_port) } };
+    const texts = [_][]const u8{ "127.0.0.1", "[::1]" };
+    for (addresses, texts) |address, text| {
+        const stream = address.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+            // Nothing listens there, or the host has no such address (IPv6 off).
+            error.ConnectionRefused, error.AddressUnavailable, error.AddressFamilyUnsupported, error.NetworkUnreachable, error.HostUnreachable => continue,
+            // Something there did not answer as a free port does, such as a listener whose
+            // backlog is full: not a port the runner can count on.
+            else => {
+                std.log.err("cannot tell whether {s}:{d} is free: connecting to it failed with {t}. samples-cross needs that port for its own dev server; check what holds it and run it again", .{ text, cross_port, err });
+                std.process.exit(1);
+            },
+        };
+        stream.close(io);
+        std.log.err("something is listening on {s}:{d}. samples-cross starts its own dev server on 127.0.0.1:{d}, because samples-go programs that call client.Dial(client.Options{{}}) connect to localhost:{d} whatever TEMPORAL_ADDRESS says; stop the server listening there and run it again", .{ text, cross_port, cross_port, cross_port });
+        std.process.exit(1);
+    }
+}
+
+/// A dev server as `startDevServer` starts the shared one, on 127.0.0.1:7233.
+fn startCrossServer(gpa: Allocator, io: Io, arena: Allocator) !temporal.testing.DevServer {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, &temporal.testing.DevServer.standalone_activity_args);
+    try args.appendSlice(arena, &temporal.testing.DevServer.activity_callback_args);
+    try args.appendSlice(arena, &temporal.testing.DevServer.signal_link_args);
+    return temporal.testing.DevServer.start(gpa, io, .{ .port = cross_port, .search_attributes = &temporal.testing.custom_search_attributes, .extra_args = args.items });
+}
+
+/// One direction of one sample in samples-cross, and its row.
+const Pairing = struct {
+    sample: *const Sample,
+    /// The sample's arena, shared by its two pairings: they never run at the same time.
+    arena: *std.heap.ArenaAllocator,
+    side: CrossSide,
+    /// The built samples-go program, once its build passed.
+    go_program: ?[]const u8 = null,
+    result: Result = .{ .name = "", .status = .skip, .detail = "", .seconds = 0 },
+};
+
+/// The work of one stage of samples-cross, shared by the lanes that do it concurrently.
+const CrossQueue = struct {
+    /// Two per sample, its go-starter one first.
+    pairings: []Pairing,
+    stage: enum { build, go_starter, go_worker },
+    next: std.atomic.Value(usize) = .init(0),
+    work: Io.Dir,
+    work_path: []const u8,
+    work_abs: []const u8,
+    /// The samples-go checkout, absolute: the Go programs' working directory.
+    go_root: []const u8,
+    go_exe: []const u8,
+    env: *const std.process.Environ.Map,
+};
+
+/// Runs the queue's stage over `count` items (samples for `.build`, pairings otherwise) in up
+/// to `jobs` lanes.
+fn runCrossStage(gpa: Allocator, io: Io, queue: *CrossQueue, jobs: usize, count: usize) void {
+    var lanes: Io.Group = .init;
+    for (0..@min(jobs, count)) |_| lanes.concurrent(io, runCrossLane, .{ gpa, io, queue }) catch {
+        // No thread for another lane: this one and any started before it share the queue.
+        runCrossLane(gpa, io, queue);
+        break;
+    };
+    lanes.await(io) catch {};
+}
+
+fn runCrossLane(gpa: Allocator, io: Io, queue: *CrossQueue) void {
+    while (true) {
+        const i = queue.next.fetchAdd(1, .monotonic);
+        switch (queue.stage) {
+            // One item per sample, so that a sample's arena is used by one lane at a time.
+            .build => {
+                if (i >= queue.pairings.len / 2) return;
+                for (queue.pairings[2 * i ..][0..2]) |*p| buildGoProgram(gpa, io, queue, p);
+            },
+            .go_starter, .go_worker => {
+                if (i >= queue.pairings.len) return;
+                const p = &queue.pairings[i];
+                const side: CrossSide = if (queue.stage == .go_starter) .go_starter else .go_worker;
+                if (p.side != side) continue;
+                const start = Io.Timestamp.now(io, .awake);
+                const outcome = runPairing(gpa, io, queue, p);
+                const seconds = @as(f64, @floatFromInt(start.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / std.time.ns_per_s;
+                p.result.status = outcome;
+                p.result.detail = switch (outcome) {
+                    .pass => "",
+                    .fail, .skip => |detail| detail,
+                };
+                p.result.seconds = seconds;
+            },
+        }
+    }
+}
+
+/// Names `pairing`'s row, and builds its samples-go program into
+/// <work-dir>/go/<sample>/<starter|worker> when its direction runs. A failed build fails the
+/// row; an unpaired direction is skipped with its reason.
+fn buildGoProgram(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *Pairing) void {
+    const arena = pairing.arena.allocator();
+    const sample = pairing.sample;
+    const oom = "out of memory";
+    pairing.result.name = std.fmt.allocPrint(arena, "{s} {s}", .{ sample.name, pairing.side.label() }) catch sample.name;
+    const fail = struct {
+        fn f(p: *Pairing, reason: []const u8) void {
+            p.result.status = .fail;
+            p.result.detail = reason;
+        }
+    }.f;
+    const manifest = sample.manifest orelse return fail(pairing, "missing or invalid sample.zon");
+    if (sample.setup_failure) |reason| return fail(pairing, reason);
+    const program = switch (pairing.side.of(manifest.cross.?)) {
+        .unpaired => |reason| {
+            pairing.result.status = .skip;
+            pairing.result.detail = reason;
+            return;
+        },
+        .run => |program| program,
+    };
+    const package = goPackage(arena, sample.name, pairing.side, program) catch return fail(pairing, oom);
+    const out_dir = std.fmt.allocPrint(arena, "go/{s}", .{sample.name}) catch return fail(pairing, oom);
+    queue.work.createDirPath(io, out_dir) catch return fail(pairing, "cannot create the directory for the samples-go programs");
+    const out = std.fs.path.join(arena, &.{ queue.work_abs, out_dir, pairing.side.program() }) catch return fail(pairing, oom);
+    const target = std.fmt.allocPrint(arena, "./{s}", .{package}) catch return fail(pairing, oom);
+    const failed = std.fmt.allocPrint(arena, "go build {s} failed", .{target}) catch return fail(pairing, oom);
+    // -buildvcs=false: the fetched samples-go can sit inside this repository's own git
+    // worktree, whose status Go would otherwise try to stamp into the binary.
+    const argv = [_][]const u8{ queue.go_exe, "build", "-buildvcs=false", "-o", out, target };
+    const built = runBounded(gpa, io, &argv, null, queue.go_root, .fromSeconds(900)) catch |err| {
+        std.log.err("{s}: {s}: {t}", .{ pairing.result.name, failed, err });
+        return fail(pairing, failed);
+    };
+    defer gpa.free(built.stdout);
+    defer gpa.free(built.stderr);
+    const ok = if (built.term) |term| succeeded(term) else false;
+    if (!ok) {
+        if (built.term == null) std.log.err("{s}: {s}: it did not finish within 900s", .{ pairing.result.name, failed });
+        std.log.err("{s}: {s}:\n{s}{s}", .{ pairing.result.name, failed, built.stdout, built.stderr });
+        return fail(pairing, failed);
+    }
+    pairing.go_program = out;
+}
+
+/// Runs a pairing whose samples-go program was built, through `runPair`, with the checks
+/// samples-test makes. A row already failed or skipped (by its build) is left as it is.
+fn runPairing(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *const Pairing) Outcome {
+    const go = pairing.go_program orelse return switch (pairing.result.status) {
+        .fail => .{ .fail = pairing.result.detail },
+        .skip, .pass => .{ .skip = pairing.result.detail },
+    };
+    const arena = pairing.arena.allocator();
+    const sample = pairing.sample;
+    const manifest = sample.manifest.?;
+    const program = pairing.side.of(manifest.cross.?).run;
+    const oom: Outcome = .{ .fail = "out of memory" };
+    const label = std.fmt.allocPrint(arena, "{s}.{s}", .{ sample.name, pairing.side.label() }) catch return oom;
+    const go_side: PairProgram = .{
+        .argv = std.mem.concat(arena, []const u8, &.{ &.{go}, program.args }) catch return oom,
+        .cwd = queue.go_root,
+    };
+    const pair: Pair = switch (pairing.side) {
+        .go_starter => .{
+            .label = label,
+            .worker = .{
+                .argv = std.mem.concat(arena, []const u8, &.{ &.{sample.worker orelse return .{ .fail = "no worker program" }}, manifest.worker_args }) catch return oom,
+                .program = std.fmt.allocPrint(arena, "{s}:worker", .{sample.name}) catch return oom,
+            },
+            .starter = go_side,
+            .expect = program.expect orelse manifest.expect,
+            .timeout_seconds = manifest.timeout_seconds,
+        },
+        .go_worker => .{
+            .label = label,
+            .worker = go_side,
+            .starter = .{
+                .argv = std.mem.concat(arena, []const u8, &.{ &.{sample.starter orelse return .{ .fail = "no starter program" }}, manifest.starter_args }) catch return oom,
+                .program = std.fmt.allocPrint(arena, "{s}:starter", .{sample.name}) catch return oom,
+            },
+            .expect = manifest.expect,
+            .timeout_seconds = manifest.timeout_seconds,
+        },
+    };
+    return failure(runPair(gpa, io, arena, queue.work, queue.work_path, queue.env, null, pair));
 }
 
 /// Reads samples/<name>/sample.zon; null (with the problem logged) if it is missing or invalid.
@@ -378,6 +811,23 @@ fn checkManifest(arena: Allocator, manifest: Manifest) ?[]const u8 {
         if (!declared)
             return std.fmt.allocPrint(arena, "sample.zon's OTLP span \"{s}\" has the parent \"{s}\", which is not another declared span", .{ span.name, parent }) catch "out of memory";
     }
+    if (manifest.cross) |cross| return checkCross(manifest, cross);
+    return null;
+}
+
+/// Why `cross` can't be run, or null if it can.
+fn checkCross(manifest: Manifest, cross: Cross) ?[]const u8 {
+    if (manifest.docker_server != null or manifest.dev_server != null or manifest.namespaces.len > 0 or manifest.nexus_endpoints.len > 0 or manifest.otlp_spans.len > 0)
+        return "sample.zon sets cross with docker_server, dev_server, namespaces, nexus_endpoints or otlp_spans; samples-cross runs every pairing on one shared dev server";
+    inline for (.{ CrossSide.go_starter, CrossSide.go_worker }) |side| switch (side.of(cross)) {
+        .unpaired => |reason| if (std.mem.trim(u8, reason, " \t\r\n").len == 0)
+            return "sample.zon's cross." ++ @tagName(side) ++ " is unpaired with an empty reason",
+        .run => |program| {
+            if (program.package) |p| if (p.len == 0) return "sample.zon's cross." ++ @tagName(side) ++ " names an empty package";
+            if (side == .go_worker and program.expect != null)
+                return "sample.zon's cross.go_worker sets expect, which only a Go starter's output is checked against";
+        },
+    };
     return null;
 }
 
@@ -532,12 +982,61 @@ fn failure(reason: ?[]const u8) Outcome {
 fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []const u8, base_env: *const std.process.Environ.Map, otlp_collector: ?[]const u8, sample: Sample, manifest: Manifest) ?[]const u8 {
     const worker_exe = sample.worker orelse return "no worker program";
     const starter_exe = sample.starter orelse return "no starter program";
-    var worker_env = base_env.clone(arena) catch return "out of memory";
-    worker_env.put("SAMPLE_PROGRAM", std.fmt.allocPrint(arena, "{s}:worker", .{sample.name}) catch return "out of memory") catch return "out of memory";
-    var starter_env = base_env.clone(arena) catch return "out of memory";
-    starter_env.put("SAMPLE_PROGRAM", std.fmt.allocPrint(arena, "{s}:starter", .{sample.name}) catch return "out of memory") catch return "out of memory";
+    const oom = "out of memory";
+    return runPair(gpa, io, arena, work, work_path, base_env, otlp_collector, .{
+        .label = sample.name,
+        .worker = .{
+            .argv = std.mem.concat(arena, []const u8, &.{ &.{worker_exe}, manifest.worker_args }) catch return oom,
+            .program = std.fmt.allocPrint(arena, "{s}:worker", .{sample.name}) catch return oom,
+        },
+        .starter = .{
+            .argv = std.mem.concat(arena, []const u8, &.{ &.{starter_exe}, manifest.starter_args }) catch return oom,
+            .program = std.fmt.allocPrint(arena, "{s}:starter", .{sample.name}) catch return oom,
+        },
+        .expect = manifest.expect,
+        .timeout_seconds = manifest.timeout_seconds,
+        .otlp_spans = manifest.otlp_spans,
+    });
+}
 
-    const log_name = std.fmt.allocPrint(arena, "{s}-worker.log", .{sample.name}) catch return "out of memory";
+/// One program of a `Pair`.
+const PairProgram = struct {
+    /// The executable and its arguments.
+    argv: []const []const u8,
+    /// Its working directory; null: the runner's.
+    cwd: ?[]const u8 = null,
+    /// SAMPLE_PROGRAM for a program of samples/dispatch.zig or a sample's own ("<sample>:worker");
+    /// null leaves it unset (a samples-go program).
+    program: ?[]const u8 = null,
+};
+
+/// A worker and a starter that `runPair` runs against each other.
+const Pair = struct {
+    /// What the log lines start with; the worker's log is "<label>-worker.log" in the work
+    /// directory, and the OTLP collector's files start with it too.
+    label: []const u8,
+    worker: PairProgram,
+    starter: PairProgram,
+    /// The lines the starter's stdout and stderr together must contain.
+    expect: []const []const u8,
+    /// How long the starter may run.
+    timeout_seconds: u32,
+    otlp_spans: []const ExpectedSpan = &.{},
+};
+
+/// Runs `pair`'s worker, waits until it logs "Started Worker", runs the starter with
+/// `pair.timeout_seconds` to finish and checks its output, then stops the worker with SIGTERM
+/// and requires a clean exit within 20 s. Both get `base_env` (plus SAMPLE_PROGRAM where the
+/// pair names one); with `otlp_spans`, an OTLP collector of `otlp_collector` is started before
+/// them. Returns null on success or a short reason on failure (details are logged).
+fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []const u8, base_env: *const std.process.Environ.Map, otlp_collector: ?[]const u8, pair: Pair) ?[]const u8 {
+    const label = pair.label;
+    var worker_env = base_env.clone(arena) catch return "out of memory";
+    if (pair.worker.program) |p| worker_env.put("SAMPLE_PROGRAM", p) catch return "out of memory";
+    var starter_env = base_env.clone(arena) catch return "out of memory";
+    if (pair.starter.program) |p| starter_env.put("SAMPLE_PROGRAM", p) catch return "out of memory";
+
+    const log_name = std.fmt.allocPrint(arena, "{s}-worker.log", .{label}) catch return "out of memory";
     const log_file = work.createFile(io, log_name, .{}) catch return "cannot create worker log";
     defer log_file.close(io);
 
@@ -545,14 +1044,14 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
     // either program can export.
     var collector: ?Collector = null;
     defer if (collector) |*c| c.stop(io);
-    if (manifest.otlp_spans.len > 0) {
+    if (pair.otlp_spans.len > 0) {
         const exe = otlp_collector orelse return "sample.zon declares otlp_spans, but the runner has no --otlp-collector (it is built only in a root checkout)";
-        collector = Collector.start(io, arena, work, work_path, exe, sample.name) catch |err| switch (err) {
+        collector = Collector.start(io, arena, work, work_path, exe, label) catch |err| switch (err) {
             error.OutOfMemory => return "out of memory",
             error.CannotCreateLog => return "cannot create the OTLP collector log",
             error.StartFailed => {
-                std.log.err("{s}: the OTLP collector failed to start", .{sample.name});
-                if (collectorLogName(arena, sample.name)) |name| showLog(io, arena, work, work_path, "OTLP collector", name);
+                std.log.err("{s}: the OTLP collector failed to start", .{label});
+                if (collectorLogName(arena, label)) |name| showLog(io, arena, work, work_path, "OTLP collector", name);
                 return "the OTLP collector failed to start";
             },
         };
@@ -562,12 +1061,9 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
     }
     const logs: Logs = .{ .io = io, .arena = arena, .work = work, .work_path = work_path, .worker = log_name, .collector = if (collector) |c| c.log_name else null };
 
-    var worker_argv_list: std.ArrayList([]const u8) = .empty;
-    worker_argv_list.append(arena, worker_exe) catch return "out of memory";
-    worker_argv_list.appendSlice(arena, manifest.worker_args) catch return "out of memory";
-    const worker_argv = worker_argv_list.items;
     const worker = std.process.spawn(io, .{
-        .argv = worker_argv,
+        .argv = pair.worker.argv,
+        .cwd = if (pair.worker.cwd) |dir| .{ .path = dir } else .inherit,
         .environ_map = &worker_env,
         .stdin = .ignore,
         .stdout = .{ .file = log_file },
@@ -583,19 +1079,16 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
     // A starter that finishes quickly (one that runs its own worker) would otherwise let the
     // runner send SIGTERM before the worker has installed its handler, killing it.
     if (!waitForWorkerStart(io, arena, work, log_name, worker_pid))
-        std.log.warn("{s}: the worker never logged \"Started Worker\"; running the starter anyway", .{sample.name});
+        std.log.warn("{s}: the worker never logged \"Started Worker\"; running the starter anyway", .{label});
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    argv.append(arena, starter_exe) catch return "out of memory";
-    argv.appendSlice(arena, manifest.starter_args) catch return "out of memory";
-    const starter = runBounded(gpa, io, argv.items, &starter_env, .fromSeconds(manifest.timeout_seconds)) catch |err| switch (err) {
+    const starter = runBounded(gpa, io, pair.starter.argv, &starter_env, pair.starter.cwd, .fromSeconds(pair.timeout_seconds)) catch |err| switch (err) {
         error.SpawnFailed => {
-            std.log.err("{s}: starter failed to start", .{sample.name});
+            std.log.err("{s}: starter failed to start", .{label});
             return "starter failed to start";
         },
         error.OutOfMemory => return "out of memory",
         error.ReadFailed => {
-            std.log.err("{s}: reading the starter's output failed", .{sample.name});
+            std.log.err("{s}: reading the starter's output failed", .{label});
             logs.show();
             return "reading the starter's output failed";
         },
@@ -605,8 +1098,8 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
 
     const output = std.mem.concat(arena, u8, &.{ starter.stdout, starter.stderr }) catch return "out of memory";
     const starter_term = starter.term orelse {
-        std.log.err("{s}: starter did not finish within {d}s; killed it", .{ sample.name, manifest.timeout_seconds });
-        std.log.err("{s}: starter output:\n{s}", .{ sample.name, output });
+        std.log.err("{s}: starter did not finish within {d}s; killed it", .{ label, pair.timeout_seconds });
+        std.log.err("{s}: starter output:\n{s}", .{ label, output });
         logs.show();
         return "starter did not finish in time";
     };
@@ -615,7 +1108,7 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
         else => false,
     };
     var missing: ?[]const u8 = null;
-    for (manifest.expect) |line| if (std.mem.indexOf(u8, output, line) == null) {
+    for (pair.expect) |line| if (std.mem.indexOf(u8, output, line) == null) {
         missing = line;
         break;
     };
@@ -637,12 +1130,12 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
     else if (collector) |c|
         // Both programs have exited, and each export was answered only once the collector had
         // written its spans, so the file holds every span they exported.
-        checkCollectedSpans(io, arena, work, c.spans_name, manifest.otlp_spans)
+        checkCollectedSpans(io, arena, work, c.spans_name, pair.otlp_spans)
     else
         null;
     if (reason) |r| {
-        std.log.err("{s}: {s}", .{ sample.name, r });
-        std.log.err("{s}: starter output:\n{s}", .{ sample.name, output });
+        std.log.err("{s}: {s}", .{ label, r });
+        std.log.err("{s}: starter output:\n{s}", .{ label, output });
         logs.show();
     }
     return reason;
@@ -819,18 +1312,19 @@ const Bounded = struct {
 
 const BoundedError = error{ OutOfMemory, SpawnFailed, ReadFailed };
 
-/// Runs `argv`, collecting its output, for at most `limit` counted from the start, however
-/// much it prints; it also limits the wait for the exit after the output closes. At the
-/// deadline it sends SIGKILL and reaps the process.
+/// Runs `argv` in `cwd` (null: the runner's working directory), collecting its output, for
+/// at most `limit` counted from the start, however much it prints; it also limits the wait for
+/// the exit after the output closes. At the deadline it sends SIGKILL and reaps the process.
 ///
 /// `std.process.run` can't do this: it passes its timeout to every read as a fresh duration,
 /// so it limits only silence, and it waits for the exit with no limit at all.
-fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, environ_map: ?*const std.process.Environ.Map, limit: Io.Duration) BoundedError!Bounded {
+fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, environ_map: ?*const std.process.Environ.Map, cwd: ?[]const u8, limit: Io.Duration) BoundedError!Bounded {
     const deadline = (Io.Timeout{ .duration = .{ .raw = limit, .clock = .awake } }).toDeadline(io);
     const deadline_ts = deadline.deadline;
 
     var child = std.process.spawn(io, .{
         .argv = argv,
+        .cwd = if (cwd) |dir| .{ .path = dir } else .inherit,
         .environ_map = environ_map,
         .stdin = .ignore,
         .stdout = .pipe,
@@ -1327,7 +1821,7 @@ fn expectKilledWithin(io: Io, started: Io.Timestamp, bound: Io.Duration) !void {
 test "a starter is killed at its deadline however much it prints" {
     const io = testing.io;
     const started = Io.Timestamp.now(io, .awake);
-    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "while :; do echo tick; sleep 0.05; done" }, null, .fromSeconds(1));
+    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "while :; do echo tick; sleep 0.05; done" }, null, null, .fromSeconds(1));
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try expectKilledWithin(io, started, .fromSeconds(5));
@@ -1338,7 +1832,7 @@ test "a starter is killed at its deadline however much it prints" {
 test "a starter that closes its output and keeps running is killed at its deadline" {
     const io = testing.io;
     const started = Io.Timestamp.now(io, .awake);
-    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "exec >&- 2>&-; exec sleep 30" }, null, .fromSeconds(1));
+    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "exec >&- 2>&-; exec sleep 30" }, null, null, .fromSeconds(1));
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try expectKilledWithin(io, started, .fromSeconds(5));
@@ -1348,7 +1842,7 @@ test "a starter that closes its output and keeps running is killed at its deadli
 test "a starter that ignores SIGTERM is still killed at its deadline" {
     const io = testing.io;
     const started = Io.Timestamp.now(io, .awake);
-    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "trap '' TERM; while :; do sleep 0.05; done" }, null, .fromSeconds(1));
+    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "trap '' TERM; while :; do sleep 0.05; done" }, null, null, .fromSeconds(1));
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try expectKilledWithin(io, started, .fromSeconds(5));
@@ -1357,7 +1851,7 @@ test "a starter that ignores SIGTERM is still killed at its deadline" {
 
 test "a starter that exits reports its status and output" {
     const io = testing.io;
-    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "echo out; echo err >&2; exit 3" }, null, .fromSeconds(10));
+    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "echo out; echo err >&2; exit 3" }, null, null, .fromSeconds(10));
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 3 }, result.term.?);
@@ -1366,7 +1860,7 @@ test "a starter that exits reports its status and output" {
 }
 
 test "a program that can't be started is reported as such" {
-    try testing.expectError(error.SpawnFailed, runBounded(testing.allocator, testing.io, &.{"/nonexistent/samples-runner-test"}, null, .fromSeconds(1)));
+    try testing.expectError(error.SpawnFailed, runBounded(testing.allocator, testing.io, &.{"/nonexistent/samples-runner-test"}, null, null, .fromSeconds(1)));
 }
 
 test "--only selects a known sample and rejects an unknown one" {
@@ -1610,4 +2104,168 @@ test "a sample with its own dev server adds no namespaces to the shared one and 
     try testing.expectEqual(null, endpointConflict(a, &samples, 1));
     try testing.expect(onSharedServer(samples[0]));
     try testing.expect(!onSharedServer(samples[1]));
+}
+
+test "a manifest without .cross is not part of samples-cross, and .cross = .{} runs both directions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(null, (try testManifest(a, ".{ .expect = .{\"done\"} }")).cross);
+    const m = try testManifest(a, ".{ .expect = .{\"done\"}, .cross = .{} }");
+    const cross = m.cross.?;
+    try testing.expectEqual(null, cross.go_starter.run.package);
+    try testing.expectEqual(0, cross.go_starter.run.args.len);
+    try testing.expectEqual(null, cross.go_starter.run.expect);
+    try testing.expectEqual(null, cross.go_worker.run.package);
+    try testing.expectEqual(null, checkManifest(a, m));
+}
+
+test "a manifest's .cross names packages, arguments, expected lines and unpaired reasons" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try testManifest(a,
+        \\.{
+        \\    .expect = .{"Result: 3"},
+        \\    .cross = .{
+        \\        .go_starter = .{ .run = .{ .package = "goroutine/starter", .args = .{ "-n", "3" }, .expect = .{"Workflow result: 3"} } },
+        \\        .go_worker = .{ .unpaired = "The Go worker registers `Workflow`; the Zig starter starts `IoGroup`." },
+        \\    },
+        \\}
+    );
+    const cross = m.cross.?;
+    try testing.expectEqualStrings("goroutine/starter", cross.go_starter.run.package.?);
+    try testing.expectEqualStrings("3", cross.go_starter.run.args[1]);
+    try testing.expectEqualStrings("Workflow result: 3", cross.go_starter.run.expect.?[0]);
+    try testing.expectStringStartsWith(cross.go_worker.unpaired, "The Go worker registers");
+    try testing.expectEqual(null, checkManifest(a, m));
+
+    // Only one direction set: the other runs with its defaults.
+    const one = try testManifest(a, ".{ .expect = .{\"done\"}, .cross = .{ .go_worker = .{ .unpaired = \"reason\" } } }");
+    try testing.expectEqual(null, one.cross.?.go_starter.run.package);
+    try testing.expectEqualStrings("reason", one.cross.?.go_worker.unpaired);
+}
+
+test "a samples-go program defaults to the sample's starter or worker package" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("helloworld/starter", try goPackage(a, "helloworld", .go_starter, .{}));
+    try testing.expectEqualStrings("helloworld/worker", try goPackage(a, "helloworld", .go_worker, .{}));
+    try testing.expectEqualStrings("goroutine/worker", try goPackage(a, "io-group", .go_worker, .{ .package = "goroutine/worker" }));
+    try testing.expectEqualStrings("go-starter", CrossSide.go_starter.label());
+    try testing.expectEqualStrings("go-worker", CrossSide.go_worker.label());
+}
+
+test "a manifest whose .cross can't run is rejected with the reason" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        "sample.zon's cross.go_starter is unpaired with an empty reason",
+        checkManifest(a, .{ .expect = &.{}, .cross = .{ .go_starter = .{ .unpaired = " " } } }).?,
+    );
+    try testing.expectEqualStrings(
+        "sample.zon's cross.go_worker is unpaired with an empty reason",
+        checkManifest(a, .{ .expect = &.{}, .cross = .{ .go_worker = .{ .unpaired = "" } } }).?,
+    );
+    try testing.expectEqualStrings(
+        "sample.zon's cross.go_worker names an empty package",
+        checkManifest(a, .{ .expect = &.{}, .cross = .{ .go_worker = .{ .run = .{ .package = "" } } } }).?,
+    );
+    try testing.expectEqualStrings(
+        "sample.zon's cross.go_starter names an empty package",
+        checkManifest(a, .{ .expect = &.{}, .cross = .{ .go_starter = .{ .run = .{ .package = "" } } } }).?,
+    );
+    try testing.expectEqualStrings(
+        "sample.zon's cross.go_worker sets expect, which only a Go starter's output is checked against",
+        checkManifest(a, .{ .expect = &.{}, .cross = .{ .go_worker = .{ .run = .{ .expect = &.{"done"} } } } }).?,
+    );
+    const shared_only = "sample.zon sets cross with docker_server, dev_server, namespaces, nexus_endpoints or otlp_spans; samples-cross runs every pairing on one shared dev server";
+    const endpoint: NexusEndpoint = .{ .name = "endpoint", .namespace = "default", .task_queue = "handlers" };
+    const own_servers = [_]Manifest{
+        .{ .expect = &.{}, .cross = .{}, .docker_server = .{} },
+        .{ .expect = &.{}, .cross = .{}, .dev_server = .{ .cli_version = "default" } },
+        .{ .expect = &.{}, .cross = .{}, .namespaces = &.{"target"} },
+        .{ .expect = &.{}, .cross = .{}, .nexus_endpoints = &.{endpoint} },
+        .{ .expect = &.{}, .cross = .{}, .otlp_spans = &.{.{ .name = "root" }} },
+    };
+    for (own_servers) |m| try testing.expectEqualStrings(shared_only, checkManifest(a, m).?);
+}
+
+test "samples-cross pairs the samples that declare .cross, and refuses a selection with none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const samples = [_]Sample{
+        .{ .name = "helloworld", .manifest = .{ .expect = &.{}, .cross = .{} } },
+        .{ .name = "nexus", .manifest = .{ .expect = &.{} } },
+        .{ .name = "broken" },
+        .{ .name = "timer", .manifest = .{ .expect = &.{}, .cross = .{ .go_worker = .{ .unpaired = "reason" } } } },
+    };
+    const scope = try crossScope(a, &samples);
+    try testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, scope);
+    // `--only nexus` selects a sample without .cross: nothing to pair.
+    const only_nexus = try selectSamples(a, &samples, "nexus");
+    try testing.expectError(error.NoCrossSample, crossScope(a, only_nexus));
+    try testing.expectError(error.NoCrossSample, crossScope(a, samples[1..2]));
+    try testing.expectError(error.UnknownSample, selectSamples(a, &samples, "hello"));
+    try testing.expectEqualSlices(usize, &.{0}, try crossScope(a, try selectSamples(a, &samples, "helloworld")));
+}
+
+test "samples/README.md lists exactly the samples with an unpaired direction" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const readme =
+        \\# Samples
+        \\
+        \\Mentions [helloworld](helloworld) in prose, which is not a row.
+        \\
+        \\| Sample | samples-go sample | Direction | Reason |
+        \\|--------|-------------------|-----------|--------|
+        \\| [timer](timer) | timer | Zig starter with Go worker | reason |
+        \\| [cron](cron) | cron | Go starter with Zig worker | one reason |
+        \\| [cron](cron) | cron | Zig starter with Go worker | another reason |
+        \\
+    ;
+    const paired: Manifest = .{ .expect = &.{}, .cross = .{} };
+    const unpaired: Manifest = .{ .expect = &.{}, .cross = .{ .go_worker = .{ .unpaired = "reason" } } };
+    const samples = [_]Sample{
+        .{ .name = "helloworld", .manifest = paired },
+        .{ .name = "timer", .manifest = unpaired },
+        .{ .name = "cron", .manifest = .{ .expect = &.{}, .cross = .{ .go_starter = .{ .unpaired = "one" }, .go_worker = .{ .unpaired = "two" } } } },
+        // A row for "time" must not be read as timer's, nor the reverse.
+        .{ .name = "time", .manifest = paired },
+        .{ .name = "invalid", .manifest = unpaired, .setup_failure = "sample.zon's cross.go_worker names an empty package" },
+        .{ .name = "missing" },
+    };
+    try testing.expectEqual(null, readmeDisagreement(a, readme, &samples, &.{ 0, 1, 2, 3, 4, 5 }));
+
+    // An unpaired direction without a row.
+    const no_timer = [_]Sample{.{ .name = "timer", .manifest = unpaired }};
+    try testing.expectEqualStrings(
+        "sample timer has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives",
+        readmeDisagreement(a, "| [time](time) | time | both | reason |\n", &no_timer, &.{0}).?,
+    );
+    // A row for a sample whose directions both run.
+    const listed = [_]Sample{.{ .name = "timer", .manifest = paired }};
+    try testing.expectEqualStrings(
+        "sample timer is listed under \"Samples that do not pair\", but both its directions run; remove its row",
+        readmeDisagreement(a, readme, &listed, &.{0}).?,
+    );
+}
+
+test "a program run in another working directory runs there" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "marker", .data = "here\n" });
+    const result = try runBounded(testing.allocator, io, &.{ "/bin/sh", "-c", "cat marker" }, null, dir, .fromSeconds(10));
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term.?);
+    try testing.expectEqualStrings("here\n", result.stdout);
 }

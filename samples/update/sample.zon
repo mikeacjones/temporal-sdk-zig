@@ -15,4 +15,7 @@
     },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_worker = .{ .unpaired = "The Go update validator rejects a negative addend with the message `addend must be non-negative (-1)`; the Zig starter expects the Zig validator's `NegativeAddend`." },
+    },
 }

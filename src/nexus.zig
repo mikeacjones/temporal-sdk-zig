@@ -662,12 +662,13 @@ pub const CancelReason = enum(u8) {
 /// DEADLINE_EXCEEDED `upstream_timeout`; NOT_FOUND `not_found`; any other a retried
 /// `internal`.
 ///
-/// A handler the worker cancels (`cancelReason` set: the request's deadline passed, or the
-/// worker is shutting down) whose request comes to a handler error caused by `error.Canceled`
-/// (the handler returned it, or a workflow start or cancel failed with it) sends no response:
-/// the worker acknowledges the cancel to the core, the caller's attempt times out, and the
-/// server retries the request until the caller's timeout. A handler that returns anything
-/// else after a cancel has that reported as usual.
+/// A request whose deadline passed (`cancelReason` is `timed_out`) sends no response, whatever
+/// its handler returns after the cancel: the worker acknowledges the cancel to the core, the
+/// caller's attempt times out, and the server retries the request until the caller's timeout.
+/// A request canceled because the worker is shutting down (`worker_shutdown`) sends none
+/// either when it comes to a handler error caused by `error.Canceled` (the handler returned
+/// it, or a workflow start or cancel failed with it); anything else its handler returns is
+/// reported as usual, since the server is still waiting for it.
 pub const Context = struct {
     arena: Allocator,
     io_: Io,

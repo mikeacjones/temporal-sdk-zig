@@ -4,4 +4,7 @@
     .expect = .{ "Queried wake-up time", "Signaled workflow to update wake-up time", "Workflow woke up and completed" },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `Workflow` and exits; the wake-up time is changed by the separate Go `updater` program, while the Zig starter queries, signals and waits for the workflow itself." },
+    },
 }

@@ -9,4 +9,8 @@
     .timeout_seconds = 60,
     .tests = .{"eager_test.zig"},
     .imports = .{"helloworld"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go sample is one program, `eager-workflow-start/main.go`, that runs its worker and starts workflow `Workflow` eagerly in the same process; the Zig port has a worker and a starter of its own." },
+        .go_worker = .{ .unpaired = "The Go sample is one program, `eager-workflow-start/main.go`, that runs its worker and starts workflow `Workflow` eagerly in the same process; the Zig port has a worker and a starter of its own." },
+    },
 }

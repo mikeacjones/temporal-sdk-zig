@@ -5,4 +5,8 @@
     .expect = .{"Transfer failed and was compensated: some error"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs pass `TransferDetails` with untagged fields `Amount`, `FromAccount`, `ToAccount` and `ReferenceID`; the Zig port's fields are `amount`, `from_account`, `to_account` and `reference_id`." },
+        .go_worker = .{ .unpaired = "The Go programs pass `TransferDetails` with untagged fields `Amount`, `FromAccount`, `ToAccount` and `ReferenceID`; the Zig port's fields are `amount`, `from_account`, `to_account` and `reference_id`." },
+    },
 }

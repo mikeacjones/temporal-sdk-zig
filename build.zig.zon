@@ -87,6 +87,13 @@
             .hash = "N-V-__8AAAjTHwBqUsiPnovBfdL6f5C0iLALKgsMwLuJtn5U",
             .lazy = true,
         },
+        // samples-go at the commit PARITY.md's Samples table names. Only zig build
+        // samples-cross fetches it.
+        .samples_go = .{
+            .url = "git+https://github.com/temporalio/samples-go#79eadc2aec8c865ef5787cd563a1d472ca8dd4ce",
+            .hash = "N-V-__8AAGFMGwBP1OJjjxt0tSvvnbu-xjfC-chD3z-KN9PP",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

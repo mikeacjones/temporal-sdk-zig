@@ -4,4 +4,8 @@
     .expect = .{"Cluster shut down successfully: num_currently_assigned_nodes=20 num_bad_nodes=5"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go update `AssignNodesToJobs` takes `ClusterManagerAssignNodesToJobInput` with untagged fields `TotalNumNodes` and `JobName` and returns `NodesAssigned` as a map; the Zig port uses `total_num_nodes` and `job_name` and returns `nodes_assigned` as a list." },
+        .go_worker = .{ .unpaired = "The Go update `AssignNodesToJobs` takes `ClusterManagerAssignNodesToJobInput` with untagged fields `TotalNumNodes` and `JobName` and returns `NodesAssigned` as a map; the Zig port uses `total_num_nodes` and `job_name` and returns `nodes_assigned` as a list." },
+    },
 }

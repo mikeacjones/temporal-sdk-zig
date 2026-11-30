@@ -725,9 +725,14 @@ const ProbePeer = struct {
     /// Connects `fd` to this listener and accepts the connection, which is closed when the
     /// returned fd is. A signal does not fail it (see `waitFor`).
     fn connect(peer: *const ProbePeer, fd: c_int) union(enum) { accepted: c_int, failed: PortProbe } {
+        const connect_err: std.c.E = if (std.c.connect(fd, @ptrCast(&peer.addr), peer.len) == 0) .SUCCESS else std.c.errno(@as(c_int, -1));
+        // Taken once the handshake has started: the thread can be kept from running at any
+        // point, and a stall before connect() would otherwise use up the handshake's time
+        // before it began (waitFor's look after the deadline then comes before the
+        // handshake, which macOS completes on another thread, is done).
         const deadline = probeDeadline();
-        if (std.c.connect(fd, @ptrCast(&peer.addr), peer.len) != 0) {
-            switch (std.c.errno(@as(c_int, -1))) {
+        if (connect_err != .SUCCESS) {
+            switch (connect_err) {
                 // macOS's connect returns EINTR on a signal even with SA_RESTART, and the
                 // connection goes on; a repeated call says EALREADY or EISCONN. Wait for it and
                 // read its outcome instead.
@@ -760,7 +765,9 @@ const ProbePeer = struct {
     }
 };
 
-/// The end of a probe's waits on one of its connections: `probe_wait_ms` from now.
+/// The end of a probe's waits on one of its connections: `probe_wait_ms` from now. Taken after
+/// the call that starts what is waited for (the connect, the close or the shutdown), so that
+/// a stall of the thread before that call does not count against the wait.
 fn probeDeadline() i64 {
     return monotonicMs() + probe_wait_ms;
 }
@@ -775,16 +782,23 @@ fn monotonicMs() i64 {
 /// Waits until `fd` is ready for `events` or `deadline` passes (`.TIMEDOUT`). A signal resumes
 /// the wait with the time left: poll is never restarted after a handler, and SIGCHLD, which
 /// sdk-core's runtime handles, comes whenever any child of the process exits.
+///
+/// `.TIMEDOUT` means the fd was looked at once the deadline had passed and was not ready. The
+/// calling thread can be kept from running past the deadline, by load or by signal handlers
+/// (a thread sent signals faster than it handles them gets back to its own code only now and
+/// then), while what it waits for arrives; the clock alone then says nothing about the fd. A
+/// look at or after the deadline is a poll with no timeout, which reports a ready fd even with
+/// a signal pending, so an interrupted one saw a fd that was not ready.
 fn waitFor(fd: c_int, events: i16, deadline: i64) std.c.E {
     while (true) {
-        const left = deadline - monotonicMs();
-        if (left <= 0) return .TIMEDOUT;
+        const left = @max(deadline - monotonicMs(), 0);
         var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
         const n = std.c.poll(&pfd, 1, @intCast(left));
         if (n > 0) return .SUCCESS;
         if (n == 0) return .TIMEDOUT;
         const err = std.c.errno(n);
         if (err != .INTR) return err;
+        if (left == 0) return .TIMEDOUT;
     }
 }
 
@@ -1350,6 +1364,203 @@ test "a time-skipping server starts while signals interrupt the starting thread"
     const address = try Io.net.IpAddress.parseLiteral(server.target);
     const stream = try address.connect(testing.io, .{ .mode = .stream });
     stream.close(testing.io);
+}
+
+/// A SIGWINCH handler that keeps its thread out of its own code until the probe's deadline has
+/// passed and a connection is in the listener's queue, as a thread starved of CPU time, or sent
+/// signals faster than it handles them, is kept out of it.
+const Stall = struct {
+    var deadline: std.atomic.Value(i64) = .init(0);
+    var entered: std.atomic.Value(bool) = .init(false);
+    var queued: std.atomic.Value(bool) = .init(false);
+
+    /// How long past the deadline the handler waits for the connection before it gives up, so
+    /// a test whose helper failed ends instead of hanging.
+    const give_up_ms = 10_000;
+
+    fn reset(at: i64) void {
+        deadline.store(at, .release);
+        entered.store(false, .release);
+        queued.store(false, .release);
+    }
+
+    fn handler(_: std.posix.SIG) callconv(.c) void {
+        entered.store(true, .release);
+        const end = deadline.load(.acquire);
+        while (true) {
+            const now = monotonicMs();
+            if (now > end + give_up_ms) return;
+            if (now > end and queued.load(.acquire)) return;
+            const pause: std.c.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&pause, null);
+        }
+    }
+
+    /// Once `armed` is set, sends one SIGWINCH to `target` and, while its handler runs,
+    /// connects `client` to `peer` and waits until the listener has the connection queued.
+    fn connectDuring(target: std.c.pthread_t, peer: *const ProbePeer, armed: *std.atomic.Value(bool), client: *c_int) void {
+        // Every wait here is bounded by `give_up_ms`; `queued` is set on every path, so the
+        // handler returns.
+        defer queued.store(true, .release);
+        const end = monotonicMs() + give_up_ms;
+        while (!armed.load(.acquire)) {
+            if (monotonicMs() > end) return;
+            std.Thread.yield() catch {};
+        }
+        if (std.c.pthread_kill(target, .WINCH) != 0) return;
+        while (!entered.load(.acquire)) {
+            if (monotonicMs() > end) return;
+            std.Thread.yield() catch {};
+        }
+        const fd = socketCloexec(std.c.AF.INET) orelse return;
+        client.* = fd;
+        // This thread gets no signals, and a loopback connect to a listener with room completes.
+        if (std.c.connect(fd, @ptrCast(&peer.addr), peer.len) != 0) return;
+        var pfd = [_]std.c.pollfd{.{ .fd = peer.fd, .events = std.c.POLL.IN, .revents = 0 }};
+        _ = std.c.poll(&pfd, 1, give_up_ms);
+    }
+};
+
+test "a probe wait that its thread was kept from until past the deadline sees the connection that came meanwhile" {
+    // The time-skipping server's start failed on macOS CI with "waiting for the probe
+    // connection: TIMEDOUT" while signals were sent to the starting thread in a loop. A thread
+    // sent signals faster than it handles them gets back to its own code only now and then;
+    // on the CI's x86_64 runner that kept the probe's thread away past the deadline while its
+    // loopback connection reached the listener, and waitFor then reported a timeout from the
+    // clock alone, without looking at the listener. Here one signal's handler keeps the thread
+    // away until past the deadline, and a connection is queued meanwhile.
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stall.handler }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.WINCH, &act, &old);
+    defer std.posix.sigaction(.WINCH, &old, null);
+
+    const peer = switch (ProbePeer.listen(std.c.AF.INET)) {
+        .peer => |p| p,
+        .failed => |probe| {
+            std.debug.print("probe listener failed: {s}: {t}\n", .{ probe.failed.name, probe.failed.err });
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer _ = std.c.close(peer.fd);
+    var armed: std.atomic.Value(bool) = .init(false);
+    var client: c_int = -1;
+    defer if (client >= 0) {
+        _ = std.c.close(client);
+    };
+    // The deadline is fixed before the signal can come, so the handler always runs inside the
+    // wait on it.
+    const deadline = probeDeadline();
+    Stall.reset(deadline);
+    const helper = try std.Thread.spawn(.{}, Stall.connectDuring, .{ std.c.pthread_self(), &peer, &armed, &client });
+    armed.store(true, .release);
+    const result = waitFor(peer.fd, std.c.POLL.IN, deadline);
+    helper.join();
+    try testing.expect(Stall.entered.load(.acquire));
+    try testing.expect(monotonicMs() > deadline);
+    try testing.expectEqual(std.c.E.SUCCESS, result);
+    const accepted = std.c.accept(peer.fd, null, null);
+    try testing.expect(accepted >= 0);
+    _ = std.c.close(accepted);
+}
+
+test "a probe wait on a fd that is not ready ends at its deadline while signals interrupt it" {
+    // waitFor looks at the fd once more after the deadline; under a stream of signals that
+    // look can itself be interrupted, and must then end the wait rather than repeat it.
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = ignoreSignal }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.WINCH, &act, &old);
+    defer std.posix.sigaction(.WINCH, &old, null);
+    const peer = switch (ProbePeer.listen(std.c.AF.INET)) {
+        .peer => |p| p,
+        .failed => return error.TestUnexpectedResult,
+    };
+    defer _ = std.c.close(peer.fd);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const sender = try std.Thread.spawn(.{}, signalUntil, .{ std.c.pthread_self(), &stop });
+    defer {
+        stop.store(true, .monotonic);
+        sender.join();
+    }
+    for (0..1000) |_| try testing.expectEqual(std.c.E.TIMEDOUT, waitFor(peer.fd, std.c.POLL.IN, monotonicMs() - 1));
+    const start = monotonicMs();
+    try testing.expectEqual(std.c.E.TIMEDOUT, waitFor(peer.fd, std.c.POLL.IN, start + 50));
+    try testing.expect(monotonicMs() >= start + 50);
+}
+
+/// A fault handler that keeps its thread away for longer than `probe_wait_ms` and then makes
+/// `page` readable again, so the faulting load runs on after the stall.
+const StallOnFault = struct {
+    var page: ?[*]align(std.heap.page_size_min) u8 = null;
+    var faults: std.atomic.Value(u32) = .init(0);
+    const page_len = 16384;
+
+    fn handler(_: std.posix.SIG) callconv(.c) void {
+        _ = faults.fetchAdd(1, .monotonic);
+        const until = monotonicMs() + probe_wait_ms + 5;
+        while (monotonicMs() < until) {
+            const pause: std.c.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&pause, null);
+        }
+        _ = std.c.mprotect(page.?, page_len, .{ .READ = true, .WRITE = true });
+    }
+};
+
+test "a probe whose thread is kept away between its deadline and its connect still connects while signals interrupt it" {
+    // The starting thread can be kept away past a probe's deadline at any point, not only
+    // inside its waits: here between ProbePeer.connect's probeDeadline() and its connect().
+    // The ProbePeer sits on a page that is not readable, so the first load of its address
+    // after the deadline is taken faults, and the fault's handler stalls past the deadline.
+    // The connect then starts after the deadline; under the signals it returns EINTR with
+    // the loopback handshake still under way (macOS completes it on another thread), and the
+    // one look waitFor takes after the deadline comes before the handshake is done.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const fault: std.posix.Sigaction = .{ .handler = .{ .handler = StallOnFault.handler }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old_bus: std.posix.Sigaction = undefined;
+    var old_segv: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.BUS, &fault, &old_bus);
+    defer std.posix.sigaction(.BUS, &old_bus, null);
+    std.posix.sigaction(.SEGV, &fault, &old_segv);
+    defer std.posix.sigaction(.SEGV, &old_segv, null);
+    const winch: std.posix.Sigaction = .{ .handler = .{ .handler = ignoreSignal }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+    var old_winch: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.WINCH, &winch, &old_winch);
+    defer std.posix.sigaction(.WINCH, &old_winch, null);
+
+    const listener = switch (ProbePeer.listen(std.c.AF.INET)) {
+        .peer => |p| p,
+        .failed => return error.TestUnexpectedResult,
+    };
+    defer _ = std.c.close(listener.fd);
+    const mem = std.c.mmap(null, StallOnFault.page_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try testing.expect(mem != std.c.MAP_FAILED);
+    const page: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mem));
+    defer _ = std.c.munmap(page, StallOnFault.page_len);
+    StallOnFault.page = page;
+    const peer: *ProbePeer = @ptrCast(page);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const sender = try std.Thread.spawn(.{}, signalUntil, .{ std.c.pthread_self(), &stop });
+    defer {
+        stop.store(true, .monotonic);
+        sender.join();
+    }
+    for (0..5) |_| {
+        peer.* = listener;
+        const fd = socketCloexec(std.c.AF.INET) orelse return error.TestUnexpectedResult;
+        defer _ = std.c.close(fd);
+        try testing.expectEqual(@as(c_int, 0), std.c.mprotect(page, StallOnFault.page_len, .{}));
+        const faults = StallOnFault.faults.load(.monotonic);
+        const result = peer.connect(fd);
+        try testing.expectEqual(faults + 1, StallOnFault.faults.load(.monotonic));
+        switch (result) {
+            .accepted => |accepted| _ = std.c.close(accepted),
+            .failed => |probe| {
+                std.debug.print("probe failed: {s}: {t}\n", .{ probe.failed.name, probe.failed.err });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
 }
 
 test "a download failure is retried and the dev server then starts" {

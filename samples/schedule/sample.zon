@@ -1,6 +1,7 @@
 // How samples-test validates this sample: start the worker, run the starter, and check that
 // the starter's output contains each `expect` line before `timeout_seconds`. The schedule
-// runs every second for 10 actions, then the starter deletes it.
+// runs every second for 10 actions, then the starter deletes it. In samples-cross the Go
+// starter's schedule runs every 5 seconds, so its 10 actions take about 55 seconds.
 .{
     .expect = .{
         "Manually triggering schedule ScheduleID=schedule_",
@@ -8,6 +9,9 @@
         "Schedule completed its actions ScheduleID=schedule_",
         "Deleted schedule ScheduleID=schedule_",
     },
-    .timeout_seconds = 60,
+    .timeout_seconds = 90,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .run = .{ .expect = .{ "Manually triggering schedule ScheduleID schedule_", "Unpausing schedule ScheduleID schedule_", "Schedule has remaining actions ScheduleID schedule_", "Deleting schedule ScheduleID schedule_" } } },
+    },
 }

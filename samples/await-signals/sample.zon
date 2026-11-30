@@ -10,4 +10,7 @@
     },
     .timeout_seconds = 60,
     .tests = .{"await_signals_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter starts `AwaitSignalsWorkflow`, sends its three signals and exits without waiting for the result; the Zig starter waits for the workflow to complete." },
+    },
 }
