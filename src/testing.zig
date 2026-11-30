@@ -3529,7 +3529,7 @@ test "a workflow whose activity runs on a second worker runs the stand-in regist
     var w = try worker_mod.Worker.init(testing.allocator, testing.io, &env.client, SecondQueueFixtures.task_queue, .{});
     defer w.deinit();
     try w.registerActivityAs(Fixtures.Greet, SecondQueueFixtures.greetDouble);
-    var running = try testing.io.concurrent(WorkflowEnvironment.runWorker, .{&w});
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(testing.io) catch {};
@@ -4597,7 +4597,7 @@ const VersionFixtures = struct {
             }) };
             errdefer vw.w.deinit();
             inline for (workflows) |def| try vw.w.registerWorkflow(def);
-            vw.running = try testing.io.concurrent(WorkflowEnvironment.runWorker, .{&vw.w});
+            vw.running = try vw.w.runInBackground();
         }
 
         fn stop(vw: *VersionWorker) void {
@@ -4704,7 +4704,7 @@ test "a worker that only reports its deployment version runs workflows that see 
     });
     defer w.deinit();
     try w.registerWorkflow(VersionFixtures.WhoRuns);
-    var running = try testing.io.concurrent(WorkflowEnvironment.runWorker, .{&w});
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(testing.io) catch {};
@@ -10828,7 +10828,7 @@ test "sessions: a session fails when its host stops, and then its activities are
     defer host.deinit();
     try host.registerActivity(SessionFixtures.Hold);
     try host.registerActivity(SessionFixtures.WhereAmI);
-    var host_running = try testing.io.concurrent(WorkflowEnvironment.runWorker, .{&host});
+    var host_running = try host.runInBackground();
     defer {
         host.stop();
         host_running.await(testing.io) catch {};
