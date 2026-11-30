@@ -41,7 +41,6 @@ const Duration = Io.Duration;
 
 const wfs = proto.temporal.api.workflowservice.v1;
 const enums = proto.temporal.api.enums.v1;
-const log = std.log.scoped(.temporal);
 
 pub const Options = struct {
     /// host:port of the server's frontend.
@@ -95,8 +94,8 @@ pub const Options = struct {
     /// (`testing.WorkflowReplayer.Options.failure_converter`). Borrowed: it must outlive the
     /// client and its workers.
     failure_converter: ?converter.FailureConverter = null,
-    /// Where sdk-core's logs go, and the default for every worker on this client (see
-    /// `worker.Options.logger`). Null uses `log.Sink.std_log`. Borrowed: it must outlive the
+    /// Where the client's own lines and sdk-core's logs go, and the default for every worker
+    /// on this client (see `worker.Options.logger`). Null uses `log.Sink.std_log`. Borrowed: it must outlive the
     /// client and its workers. Called concurrently from worker threads and sdk-core's threads.
     logger: ?log_mod.Sink = null,
     /// The least severe sdk-core log level forwarded to `logger`; null leaves sdk-core's logs
@@ -361,17 +360,17 @@ const Attempt = enum {
 /// Starts connecting to the server `options` names, reading the TLS files it names, and
 /// checking it. Logs a rejected option as `logConnectFailure` does. Release the attempt
 /// with `unref`.
-fn startConnecting(gpa: Allocator, io: Io, runtime: bridge.Runtime, identity: []const u8, options: ConnectionOptions, comptime attempt: Attempt) error{ OutOfMemory, InvalidOptions }!*bridge.Connection.Connecting {
+fn startConnecting(logger: log_mod.Logger, gpa: Allocator, io: Io, runtime: bridge.Runtime, identity: []const u8, options: ConnectionOptions, comptime attempt: Attempt) error{ OutOfMemory, InvalidOptions }!*bridge.Connection.Connecting {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var rejection: Rejection = .{};
     const bridge_options = connectionBridgeOptions(arena_state.allocator(), io, identity, options, &rejection) catch |err| {
-        if (err == error.InvalidOptions) logConnectFailure(attempt, options.host_port, rejection.message);
+        if (err == error.InvalidOptions) logConnectFailure(logger, attempt, options.host_port, rejection.message);
         return err;
     };
     return bridge.Connection.Connecting.start(gpa, io, runtime, bridge_options) catch |err| {
         // The headers were checked above; the core rejects what else contains a newline.
-        if (err == error.InvalidOptions) logConnectFailure(attempt, options.host_port, "an option contains a newline");
+        if (err == error.InvalidOptions) logConnectFailure(logger, attempt, options.host_port, "an option contains a newline");
         return err;
     };
 }
@@ -399,20 +398,20 @@ fn connectionBridgeOptions(arena: Allocator, io: Io, identity: []const u8, optio
 /// When set, `logConnectFailure` writes its line here, with a newline, instead of logging it.
 var test_connect_failure_log: ?*Io.Writer = null;
 
-fn logConnectFailure(comptime attempt: Attempt, host_port: []const u8, reason: []const u8) void {
+fn logConnectFailure(logger: log_mod.Logger, comptime attempt: Attempt, host_port: []const u8, reason: []const u8) void {
     const format = switch (attempt) {
-        .connect => "connecting to {s} failed: {s}",
-        .first_use => "connecting to {s} failed; the client stays unconnected and its next call tries again: {s}",
-        .reconnect => "reconnecting to {s} failed, keeping the current connection: {s}",
+        .connect => "connecting to {f} failed: {f}",
+        .first_use => "connecting to {f} failed; the client stays unconnected and its next call tries again: {f}",
+        .reconnect => "reconnecting to {f} failed, keeping the current connection: {f}",
     };
-    const args = .{ host_port, reason };
+    const args = .{ log_mod.escaped(host_port), log_mod.escaped(reason) };
     if (builtin.is_test) if (test_connect_failure_log) |w| {
         w.print(format ++ "\n", args) catch {};
         return;
     };
     switch (attempt) {
-        .connect => log.err(format, args),
-        .first_use, .reconnect => log.warn(format, args),
+        .connect => logger.print(.err, format, args),
+        .first_use, .reconnect => logger.print(.warn, format, args),
     }
 }
 
@@ -528,10 +527,12 @@ fn coreLogFields(a: Allocator, json: []const u8, out: []log_mod.Field) usize {
     return n;
 }
 
-/// The runtime's metrics options for `options`. A custom handler is wrapped in a core custom
-/// meter, which `bridge.Runtime.init` owns from then on. The OpenTelemetry periodicity is
-/// converted in i96, not through `Duration.toMilliseconds`, which panics past i64.
-fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options) InitError!bridge.Runtime.Metrics {
+/// For the SDK's own use (the client and `testing.WorkflowReplayer`): the runtime's metrics
+/// options for `options`. A custom handler is wrapped in a core custom meter, which
+/// `bridge.Runtime.init` owns from then on, and which adds the global tags itself: the core
+/// applies them only in its own exporters. The OpenTelemetry periodicity is converted in
+/// i96, not through `Duration.toMilliseconds`, which panics past i64.
+pub fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_mod.Logger) error{ OutOfMemory, RuntimeInitFailed }!bridge.Runtime.Metrics {
     const exporter: bridge.Runtime.Metrics.Exporter = switch (options.exporter) {
         .prometheus => |p| .{ .prometheus = .{
             .bind_address = p.bind_address,
@@ -555,24 +556,18 @@ fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options) InitError!bridge
             .durations_as_seconds = o.durations_as_seconds,
             .histogram_bucket_overrides = o.histogram_bucket_overrides,
         } },
-        .custom => |h| blk: {
-            if (options.global_tags.len > 0) {
-                log.err("client metrics: global_tags apply only to the prometheus and opentelemetry exporters; add them in the custom handler instead", .{});
-                return error.InvalidOptions;
-            }
-            break :blk .{ .custom = bridge.metric.CustomMeter.create(gpa, h.ptr, h.vtable) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.TooManyCustomMeters => {
-                    log.err("creating the core runtime failed: {d} clients in this process already have a custom metrics handler; close one", .{bridge.metric.max_custom_meters});
-                    return error.RuntimeInitFailed;
-                },
-            } };
-        },
+        .custom => |h| .{ .custom = bridge.metric.CustomMeter.create(gpa, h.ptr, h.vtable, options.global_tags) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyCustomMeters => {
+                logger.print(.err, "creating the core runtime failed: {d} clients or replayers in this process already have a custom metrics handler; close one", .{bridge.metric.max_custom_meters});
+                return error.RuntimeInitFailed;
+            },
+        } },
     };
     return .{
         .exporter = exporter,
         .attach_service_name = options.attach_service_name,
-        .global_tags = options.global_tags,
+        .global_tags = if (options.exporter == .custom) &.{} else options.global_tags,
         .prefix = options.metric_prefix,
     };
 }
@@ -792,21 +787,22 @@ pub const Client = struct {
             .connect => "connecting to",
             else => "creating a client for",
         };
+        const sdk_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
         var rejection: Rejection = .{};
         const heartbeat_ms = heartbeatIntervalMs(options.worker_heartbeat_interval, &rejection) catch |err| {
-            log.err(what ++ " {s} failed: {s}", .{ options.host_port, rejection.message });
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
         const rpc_timeout_ms = rpcTimeoutMs(options.rpc_timeout, &rejection) catch |err| {
-            log.err(what ++ " {s} failed: {s}", .{ options.host_port, rejection.message });
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
         checkConnectionOptions(options.connectionOptions(), &rejection) catch |err| {
-            log.err(what ++ " {s} failed: {s}", .{ options.host_port, rejection.message });
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
 
-        const logger = options.logger orelse log_mod.Sink.std_log;
+        const logger = sdk_log.sink;
         var core_log_sink: ?*log_mod.Sink = null;
         errdefer if (core_log_sink) |s| gpa.destroy(s);
         var filter_buf: [256]u8 = undefined;
@@ -819,22 +815,22 @@ pub const Client = struct {
                 .forward = .{ .ctx = core_log_sink.?, .func = forwardCoreLog },
             };
         }
-        const runtime_metrics = if (options.metrics) |m| try runtimeMetrics(gpa, m) else null;
+        const runtime_metrics = if (options.metrics) |m| try runtimeMetrics(gpa, m, sdk_log) else null;
         const runtime = bridge.Runtime.init(gpa, .{ .logging = logging, .metrics = runtime_metrics, .worker_heartbeat_interval_ms = heartbeat_ms }, &message) catch |err| switch (err) {
             error.TooManyLogForwarders => {
-                log.err("creating the core runtime failed: {d} clients in this process already forward sdk-core's logs; close one, or set Options.core_log_level to null", .{bridge.Runtime.max_forwarders});
+                sdk_log.print(.err, "creating the core runtime failed: {d} clients in this process already forward sdk-core's logs; close one, or set Options.core_log_level to null", .{bridge.Runtime.max_forwarders});
                 return error.RuntimeInitFailed;
             },
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidOptions => {
                 if (message) |m|
-                    log.err("creating the core runtime failed: {s}", .{m})
+                    sdk_log.print(.err, "creating the core runtime failed: {f}", .{log_mod.escaped(m)})
                 else
-                    log.err("creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, or histogram buckets are not finite and strictly increasing", .{});
+                    sdk_log.print(.err, "creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, or histogram buckets are not finite and strictly increasing", .{});
                 return error.InvalidOptions;
             },
             error.RuntimeInitFailed => {
-                if (message) |m| log.err("creating the core runtime failed: {s}", .{m});
+                if (message) |m| sdk_log.print(.err, "creating the core runtime failed: {f}", .{log_mod.escaped(m)});
                 return error.RuntimeInitFailed;
             },
         };
@@ -948,10 +944,15 @@ pub const Client = struct {
     /// `error.InvalidOptions`, logged, for a timeout that isn't positive, a metadata name
     /// that isn't a gRPC header name (an ASCII one ending in "-bin", or a binary one that
     /// doesn't), or an ASCII value with bytes other than visible ASCII, space and tab.
+    /// The logger the client's own diagnostics go through: `logger`, with no context fields.
+    fn sdkLog(c: *const Client) log_mod.Logger {
+        return .{ .sink = c.logger };
+    }
+
     pub fn withRpcOptions(c: *const Client, options: RpcOptions) error{InvalidOptions}!Client {
         var rejection: Rejection = .{};
         options.check(&rejection) catch |err| {
-            log.err("withRpcOptions failed: {s}", .{rejection.message});
+            c.sdkLog().print(.err, "withRpcOptions failed: {f}", .{log_mod.escaped(rejection.message)});
             return err;
         };
         var view = c.*;
@@ -1000,31 +1001,31 @@ pub const Client = struct {
         const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, c.callDeadlineMs()), &failure) catch |err| switch (err) {
             error.RpcFailed, error.InvalidOptions => {
                 const f = failure orelse {
-                    log.warn("checking the health of " ++ health_service ++ " failed: {t}", .{err});
+                    c.sdkLog().print(.warn, "checking the health of " ++ health_service ++ " failed: {t}", .{err});
                     return error.RpcFailed;
                 };
-                log.warn("checking the health of " ++ health_service ++ " failed: {s} (gRPC status {d})", .{ f.message, f.status_code });
+                c.sdkLog().print(.warn, "checking the health of " ++ health_service ++ " failed: {f} (gRPC status {d})", .{ log_mod.escaped(f.message), f.status_code });
                 return error.RpcFailed;
             },
             error.OutOfMemory, error.Canceled => |e| return e,
         };
         defer c.gpa.free(bytes);
-        return healthResponse(a, bytes);
+        return healthResponse(a, bytes, c.sdkLog());
     }
 
     /// Whether a serialized HealthCheckResponse reports SERVING, logging why not.
-    fn healthResponse(a: Allocator, bytes: []const u8) CheckHealthError!void {
+    fn healthResponse(a: Allocator, bytes: []const u8, logger: log_mod.Logger) CheckHealthError!void {
         const health = proto.grpc.health.v1;
         var reader: Io.Reader = .fixed(bytes);
         const response = health.HealthCheckResponse.decode(&reader, a) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.warn("checking the health of " ++ health_service ++ " failed: the response doesn't decode as a HealthCheckResponse ({t})", .{err});
+                logger.print(.warn, "checking the health of " ++ health_service ++ " failed: the response doesn't decode as a HealthCheckResponse ({t})", .{err});
                 return error.InvalidResponse;
             },
         };
         if (response.status == .SERVING) return;
-        log.warn("checking the health of " ++ health_service ++ " failed: the server reports {s}, not SERVING", .{std.enums.tagName(health.HealthCheckResponse.ServingStatus, response.status) orelse "an unknown status"});
+        logger.print(.warn, "checking the health of " ++ health_service ++ " failed: the server reports {s}, not SERVING", .{std.enums.tagName(health.HealthCheckResponse.ServingStatus, response.status) orelse "an unknown status"});
         return error.NotServing;
     }
 
@@ -1073,9 +1074,10 @@ pub const Client = struct {
         if (failure) |out| out.* = null;
         var path: FieldPath = .{};
         if (invalidUtf8Path(@TypeOf(request), &request, &path)) {
+            var shown_buf: [FieldPath.max_shown]u8 = undefined;
             if (failure) |out| {
                 out.* = .{ .code = .invalid_argument, .message = try std.fmt.allocPrint(arena, invalid_utf8_message, .{path}), .details = "" };
-            } else log.warn(what ++ " failed: " ++ invalid_utf8_message, .{path});
+            } else c.sdkLog().print(.warn, what ++ " failed: " ++ invalid_utf8_message, .{log_mod.escaped(path.shown(&shown_buf))});
             return error.InvalidArgument;
         }
         var encoded: Io.Writer.Allocating = .init(arena);
@@ -1096,7 +1098,7 @@ pub const Client = struct {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.InvalidOptions => {
                 const message = "sdk-core rejected the call's metadata";
-                if (failure) |out| out.* = .{ .code = null, .message = message, .details = "" } else log.warn(what ++ " failed: " ++ message, .{});
+                if (failure) |out| out.* = .{ .code = null, .message = message, .details = "" } else c.sdkLog().print(.warn, what ++ " failed: " ++ message, .{});
                 return error.RpcFailed;
             },
             error.RpcFailed => {
@@ -1112,8 +1114,8 @@ pub const Client = struct {
                     out.* = .{ .code = code, .message = try arena.dupe(u8, f.message), .details = try arena.dupe(u8, f.details) };
                 } else if (result != error.NotFound and result != error.AlreadyExists) {
                     if (code) |s| {
-                        log.warn(what ++ " failed: {s} (gRPC status {d})", .{ f.message, @backingInt(s) });
-                    } else log.warn(what ++ " failed: {s}", .{f.message});
+                        c.sdkLog().print(.warn, what ++ " failed: {f} (gRPC status {d})", .{ log_mod.escaped(f.message), @backingInt(s) });
+                    } else c.sdkLog().print(.warn, what ++ " failed: {f}", .{log_mod.escaped(f.message)});
                 }
                 return result;
             },
@@ -1124,7 +1126,7 @@ pub const Client = struct {
         return Response.decode(&reader, arena) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => {
-                if (failure == null) log.warn(what ++ " failed: the response doesn't decode as a {s} ({t})", .{ comptime converter.protoMessageType(Response), err });
+                if (failure == null) c.sdkLog().print(.warn, what ++ " failed: the response doesn't decode as a {s} ({t})", .{ comptime converter.protoMessageType(Response), err });
                 return error.InvalidResponse;
             },
         };
@@ -1217,7 +1219,7 @@ pub const Client = struct {
                     // Every slot is a `reconnect`'s, made with its own options: nothing this
                     // client may rejoin.
                     if (c.shared.abandoned_attempts.items.len == 0) {
-                        logConnectFailure(attempt, c.shared.pending_connection.?.options.host_port, attempts_in_flight_reason);
+                        logConnectFailure(c.sdkLog(), attempt, c.shared.pending_connection.?.options.host_port, attempts_in_flight_reason);
                         return error.ConnectFailed;
                     }
                     // At the limit: wait on the attempt abandoned longest ago instead of
@@ -1227,7 +1229,7 @@ pub const Client = struct {
                     c.shared.connecting_updates = null;
                 } else {
                     // Starting doesn't wait on the network: the core connects on its own threads.
-                    c.shared.connecting = try startConnecting(c.gpa, c.io, c.shared.runtime, c.identity, c.shared.pending_connection.?.options, attempt);
+                    c.shared.connecting = try startConnecting(c.sdkLog(), c.gpa, c.io, c.shared.runtime, c.identity, c.shared.pending_connection.?.options, attempt);
                     c.shared.connecting_updates = c.shared.pending_updates;
                 }
                 c.shared.connect_mutex.lockUncancelable(c.io);
@@ -1262,8 +1264,8 @@ pub const Client = struct {
             error.Timeout => {
                 const host_port = c.shared.pending_connection.?.options.host_port;
                 switch (attempt) {
-                    .connect => logConnectFailure(.connect, host_port, "the server didn't answer within Options.rpc_timeout (30 s without one)"),
-                    else => logConnectFailure(attempt, host_port, "the server didn't answer within the call's deadline (Options.rpc_timeout)"),
+                    .connect => logConnectFailure(c.sdkLog(), .connect, host_port, "the server didn't answer within Options.rpc_timeout (30 s without one)"),
+                    else => logConnectFailure(c.sdkLog(), attempt, host_port, "the server didn't answer within the call's deadline (Options.rpc_timeout)"),
                 }
                 return error.ConnectFailed;
             },
@@ -1285,7 +1287,7 @@ pub const Client = struct {
         // A `reconnect` connected meanwhile: the attempt's connection is freed with it.
         if (c.shared.connection) |conn| return conn;
         const conn = connecting.take() orelse {
-            logConnectFailure(attempt, c.shared.pending_connection.?.options.host_port, connecting.failureMessage());
+            logConnectFailure(c.sdkLog(), attempt, c.shared.pending_connection.?.options.host_port, connecting.failureMessage());
             return error.ConnectFailed;
         };
         if (updates == null or c.shared.pending_updates != updates.?) {
@@ -1346,14 +1348,14 @@ pub const Client = struct {
                 // Wrong options are still reported as such.
                 var rejection: Rejection = .{};
                 checkConnectionOptions(options, &rejection) catch |err| {
-                    logConnectFailure(attempt, options.host_port, rejection.message);
+                    logConnectFailure(c.sdkLog(), attempt, options.host_port, rejection.message);
                     return err;
                 };
-                logConnectFailure(attempt, options.host_port, attempts_in_flight_reason);
+                logConnectFailure(c.sdkLog(), attempt, options.host_port, attempts_in_flight_reason);
                 return error.ConnectFailed;
             }
             // Starting doesn't wait on the network: the core connects on its own threads.
-            const connecting = try startConnecting(c.gpa, c.io, c.shared.runtime, c.identity, options, attempt);
+            const connecting = try startConnecting(c.sdkLog(), c.gpa, c.io, c.shared.runtime, c.identity, options, attempt);
             c.shared.reconnecting += 1;
             break :blk connecting;
         };
@@ -1373,13 +1375,13 @@ pub const Client = struct {
             // The core's attempt goes on and holds the runtime until it calls back: keep its
             // reference for `close`. Room was made for it before it started.
             c.shared.abandoned_reconnects.appendAssumeCapacity(connecting);
-            logConnectFailure(attempt, options.host_port, "the server didn't answer within Options.rpc_timeout (30 s without one)");
+            logConnectFailure(c.sdkLog(), attempt, options.host_port, "the server didn't answer within Options.rpc_timeout (30 s without one)");
             return error.ConnectFailed;
         }
         // Done, so the last reference frees it here rather than orphaning it.
         defer std.debug.assert(connecting.unref() != .orphaned);
         return connecting.take() orelse {
-            logConnectFailure(attempt, options.host_port, connecting.failureMessage());
+            logConnectFailure(c.sdkLog(), attempt, options.host_port, connecting.failureMessage());
             return error.ConnectFailed;
         };
     }
@@ -1421,7 +1423,7 @@ pub const Client = struct {
     /// the client connects with. A later `reconnect` sends its own `ConnectionOptions.headers`
     /// instead. Thread-safe.
     pub fn updateHeaders(c: *Client, headers: []const bridge.bytes.MetadataEntry) error{ OutOfMemory, InvalidOptions }!void {
-        try validateHeaders(headers);
+        try validateHeaders(headers, c.sdkLog());
         c.shared.connection_mutex.lockUncancelable(c.io);
         defer c.shared.connection_mutex.unlock(c.io);
         if (c.shared.connection) |conn| return setConnectionHeaders(conn, c.gpa, headers);
@@ -1511,7 +1513,7 @@ pub const Client = struct {
         var message: ?[]u8 = null;
         defer if (message) |m| c.gpa.free(m);
         w.replaceClient(c.gpa, connection, &message) catch {
-            log.warn("moving a running worker to the new connection failed; it keeps the old one until it stops: {s}", .{message orelse "no reason given"});
+            c.sdkLog().print(.warn, "moving a running worker to the new connection failed; it keeps the old one until it stops: {f}", .{log_mod.escaped(message orelse "no reason given")});
         };
     }
 
@@ -1559,7 +1561,7 @@ pub const Client = struct {
             },
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                log.err("StartWorkflowExecution failed: {s} (gRPC status {d})", .{ s.message, s.code });
+                c.sdkLog().print(.err, "StartWorkflowExecution failed: {f} (gRPC status {d})", .{ log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -1586,7 +1588,7 @@ pub const Client = struct {
     /// `executeWorkflow`'s.
     pub fn startNexusWorkflow(c: *Client, arena: Allocator, workflow_type: []const u8, options: StartWorkflowOptions, args: anytype, attach: NexusWorkflowAttachments) StartError!NexusWorkflowStarted {
         if (options.id.len == 0) {
-            log.warn("starting workflow of type \"{s}\" for a Nexus operation: StartWorkflowOptions.id is empty; the operation token names the workflow by ID, so set it", .{workflow_type});
+            c.sdkLog().print(.warn, "starting workflow of type \"{f}\" for a Nexus operation: StartWorkflowOptions.id is empty; the operation token names the workflow by ID, so set it", .{log_mod.escaped(workflow_type)});
             return error.InvalidOptions;
         }
         var request = try c.startRequest(arena, workflow_type, options.id, options, args);
@@ -1626,7 +1628,7 @@ pub const Client = struct {
     /// The start request for `options`, allocated from `a`. Signal-with-start copies it.
     fn startRequest(c: *Client, a: Allocator, workflow_type: []const u8, id: []const u8, options: StartWorkflowOptions, args: anytype) (search_attributes.EncodeError || error{InvalidOptions})!wfs.StartWorkflowExecutionRequest {
         if (options.task_queue.len == 0) {
-            log.warn("starting workflow \"{s}\" of type \"{s}\": StartWorkflowOptions.task_queue is empty; set it to the task queue a worker polls (WorkflowEnvironment fills in its own)", .{ id, workflow_type });
+            c.sdkLog().print(.warn, "starting workflow \"{f}\" of type \"{f}\": StartWorkflowOptions.task_queue is empty; set it to the task queue a worker polls (WorkflowEnvironment fills in its own)", .{ log_mod.escaped(id), log_mod.escaped(workflow_type) });
             return error.InvalidOptions;
         }
         const context: converter.Context = .{
@@ -1834,7 +1836,7 @@ pub const Client = struct {
     /// allocates, and the result, comes from `arena`.
     pub fn signalWithStartNexusWorkflow(c: *Client, arena: Allocator, workflow_type: []const u8, options: StartWorkflowOptions, args: anytype, signal_name: []const u8, signal_args: anytype, attach: NexusSignalAttachments) StartError!NexusSignalWithStarted {
         if (options.id.len == 0) {
-            log.warn("signal-with-start of workflow type \"{s}\" for a Nexus operation: StartWorkflowOptions.id is empty; a generated ID would start a new workflow on every retried request, so set it", .{workflow_type});
+            c.sdkLog().print(.warn, "signal-with-start of workflow type \"{f}\" for a Nexus operation: StartWorkflowOptions.id is empty; a generated ID would start a new workflow on every retried request, so set it", .{log_mod.escaped(workflow_type)});
             return error.InvalidOptions;
         }
         var request = try c.signalWithStartRequest(arena, workflow_type, options.id, options, args, signal_name, signal_args);
@@ -1915,15 +1917,15 @@ pub const Client = struct {
     pub fn resetWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, options: ResetOptions) ResetError![]const u8 {
         if (options.target) |target| {
             if (options.workflow_task_finish_event_id != 0) {
-                log.warn("resetting workflow {s}: both ResetOptions.workflow_task_finish_event_id ({d}) and ResetOptions.target name a reset point; set only one of them", .{ workflow_id, options.workflow_task_finish_event_id });
+                c.sdkLog().print(.warn, "resetting workflow {f}: both ResetOptions.workflow_task_finish_event_id ({d}) and ResetOptions.target name a reset point; set only one of them", .{ log_mod.escaped(workflow_id), options.workflow_task_finish_event_id });
                 return error.InvalidOptions;
             }
             if (target == .build_id and target.build_id.len == 0) {
-                log.warn("resetting workflow {s}: ResetOptions.target is an empty build_id; set it to the build ID of a worker that completed a workflow task of the run", .{workflow_id});
+                c.sdkLog().print(.warn, "resetting workflow {f}: ResetOptions.target is an empty build_id; set it to the build ID of a worker that completed a workflow task of the run", .{log_mod.escaped(workflow_id)});
                 return error.InvalidOptions;
             }
         } else if (options.workflow_task_finish_event_id <= 0) {
-            log.warn("resetting workflow {s}: ResetOptions.workflow_task_finish_event_id is {d}; set it to the event ID of a workflow task's completed, failed, timed-out, or started event in the run's history (see Client.fetchHistory and resetPointEventId), or set ResetOptions.target to choose the reset point", .{ workflow_id, options.workflow_task_finish_event_id });
+            c.sdkLog().print(.warn, "resetting workflow {f}: ResetOptions.workflow_task_finish_event_id is {d}; set it to the event ID of a workflow task's completed, failed, timed-out, or started event in the run's history (see Client.fetchHistory and resetPointEventId), or set ResetOptions.target to choose the reset point", .{ log_mod.escaped(workflow_id), options.workflow_task_finish_event_id });
             return error.InvalidOptions;
         }
         var operations: std.ArrayList(proto.temporal.api.workflow.v1.PostResetOperation) = .empty;
@@ -1931,7 +1933,7 @@ pub const Client = struct {
             .update_execution_options => |changes| {
                 const execution_options, const mask = try executionOptionsProto(arena, changes);
                 if (mask.paths.items.len == 0) {
-                    log.warn("resetting workflow {s}: ResetOptions.post_reset_operations[{d}] changes nothing; set a field of its WorkflowExecutionOptionsChanges such as versioning_override or priority", .{ workflow_id, i });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: ResetOptions.post_reset_operations[{d}] changes nothing; set a field of its WorkflowExecutionOptionsChanges such as versioning_override or priority", .{ log_mod.escaped(workflow_id), i });
                     return error.InvalidOptions;
                 }
                 try operations.append(arena, .{ .variant = .{ .update_workflow_options = .{ .workflow_execution_options = execution_options, .update_mask = mask } } });
@@ -1958,7 +1960,7 @@ pub const Client = struct {
         }) |pair| if (pair[0]) try request.reset_reapply_exclude_types.append(arena, pair[1]);
         const response = try c.workflowChange(wfs.ResetWorkflowExecutionResponse, "ResetWorkflowExecution", request, arena, workflow_id);
         if (response.run_id.len == 0) {
-            log.warn("ResetWorkflowExecution for workflow {s} returned no new run ID", .{workflow_id});
+            c.sdkLog().print(.warn, "ResetWorkflowExecution for workflow {f} returned no new run ID", .{log_mod.escaped(workflow_id)});
             return error.InvalidResponse;
         }
         return response.run_id;
@@ -1981,22 +1983,22 @@ pub const Client = struct {
                 const p = for (points) |p| {
                     if (std.mem.eql(u8, p.build_id, build_id)) break p;
                 } else {
-                    log.warn("resetting workflow {s}: run {s} has no reset point for build ID {s}; nothing was reset", .{ workflow_id, d.run_id, build_id });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: run {f} has no reset point for build ID {f}; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(d.run_id), log_mod.escaped(build_id) });
                     return error.NoResetPoint;
                 };
                 const base = if (p.run_id.len > 0) p.run_id else d.run_id;
                 if (!p.resettable) {
-                    log.warn("resetting workflow {s}: the reset point of build ID {s} in run {s} isn't resettable; nothing was reset", .{ workflow_id, build_id, base });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: the reset point of build ID {f} in run {f} isn't resettable; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(build_id), log_mod.escaped(base) });
                     return error.NoResetPoint;
                 }
                 if (proto_time.timestampFromProto(p.expire_time)) |expires| {
                     if (expires.nanoseconds < Io.Timestamp.now(c.io, .real).nanoseconds) {
-                        log.warn("resetting workflow {s}: the reset point of build ID {s} in run {s} has expired; nothing was reset", .{ workflow_id, build_id, base });
+                        c.sdkLog().print(.warn, "resetting workflow {f}: the reset point of build ID {f} in run {f} has expired; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(build_id), log_mod.escaped(base) });
                         return error.NoResetPoint;
                     }
                 }
                 if (base.len == 0) {
-                    log.warn("DescribeWorkflowExecution for workflow {s} returned no run ID", .{workflow_id});
+                    c.sdkLog().print(.warn, "DescribeWorkflowExecution for workflow {f} returned no run ID", .{log_mod.escaped(workflow_id)});
                     return error.InvalidResponse;
                 }
                 return .{ .run_id = base, .event_id = p.first_workflow_task_completed_id };
@@ -2004,7 +2006,7 @@ pub const Client = struct {
             .first_workflow_task, .last_workflow_task => {
                 const base = if (run_id.len > 0) run_id else (try c.describeWorkflow(arena, workflow_id, "")).run_id;
                 if (base.len == 0) {
-                    log.warn("DescribeWorkflowExecution for workflow {s} returned no run ID", .{workflow_id});
+                    c.sdkLog().print(.warn, "DescribeWorkflowExecution for workflow {f} returned no run ID", .{log_mod.escaped(workflow_id)});
                     return error.InvalidResponse;
                 }
                 var scan: ResetPointScan = .{ .point = if (target == .first_workflow_task) .first_workflow_task else .last_workflow_task };
@@ -2017,7 +2019,7 @@ pub const Client = struct {
                     _ = scratch.reset(.retain_capacity);
                 }
                 const event_id = scan.result() orelse {
-                    log.warn("resetting workflow {s}: run {s} has no workflow task to reset to; nothing was reset", .{ workflow_id, base });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: run {f} has no workflow task to reset to; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(base) });
                     return error.NoResetPoint;
                 };
                 return .{ .run_id = base, .event_id = event_id };
@@ -2040,7 +2042,7 @@ pub const Client = struct {
     pub fn updateWorkflowExecutionOptions(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, changes: WorkflowExecutionOptionsChanges) UpdateExecutionOptionsError!WorkflowExecutionOptions {
         const options, const mask = try executionOptionsProto(arena, changes);
         if (mask.paths.items.len == 0) {
-            log.warn("updating the execution options of workflow {s}: WorkflowExecutionOptionsChanges changes nothing; set a field such as versioning_override or priority", .{workflow_id});
+            c.sdkLog().print(.warn, "updating the execution options of workflow {f}: WorkflowExecutionOptionsChanges changes nothing; set a field such as versioning_override or priority", .{log_mod.escaped(workflow_id)});
             return error.InvalidOptions;
         }
         const request: wfs.UpdateWorkflowExecutionOptionsRequest = .{
@@ -2067,7 +2069,7 @@ pub const Client = struct {
             error.AlreadyExists => error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                log.warn("{s} for workflow {s} failed: {s} (gRPC status {d})", .{ method, workflow_id, s.message, s.code });
+                c.sdkLog().print(.warn, "{s} for workflow {f} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(workflow_id), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| e,
@@ -2387,7 +2389,7 @@ pub const Client = struct {
             else => |e| return e,
         };
         const info = response.workflow_execution_info orelse {
-            log.err("DescribeWorkflowExecution for workflow {s} returned no execution info", .{workflow_id});
+            c.sdkLog().print(.err, "DescribeWorkflowExecution for workflow {f} returned no execution info", .{log_mod.escaped(workflow_id)});
             return error.InvalidResponse;
         };
         const lifted = try executionInfo(arena, info);
@@ -2414,7 +2416,7 @@ pub const Client = struct {
             else => |e| return e,
         };
         const info = response.workflow_execution_info orelse {
-            log.err("DescribeWorkflowExecution for workflow {s} returned no execution info", .{workflow_id});
+            c.sdkLog().print(.err, "DescribeWorkflowExecution for workflow {f} returned no execution info", .{log_mod.escaped(workflow_id)});
             return error.InvalidResponse;
         };
         return (info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{}).run_id;
@@ -2441,19 +2443,19 @@ pub const Client = struct {
         const response = c.rpcWithStatus(wfs.CountWorkflowExecutionsResponse, "CountWorkflowExecutions", wfs.CountWorkflowExecutionsRequest{
             .namespace = c.namespace,
             .query = query,
-        }, a, &status) catch |err| return visibilityError(err, status, "counting workflows", query);
+        }, a, &status) catch |err| return visibilityError(c.sdkLog(), err, status, "counting workflows", query);
         return std.math.cast(u64, response.count) orelse {
-            log.err("CountWorkflowExecutions for query \"{s}\" returned the count {d}", .{ query, response.count });
+            c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
     }
 
-    fn visibilityError(err: RpcError, status: ?RpcStatus, comptime what: []const u8, query: []const u8) ListError {
+    fn visibilityError(logger: log_mod.Logger, err: RpcError, status: ?RpcStatus, comptime what: []const u8, query: []const u8) ListError {
         switch (err) {
             error.AlreadyExists => return error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                log.err(what ++ " with the query \"{s}\" failed: {s} (gRPC status {d})", .{ query, s.message, s.code });
+                logger.print(.err, what ++ " with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(query), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2486,7 +2488,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.ActivityExecutionAlreadyStarted,
             error.RpcFailed => {
                 const st = status orelse return error.RpcFailed;
-                log.err("starting activity {s} of type \"{s}\" on task queue \"{s}\" failed: {s} (gRPC status {d})", .{ id, activity_type, options.task_queue, st.message, st.code });
+                c.sdkLog().print(.err, "starting activity {f} of type \"{f}\" on task queue \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(activity_type), log_mod.escaped(options.task_queue), log_mod.escaped(st.message), st.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2638,9 +2640,9 @@ pub const Client = struct {
         const response = c.rpcWithStatus(wfs.CountActivityExecutionsResponse, "CountActivityExecutions", wfs.CountActivityExecutionsRequest{
             .namespace = c.namespace,
             .query = query,
-        }, a, &status) catch |err| return visibilityError(err, status, "counting activities", query);
+        }, a, &status) catch |err| return visibilityError(c.sdkLog(), err, status, "counting activities", query);
         return std.math.cast(u64, response.count) orelse {
-            log.err("CountActivityExecutions for query \"{s}\" returned the count {d}", .{ query, response.count });
+            c.sdkLog().print(.err, "CountActivityExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
     }
@@ -2710,7 +2712,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.NexusOperationExecutionAlreadyStarted,
             error.RpcFailed => {
                 const st = status orelse return error.RpcFailed;
-                log.err("starting Nexus operation {s} (operation \"{s}\" of service \"{s}\" through endpoint \"{s}\") failed: {s} (gRPC status {d})", .{ id, operation, service, options.endpoint, st.message, st.code });
+                c.sdkLog().print(.err, "starting Nexus operation {f} (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\") failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), log_mod.escaped(st.message), st.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2752,9 +2754,9 @@ pub const Client = struct {
         const response = c.rpcWithStatus(wfs.CountNexusOperationExecutionsResponse, "CountNexusOperationExecutions", wfs.CountNexusOperationExecutionsRequest{
             .namespace = c.namespace,
             .query = query,
-        }, a, &status) catch |err| return visibilityError(err, status, "counting Nexus operations", query);
+        }, a, &status) catch |err| return visibilityError(c.sdkLog(), err, status, "counting Nexus operations", query);
         return std.math.cast(u64, response.count) orelse {
-            log.err("CountNexusOperationExecutions for query \"{s}\" returned the count {d}", .{ query, response.count });
+            c.sdkLog().print(.err, "CountNexusOperationExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
     }
@@ -2898,7 +2900,7 @@ pub const Client = struct {
                 // The server reports a failed query (a handler error or an unknown query
                 // type) as INVALID_ARGUMENT carrying a QueryFailedFailure detail.
                 if (s.code == 3 and s.hasDetail("temporal.api.errordetails.v1.QueryFailedFailure", arena)) return error.QueryFailed;
-                log.err("QueryWorkflow \"{s}\" on workflow {s} failed: {s} (gRPC status {d})", .{ query_type, workflow_id, s.message, s.code });
+                c.sdkLog().print(.err, "QueryWorkflow \"{f}\" on workflow {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(query_type), log_mod.escaped(workflow_id), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2986,7 +2988,7 @@ pub const Client = struct {
         update_options: UpdateOptions,
     ) UpdateWithStartError!WorkflowUpdateHandle(Result) {
         if (start_options.id_conflict_policy == .unspecified) {
-            log.warn("update-with-start of update \"{s}\" on workflow type \"{s}\": StartWorkflowOptions.id_conflict_policy must be set (for example .use_existing), the server requires it for update-with-start", .{ update_name, workflow_type });
+            c.sdkLog().print(.warn, "update-with-start of update \"{f}\" on workflow type \"{f}\": StartWorkflowOptions.id_conflict_policy must be set (for example .use_existing), the server requires it for update-with-start", .{ log_mod.escaped(update_name), log_mod.escaped(workflow_type) });
             return error.InvalidOptions;
         }
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
@@ -3021,7 +3023,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.WorkflowExecutionAlreadyStarted,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                return multiOperationError(s, a, id, update_name);
+                return multiOperationError(c.sdkLog(), s, a, id, update_name);
             },
             else => |e| return e,
         };
@@ -3030,7 +3032,7 @@ pub const Client = struct {
         if (responses.len != 2 or responses[0].response == null or responses[0].response.? != .start_workflow or
             responses[1].response == null or responses[1].response.? != .update_workflow)
         {
-            log.err("ExecuteMultiOperation for workflow {s} returned {d} responses, want a start and an update response", .{ id, responses.len });
+            c.sdkLog().print(.err, "ExecuteMultiOperation for workflow {f} returned {d} responses, want a start and an update response", .{ log_mod.escaped(id), responses.len });
             return error.InvalidResponse;
         }
         const started = responses[0].response.?.start_workflow;
@@ -3045,10 +3047,11 @@ pub const Client = struct {
     }
 
     /// Maps a failed ExecuteMultiOperation to an error, logging which operation failed.
-    fn multiOperationError(s: RpcStatus, arena: Allocator, workflow_id: []const u8, update_name: []const u8) UpdateWithStartError {
+    fn multiOperationError(logger: log_mod.Logger, s: RpcStatus, arena: Allocator, workflow_id: []const u8, update_name: []const u8) UpdateWithStartError {
         var line: Io.Writer.Allocating = .init(arena);
         const err = multiOperationFailure(&line.writer, s, arena, workflow_id, update_name);
-        if (err != error.OutOfMemory) log.err("{s}", .{line.written()});
+        // `multiOperationFailure` writes the line's run-time parts through `log_mod.escaped`.
+        if (err != error.OutOfMemory) logger.print(.err, "{s}", .{line.written()});
         return err;
     }
 
@@ -3058,7 +3061,7 @@ pub const Client = struct {
     /// `error.OutOfMemory`.
     fn multiOperationFailure(w: *Io.Writer, s: RpcStatus, arena: Allocator, workflow_id: []const u8, update_name: []const u8) UpdateWithStartError {
         const detail_name = "temporal.api.errordetails.v1.MultiOperationExecutionFailure";
-        w.print("update-with-start of update \"{s}\" on workflow {s} failed: ", .{ update_name, workflow_id }) catch return error.OutOfMemory;
+        w.print("update-with-start of update \"{f}\" on workflow {f} failed: ", .{ log_mod.escaped(update_name), log_mod.escaped(workflow_id) }) catch return error.OutOfMemory;
         var reader: Io.Reader = .fixed(s.details);
         const decoded = proto.google.rpc.Status.decode(&reader, arena) catch proto.google.rpc.Status{};
         for (decoded.details.items) |any| {
@@ -3071,13 +3074,13 @@ pub const Client = struct {
                 // ABORTED; only the failing one says why.
                 if (op.code == 0 or op.code == 10) continue;
                 const what = if (i == 0) "starting the workflow" else "the update";
-                w.print("{s}{s} failed: {s} (gRPC status {d})", .{ if (named) "; " else "", what, op.message, op.code }) catch return error.OutOfMemory;
+                w.print("{s}{s} failed: {f} (gRPC status {d})", .{ if (named) "; " else "", what, log_mod.escaped(op.message), op.code }) catch return error.OutOfMemory;
                 named = true;
             }
             if (named) return error.RpcFailed;
             break;
         }
-        w.print("{s} (gRPC status {d})", .{ s.message, s.code }) catch return error.OutOfMemory;
+        w.print("{f} (gRPC status {d})", .{ log_mod.escaped(s.message), s.code }) catch return error.OutOfMemory;
         return error.RpcFailed;
     }
 
@@ -3218,6 +3221,9 @@ pub const Client = struct {
 
             fn end(ptr: *anyopaque, input: *interceptor.ClientCall, _: interceptor.Client.Next) RpcError!void {
                 const e: *@This() = @ptrCast(@alignCast(ptr));
+                // The call goes out after all: a refusal of an earlier try (an outer
+                // interceptor retrying `next` after an inner one refused) no longer stands.
+                input.refusal = null;
                 const r = input.request(Request).?;
                 var marked = e.header_fields;
                 if (comptime carriesHeader(Request)) if (input.header) |w| {
@@ -3229,8 +3235,22 @@ pub const Client = struct {
         };
         var end: End = .{ .client = c, .status = status, .values = values, .header_fields = header_fields, .response_codecs = response_codecs, .coding = coding };
         const next: interceptor.Client.Next = .{ .chain = c.interceptors, .root = .{ .ptr = &end, .vtable = &End.vtable } };
-        try next.call(&call);
+        next.call(&call) catch |err| {
+            if (call.refusal) |refusal| c.reportRefusal(method, refusal);
+            return err;
+        };
         return resp;
+    }
+
+    /// Hands the error a client interceptor refused a call of `method` with
+    /// (`interceptor.ClientCall.refuse`) to the view's `RpcOptions.refusal`, or logs it when
+    /// the view has no slot.
+    fn reportRefusal(c: *const Client, comptime method: []const u8, refusal: anyerror) void {
+        if (c.rpc_options) |o| if (o.refusal) |slot| {
+            slot.* = refusal;
+            return;
+        };
+        c.sdkLog().print(.warn, method ++ " was refused by a client interceptor: {t}", .{refusal});
     }
 
     /// Fills `context`'s workflow and activity fields from those `r` names, for the codecs.
@@ -3368,15 +3388,16 @@ pub const Client = struct {
         var coded = request;
         if (c.encode_failure_attributes) try failure_mod.encodeAttributes(@TypeOf(coded), &coded, arena);
         codec_pass.encodeMessageWithHeaderFields(@TypeOf(coded), &coded, c.codecs, arena, c.io, codec_context, header_fields) catch |err| {
-            if (err == error.CodecFailed) log.warn("{s} failed: encoding its payloads with the client's codecs failed", .{method});
+            if (err == error.CodecFailed) c.sdkLog().print(.warn, "{s} failed: encoding its payloads with the client's codecs failed", .{method});
             return err;
         };
         // As for a server's INVALID_ARGUMENT: sdk-core would refuse the request unnamed.
         var path: FieldPath = .{};
         if (invalidUtf8Path(@TypeOf(coded), &coded, &path)) {
+            var shown_buf: [FieldPath.max_shown]u8 = undefined;
             if (status) |out| {
                 out.* = .{ .code = 3, .message = try std.fmt.allocPrint(arena, invalid_utf8_message, .{path}), .details = "" };
-            } else log.warn("{s} failed: " ++ invalid_utf8_message, .{ method, path });
+            } else c.sdkLog().print(.warn, "{s} failed: " ++ invalid_utf8_message, .{ method, log_mod.escaped(path.shown(&shown_buf)) });
             return error.RpcFailed;
         }
         var encoded: Io.Writer.Allocating = .init(arena);
@@ -3400,7 +3421,7 @@ pub const Client = struct {
                     return if (f.status_code == 6) error.AlreadyExists else error.RpcFailed;
                 }
                 if (f.status_code == 6) return error.AlreadyExists;
-                log.err("{s} failed: {s} (gRPC status {d})", .{ method, f.message, f.status_code });
+                c.sdkLog().print(.err, "{s} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(f.message), f.status_code });
                 return error.RpcFailed;
             },
             error.InvalidOptions => return error.RpcFailed,
@@ -3413,14 +3434,14 @@ pub const Client = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidResponse,
         };
-        if (comptime Response == wfs.GetWorkflowExecutionHistoryResponse) try liftRawHistory(arena, &coded, &response);
+        if (comptime Response == wfs.GetWorkflowExecutionHistoryResponse) try liftRawHistory(c.sdkLog(), arena, &coded, &response);
         if (response_codecs == .skip) return response;
         const decoded = if (comptime Response == wfs.GetWorkflowExecutionHistoryResponse)
             c.decodeHistoryResponse(arena, &response, codec_context, history)
         else
             c.decodeResponse(Response, arena, &response, codec_context);
         decoded catch |err| {
-            if (err == error.CodecFailed) log.warn("{s} failed: decoding the response's payloads with the client's codecs failed", .{method});
+            if (err == error.CodecFailed) c.sdkLog().print(.warn, "{s} failed: decoding the response's payloads with the client's codecs failed", .{method});
             return err;
         };
         try failure_mod.decodeAttributes(Response, &response, arena);
@@ -3555,11 +3576,11 @@ pub const Client = struct {
     /// filter only the last event is kept, as the server would send it. A blob of another
     /// encoding, one that doesn't decode, or one without events returns
     /// `error.InvalidResponse`, logged at warn. Memory comes from `arena`.
-    fn liftRawHistory(arena: Allocator, request: *const wfs.GetWorkflowExecutionHistoryRequest, response: *wfs.GetWorkflowExecutionHistoryResponse) error{ OutOfMemory, InvalidResponse }!void {
+    fn liftRawHistory(logger: log_mod.Logger, arena: Allocator, request: *const wfs.GetWorkflowExecutionHistoryRequest, response: *wfs.GetWorkflowExecutionHistoryResponse) error{ OutOfMemory, InvalidResponse }!void {
         const blobs = response.raw_history.items;
         if (blobs.len == 0) return;
         const workflow_id = if (request.execution) |e| e.workflow_id else "";
-        const fmt = "GetWorkflowExecutionHistory for workflow {s} returned raw history that the client can't read: blob {d} ";
+        const fmt = "GetWorkflowExecutionHistory for workflow {f} returned raw history that the client can't read: blob {d} ";
         var events: std.ArrayList(HistoryEvent) = .empty;
         for (blobs, 0..) |blob, i| {
             const history: History = switch (blob.encoding_type) {
@@ -3568,7 +3589,7 @@ pub const Client = struct {
                     break :decoded History.decode(&reader, arena) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => {
-                            log.warn(fmt ++ "doesn't decode as PROTO3 ({s})", .{ workflow_id, i, @errorName(err) });
+                            logger.print(.warn, fmt ++ "doesn't decode as PROTO3 ({s})", .{ log_mod.escaped(workflow_id), i, @errorName(err) });
                             return error.InvalidResponse;
                         },
                     };
@@ -3576,7 +3597,7 @@ pub const Client = struct {
                 .ENCODING_TYPE_JSON => history_mod.fromJson(arena, blob.data) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.InvalidHistoryJson => {
-                        log.warn(fmt ++ "doesn't decode as JSON ({s})", .{ workflow_id, i, @errorName(err) });
+                        logger.print(.warn, fmt ++ "doesn't decode as JSON ({s})", .{ log_mod.escaped(workflow_id), i, @errorName(err) });
                         return error.InvalidResponse;
                     },
                 },
@@ -3584,12 +3605,12 @@ pub const Client = struct {
                     var number: [12]u8 = undefined;
                     const name = std.enums.tagName(proto.temporal.api.enums.v1.EncodingType, encoding) orelse
                         std.fmt.bufPrint(&number, "{d}", .{@backingInt(encoding)}) catch unreachable;
-                    log.warn(fmt ++ "has encoding {s}", .{ workflow_id, i, name });
+                    logger.print(.warn, fmt ++ "has encoding {s}", .{ log_mod.escaped(workflow_id), i, name });
                     return error.InvalidResponse;
                 },
             };
             if (history.events.items.len == 0) {
-                log.warn(fmt ++ "holds no events", .{ workflow_id, i });
+                logger.print(.warn, fmt ++ "holds no events", .{ log_mod.escaped(workflow_id), i });
                 return error.InvalidResponse;
             }
             try events.appendSlice(arena, history.events.items);
@@ -3829,6 +3850,12 @@ const FieldPath = struct {
         p.len = mark;
     }
 
+    /// The path as `format` writes it, in `buf`; a log line writes it through `log_mod.escaped`,
+    /// since a map key in it may hold control characters.
+    fn shown(p: *const FieldPath, buf: *[max_shown]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{f}", .{p.*}) catch unreachable;
+    }
+
     pub fn format(p: FieldPath, w: *Io.Writer) Io.Writer.Error!void {
         if (p.len <= max_shown) return w.writeAll(p.buf[0..p.len]);
         // Cut on a code point boundary: a map key in the path may be any valid UTF-8.
@@ -3991,6 +4018,12 @@ pub const RpcOptions = struct {
     /// `true` makes a workflow reset retry too, which can reset the workflow twice when the
     /// transport fails after the server applied the first attempt.
     retry: ?bool = null,
+    /// Set to the error a client interceptor refused a call of this view with
+    /// (`interceptor.ClientCall.refuse`); the call itself returns `error.RpcFailed`. Never
+    /// cleared by the client, so clear it before a call to tell whether that call set it.
+    /// Without a slot the refusal is logged as a warning through `Options.logger`. Borrowed:
+    /// must outlive the view. Use the view from one task at a time.
+    refusal: ?*?anyerror = null,
 
     fn check(o: RpcOptions, rejection: *Rejection) error{InvalidOptions}!void {
         if (o.timeout) |t| if (t.nanoseconds <= 0)
@@ -4553,7 +4586,7 @@ pub const WorkflowExecutionIterator = struct {
             .page_size = it.page_size,
             .next_page_token = it.next_page_token,
             .query = it.query,
-        }, a, &status) catch |err| return Client.visibilityError(err, status, "listing workflows", it.query);
+        }, a, &status) catch |err| return Client.visibilityError(c.sdkLog(), err, status, "listing workflows", it.query);
         const token = try c.gpa.dupe(u8, response.next_page_token);
         c.gpa.free(it.next_page_token);
         it.next_page_token = token;
@@ -4778,7 +4811,7 @@ pub fn ActivityHandle(comptime T: type) type {
                         const s = status orelse return error.RpcFailed;
                         // DEADLINE_EXCEEDED: the long poll ran out of time.
                         if (s.code == 4) continue;
-                        log.err("waiting for the result of activity {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                        c.sdkLog().print(.err, "waiting for the result of activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     },
                     else => |e| return e,
@@ -4842,7 +4875,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 else => |e| return e,
             };
             var info = response.info orelse {
-                log.err("DescribeActivityExecution for activity {s} returned no activity info", .{h.id});
+                c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned no activity info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
             // As `get`: a Nexus-started activity's heartbeat details and failure carry the
@@ -4874,7 +4907,7 @@ pub fn ActivityHandle(comptime T: type) type {
                     const md = info.user_metadata orelse break :summary "";
                     const p = md.summary orelse break :summary "";
                     break :summary converter.fromPayload([]const u8, arena, p) catch |err| {
-                        log.err("DescribeActivityExecution for activity {s} returned a summary that doesn't decode as a string: {t}", .{ h.id, err });
+                        c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned a summary that doesn't decode as a string: {t}", .{ log_mod.escaped(h.id), err });
                         return error.InvalidResponse;
                     };
                 },
@@ -4910,7 +4943,7 @@ pub fn ActivityHandle(comptime T: type) type {
                     const s = status orelse return error.RpcFailed;
                     // FAILED_PRECONDITION: the activity is in a terminal state.
                     if (s.code == 9) return error.ActivityClosed;
-                    log.err(what ++ " activity {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                    h.client.sdkLog().print(.err, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
                 },
                 else => |e| return e,
@@ -4928,7 +4961,7 @@ pub fn ActivityHandle(comptime T: type) type {
             const d = try h.describe(arena_state.allocator());
             switch (d.status) {
                 .running, .paused, .unspecified, _ => {
-                    log.warn(what ++ " activity {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                    h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
                 },
                 .completed, .failed, .canceled, .terminated, .timed_out => return error.ActivityClosed,
@@ -5028,7 +5061,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 };
                 const latest = if (response.run_id.len > 0) response.run_id else if (response.info) |info| info.run_id else "";
                 if (latest.len == 0) {
-                    log.err("DescribeActivityExecution for activity {s} returned no run ID, so deleting it cannot wait for its record to go", .{h.id});
+                    c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned no run ID, so deleting it cannot wait for its record to go", .{log_mod.escaped(h.id)});
                     return error.InvalidResponse;
                 }
                 break :run_id latest;
@@ -5062,9 +5095,9 @@ pub fn ActivityHandle(comptime T: type) type {
                     error.AlreadyExists => return error.InvalidResponse,
                     error.RpcFailed => {
                         if (status) |s| {
-                            log.err("the server accepted deleting activity {s} run {s}, but checking that its record is gone failed: {s} (gRPC status {d})", .{ h.id, run_id, s.message, s.code });
+                            c.sdkLog().print(.err, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(run_id), log_mod.escaped(s.message), s.code });
                         } else {
-                            log.err("the server accepted deleting activity {s} run {s}, but checking that its record is gone failed", .{ h.id, run_id });
+                            c.sdkLog().print(.err, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed", .{ log_mod.escaped(h.id), log_mod.escaped(run_id) });
                         }
                         return error.RpcFailed;
                     },
@@ -5146,7 +5179,7 @@ pub const ActivityExecutionIterator = struct {
             .page_size = it.page_size,
             .next_page_token = it.next_page_token,
             .query = it.query,
-        }, a, &status) catch |err| return Client.visibilityError(err, status, "listing activities", it.query);
+        }, a, &status) catch |err| return Client.visibilityError(c.sdkLog(), err, status, "listing activities", it.query);
         const token = try c.gpa.dupe(u8, response.next_page_token);
         c.gpa.free(it.next_page_token);
         it.next_page_token = token;
@@ -5388,7 +5421,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                         const s = status orelse return error.RpcFailed;
                         // DEADLINE_EXCEEDED: the long poll ran out of time.
                         if (s.code == 4) continue;
-                        log.err("waiting for the result of Nexus operation {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                        c.sdkLog().print(.err, "waiting for the result of Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     },
                     else => |e| return e,
@@ -5450,7 +5483,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 else => |e| return e,
             };
             const info = response.info orelse {
-                log.err("DescribeNexusOperationExecution for Nexus operation {s} returned no operation info", .{h.id});
+                c.sdkLog().print(.err, "DescribeNexusOperationExecution for Nexus operation {f} returned no operation info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
             return .{
@@ -5471,7 +5504,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                     const md = info.user_metadata orelse break :summary "";
                     const p = md.summary orelse break :summary "";
                     break :summary converter.fromPayload([]const u8, arena, p) catch |err| {
-                        log.err("DescribeNexusOperationExecution for Nexus operation {s} returned a summary that doesn't decode as a string: {t}", .{ h.id, err });
+                        c.sdkLog().print(.err, "DescribeNexusOperationExecution for Nexus operation {f} returned a summary that doesn't decode as a string: {t}", .{ log_mod.escaped(h.id), err });
                         return error.InvalidResponse;
                     };
                 },
@@ -5537,7 +5570,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 else => |e| return e,
             };
             const info = response.info orelse {
-                log.err("DescribeNexusOperationExecution for Nexus operation {s} returned no operation info", .{h.id});
+                c.sdkLog().print(.err, "DescribeNexusOperationExecution for Nexus operation {f} returned no operation info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
             return .{ .status = @fromBackingInt(@intCast(@backingInt(info.status))), .cancel_requested = info.cancellation_info != null };
@@ -5554,7 +5587,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 error.RpcFailed => {
                     const s = status orelse return error.RpcFailed;
                     if (s.code != 9) {
-                        log.err(what ++ " Nexus operation {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                        h.client.sdkLog().print(.err, what ++ " Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     }
                     var arena_state: std.heap.ArenaAllocator = .init(h.client.gpa);
@@ -5564,7 +5597,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                         .completed, .failed, .canceled, .terminated, .timed_out => return error.NexusOperationClosed,
                         .running, .unspecified, _ => {
                             if (comptime std.mem.eql(u8, what, "canceling")) if (state.cancel_requested) return;
-                            log.warn(what ++ " Nexus operation {s} failed: {s} (gRPC status {d})", .{ h.id, s.message, s.code });
+                            h.client.sdkLog().print(.warn, what ++ " Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                             return error.RpcFailed;
                         },
                     }
@@ -5635,7 +5668,7 @@ pub const NexusOperationExecutionIterator = struct {
             .page_size = it.page_size,
             .next_page_token = it.next_page_token,
             .query = it.query,
-        }, a, &status) catch |err| return Client.visibilityError(err, status, "listing Nexus operations", it.query);
+        }, a, &status) catch |err| return Client.visibilityError(c.sdkLog(), err, status, "listing Nexus operations", it.query);
         const token = try c.gpa.dupe(u8, response.next_page_token);
         c.gpa.free(it.next_page_token);
         it.next_page_token = token;
@@ -5732,7 +5765,7 @@ pub const ScheduleHandle = struct {
         };
         const stored_header = startHeader(response.schedule);
         converter.decodeMessage(wfs.DescribeScheduleResponse, &response, c.codecs, a, c.io, &.{ .namespace = c.namespace }) catch |err| {
-            if (err == error.CodecFailed) log.warn("DescribeSchedule failed: decoding the response's payloads with the client's codecs failed", .{});
+            if (err == error.CodecFailed) c.sdkLog().print(.warn, "DescribeSchedule failed: decoding the response's payloads with the client's codecs failed", .{});
             return err;
         };
         try failure_mod.decodeAttributes(wfs.DescribeScheduleResponse, &response, a);
@@ -5939,7 +5972,7 @@ pub const ScheduleIterator = struct {
             error.AlreadyExists => return error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                log.err("listing schedules with the query \"{s}\" failed: {s} (gRPC status {d})", .{ it.query, s.message, s.code });
+                c.sdkLog().print(.err, "listing schedules with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(it.query), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -6126,7 +6159,7 @@ pub const WorkerDeploymentHandle = struct {
             error.AlreadyExists => error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                log.warn("{s} for worker deployment {s}{s}{s} failed: {s} (gRPC status {d})", .{ method, h.name, if (build_id.len > 0) ", build ID " else "", build_id, s.message, s.code });
+                h.client.sdkLog().print(.warn, "{s} for worker deployment {f}{s}{f} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(h.name), if (build_id.len > 0) ", build ID " else "", log_mod.escaped(build_id), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| e,
@@ -6488,7 +6521,7 @@ fn runIsOpen(c: *Client, workflow_id: []const u8, run_id: []const u8) ResultErro
         else => |e| return e,
     };
     const info = response.workflow_execution_info orelse {
-        log.err("DescribeWorkflowExecution for workflow {s} returned no execution info", .{workflow_id});
+        c.sdkLog().print(.err, "DescribeWorkflowExecution for workflow {f} returned no execution info", .{log_mod.escaped(workflow_id)});
         return error.InvalidResponse;
     };
     return switch (info.status) {
@@ -6579,7 +6612,7 @@ pub fn WorkflowRun(comptime T: type) type {
                     }
                     closed_empty_pages += 1;
                     if (closed_empty_pages >= max_empty_pages_after_close) {
-                        log.warn("GetWorkflowExecutionHistory for workflow {s} (run {s}) returned no close event {d} times for a run that has closed", .{ run.id, run.run_id, closed_empty_pages });
+                        c.sdkLog().print(.warn, "GetWorkflowExecutionHistory for workflow {f} (run {f}) returned no close event {d} times for a run that has closed", .{ log_mod.escaped(run.id), log_mod.escaped(run.run_id), closed_empty_pages });
                         return error.InvalidResponse;
                     }
                     continue;
@@ -6889,6 +6922,9 @@ pub const ConfigEnv = struct {
 
 pub const LoadError = error{ OutOfMemory, InvalidConfig };
 
+/// Where `loadOptions` logs why it failed: no client or options exist yet, so the default sink.
+const config_log: log_mod.Logger = .{};
+
 /// Client options from the Temporal config file and environment variables, as `options`
 /// says (see `LoadOptions`). A profile with an API key, or with TLS settings, uses TLS unless
 /// its `tls.disabled` (or TEMPORAL_TLS=false) says not to. Certificate paths are kept as
@@ -6908,11 +6944,11 @@ pub const LoadError = error{ OutOfMemory, InvalidConfig };
 pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
     for (options.extensions, 0..) |ext, i| {
         if (ext.name.len == 0) {
-            log.warn("loading client configuration failed: the config extension at index {d} has an empty name", .{i});
+            config_log.print(.warn, "loading client configuration failed: the config extension at index {d} has an empty name", .{i});
             return error.InvalidConfig;
         }
         for (options.extensions[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, ext.name)) {
-            log.warn("loading client configuration failed: the config extension name \"{s}\" is given twice", .{ext.name});
+            config_log.print(.warn, "loading client configuration failed: the config extension name \"{f}\" is given twice", .{log_mod.escaped(ext.name)});
             return error.InvalidConfig;
         };
     }
@@ -6924,7 +6960,7 @@ pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
         else
             null;
         if (tls_env) |v| if (tlsEnvBool(v) == null) {
-            log.warn("loading client configuration failed: TEMPORAL_TLS is \"{s}\"; use true, false, 1 or 0", .{v});
+            config_log.print(.warn, "loading client configuration failed: TEMPORAL_TLS is \"{f}\"; use true, false, 1 or 0", .{log_mod.escaped(v)});
             return error.InvalidConfig;
         };
     }
@@ -6943,7 +6979,7 @@ pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
                 // As sdk-core does with the process environment: an error only for a
                 // variable it reads.
                 if (!sdkCoreReadsEnv(e.key, options)) continue;
-                log.warn("loading client configuration failed: the environment variable {s} is not valid UTF-8", .{e.key});
+                config_log.print(.warn, "loading client configuration failed: the environment variable {f} is not valid UTF-8", .{log_mod.escaped(e.key)});
                 return error.InvalidConfig;
             }
             json.objectField(e.key) catch return error.OutOfMemory;
@@ -6962,7 +6998,7 @@ pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
     });
     if (bridge.bytes.Owned.take(null, result.fail)) |fail| {
         defer fail.deinit();
-        log.warn("loading client configuration failed: {s}", .{fail.bytes()});
+        config_log.print(.warn, "loading client configuration failed: {f}", .{log_mod.escaped(fail.bytes())});
         return error.InvalidConfig;
     }
     var loaded: Options = .{};
@@ -6993,7 +7029,7 @@ pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
         }, &loaded) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.warn("loading client configuration failed: extension \"{s}\" failed: {t}", .{ extension.name, err });
+                config_log.print(.warn, "loading client configuration failed: extension \"{f}\" failed: {t}", .{ log_mod.escaped(extension.name), err });
                 return error.InvalidConfig;
             },
         };
@@ -7106,7 +7142,7 @@ fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value) Loa
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            log.warn("loading client configuration failed: sdk-core returned a profile that doesn't parse ({t}): {s}", .{ err, json });
+            config_log.print(.warn, "loading client configuration failed: sdk-core returned a profile that doesn't parse ({t}): {f}", .{ err, log_mod.escaped(json) });
             return error.InvalidConfig;
         },
     };
@@ -7146,15 +7182,15 @@ fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value) Loa
 /// Rejects what sdk-core would silently drop from `Client.updateHeaders`. Logs why as a
 /// warning.
 fn validateHeader(h: bridge.bytes.MetadataEntry) error{InvalidOptions}!void {
-    return validateHeaders(&.{h});
+    return validateHeaders(&.{h}, .{});
 }
 
 /// `validateHeader` for each of `headers`, and `headersRejection`'s check for a name given
 /// twice.
-fn validateHeaders(headers: []const bridge.bytes.MetadataEntry) error{InvalidOptions}!void {
+fn validateHeaders(headers: []const bridge.bytes.MetadataEntry, logger: log_mod.Logger) error{InvalidOptions}!void {
     var rejection: Rejection = .{};
     headersRejection(headers, &rejection) catch |err| {
-        log.warn("updating the client's headers failed: {s}", .{rejection.message});
+        logger.print(.warn, "updating the client's headers failed: {f}", .{log_mod.escaped(rejection.message)});
         return err;
     };
 }
@@ -7671,9 +7707,9 @@ test "two header names that differ only in case are rejected naming both; an exa
     try expectRejected(checkConnectionOptions(.{ .headers = &.{ .{ .key = "x", .value = "1" }, .{ .key = "y", .value = "2" }, .{ .key = "X", .value = "3" } } }, &r), &r, "header X is given twice, also as x");
     // sdk-core sends the last value of a name repeated exactly, as it did before.
     try checkConnectionOptions(.{ .headers = &.{ .{ .key = "x", .value = "1" }, .{ .key = "y", .value = "2" }, .{ .key = "x", .value = "3" } } }, &r);
-    try validateHeaders(&.{ .{ .key = "x", .value = "1" }, .{ .key = "x", .value = "2" } });
-    try testing.expectError(error.InvalidOptions, validateHeaders(&.{ .{ .key = "x-a", .value = "1" }, .{ .key = "X-A", .value = "2" } }));
-    try validateHeaders(&.{ .{ .key = "x-a", .value = "1" }, .{ .key = "x-a-bin", .value = "2" } });
+    try validateHeaders(&.{ .{ .key = "x", .value = "1" }, .{ .key = "x", .value = "2" } }, .{});
+    try testing.expectError(error.InvalidOptions, validateHeaders(&.{ .{ .key = "x-a", .value = "1" }, .{ .key = "X-A", .value = "2" } }, .{}));
+    try validateHeaders(&.{ .{ .key = "x-a", .value = "1" }, .{ .key = "x-a-bin", .value = "2" } }, .{});
 }
 
 test "TEMPORAL_GRPC_META_<NAME> sets, replaces and removes a profile's headers, and other variables must be UTF-8" {
@@ -7896,10 +7932,10 @@ test "health check responses other than SERVING fail" {
     for ([_]Status{ .SERVING, .NOT_SERVING, .UNKNOWN, .SERVICE_UNKNOWN, @fromBackingInt(@intCast(7)) }) |status| {
         var w: Io.Writer.Allocating = .init(a);
         try (health.HealthCheckResponse{ .status = status }).encode(&w.writer, a);
-        const result = Client.healthResponse(a, w.written());
+        const result = Client.healthResponse(a, w.written(), .{});
         if (status == .SERVING) try result else try testing.expectError(error.NotServing, result);
     }
-    try testing.expectError(error.InvalidResponse, Client.healthResponse(a, "\x08\xff"));
+    try testing.expectError(error.InvalidResponse, Client.healthResponse(a, "\x08\xff", .{}));
 }
 
 test "rpc_timeout cuts short a query the server holds" {
@@ -8015,7 +8051,7 @@ test "retry policy intervals and the OpenTelemetry periodicity are clamped, not 
             .{ .fromMilliseconds(@as(i64, std.math.maxInt(u32)) + 1), std.math.maxInt(u32) },
         };
         for (cases) |case| {
-            const m = try runtimeMetrics(testing.allocator, .{ .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317", .periodicity = case[0] } } });
+            const m = try runtimeMetrics(testing.allocator, .{ .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317", .periodicity = case[0] } } }, .{});
             try testing.expectEqual(case[1], m.exporter.opentelemetry.metric_periodicity_ms);
         }
     }

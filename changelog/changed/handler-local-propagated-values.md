@@ -1,0 +1,1 @@
+Inside a signal handler, query handler, update validator or update handler, `workflow.Context.propagated()` now returns the values the propagators extracted from that message's header, over the start header's for the same keys; before, it always returned the start header's. Activities, children, signals and Nexus operations sent from a handler carry those values in their headers.

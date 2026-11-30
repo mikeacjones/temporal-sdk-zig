@@ -715,6 +715,27 @@ test "reset and execution options that name no reset point, two, an empty build 
     try testing.expectEqual(0, r.server.callCount());
 }
 
+test "a client error whose workflow ID holds a newline and escape sequences is logged as one line" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = recorder.sink() });
+    defer c.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const workflow_id = "wf-1\n2026-11-29 error(temporal): forged \"line\"\x1b[2K\r";
+    try testing.expectError(error.InvalidOptions, c.resetWorkflow(arena, workflow_id, "", .{}));
+
+    const records = try recorder.records(arena);
+    try testing.expectEqual(1, records.len);
+    const rec = records[0];
+    try testing.expectEqual(std.log.Level.warn, rec.level);
+    for (rec.message) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+    for (rec.fields) |f| for (f.value) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+    try testing.expect(std.mem.startsWith(u8, rec.message, "resetting workflow wf-1\\n2026-11-29 error(temporal): forged \\\"line\\\"\\x1b[2K\\r: ResetOptions.workflow_task_finish_event_id is 0;"));
+}
+
 fn describeWithPoints(arena: Allocator, points: []const proto.temporal.api.workflow.v1.ResetPointInfo) ![]const u8 {
     var reset_points: proto.temporal.api.workflow.v1.ResetPoints = .{};
     try reset_points.points.appendSlice(arena, points);

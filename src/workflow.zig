@@ -837,9 +837,16 @@ pub const Context = struct {
 
     /// The values the client's propagators (`client.Options.propagators`) extracted from the
     /// start header. They are injected again into the header of every activity, local
-    /// activity, child workflow, external signal, and continue-as-new this workflow sends.
+    /// activity, child workflow, external signal, Nexus operation and continue-as-new this
+    /// workflow sends.
+    ///
+    /// Inside a signal handler, query handler, update validator or update handler they are
+    /// that message's: the start header's values, with those the propagators extracted from
+    /// the message's header in place of the start header's for the same keys. What the
+    /// handler's coroutine sends carries the message's values. Valid for the run, or in a
+    /// query handler until its answer is sent.
     pub fn propagated(ctx: *const Context) *const propagation.Values {
-        return &ctx.instance.propagated;
+        return ctx.instance.currentPropagated();
     }
 
     /// The run's converter context: the namespace, the workflow ID and type, and
@@ -859,10 +866,11 @@ pub const Context = struct {
     /// Records metrics through the client's exporter (`client.Options.metrics`) with
     /// `namespace`, `task_queue`, and `workflow_type` attributes, or records nothing without
     /// one. Nothing is recorded while the workflow replays history, so each value is recorded
-    /// once. Valid while the run is cached; recording doesn't affect determinism. See
+    /// once. Valid while the run is cached; recording doesn't affect determinism. Returned as
+    /// the run's outbound interceptors (`interceptor.WorkflowOutbound.metrics`) return it. See
     /// `temporal.metrics`.
     pub fn metrics(ctx: *const Context) metrics_mod.Handler {
-        var h = ctx.instance.metrics;
+        var h = ctx.instance.currentMetrics();
         h.owned = false;
         return h;
     }
@@ -990,10 +998,13 @@ pub const Context = struct {
     /// handler rejects the update, like any other error.
     ///
     /// `error.InvalidSearchAttribute` means `options.search_attributes` holds a value the
-    /// server can't index; the run doesn't continue as new.
-    pub fn continueAsNew(ctx: *Context, comptime Workflow: type, options: ContinueAsNewOptions, args: Workflow.Args) error{ ContinueAsNew, OutOfMemory, InvalidSearchAttribute } {
-        try ctx.instance.requestContinueAsNew(Workflow.workflow_name, options, args);
-        return error.ContinueAsNew;
+    /// server can't index; the run doesn't continue as new. Any other error is one a workflow
+    /// outbound interceptor's `continueAsNew` returned, unchanged; no continue-as-new is
+    /// recorded then, so returning it fails the workflow (or the task, per
+    /// `workflow_task_failure_errors`) like any other error. On success the result is
+    /// `error.ContinueAsNew`.
+    pub fn continueAsNew(ctx: *Context, comptime Workflow: type, options: ContinueAsNewOptions, args: Workflow.Args) anyerror {
+        if (ctx.instance.requestContinueAsNew(Workflow.workflow_name, options, args)) |_| return error.ContinueAsNew else |err| return err;
     }
 
     /// Ends this run and starts a new run of the workflow type `workflow_type`, named at run
@@ -1005,10 +1016,9 @@ pub const Context = struct {
     ///
     /// Return the error this gives back from the workflow function; everything else is as for
     /// `continueAsNew`, and workflow outbound interceptors see both alike.
-    pub fn continueAsNewByName(ctx: *Context, workflow_type: []const u8, options: ContinueAsNewOptions, args: anytype) error{ ContinueAsNew, OutOfMemory, InvalidSearchAttribute } {
+    pub fn continueAsNewByName(ctx: *Context, workflow_type: []const u8, options: ContinueAsNewOptions, args: anytype) anyerror {
         const name = if (workflow_type.len == 0) ctx.info().workflow_type else workflow_type;
-        try ctx.instance.requestContinueAsNew(name, options, args);
-        return error.ContinueAsNew;
+        if (ctx.instance.requestContinueAsNew(name, options, args)) |_| return error.ContinueAsNew else |err| return err;
     }
 
     /// Whether the server suggests continuing as new because the history is getting large.

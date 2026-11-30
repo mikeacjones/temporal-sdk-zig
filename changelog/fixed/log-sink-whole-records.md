@@ -1,0 +1,2 @@
+With the default sink, `log.Logger.log` writes string field values whole, so the worker's "Started Worker", "Worker hosts sessions" and "Stopped Worker" records carry their full task queue names whatever their length, as before they became structured records.
+For a custom sink, a `log.Logger.print` message cut at `log.max_print_len` and a `Logger.log` field value cut at its buffer now end on a whole UTF-8 sequence, and a message on a whole escape, so a JSON sink writes them as strings.

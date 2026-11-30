@@ -305,11 +305,12 @@ pub const Context = struct {
 
     /// Records metrics through the client's exporter (`client.Options.metrics`) with
     /// `namespace`, `task_queue`, `activity_type`, and `workflow_type` attributes, as
-    /// sdk-core's activity metrics have them; records nothing without
-    /// one. Valid until the activity returns: free the metrics created from it, and handlers
-    /// from its `with`, before then. See `temporal.metrics`.
+    /// sdk-core's activity metrics have them (a standalone activity has no `workflow_type`);
+    /// records nothing without one. Valid until the activity returns: free the metrics created
+    /// from it, and handlers from its `with`, before then. Returned as the activity's outbound
+    /// interceptors (`interceptor.ActivityOutbound.metrics`) return it. See `temporal.metrics`.
     pub fn metrics(ctx: *const Context) metrics_mod.Handler {
-        var h = ctx.metrics_;
+        var h = if (ctx.outbound.len == 0) ctx.metrics_ else ctx.outboundNext().metrics(.{});
         h.owned = false;
         return h;
     }
@@ -326,7 +327,12 @@ pub const Context = struct {
         return .{ .chain = ctx.outbound, .root = .{ .ptr = @constCast(ctx), .vtable = &outbound_root } };
     }
 
-    const outbound_root: interceptor.ActivityOutbound.VTable = .{ .logger = rootLogger, .heartbeat = rootHeartbeat };
+    const outbound_root: interceptor.ActivityOutbound.VTable = .{ .logger = rootLogger, .heartbeat = rootHeartbeat, .metrics = rootMetrics };
+
+    fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.ActivityOutbound.Next) metrics_mod.Handler {
+        const ctx: *const Context = @ptrCast(@alignCast(ptr));
+        return ctx.metrics_;
+    }
 
     fn rootLogger(ptr: *anyopaque, _: interceptor.LoggerInput, _: interceptor.ActivityOutbound.Next) log.Logger {
         const ctx: *const Context = @ptrCast(@alignCast(ptr));

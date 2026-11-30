@@ -23,9 +23,10 @@
 //! `Worker` interceptor hands out the run's interceptors: `WorkflowInbound` around what
 //! reaches the workflow (its start, signals, queries, updates), `WorkflowOutbound` around what
 //! the workflow sends (activities, children, signals, signal-with-start, continue-as-new, its
-//! logger), and `ActivityInbound` and `ActivityOutbound` likewise for an activity. For each
-//! Nexus request the worker handles, it hands out `NexusOperationInbound`, around the start
-//! and the cancel of the operation, and `NexusOperationOutbound`, around the handler's logger.
+//! logger and metrics handler), and `ActivityInbound` and `ActivityOutbound` likewise for an
+//! activity. For each Nexus request the worker handles, it hands out `NexusOperationInbound`,
+//! around the start and the cancel of the operation, and `NexusOperationOutbound`, around the
+//! handler's logger and metrics handler.
 //! A workflow's Nexus calls pass through `WorkflowOutbound.executeNexusOperation`, except a
 //! signal-with-start, which passes through `WorkflowOutbound.signalWithStartWorkflow` only.
 //! The first interceptor in a list is the outermost.
@@ -50,6 +51,7 @@ const std = @import("std");
 const converter = @import("converter.zig");
 const failure_mod = @import("failure.zig");
 const log = @import("log.zig");
+const metrics_mod = @import("metrics.zig");
 const workflow = @import("workflow.zig");
 const activity = @import("activity.zig");
 const nexus = @import("nexus.zig");
@@ -151,7 +153,10 @@ pub const ExecuteWorkflowInput = struct {
 };
 
 /// A signal, run inside its handler's coroutine. An interceptor that returns without calling
-/// `next` drops the signal; an error fails the workflow as a handler's error would.
+/// `next` drops the signal; an error fails the workflow as a handler's error would. `next`
+/// must be called from the handler's coroutine, the one the interceptor was called on:
+/// called from another (one the interceptor spawned, or another handler's after keeping
+/// `next`) it returns `error.NotHandlerCoroutine` and the signal reaches no handler.
 pub const HandleSignalInput = struct {
     signal_name: []const u8,
     args: EncodedValues,
@@ -168,6 +173,8 @@ pub const HandleQueryInput = struct {
 
 /// An update: validated outside any coroutine (`validateUpdate`, skipped on replay), then run
 /// in its handler's coroutine (`executeUpdate`). An error from either rejects the update.
+/// `executeUpdate`'s `next` must be called from the handler's coroutine, the one the
+/// interceptor was called on: called from another it returns `error.NotHandlerCoroutine`.
 pub const UpdateInput = struct {
     update_name: []const u8,
     update_id: []const u8,
@@ -182,9 +189,13 @@ pub const WorkflowInbound = struct {
 
     pub const VTable = struct {
         executeWorkflow: ?*const fn (ptr: *anyopaque, input: ExecuteWorkflowInput, next: Next) anyerror!Payload = null,
+        /// Runs in the signal handler's coroutine. Call `next` from that coroutine: from
+        /// another it returns `error.NotHandlerCoroutine`.
         handleSignal: ?*const fn (ptr: *anyopaque, input: HandleSignalInput, next: Next) anyerror!void = null,
         handleQuery: ?*const fn (ptr: *anyopaque, input: HandleQueryInput, next: Next) anyerror!Payload = null,
         validateUpdate: ?*const fn (ptr: *anyopaque, input: UpdateInput, next: Next) anyerror!void = null,
+        /// Runs in the update handler's coroutine. Call `next` from that coroutine: from
+        /// another it returns `error.NotHandlerCoroutine`.
         executeUpdate: ?*const fn (ptr: *anyopaque, input: UpdateInput, next: Next) anyerror!Payload = null,
     };
 
@@ -306,6 +317,10 @@ pub const NexusOperationInput = struct {
 /// A request for the logger workflow, activity or Nexus handler code uses.
 pub const LoggerInput = struct {};
 
+/// A request for the metrics handler workflow, activity or Nexus handler code uses. Nothing
+/// yet; as `LoggerInput`.
+pub const MetricsInput = struct {};
+
 /// Wraps what a workflow run sends. See the namespace documentation.
 ///
 /// To refuse an activity, child workflow or Nexus operation, return `rejectActivity`,
@@ -315,7 +330,10 @@ pub const WorkflowOutbound = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
-    pub const ContinueAsNewError = error{ OutOfMemory, InvalidSearchAttribute };
+    /// What `continueAsNew` can fail with: `error.OutOfMemory`, `error.InvalidSearchAttribute`,
+    /// or an error of the interceptor's own, which `ctx.continueAsNew` and
+    /// `continueAsNewByName` return unchanged without recording the request.
+    pub const ContinueAsNewError = anyerror;
 
     pub const VTable = struct {
         executeActivity: ?*const fn (ptr: *anyopaque, input: ActivityInput, next: Next) workflow.ActivityFuture(Payload) = null,
@@ -351,6 +369,10 @@ pub const WorkflowOutbound = struct {
         /// The logger `ctx.logger()` returns, called on every `ctx.logger()`. Add fields with
         /// `with` (cache the result: the run's arena grows with each call).
         logger: ?*const fn (ptr: *anyopaque, input: LoggerInput, next: Next) log.Logger = null,
+        /// The handler `ctx.metrics()` returns, called on every `ctx.metrics()`. A handler
+        /// from `metrics.Handler.with` is the interceptor's to free: create it once and free
+        /// it when the run ends. Callers get a copy that isn't `owned`.
+        metrics: ?*const fn (ptr: *anyopaque, input: MetricsInput, next: Next) metrics_mod.Handler = null,
     };
 
     /// The interceptors after this one, ending in the workflow's commands.
@@ -387,6 +409,9 @@ pub const WorkflowOutbound = struct {
         }
         pub fn logger(n: Next, input: LoggerInput) log.Logger {
             return dispatch(WorkflowOutbound, "logger", n, input);
+        }
+        pub fn metrics(n: Next, input: MetricsInput) metrics_mod.Handler {
+            return dispatch(WorkflowOutbound, "metrics", n, input);
         }
     };
 
@@ -465,6 +490,9 @@ pub const ActivityOutbound = struct {
         /// The logger `ctx.logger()` returns, called on every `ctx.logger()`.
         logger: ?*const fn (ptr: *anyopaque, input: LoggerInput, next: Next) log.Logger = null,
         heartbeat: ?*const fn (ptr: *anyopaque, input: HeartbeatInput, next: Next) void = null,
+        /// The handler `ctx.metrics()` returns, called on every `ctx.metrics()`. A handler
+        /// from `metrics.Handler.with` is the interceptor's to free when the attempt ends.
+        metrics: ?*const fn (ptr: *anyopaque, input: MetricsInput, next: Next) metrics_mod.Handler = null,
     };
 
     pub const Next = struct {
@@ -476,6 +504,9 @@ pub const ActivityOutbound = struct {
         }
         pub fn heartbeat(n: Next, input: HeartbeatInput) void {
             return dispatch(ActivityOutbound, "heartbeat", n, input);
+        }
+        pub fn metrics(n: Next, input: MetricsInput) metrics_mod.Handler {
+            return dispatch(ActivityOutbound, "metrics", n, input);
         }
     };
 
@@ -546,7 +577,7 @@ pub const NexusOperationInbound = struct {
     }
 };
 
-/// Wraps what a Nexus handler uses from its context: the logger.
+/// Wraps what a Nexus handler uses from its context: the logger and the metrics handler.
 pub const NexusOperationOutbound = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -555,6 +586,10 @@ pub const NexusOperationOutbound = struct {
         /// The logger the handler's `ctx.logger()` returns, called on every `ctx.logger()`.
         /// The worker's own logging of the request's outcome doesn't pass through it.
         logger: ?*const fn (ptr: *anyopaque, input: LoggerInput, next: Next) log.Logger = null,
+        /// The handler the handler's `ctx.metrics()` returns, called on every `ctx.metrics()`.
+        /// A handler from `metrics.Handler.with` is the interceptor's to free when the request
+        /// ends.
+        metrics: ?*const fn (ptr: *anyopaque, input: MetricsInput, next: Next) metrics_mod.Handler = null,
     };
 
     pub const Next = struct {
@@ -563,6 +598,9 @@ pub const NexusOperationOutbound = struct {
 
         pub fn logger(n: Next, input: LoggerInput) log.Logger {
             return dispatch(NexusOperationOutbound, "logger", n, input);
+        }
+        pub fn metrics(n: Next, input: MetricsInput) metrics_mod.Handler {
+            return dispatch(NexusOperationOutbound, "metrics", n, input);
         }
     };
 
@@ -574,8 +612,9 @@ pub const NexusOperationOutbound = struct {
 // ---------------------------------------------------------------- client
 
 /// What a client call can fail with; an interceptor refuses a call by returning one of these
-/// (`error.RpcFailed` is reported as the server refusing it). See the client's operations
-/// for what each means to its caller.
+/// (`error.RpcFailed` is reported as the server refusing it), or with an error of its own
+/// through `ClientCall.refuse`. See the client's operations for what each means to its
+/// caller.
 pub const ClientError = error{ OutOfMemory, Canceled, RpcFailed, AlreadyExists, NotFound, InvalidResponse, CodecFailed };
 
 /// One request a client sends to the server. Every client operation is made of these: one
@@ -597,6 +636,17 @@ pub const ClientCall = struct {
     request_type: []const u8,
     response_ptr: *anyopaque,
     response_type: []const u8,
+    /// Set by `refuse`: the error an interceptor refused the call with.
+    refusal: ?anyerror = null,
+
+    /// Refuses the call with `err`, an error of the interceptor's own:
+    /// `return input.refuse(error.OverQuota);`. Returns `error.RpcFailed`, which the client
+    /// operation returns; the caller reads `err` from `client.RpcOptions.refusal` on a
+    /// `Client.withRpcOptions` view, and without one the client logs it as a warning.
+    pub fn refuse(c: *ClientCall, err: anyerror) ClientError {
+        c.refusal = err;
+        return error.RpcFailed;
+    }
 
     /// The request as its generated message type, such as
     /// `proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest`, or null if it

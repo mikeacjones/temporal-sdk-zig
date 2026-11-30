@@ -1,0 +1,2 @@
+`log.Logger.print` logs a message formatted from a format string and arguments, with the logger's context fields; a sink other than the default receives it rendered, cut at `log.max_print_len` bytes.
+`testing.WorkflowReplayer.Options.logger` sets the sink for the replayer's own lines and the replayed workflows' loggers, and `Options.log_during_replay` keeps `ctx.logger()` writing during replay. See [Replaying histories](https://github.com/mikeacjones/temporal-sdk-zig/blob/main/README.md#replaying-histories).

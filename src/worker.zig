@@ -51,7 +51,6 @@ const done_pb = proto.coresdk.workflow_completion;
 const task_pb = proto.coresdk.activity_task;
 const result_pb = proto.coresdk.activity_result;
 const builtin = @import("builtin");
-const log = std.log.scoped(.temporal);
 
 /// The smallest `Options.workflow_stack_size`: 64 KiB. `Worker.run` returns
 /// `error.InvalidOptions` (logged) for less.
@@ -270,7 +269,8 @@ pub const Options = struct {
     /// How long running activities and Nexus handlers may keep running after `stop` before
     /// they are canceled with reason `worker_shutdown`.
     graceful_shutdown_period: Io.Duration = .zero,
-    /// Where workflow and activity loggers write. Null uses the client's
+    /// Where workflow and activity loggers and the worker's own lines ("Started Worker",
+    /// poll and shutdown failures, ...) write. Null uses the client's
     /// (`client.Options.logger`). Borrowed: it must outlive the worker. Called concurrently
     /// from workflow and activity threads.
     logger: ?log_mod.Sink = null,
@@ -514,12 +514,12 @@ pub const Worker = struct {
     /// and pass `.registered` or `.with(receiver)`.
     pub fn registerActivityImpl(w: *Worker, registered: activity.Registered) RegisterActivityError!void {
         if (std.mem.startsWith(u8, registered.name, Instance.reserved_activity_prefix)) {
-            log.warn("registering activity type \"{s}\" failed: activity types starting with \"{s}\" are reserved for the SDK; rename the activity", .{ registered.name, Instance.reserved_activity_prefix });
+            w.logger().print(.warn, "registering activity type \"{f}\" failed: activity types starting with \"{s}\" are reserved for the SDK; rename the activity", .{ log_mod.escaped(registered.name), Instance.reserved_activity_prefix });
             return error.ReservedActivityName;
         }
         const gop = try w.activities.getOrPut(w.gpa, registered.name);
         if (gop.found_existing) {
-            log.warn("registering activity type \"{s}\" failed: the worker already has an activity registered under that name; register each name once (registerActivities names each method as its prefix plus the method name)", .{registered.name});
+            w.logger().print(.warn, "registering activity type \"{f}\" failed: the worker already has an activity registered under that name; register each name once (registerActivities names each method as its prefix plus the method name)", .{log_mod.escaped(registered.name)});
             return error.AlreadyRegistered;
         }
         gop.value_ptr.* = registered;
@@ -541,7 +541,7 @@ pub const Worker = struct {
         if (@hasDecl(Dynamic, "workflow_name"))
             @compileError("registerDynamicWorkflow takes a temporal.workflow.DynamicDef; register workflow \"" ++ Dynamic.workflow_name ++ "\" with registerWorkflow");
         if (w.dynamic_workflow != null) {
-            log.warn("registering a dynamic workflow failed: this worker already has one; a worker runs at most one dynamic workflow", .{});
+            w.logger().print(.warn, "registering a dynamic workflow failed: this worker already has one; a worker runs at most one dynamic workflow", .{});
             return error.AlreadyRegistered;
         }
         w.dynamic_workflow = Dynamic.registered;
@@ -562,7 +562,7 @@ pub const Worker = struct {
 
     fn registerDynamicActivityImpl(w: *Worker, registered: activity.Registered) error{AlreadyRegistered}!void {
         if (w.dynamic_activity != null) {
-            log.warn("registering a dynamic activity failed: this worker already has one; a worker runs at most one dynamic activity", .{});
+            w.logger().print(.warn, "registering a dynamic activity failed: this worker already has one; a worker runs at most one dynamic activity", .{});
             return error.AlreadyRegistered;
         }
         w.dynamic_activity = registered;
@@ -598,7 +598,7 @@ pub const Worker = struct {
     fn registerNexusServiceImpl(w: *Worker, registered: nexus.Registered) RegisterNexusServiceError!void {
         const gop = try w.nexus_services.getOrPut(w.gpa, registered.name);
         if (gop.found_existing) {
-            log.warn("registering Nexus service \"{s}\" failed: the worker already has a handler for that service; register each service once", .{registered.name});
+            w.logger().print(.warn, "registering Nexus service \"{f}\" failed: the worker already has a handler for that service; register each service once", .{log_mod.escaped(registered.name)});
             return error.AlreadyRegistered;
         }
         gop.value_ptr.* = registered;
@@ -691,7 +691,7 @@ pub const Worker = struct {
         defer if (!running) w.settleStart(true);
         if (!w.hasWorkflows() and !w.hasActivities() and !w.hasNexusServices()) return error.NothingRegistered;
         const registered: Registered = .{ .workflows = w.hasWorkflows(), .activities = w.hasActivities(), .nexus = w.hasNexusServices() };
-        try checkOptions(w.options, w.task_queue, registered);
+        try checkOptions(w.logger(), w.options, w.task_queue, registered);
         const strategy = try w.versioningStrategy();
         // Read while the worker connects and creates its core; `awaitDebugInfo` waits for it
         // before the worker polls, so no activity fails before it is done.
@@ -723,10 +723,10 @@ pub const Worker = struct {
         }
         const created_on = connected catch |err| {
             if (err == error.Stopped) {
-                log.info("Worker stopped before its client connected TaskQueue={s}", .{w.task_queue});
+                w.logger().info("Worker stopped before its client connected", .{ .TaskQueue = w.task_queue });
                 return;
             }
-            log.warn("starting the worker for task queue {s} failed: the client couldn't connect ({t})", .{ w.task_queue, err });
+            w.logger().print(.warn, "starting the worker for task queue {f} failed: the client couldn't connect ({t})", .{ log_mod.escaped(w.task_queue), err });
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.InvalidOptions => error.InvalidOptions,
@@ -795,11 +795,11 @@ pub const Worker = struct {
         // `awaitDebugInfo` checks `stopping` only while it waits for the read: check it here too,
         // so a run after `stop` never reports that it started.
         if (w.awaitDebugInfo() and !w.stopping.load(.acquire)) {
-            log.info("Started Worker Namespace={s} TaskQueue={s}", .{ w.client.namespace, w.task_queue });
-            if (host) |h| log.info("Worker hosts sessions TaskQueue={s} SessionTaskQueue={s} HostTaskQueue={s}", .{ w.task_queue, h.creation_queue, h.host_queue });
+            w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
+            if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
             running = true;
             w.settleStart(false);
-        } else log.info("Worker stopped before it polled TaskQueue={s}", .{w.task_queue});
+        } else w.logger().info("Worker stopped before it polled", .{ .TaskQueue = w.task_queue });
 
         var workflows_done = if (w.hasWorkflows()) try io_tasks.concurrent(w.io, workflowLoop, .{ w, core }) else null;
         // Once a loop polls a core, returning early would free the core worker under it: shut
@@ -854,7 +854,7 @@ pub const Worker = struct {
         for (cores) |c| {
             w.client.untrackWorker(c.core.ptr);
             c.core.finalizeShutdown(w.gpa, w.io, &message) catch |err| {
-                log.err("worker shutdown for task queue {s} failed: {s}", .{ c.task_queue, message orelse @errorName(err) });
+                w.logger().print(.err, "worker shutdown for task queue {f} failed: {f}", .{ log_mod.escaped(c.task_queue), log_mod.escaped(message orelse @errorName(err)) });
                 shutdown_failed = shutdown_failed orelse err;
                 // The next core's failure would overwrite it.
                 if (message) |m| w.gpa.free(m);
@@ -867,7 +867,7 @@ pub const Worker = struct {
             defer w.stop_mutex.unlock(w.io);
             break :poll_failed w.fatal;
         };
-        if (shutdown_failed == null) log.info("Stopped Worker Namespace={s} TaskQueue={s}", .{ w.client.namespace, w.task_queue });
+        if (shutdown_failed == null) w.logger().info("Stopped Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
         if (start_failed) |err| return err;
         if (poll_failed) |err| return err;
         if (shutdown_failed) |err| return err;
@@ -909,7 +909,7 @@ pub const Worker = struct {
     /// Reports a poll loop that couldn't start while others already poll, and shuts every
     /// core down so they drain.
     fn startFailed(w: *Worker, cores: []const ActivityCore, comptime what: []const u8, task_queue: []const u8, err: RunError) void {
-        log.warn("starting " ++ what ++ " for task queue {s} failed, stopping the worker: {t}", .{ task_queue, err });
+        w.logger().print(.warn, "starting " ++ what ++ " for task queue {f} failed, stopping the worker: {t}", .{ log_mod.escaped(task_queue), err });
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
         w.notifyActivitiesOfStop();
@@ -928,34 +928,34 @@ pub const Worker = struct {
 
     /// Returns `error.InvalidOptions`, logging the option and why, for options the core
     /// would reject or misread, or that contradict each other. `coreOptions` relies on it.
-    fn checkOptions(o: Options, task_queue: []const u8, registered: Registered) error{InvalidOptions}!void {
+    fn checkOptions(sdk_log: log_mod.Logger, o: Options, task_queue: []const u8, registered: Registered) error{InvalidOptions}!void {
         // A coroutine's arguments and header go at the top of its stack; a stack too small
         // for them would be written outside its mapping.
         if (o.workflow_stack_size < min_workflow_stack_size) {
-            log.warn("worker for task queue {s}: workflow_stack_size is {d}; it must be at least {d} (worker.min_workflow_stack_size)", .{ task_queue, o.workflow_stack_size, min_workflow_stack_size });
+            sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it must be at least {d} (worker.min_workflow_stack_size)", .{ log_mod.escaped(task_queue), o.workflow_stack_size, min_workflow_stack_size });
             return error.InvalidOptions;
         }
         if (Scheduler.stackMappingLen(o.workflow_stack_size) == null) {
-            log.warn("worker for task queue {s}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ task_queue, o.workflow_stack_size });
+            sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ log_mod.escaped(task_queue), o.workflow_stack_size });
             return error.InvalidOptions;
         }
         if (o.sessions) |s| {
             if (s.max_concurrent_sessions == 0) {
-                log.warn("worker for task queue {s}: sessions.max_concurrent_sessions must be positive", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: sessions.max_concurrent_sessions must be positive", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             }
             if (!o.poll_activity_tasks) {
-                log.warn("worker for task queue {s}: poll_activity_tasks = false can't be combined with sessions, whose activities arrive through task queues", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: poll_activity_tasks = false can't be combined with sessions, whose activities arrive through task queues", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             }
         }
         if (!o.poll_activity_tasks and registered.activities and !registered.workflows) {
-            log.warn("worker for task queue {s}: poll_activity_tasks = false runs activities only as local activities of this worker's workflows, and no workflow is registered", .{task_queue});
+            sdk_log.print(.warn, "worker for task queue {f}: poll_activity_tasks = false runs activities only as local activities of this worker's workflows, and no workflow is registered", .{log_mod.escaped(task_queue)});
             return error.InvalidOptions;
         }
         inline for (.{ "max_activities_per_second", "max_task_queue_activities_per_second" }) |name| {
             if (@field(o, name)) |rate| if (!(rate > 0) or !std.math.isNormal(rate)) {
-                log.warn("worker for task queue {s}: " ++ name ++ " is {d}; it must be a positive, finite number, or null for no limit", .{ task_queue, rate });
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {d}; it must be a positive, finite number, or null for no limit", .{ log_mod.escaped(task_queue), rate });
                 return error.InvalidOptions;
             };
         }
@@ -964,51 +964,51 @@ pub const Worker = struct {
         // overflow panics its activity poller, and no activity ever starts. A spacing below
         // 2^61 seconds keeps now + 2/rate under 2^62 seconds plus the uptime.
         if (o.max_activities_per_second) |rate| if (1 / rate >= max_poll_spacing_seconds) {
-            log.warn("worker for task queue {s}: max_activities_per_second is {e}; it must be at least one activity per 2^61 seconds (about 4.4e-19 per second), or null for no limit", .{ task_queue, rate });
+            sdk_log.print(.warn, "worker for task queue {f}: max_activities_per_second is {e}; it must be at least one activity per 2^61 seconds (about 4.4e-19 per second), or null for no limit", .{ log_mod.escaped(task_queue), rate });
             return error.InvalidOptions;
         };
         inline for (.{ "sticky_schedule_to_start_timeout", "default_heartbeat_throttle_interval", "max_heartbeat_throttle_interval" }) |name| {
             const d: Io.Duration = @field(o, name);
             if (d.nanoseconds < 0) {
-                log.warn("worker for task queue {s}: " ++ name ++ " is {f}; it must not be negative", .{ task_queue, d });
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {f}; it must not be negative", .{ log_mod.escaped(task_queue), d });
                 return error.InvalidOptions;
             }
         }
         if (o.deadlock_detection_timeout) |d| if (d.nanoseconds <= 0) {
-            log.warn("worker for task queue {s}: deadlock_detection_timeout is {f}; it must be positive, or null to turn deadlock detection off", .{ task_queue, d });
+            sdk_log.print(.warn, "worker for task queue {f}: deadlock_detection_timeout is {f}; it must be positive, or null to turn deadlock detection off", .{ log_mod.escaped(task_queue), d });
             return error.InvalidOptions;
         };
         if (o.default_heartbeat_throttle_interval.nanoseconds > o.max_heartbeat_throttle_interval.nanoseconds) {
-            log.warn("worker for task queue {s}: default_heartbeat_throttle_interval ({f}) must not be above max_heartbeat_throttle_interval ({f})", .{ task_queue, o.default_heartbeat_throttle_interval, o.max_heartbeat_throttle_interval });
+            sdk_log.print(.warn, "worker for task queue {f}: default_heartbeat_throttle_interval ({f}) must not be above max_heartbeat_throttle_interval ({f})", .{ log_mod.escaped(task_queue), o.default_heartbeat_throttle_interval, o.max_heartbeat_throttle_interval });
             return error.InvalidOptions;
         }
         inline for (.{ "workflow_task_poller_behavior", "activity_task_poller_behavior", "nexus_task_poller_behavior" }) |name| {
-            if (@field(o, name)) |behavior| try checkPollerBehavior(behavior, name, task_queue);
+            if (@field(o, name)) |behavior| try checkPollerBehavior(sdk_log, behavior, name, task_queue);
         }
         const ratio = o.nonsticky_to_sticky_poll_ratio;
         if (!(ratio >= 0 and ratio <= 1)) {
-            log.warn("worker for task queue {s}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ task_queue, ratio });
+            sdk_log.print(.warn, "worker for task queue {f}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), ratio });
             return error.InvalidOptions;
         }
     }
 
-    fn checkPollerBehavior(behavior: PollerBehavior, comptime name: []const u8, task_queue: []const u8) error{InvalidOptions}!void {
+    fn checkPollerBehavior(sdk_log: log_mod.Logger, behavior: PollerBehavior, comptime name: []const u8, task_queue: []const u8) error{InvalidOptions}!void {
         switch (behavior) {
             .simple_maximum => |m| if (m == 0) {
-                log.warn("worker for task queue {s}: " ++ name ++ ".simple_maximum is 0; it must be positive", .{task_queue});
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".simple_maximum is 0; it must be positive", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             },
             .autoscaling => |a| {
                 if (a.minimum == 0) {
-                    log.warn("worker for task queue {s}: " ++ name ++ ".autoscaling.minimum is 0; it must be positive", .{task_queue});
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.minimum is 0; it must be positive", .{log_mod.escaped(task_queue)});
                     return error.InvalidOptions;
                 }
                 if (a.maximum < a.minimum) {
-                    log.warn("worker for task queue {s}: " ++ name ++ ".autoscaling.maximum is {d}; it must be at least minimum ({d})", .{ task_queue, a.maximum, a.minimum });
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.maximum is {d}; it must be at least minimum ({d})", .{ log_mod.escaped(task_queue), a.maximum, a.minimum });
                     return error.InvalidOptions;
                 }
                 if (a.initial < a.minimum or a.initial > a.maximum) {
-                    log.warn("worker for task queue {s}: " ++ name ++ ".autoscaling.initial is {d}; it must be from minimum ({d}) to maximum ({d})", .{ task_queue, a.initial, a.minimum, a.maximum });
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".autoscaling.initial is {d}; it must be from minimum ({d}) to maximum ({d})", .{ log_mod.escaped(task_queue), a.initial, a.minimum, a.maximum });
                     return error.InvalidOptions;
                 }
             },
@@ -1114,12 +1114,12 @@ pub const Worker = struct {
     /// Creates and validates a core worker; logs and returns the error on failure.
     fn createCore(w: *Worker, connection: bridge.Connection, options: bridge.Worker.Options, message: *?[]u8) RunError!bridge.Worker {
         const core = bridge.Worker.init(w.gpa, connection, options, message) catch |err| {
-            log.err("creating the worker for task queue {s} failed: {s}", .{ options.task_queue, message.* orelse @errorName(err) });
+            w.logger().print(.err, "creating the worker for task queue {f} failed: {f}", .{ log_mod.escaped(options.task_queue), log_mod.escaped(message.* orelse @errorName(err)) });
             return err;
         };
         errdefer w.freeUnpolledCore(core, options.task_queue, options.task_types);
         core.validate(w.gpa, w.io, message) catch |err| {
-            log.err("worker validation for task queue {s} failed: {s}", .{ options.task_queue, message.* orelse @errorName(err) });
+            w.logger().print(.err, "worker validation for task queue {f} failed: {f}", .{ log_mod.escaped(options.task_queue), log_mod.escaped(message.* orelse @errorName(err)) });
             return err;
         };
         return core;
@@ -1153,7 +1153,7 @@ pub const Worker = struct {
             polled.deinit();
         };
         core.finalizeShutdown(w.gpa, w.io, &message) catch |err| {
-            log.warn("shutting down the unstarted worker for task queue {s} failed: {s}", .{ task_queue, message orelse @errorName(err) });
+            w.logger().print(.warn, "shutting down the unstarted worker for task queue {f} failed: {f}", .{ log_mod.escaped(task_queue), log_mod.escaped(message orelse @errorName(err)) });
         };
         core.deinit();
     }
@@ -1184,13 +1184,13 @@ pub const Worker = struct {
         const d = o.deployment orelse {
             if (!o.use_build_id_versioning) return .{ .none = .{ .build_id = o.build_id } };
             if (o.build_id.len == 0) {
-                log.warn("worker for task queue {s}: use_build_id_versioning requires a build_id", .{w.task_queue});
+                w.logger().print(.warn, "worker for task queue {f}: use_build_id_versioning requires a build_id", .{log_mod.escaped(w.task_queue)});
                 return error.InvalidOptions;
             }
             return .{ .legacy_build_id = .{ .build_id = o.build_id } };
         };
         if (o.build_id.len > 0 or o.use_build_id_versioning) {
-            log.warn("worker for task queue {s}: build_id and use_build_id_versioning must be unset with deployment; set the build ID in deployment.build_id", .{w.task_queue});
+            w.logger().print(.warn, "worker for task queue {f}: build_id and use_build_id_versioning must be unset with deployment; set the build ID in deployment.build_id", .{log_mod.escaped(w.task_queue)});
             return error.InvalidOptions;
         }
         if (d.use_worker_versioning and d.default_versioning_behavior == .unspecified) {
@@ -1202,7 +1202,7 @@ pub const Worker = struct {
                 try missing.appendSlice(w.gpa, kv.key_ptr.*);
             };
             if (missing.items.len > 0) {
-                log.warn("worker for task queue {s} in deployment {s}: workflows {s} declare no versioning behavior; declare one with temporal.workflow.DefWithOptions or set deployment.default_versioning_behavior", .{ w.task_queue, d.deployment_name, missing.items });
+                w.logger().print(.warn, "worker for task queue {f} in deployment {f}: workflows {f} declare no versioning behavior; declare one with temporal.workflow.DefWithOptions or set deployment.default_versioning_behavior", .{ log_mod.escaped(w.task_queue), log_mod.escaped(d.deployment_name), log_mod.escaped(missing.items) });
                 return error.InvalidOptions;
             }
         }
@@ -1276,7 +1276,7 @@ pub const Worker = struct {
     /// Reports a failed poll from a poll loop: the core has already retried what it considers
     /// transient, so the worker logs it, records it for `run` to return, and shuts the run down.
     fn pollFailed(w: *Worker, kind: PollKind, task_queue: []const u8, err: PollError, detail: ?[]const u8) void {
-        log.err("polling for {t} tasks on task queue {s} failed: {s}; stopping the worker", .{ kind, task_queue, detail orelse @errorName(err) });
+        w.logger().print(.err, "polling for {t} tasks on task queue {f} failed: {f}; stopping the worker", .{ kind, log_mod.escaped(task_queue), log_mod.escaped(detail orelse @errorName(err)) });
         w.recordPollFailure(kind, task_queue, err, detail);
     }
 
@@ -1379,7 +1379,7 @@ fn workflowLoop(w: *Worker, core: bridge.Worker) void {
             continue;
         } orelse break;
         group.concurrent(w.io, processActivation, .{ &runner, core, w.io, polled }) catch {
-            log.warn("no thread available for a workflow activation; processing it on the polling thread", .{});
+            w.logger().print(.warn, "no thread available for a workflow activation; processing it on the polling thread", .{});
             processActivation(&runner, core, w.io, polled);
         };
     }
@@ -1426,12 +1426,14 @@ pub const WorkflowRunner = struct {
     propagators: []const propagation.ContextPropagator = &.{},
     /// Borrowed; see `Options.interceptors`.
     interceptors: []const interceptor.Worker = &.{},
-    /// Receives the runner's own records (evictions, activations it couldn't answer) and the
-    /// workflows' loggers.
+    /// Receives the runner's own records (evictions, activations it couldn't answer, failing
+    /// workflow tasks) and the workflows' loggers.
     logger: log_mod.Sink = .std_log,
     log_during_replay: bool = false,
     /// Borrowed; see `Client.metrics`.
     metrics: metrics_mod.Handler = .noop,
+    /// For the SDK's use; see `Instance.Options.metrics_during_replay`. Only the replayer sets it.
+    metrics_during_replay: bool = false,
     /// See `Instance.Options.send_versioning_behavior`.
     send_versioning_behavior: bool = false,
     /// Guards `runs` and each entry's `busy`. Held only to look up, insert, or remove an entry:
@@ -1499,6 +1501,11 @@ pub const WorkflowRunner = struct {
 
     /// Room for the fallback failed completion: half for building it, half for its encoding.
     const fallback_buffer_size = 1024;
+
+    /// A logger with no context fields on `logger`, for the runner's own diagnostics.
+    fn sdkLog(r: *const WorkflowRunner) log_mod.Logger {
+        return .{ .sink = r.logger };
+    }
 
     pub fn deinit(r: *WorkflowRunner) void {
         var it = r.runs.iterator();
@@ -1700,7 +1707,7 @@ pub const WorkflowRunner = struct {
                 defer r.mutex.unlock(io);
                 if (r.runs.get(act.run_id)) |run| if (run.busy) break :blk error.RunBusy;
                 break :blk r.runs.fetchRemove(act.run_id);
-            } catch return .{ .completion = try busyFailure(a, act.run_id) };
+            } catch return .{ .completion = try r.busyFailure(a, act.run_id) };
             const run: ?CachedRun = if (removed) |kv| kv.value else null;
             if (r.on_evict) |cb|
                 cb(r.on_evict_ctx, v.remove_from_cache.reason, v.remove_from_cache.message)
@@ -1710,18 +1717,18 @@ pub const WorkflowRunner = struct {
             return .{ .completion = .{ .run_id = act.run_id, .status = .{ .successful = .{} } }, .eviction = true };
         };
 
-        const cached = r.acquire(act.run_id, io) catch return .{ .completion = try busyFailure(a, act.run_id) };
+        const cached = r.acquire(act.run_id, io) catch return .{ .completion = try r.busyFailure(a, act.run_id) };
         const inst = cached orelse blk: {
             const init = for (act.jobs.items) |job| {
                 if (job.variant) |v| if (v == .initialize_workflow) break v.initialize_workflow;
-            } else return .{ .completion = try taskFailure(a, act.run_id, "activation for a workflow run that is not cached and has no InitializeWorkflow job") };
+            } else return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "activation for a workflow run that is not cached and has no InitializeWorkflow job") };
             const entry = r.workflows.get(init.workflow_type) orelse r.dynamic_workflow orelse {
                 const known = try registeredNames(a, r.workflows.*);
-                return .{ .completion = try taskFailure(a, act.run_id, try std.fmt.allocPrint(a, "workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
+                return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
             };
             break :blk r.insert(act.run_id, init, entry, io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.RunBusy => return .{ .completion = try busyFailure(a, act.run_id) },
+                error.RunBusy => return .{ .completion = try r.busyFailure(a, act.run_id) },
             };
         };
         // An abandoned run is no longer in `runs`, and its instance is already freed.
@@ -1731,7 +1738,7 @@ pub const WorkflowRunner = struct {
         r.decodeActivation(&act, cached, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The task fails and is retried; the workflow never sees undecoded payloads.
-            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(a, act.run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err})) },
+            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err})) },
         };
         const activated = switch (r.activateWatched(inst, &act, a, io, sender)) {
             .returned => |result| result,
@@ -1740,11 +1747,11 @@ pub const WorkflowRunner = struct {
                 return .{ .completion = .{ .run_id = act.run_id }, .discarded = true };
             },
         };
-        var completion = activated catch |err| return .{ .completion = try taskFailure(a, act.run_id, try std.fmt.allocPrint(a, "workflow activation failed: {t}", .{err})) };
+        var completion = activated catch |err| return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow activation failed: {t}", .{err})) };
         if (r.encode_failure_attributes) try encodeCompletionAttributes(&completion, a);
         r.encodeCompletionPayloads(&completion, inst, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(a, act.run_id, try std.fmt.allocPrint(a, "encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
+            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
         };
         return .{ .completion = completion };
     }
@@ -1859,8 +1866,11 @@ pub const WorkflowRunner = struct {
         var fallback_buf: [fallback_buffer_size]u8 = undefined;
         var limit_buf: [64]u8 = undefined;
         const limit = std.fmt.bufPrint(&limit_buf, "{f}", .{w.limit}) catch unreachable;
-        const message = deadlockMessage(a, workflow_type, limit) catch "workflow code ran longer than worker.Options.deadlock_detection_timeout without returning to the workflow scheduler";
-        r.logger.log(.err, message, &.{
+        const message = deadlockMessage(a, workflow_type, limit) catch deadlock_fallback_message;
+        // A dynamic workflow runs whatever type a client names, so the logged text escapes it,
+        // and falls back to the constant text, not `message`, which holds the type as it is.
+        const logged = deadlockText(a, "{f}", log_mod.escaped(workflow_type), limit) catch deadlock_fallback_message;
+        r.logger.log(.err, logged, &.{
             .{ .key = "workflow_id", .value = workflow_id },
             .{ .key = "run_id", .value = w.run_id },
             .{ .key = "workflow_type", .value = workflow_type },
@@ -1870,8 +1880,18 @@ pub const WorkflowRunner = struct {
         w.sender.send(w.sender.ctx, w.run_id, response);
     }
 
+    /// The deadlock message when the one naming the workflow type cannot be allocated.
+    const deadlock_fallback_message = "workflow code ran longer than worker.Options.deadlock_detection_timeout without returning to the workflow scheduler";
+
+    /// The failure message of a deadlocked task, naming `workflow_type` as it is.
     fn deadlockMessage(a: Allocator, workflow_type: []const u8, limit: []const u8) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(a, "potential deadlock: workflow code of type \"{s}\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
+        return deadlockText(a, "{s}", workflow_type, limit);
+    }
+
+    /// The deadlock message with `workflow_type` written with `spec`: `{s}` for the failure,
+    /// `{f}` with `log_mod.escaped` for the log record.
+    fn deadlockText(a: Allocator, comptime spec: []const u8, workflow_type: anytype, limit: []const u8) error{OutOfMemory}![]const u8 {
+        return std.fmt.allocPrint(a, "potential deadlock: workflow code of type \"" ++ spec ++ "\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
     }
 
     fn deadlockResponse(r: *WorkflowRunner, a: Allocator, run_id: []const u8, message: []const u8) error{OutOfMemory}!Response {
@@ -1934,6 +1954,7 @@ pub const WorkflowRunner = struct {
             .propagators = r.propagators,
             .interceptors = r.interceptors,
             .metrics = r.metrics,
+            .metrics_during_replay = r.metrics_during_replay,
             .send_versioning_behavior = r.send_versioning_behavior,
         });
         errdefer inst.destroy();
@@ -1953,8 +1974,8 @@ pub const WorkflowRunner = struct {
         return inst;
     }
 
-    fn busyFailure(a: Allocator, run_id: []const u8) !done_pb.WorkflowActivationCompletion {
-        return taskFailure(a, run_id, try std.fmt.allocPrint(a, "workflow run {s} received an activation while another was still being processed; the core must send one at a time", .{run_id}));
+    fn busyFailure(r: *const WorkflowRunner, a: Allocator, run_id: []const u8) !done_pb.WorkflowActivationCompletion {
+        return taskFailure(r.sdkLog(), a, run_id, try std.fmt.allocPrint(a, "workflow run {s} received an activation while another was still being processed; the core must send one at a time", .{run_id}));
     }
 
     /// Logs an eviction at a level that fits its reason: error for what needs a code or
@@ -2144,8 +2165,8 @@ fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Conte
     return .{ .values = &inst.propagated, .namespace = namespace, .workflow_id = inst.info.workflow_id, .workflow_type = inst.info.workflow_type };
 }
 
-fn taskFailure(a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
-    log.warn("failing workflow task: {s}", .{message});
+fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
+    sdk_log.print(.warn, "failing workflow task: {f}", .{log_mod.escaped(message)});
     return .{ .run_id = run_id, .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{ .message = message }) } } };
 }
 
@@ -2174,7 +2195,7 @@ fn activityLoop(w: *Worker, core: bridge.Worker, task_queue: []const u8) void {
         // One loop per core, and a `run` has at most as many cores as slots; only `run`
         // called again while running fills them.
         const i = std.mem.indexOfScalar(?*RunningActivities, &w.activity_runs, null) orelse {
-            log.warn("worker for task queue {s}: more activity loops than expected (is run called twice at once?); activities on {s} won't see the worker stop", .{ w.task_queue, task_queue });
+            w.logger().print(.warn, "worker for task queue {f}: more activity loops than expected (is run called twice at once?); activities on {f} won't see the worker stop", .{ log_mod.escaped(w.task_queue), log_mod.escaped(task_queue) });
             break :slot null;
         };
         w.activity_runs[i] = &running;
@@ -2199,7 +2220,7 @@ fn activityLoop(w: *Worker, core: bridge.Worker, task_queue: []const u8) void {
         // activity slots bound how many run at once. Never run on this thread: the cancel for
         // an activity arrives in a later poll of this loop, as do other activities' tasks.
         group.concurrent(w.io, superviseActivity, .{ w, core, &running, run }) catch
-            finishActivity(w, core, &running, run, noThreadForActivity(run));
+            finishActivity(w, core, &running, run, noThreadForActivity(w.logger(), run));
     }
     group.await(w.io) catch {};
 }
@@ -2304,9 +2325,9 @@ fn sendActivityCompletion(w: *Worker, core: bridge.Worker, completion: []const u
             var cell: [256]u8 = undefined;
             var fba: std.heap.FixedBufferAllocator = .init(&cell);
             core.completeActivityTask(fba.allocator(), w.io, completion, null) catch |e|
-                log.err("completing an activity task failed: {t}", .{e});
+                w.logger().print(.err, "completing an activity task failed: {t}", .{e});
         },
-        error.CompletionFailed => log.err("completing an activity task failed: {s}", .{message orelse @errorName(err)}),
+        error.CompletionFailed => w.logger().print(.err, "completing an activity task failed: {f}", .{log_mod.escaped(message orelse @errorName(err))}),
     };
 }
 
@@ -2326,13 +2347,13 @@ fn deliverActivityCancel(w: *Worker, running: *RunningActivities, token: []const
     const r = cancelReason(reason);
     // A run that already finished has nothing to cancel.
     const target = running.map.get(token) orelse {
-        log.debug("a cancel task ({t}) arrived for an activity this worker is not running; ignoring it", .{r});
+        w.logger().print(.debug, "a cancel task ({t}) arrived for an activity this worker is not running; ignoring it", .{r});
         return;
     };
     if (target.ctx.setCancelReason(r)) {
-        log.debug("activity {s}: cancel task received ({t}); waking its supervisor", .{ target.start.activity_id, r });
+        w.logger().print(.debug, "activity {f}: cancel task received ({t}); waking its supervisor", .{ log_mod.escaped(target.start.activity_id), r });
         target.wake.set(w.io);
-    } else log.debug("activity {s}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ target.start.activity_id, r, target.ctx.cancelReason().? });
+    } else w.logger().print(.debug, "activity {f}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ log_mod.escaped(target.start.activity_id), r, target.ctx.cancelReason().? });
 }
 
 /// Takes a polled activity task. Returns a new run for a Start task, tracked in `running` so
@@ -2448,12 +2469,12 @@ fn cancelReason(reason: task_pb.ActivityCancelReason) activity.CancelReason {
 /// couldn't be canceled.
 fn superviseActivity(w: *Worker, core: bridge.Worker, running: *RunningActivities, run: *RunningActivity) void {
     const outcome = blk: {
-        var task = io_tasks.concurrent(w.io, callActivity, .{ w, core, run }) catch break :blk noThreadForActivity(run);
+        var task = io_tasks.concurrent(w.io, callActivity, .{ w, core, run }) catch break :blk noThreadForActivity(w.logger(), run);
         run.wake.waitUncancelable(w.io);
         const reason = run.ctx.cancelReason() orelse break :blk task.await(w.io);
-        log.debug("activity {s}: canceling its task ({t})", .{ run.start.activity_id, reason });
+        w.logger().print(.debug, "activity {f}: canceling its task ({t})", .{ log_mod.escaped(run.start.activity_id), reason });
         const outcome = task.cancel(w.io);
-        log.debug("activity {s}: its task returned after the cancel", .{run.start.activity_id});
+        w.logger().print(.debug, "activity {f}: its task returned after the cancel", .{log_mod.escaped(run.start.activity_id)});
         break :blk outcome;
     };
     finishActivity(w, core, running, run, outcome);
@@ -2465,8 +2486,8 @@ const no_thread_failure_type = "NoThreadAvailable";
 
 /// The result of an activity attempt the worker's Io has no thread for: a retryable failure,
 /// so the activity's retry policy runs it again.
-fn noThreadForActivity(run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
-    log.warn("no thread available for activity {s}; failing the attempt so it is retried", .{run.start.activity_id});
+fn noThreadForActivity(sdk_log: log_mod.Logger, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
+    sdk_log.print(.warn, "no thread available for activity {f}; failing the attempt so it is retried", .{log_mod.escaped(run.start.activity_id)});
     const a = run.arena.allocator();
     return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
         .message = try std.fmt.allocPrint(a, "the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
@@ -2557,7 +2578,7 @@ const Heartbeats = struct {
         // Runs with cancels blocked (`activity.Context.heartbeat`): a codec waiting here can't
         // take the activity's cancel.
         converter.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.w.client.codecs, a, h.w.io, h.codec_context) catch |err| {
-            log.warn("recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
+            h.w.logger().print(.warn, "recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
             return;
         };
         var encoded: Io.Writer.Allocating = .init(a);
@@ -2565,7 +2586,7 @@ const Heartbeats = struct {
         var message: ?[]u8 = null;
         defer if (message) |m| h.w.gpa.free(m);
         h.core.recordActivityHeartbeat(h.w.gpa, encoded.written(), &message) catch {
-            log.warn("recording an activity heartbeat failed: {s}", .{message orelse "unknown error"});
+            h.w.logger().print(.warn, "recording an activity heartbeat failed: {f}", .{log_mod.escaped(message orelse "unknown error")});
         };
     }
 
@@ -2590,7 +2611,7 @@ const Heartbeats = struct {
         var scratch: std.heap.ArenaAllocator = .init(h.w.gpa);
         defer scratch.deinit();
         const response = h.w.client.recordWorkerHeartbeat(scratch.allocator(), h.task_token, h.last, h.codec_context) catch |err| {
-            log.debug("asking whether a paused or reset activity was canceled failed: {t}", .{err});
+            h.w.logger().print(.debug, "asking whether a paused or reset activity was canceled failed: {t}", .{err});
             return false;
         };
         return response.cancel_requested;
@@ -2627,7 +2648,7 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
     ctx.arena = a;
     ctx.info_ = activityInfo(start, run.task_queue, run.task_token);
     ctx.info_.session_id = if (ctx.header_.value([]const u8, a, Instance.session_id_header)) |id| id orelse "" else |err| blk: {
-        log.warn("activity {s}: its session ID header doesn't decode: {t}", .{ start.activity_id, err });
+        w.logger().print(.warn, "activity {f}: its session ID header doesn't decode: {t}", .{ log_mod.escaped(start.activity_id), err });
         break :blk "";
     };
     ctx.logger_ = try (log_mod.Logger{ .sink = w.logSink() }).with(a, .{
@@ -2641,12 +2662,14 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
         .WorkflowID = execution.workflow_id,
         .RunID = execution.run_id,
     });
-    ctx.metrics_ = try w.client.metrics().with(.{
-        .namespace = w.client.namespace,
-        .task_queue = run.task_queue,
-        .activity_type = start.activity_type,
-        .workflow_type = start.workflow_type,
-    });
+    // As for the logger, a standalone activity gets no workflow_type attribute.
+    const metric_attributes = [_]metrics_mod.Attribute{
+        .{ .key = "namespace", .value = .{ .string = w.client.namespace } },
+        .{ .key = "task_queue", .value = .{ .string = run.task_queue } },
+        .{ .key = "activity_type", .value = .{ .string = start.activity_type } },
+        .{ .key = "workflow_type", .value = .{ .string = start.workflow_type } },
+    };
+    ctx.metrics_ = try w.client.metrics().with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
     defer ctx.metrics_.deinit();
     var heartbeats: Heartbeats = .{ .w = w, .core = core, .task_token = run.task_token, .codec_context = run.resultCodecContext(), .last = start.heartbeat_details.items, .last_arena = .init(w.gpa) };
     defer heartbeats.deinit();
@@ -2966,7 +2989,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
     const sink_logger: log_mod.Logger = .{ .sink = w.logSink() };
     // `head.token` borrows `polled`: every failure below that uses it comes before the free.
     const head = NexusTaskHead.read(polled.bytes()) orelse {
-        log.err("a Nexus task on task queue {s} with no task token; it can't be completed", .{w.task_queue});
+        w.logger().print(.err, "a Nexus task on task queue {f} with no task token; it can't be completed", .{log_mod.escaped(w.task_queue)});
         polled.deinit();
         return null;
     };
@@ -2979,7 +3002,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .task => {},
     }
     const req = w.gpa.create(NexusRequest) catch {
-        log.err("out of memory receiving a Nexus task on task queue {s}; failing the request as retryable", .{w.task_queue});
+        w.logger().print(.err, "out of memory receiving a Nexus task on task queue {f}; failing the request as retryable", .{log_mod.escaped(w.task_queue)});
         failNexusTask(w, core, head.token, .{ .type = .internal, .retry = .retryable, .message = "the worker ran out of memory receiving the Nexus request" }, sink_logger);
         polled.deinit();
         return null;
@@ -3004,7 +3027,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .cancel_task => null,
     } else null;
     const polled_task = request_task orelse {
-        log.err("a Nexus task on task queue {s} read as a request decoded as something else; failing it as a bad request", .{w.task_queue});
+        w.logger().print(.err, "a Nexus task on task queue {f} read as a request decoded as something else; failing it as a bad request", .{log_mod.escaped(w.task_queue)});
         failNexusTask(w, core, head.token, .{ .type = .bad_request, .retry = .non_retryable, .message = "the worker couldn't decode the Nexus request: it holds no request" }, sink_logger);
         return null;
     };
@@ -3037,7 +3060,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
     }
     // Untracked, the request couldn't be reached by a cancel from the core or the worker's
     // shutdown, so it doesn't run at all.
-    log.err("out of memory tracking a Nexus request on task queue {s} for cancellation; failing it as retryable", .{w.task_queue});
+    w.logger().print(.err, "out of memory tracking a Nexus request on task queue {f} for cancellation; failing it as retryable", .{log_mod.escaped(w.task_queue)});
     failNexusTask(w, core, head.token, .{ .type = .internal, .retry = .retryable, .message = "the worker ran out of memory tracking the Nexus request for cancellation" }, req.ctx.logger_);
     return null;
 }
@@ -3049,11 +3072,11 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
 /// internal error, so the caller retries it. Uses no heap, since it may run out of memory.
 fn failUndecodableNexusTask(w: *Worker, core: bridge.Worker, bytes: []const u8, err: anyerror) void {
     const token = if (runId(bytes)) |response| runId(response) else null;
-    const t = token orelse return log.err("decoding a Nexus task on task queue {s} failed: {t}; it has no task token to complete it with", .{ w.task_queue, err });
+    const t = token orelse return w.logger().print(.err, "decoding a Nexus task on task queue {f} failed: {t}; it has no task token to complete it with", .{ log_mod.escaped(w.task_queue), err });
     if (err == error.OutOfMemory)
-        log.err("out of memory decoding a Nexus task on task queue {s}; failing the request as retryable", .{w.task_queue})
+        w.logger().print(.err, "out of memory decoding a Nexus task on task queue {f}; failing the request as retryable", .{log_mod.escaped(w.task_queue)})
     else
-        log.warn("decoding a Nexus task on task queue {s} failed: {t}; failing the request as a bad request", .{ w.task_queue, err });
+        w.logger().print(.warn, "decoding a Nexus task on task queue {f} failed: {t}; failing the request as a bad request", .{ log_mod.escaped(w.task_queue), err });
     var message_buf: [512]u8 = undefined;
     const e = undecodableNexusError(err, w.task_queue, &message_buf);
     failNexusTask(w, core, t, e, .{ .sink = w.logSink() });
@@ -3568,11 +3591,31 @@ const SignalWatcher = struct {
         while (true) {
             const n = std.c.read(read_fd, &byte, 1);
             if (n <= 0 or byte[0] == 'q') return;
-            log.info("Worker received a stop signal, shutting down", .{});
             mutex.lockUncancelable(io);
             defer mutex.unlock(io);
+            logStopSignal();
             var it = workers.first;
             while (it) |node| : (it = node.next) @as(*Node, @fieldParentPtr("node", node)).worker.stop();
+        }
+    }
+
+    /// Writes the stop-signal record once to each distinct sink (same `ptr` and `log`) of
+    /// the registered workers, so workers sharing a sink give one line. Called with `mutex`
+    /// held.
+    fn logStopSignal() void {
+        var it = workers.first;
+        while (it) |node| : (it = node.next) {
+            const sink = @as(*Node, @fieldParentPtr("node", node)).worker.logSink();
+            const repeated = repeated: {
+                var earlier = workers.first;
+                while (earlier) |e| : (earlier = e.next) {
+                    if (e == node) break :repeated false;
+                    const s = @as(*Node, @fieldParentPtr("node", e)).worker.logSink();
+                    if (s.ptr == sink.ptr and s.vtable.log == sink.vtable.log) break :repeated true;
+                }
+                break :repeated false;
+            };
+            if (!repeated) (log_mod.Logger{ .sink = sink }).info("Worker received a stop signal, shutting down", .{});
         }
     }
 };
@@ -3580,6 +3623,14 @@ const SignalWatcher = struct {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+/// A client left undefined but for `logger`, which a worker's diagnostics read, for tests
+/// whose worker never uses its client otherwise.
+fn undefinedClient() client_mod.Client {
+    var c: client_mod.Client = undefined;
+    c.logger = .std_log;
+    return c;
+}
 
 const HelloTest = struct {
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
@@ -3767,7 +3818,7 @@ test "a worker stopped before run on a client from init returns from run at once
 }
 
 test "registering an activity type with the SDK's reserved prefix is rejected" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "reserved", .{});
     defer w.deinit();
     const Impostor = activity.Def(Instance.side_effect_activity_type, HelloTest.greet);
@@ -3796,7 +3847,7 @@ const NexusTest = struct {
 };
 
 test "registered Nexus services are found by service and operation name, once each" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "nexus", .{});
     defer w.deinit();
     var counter: Counter = .{ .step = 7 };
@@ -3859,7 +3910,7 @@ fn invokeRegistered(w: *Worker, arena: Allocator, name: []const u8, args: anytyp
 }
 
 test "registerActivities registers each activity method under the prefix, bound to the instance" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "struct", .{});
     defer w.deinit();
     var counter: Counter = .{ .step = 3 };
@@ -3890,7 +3941,7 @@ test "registerActivities leaves a struct's dynamic method to registerDynamicActi
             return std.fmt.allocPrint(ctx.allocator(), "{d} arguments", .{args.len()});
         }
     };
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "struct", .{});
     defer w.deinit();
     var router: Router = .{};
@@ -3909,7 +3960,7 @@ test "registerActivities leaves a struct's dynamic method to registerDynamicActi
 }
 
 test "registerActivities rejects a prefix already registered or reserved for the SDK" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "struct", .{});
     defer w.deinit();
     var counter: Counter = .{ .step = 1 };
@@ -3921,7 +3972,7 @@ test "registerActivities rejects a prefix already registered or reserved for the
 }
 
 test "registerActivities keeps the methods registered before a failing one" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "struct", .{});
     defer w.deinit();
     var counter: Counter = .{ .step = 1 };
@@ -3935,7 +3986,7 @@ test "registerActivities keeps the methods registered before a failing one" {
 }
 
 test "one function registered under two names runs under each" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "aliases", .{});
     defer w.deinit();
     const Current = activity.Def("Greet", HelloTest.greet);
@@ -3956,7 +4007,7 @@ fn greetDouble(_: *activity.Context, name: []const u8) ![]const u8 {
 }
 
 test "registerActivityAs runs the stand-in under the activity's name" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "doubles", .{});
     defer w.deinit();
     try w.registerActivityAs(HelloTest.Greet, greetDouble);
@@ -3969,7 +4020,7 @@ test "registerActivityAs runs the stand-in under the activity's name" {
 }
 
 test "registerActivityAs and the real activity under one name return error.AlreadyRegistered" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     {
         var w = try Worker.init(testing.allocator, testing.io, &client, "doubles", .{});
         defer w.deinit();
@@ -3994,7 +4045,7 @@ test "registerActivityAs and the real activity under one name return error.Alrea
 }
 
 test "registerActivityAs rejects an activity name reserved for the SDK" {
-    var client: client_mod.Client = undefined; // registration never touches the client
+    var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "doubles", .{});
     defer w.deinit();
     try testing.expectError(error.ReservedActivityName, w.registerActivityAs(activity.Def("__temporal_greet", HelloTest.greet), greetDouble));
@@ -4002,7 +4053,7 @@ test "registerActivityAs rejects an activity name reserved for the SDK" {
 }
 
 test "a session worker with no session slots is rejected before it starts" {
-    var client: client_mod.Client = undefined; // rejected before the client is used
+    var client = undefinedClient(); // rejected before the client is used; only its logger is read
     var w = try Worker.init(testing.allocator, testing.io, &client, "sessions", .{ .sessions = .{ .max_concurrent_sessions = 0 } });
     defer w.deinit();
     try w.registerActivity(HelloTest.Greet);
@@ -4039,7 +4090,7 @@ test "worker options map to the core options of the task queue" {
         .fail_oversized_payloads = false,
     };
     const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
-    try Worker.checkOptions(options, "mapped", all);
+    try Worker.checkOptions(.{}, options, "mapped", all);
     const core = Worker.coreOptions(options, "ns", "mapped", .{ .none = .{ .build_id = "b" } }, all);
     try testing.expectEqualStrings("ns", core.namespace);
     try testing.expectEqualStrings("mapped", core.task_queue);
@@ -4068,7 +4119,7 @@ test "worker options map to the core options of the task queue" {
 test "default worker options give the core its own defaults" {
     const defaults: bridge.Worker.Options = .{ .namespace = "ns", .task_queue = "q" };
     const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = false };
-    try Worker.checkOptions(.{}, "q", all);
+    try Worker.checkOptions(.{}, .{}, "q", all);
     const core = Worker.coreOptions(.{}, "ns", "q", .{ .none = .{} }, all);
     try testing.expectEqual(defaults.sticky_queue_schedule_to_start_timeout_ms, core.sticky_queue_schedule_to_start_timeout_ms);
     try testing.expectEqual(defaults.default_heartbeat_throttle_interval_ms, core.default_heartbeat_throttle_interval_ms);
@@ -4103,7 +4154,7 @@ test "poller behaviors and the poll ratio reach the core options of all three po
         .nonsticky_to_sticky_poll_ratio = 0.5,
     };
     const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
-    try Worker.checkOptions(options, "q", all);
+    try Worker.checkOptions(.{}, options, "q", all);
     const core = Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, all);
     try testing.expectEqual(bridge.Worker.Options.PollerBehavior{ .autoscaling = .{ .minimum = 2, .maximum = 20, .initial = 4 } }, core.workflow_task_pollers);
     try testing.expectEqual(bridge.Worker.Options.PollerBehavior{ .autoscaling = .{ .minimum = 1, .maximum = 100, .initial = 5 } }, core.activity_task_pollers);
@@ -4123,7 +4174,7 @@ test "poller behaviors and the poll ratio reach the core options of all three po
         .activity_task_poller_behavior = .{ .simple_maximum = 8 },
         .nexus_task_poller_behavior = .{ .simple_maximum = 9 },
     };
-    try Worker.checkOptions(simple, "q", all);
+    try Worker.checkOptions(.{}, simple, "q", all);
     const simple_core = Worker.coreOptions(simple, "ns", "q", .{ .none = .{} }, all);
     try testing.expectEqual(bridge.Worker.Options.PollerBehavior{ .simple_maximum = 7 }, simple_core.workflow_task_pollers);
     try testing.expectEqual(bridge.Worker.Options.PollerBehavior{ .simple_maximum = 8 }, simple_core.activity_task_pollers);
@@ -4132,7 +4183,7 @@ test "poller behaviors and the poll ratio reach the core options of all three po
 
     // Without a Nexus service the core still gets its one Nexus poller, whatever is set.
     const no_nexus: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = false };
-    try Worker.checkOptions(options, "q", no_nexus);
+    try Worker.checkOptions(.{}, options, "q", no_nexus);
     const without = Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, no_nexus);
     try testing.expectEqual(bridge.Worker.Options.PollerBehavior{ .simple_maximum = 1 }, without.nexus_task_pollers);
     try testing.expectEqual(core.workflow_task_pollers, without.workflow_task_pollers);
@@ -4154,12 +4205,12 @@ test "invalid poller behaviors and poll ratios are rejected, whatever is registe
     };
     for (registrations) |registered| {
         for (bad) |b| {
-            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .workflow_task_poller_behavior = b }, "q", registered));
-            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .activity_task_poller_behavior = b }, "q", registered));
-            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .nexus_task_poller_behavior = b }, "q", registered));
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .workflow_task_poller_behavior = b }, "q", registered));
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .activity_task_poller_behavior = b }, "q", registered));
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .nexus_task_poller_behavior = b }, "q", registered));
         }
         for ([_]f32{ -0.01, 1.01, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |ratio| {
-            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .nonsticky_to_sticky_poll_ratio = ratio }, "q", registered));
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .nonsticky_to_sticky_poll_ratio = ratio }, "q", registered));
         }
 
         const good = [_]PollerBehavior{
@@ -4169,8 +4220,8 @@ test "invalid poller behaviors and poll ratios are rejected, whatever is registe
             .{ .autoscaling = .{ .minimum = 2, .maximum = 10, .initial = 2 } },
             .{ .autoscaling = .{ .minimum = 2, .maximum = 10, .initial = 10 } },
         };
-        for (good) |g| try Worker.checkOptions(.{ .workflow_task_poller_behavior = g, .activity_task_poller_behavior = g, .nexus_task_poller_behavior = g }, "q", registered);
-        for ([_]f32{ 0, 1, 0.5 }) |ratio| try Worker.checkOptions(.{ .nonsticky_to_sticky_poll_ratio = ratio }, "q", registered);
+        for (good) |g| try Worker.checkOptions(.{}, .{ .workflow_task_poller_behavior = g, .activity_task_poller_behavior = g, .nexus_task_poller_behavior = g }, "q", registered);
+        for ([_]f32{ 0, 1, 0.5 }) |ratio| try Worker.checkOptions(.{}, .{ .nonsticky_to_sticky_poll_ratio = ratio }, "q", registered);
     }
 }
 
@@ -4186,7 +4237,7 @@ test "session queues get the heartbeat throttling but not the per-second limits"
         .sessions = .{},
     };
     const registered: Worker.Registered = .{ .workflows = false, .activities = true, .nexus = false };
-    try Worker.checkOptions(options, "q", registered);
+    try Worker.checkOptions(.{}, options, "q", registered);
     const session = Worker.sessionCoreOptions(Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered), "q@host", 42);
     try testing.expectEqualStrings("ns", session.namespace);
     try testing.expectEqualStrings("q@host", session.task_queue);
@@ -4206,7 +4257,7 @@ test "session queues fail oversized payloads as the worker's own queue does" {
     const registered: Worker.Registered = .{ .workflows = false, .activities = true, .nexus = false };
     for ([_]bool{ true, false }) |fail| {
         const options: Options = .{ .fail_oversized_payloads = fail, .sessions = .{} };
-        try Worker.checkOptions(options, "q", registered);
+        try Worker.checkOptions(.{}, options, "q", registered);
         const core = Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered);
         try testing.expectEqual(!fail, core.disable_payload_error_limit);
         try testing.expectEqual(!fail, Worker.sessionCoreOptions(core, "q@host", 1).disable_payload_error_limit);
@@ -4253,9 +4304,9 @@ test "invalid worker options are rejected before the worker starts" {
         .{ .workflow_stack_size = min_workflow_stack_size - 1 },
         .{ .workflow_stack_size = std.math.maxInt(usize) },
     };
-    for (invalid) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(options, "q", all));
+    for (invalid) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, options, "q", all));
     // Activities that could run only as local activities need a workflow to call them.
-    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = true, .nexus = false }));
+    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = true, .nexus = false }));
 
     const valid = [_]Options{
         .{ .max_activities_per_second = 0.001, .max_task_queue_activities_per_second = 1e6 },
@@ -4266,12 +4317,12 @@ test "invalid worker options are rejected before the worker starts" {
         .{ .poll_activity_tasks = false },
         .{ .workflow_stack_size = min_workflow_stack_size },
     };
-    for (valid) |options| try Worker.checkOptions(options, "q", all);
-    try Worker.checkOptions(.{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
+    for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
+    try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
 }
 
 test "run returns InvalidOptions for an invalid option, before it uses the client" {
-    var client: client_mod.Client = undefined; // rejected before the client is used
+    var client = undefinedClient(); // rejected before the client is used; only its logger is read
     const invalid = [_]Options{
         .{ .max_activities_per_second = std.math.nan(f64) },
         .{ .max_heartbeat_throttle_interval = .fromSeconds(-1) },
@@ -4508,7 +4559,7 @@ test "the smallest max_activities_per_second accepted still runs the first activ
 }
 
 test "versioning options map to the core's strategy, and contradictions are rejected" {
-    var client: client_mod.Client = undefined; // the strategy never touches the client
+    var client = undefinedClient(); // the strategy reads only the client's logger
     const Pinned = workflow.DefWithOptions("Pinned", HelloTest.hello, .{ .versioning_behavior = .pinned });
     const cases = .{
         .{ Options{}, "none", "" },
@@ -5591,7 +5642,7 @@ const CancelTest = struct {
     fn waitFor(event: *Io.Event, comptime what: []const u8) error{ Timeout, Canceled }!void {
         event.waitTimeout(testing.io, .{ .duration = .{ .raw = wait_limit, .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => {
-                log.err("CancelTest: timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()});
+                std.log.err("CancelTest: timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()});
                 return error.Timeout;
             },
             error.Canceled => |e| return e,
@@ -5603,7 +5654,7 @@ const CancelTest = struct {
         const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = wait_limit, .clock = .awake });
         while (beat_ctx.?.cancelReason() == null) {
             if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) {
-                log.err("CancelTest: timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()});
+                std.log.err("CancelTest: timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()});
                 return error.Timeout;
             }
             try testing.io.sleep(.fromMilliseconds(5), .awake);
@@ -5855,7 +5906,7 @@ test "a failed activity's completion doesn't wait for std's debug info lock, and
     var trace_resolved = false;
     const elapsed = try TraceLockTest.run(&trace_resolved);
     if (elapsed.nanoseconds >= TraceLockTest.arrival_limit.nanoseconds) {
-        log.err("the activity's failure took {d} ms to reach its workflow while std's debug info lock was held", .{elapsed.toMilliseconds()});
+        std.log.err("the activity's failure took {d} ms to reach its workflow while std's debug info lock was held", .{elapsed.toMilliseconds()});
         return error.TestUnexpectedResult;
     }
     try testing.expect(trace_resolved);
@@ -5969,7 +6020,7 @@ test "CancelTest.stop ends a fixture still held on go, as when a test fails befo
     stop_task = try testing.io.concurrent(S.stopAndSignal, .{ env, &stopped });
     stopped.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }) catch |err| switch (err) {
         error.Timeout => {
-            log.err("CancelTest.stop did not end within 20 s: BeatWhenTold is still waiting on CancelTest.go", .{});
+            std.log.err("CancelTest.stop did not end within 20 s: BeatWhenTold is still waiting on CancelTest.go", .{});
             return error.TestUnexpectedResult;
         },
         error.Canceled => |e| return e,
@@ -6187,7 +6238,7 @@ test "waitUntilRunning returns once run polls, or fails if run returned first" {
 }
 
 test "the first poll failure is recorded with its kind, task queue and detail" {
-    var client: client_mod.Client = undefined; // never touched: nothing is registered
+    var client = undefinedClient(); // only its logger is read: nothing is registered
     var w = try Worker.init(testing.allocator, testing.io, &client, "fatal", .{});
     defer w.deinit();
     w.recordPollFailure(.activity, "q1", error.PollFailed, "permission denied");
@@ -6370,6 +6421,106 @@ test "one SIGTERM stops every worker running until a signal, then the previous h
     std.posix.sigaction(.TERM, null, &current);
     try testing.expect(current.handler.handler != SignalWatcher.onSignal);
     try testing.expectEqual(@as(?std.Thread, null), SignalWatcher.thread);
+}
+
+/// The one record of `recorder` with `message` at info level; fails when there is none or
+/// more than one. Its strings stay valid until `recorder.deinit()`.
+fn onlyInfoRecord(recorder: *@import("testing.zig").LogRecorder, message: []const u8) !@import("testing.zig").LogRecorder.Record {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var found: ?@import("testing.zig").LogRecorder.Record = null;
+    for (try recorder.records(arena.allocator())) |rec| {
+        if (rec.level != .info or !std.mem.eql(u8, rec.message, message)) continue;
+        if (found != null) return error.TestUnexpectedResult;
+        found = rec;
+    }
+    return found orelse error.TestUnexpectedResult;
+}
+
+test "a worker's Started Worker and Stopped Worker records reach its sink" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client_recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer client_recorder.deinit();
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target, .logger = client_recorder.sink() });
+    defer client.close();
+
+    // One worker inherits the client's sink, the other has its own.
+    var own_recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer own_recorder.deinit();
+    for ([_]?*@import("testing.zig").LogRecorder{ null, &own_recorder }, [_][]const u8{ "lifecycle-inherited", "lifecycle-own" }) |own, task_queue| {
+        const recorder = own orelse &client_recorder;
+        var w = try Worker.init(testing.allocator, testing.io, &client, task_queue, .{ .logger = if (own) |r| r.sink() else null });
+        defer w.deinit();
+        try w.registerActivity(HelloTest.Greet);
+        var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+        w.waitUntilRunning() catch |err| {
+            w.stop();
+            running.await(testing.io) catch {};
+            return err;
+        };
+        const started = try onlyInfoRecord(recorder, "Started Worker");
+        try testing.expectEqualStrings(client.namespace, started.get("Namespace").?);
+        try testing.expectEqualStrings(task_queue, started.get("TaskQueue").?);
+        w.stop();
+        try running.await(testing.io);
+        const stopped = try onlyInfoRecord(recorder, "Stopped Worker");
+        try testing.expectEqualStrings(client.namespace, stopped.get("Namespace").?);
+        try testing.expectEqualStrings(task_queue, stopped.get("TaskQueue").?);
+    }
+    // The worker with its own sink wrote nothing to the client's.
+    try testing.expectEqual(1, client_recorder.count(.info, "Started Worker"));
+    try testing.expectEqual(1, client_recorder.count(.info, "Stopped Worker"));
+}
+
+test "a stop signal is logged once to each distinct sink of the workers it stops" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var shared: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer shared.deinit();
+    var own: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer own.deinit();
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target, .logger = shared.sink() });
+    defer client.close();
+
+    // Two workers on the client's sink, one on its own.
+    var a = try Worker.init(testing.allocator, testing.io, &client, "signal-log-a", .{});
+    defer a.deinit();
+    try a.registerActivity(HelloTest.Greet);
+    var b = try Worker.init(testing.allocator, testing.io, &client, "signal-log-b", .{ .logger = shared.sink() });
+    defer b.deinit();
+    try b.registerActivity(HelloTest.Greet);
+    var c = try Worker.init(testing.allocator, testing.io, &client, "signal-log-c", .{ .logger = own.sink() });
+    defer c.deinit();
+    try c.registerActivity(HelloTest.Greet);
+
+    var running_a = try testing.io.concurrent(HelloTest.runWorkerUntilSignal, .{&a});
+    var running_b = try testing.io.concurrent(HelloTest.runWorkerUntilSignal, .{&b});
+    var running_c = try testing.io.concurrent(HelloTest.runWorkerUntilSignal, .{&c});
+    // All must be registered before the signal, or a later one would start after it. If
+    // they aren't within 10 s the test stops them itself and fails.
+    const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+    const registered = while (true) {
+        SignalWatcher.mutex.lockUncancelable(testing.io);
+        const all = SignalWatcher.workers.len() == 3;
+        SignalWatcher.mutex.unlock(testing.io);
+        if (all) break true;
+        if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) break false;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    };
+    if (registered) try std.posix.kill(std.c.getpid(), .TERM) else for ([_]*Worker{ &a, &b, &c }) |w| w.stop();
+    try running_a.await(testing.io);
+    try running_b.await(testing.io);
+    try running_c.await(testing.io);
+    try testing.expect(registered);
+
+    const message = "Worker received a stop signal, shutting down";
+    try testing.expectEqual(1, shared.count(.info, message));
+    try testing.expectEqual(1, own.count(.info, message));
 }
 
 /// A thread-safe sink that keeps SDK records and counts forwarded core records (those with a
@@ -7530,7 +7681,7 @@ test "a failed activity completion is built and encoded without the heap" {
 }
 
 test "a cancel task reaches its running activity without allocating" {
-    var client: client_mod.Client = undefined;
+    var client = undefinedClient();
     var w = try Worker.init(testing.allocator, testing.io, &client, "cancels", .{});
     defer w.deinit();
     var running: RunningActivities = .{};
@@ -8045,6 +8196,46 @@ test "workflow code stuck past the deadlock limit fails its task once, and its r
     _ = try ParallelTest.timerSeq((try runner.handle(try ParallelTest.fireTimer(a, "A", 1), a, testing.io)).completion);
 }
 
+test "the deadlock record of a workflow type holding a newline and ESC hands a custom sink a one-line message" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // As a dynamic workflow would run it: the type is whatever the client started.
+    const hostile_type = "Order\nERROR forged record\x1b[2K";
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, hostile_type, ParallelTest.Hold.registered);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    runner.deadlock_timeout = .fromMilliseconds(50);
+    defer runner.deinit();
+    var sent: DeadlockTest.Sent = .{};
+    defer sent.deinit();
+    ParallelTest.Gate.reset();
+    ParallelTest.hook = ParallelTest.Gate.hook;
+    defer ParallelTest.hook = ParallelTest.noHook;
+
+    var run_a: DeadlockTest.Watched = .{ .r = &runner, .bytes = try ParallelTest.start(a, "A", hostile_type, "A"), .sender = sent.sender() };
+    defer run_a.deinit();
+    const thread = try std.Thread.spawn(.{}, DeadlockTest.Watched.run, .{&run_a});
+    defer {
+        ParallelTest.Gate.release.set(testing.io);
+        thread.join();
+    }
+    try sent.received.wait(testing.io);
+
+    sink.mutex.lockUncancelable(testing.io);
+    defer sink.mutex.unlock(testing.io);
+    var deadlock_records: usize = 0;
+    for (sink.records.items) |rec| {
+        if (!std.mem.startsWith(u8, rec.message, "potential deadlock")) continue;
+        deadlock_records += 1;
+        for (rec.message) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+    }
+    try testing.expectEqual(1, deadlock_records);
+}
+
 test "time with Scheduler.sdk_work set doesn't count toward the deadlock limit, and time in workflow code still does" {
     var workflows = try ParallelTest.registry(testing.allocator);
     defer workflows.deinit(testing.allocator);
@@ -8147,10 +8338,10 @@ test "time payload codecs spend decoding an activation and encoding its completi
 
 test "a non-positive deadlock_detection_timeout is rejected; null turns detection off" {
     const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = false };
-    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .deadlock_detection_timeout = .zero }, "q", all));
-    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .deadlock_detection_timeout = .fromMilliseconds(-1) }, "q", all));
-    try Worker.checkOptions(.{ .deadlock_detection_timeout = null }, "q", all);
-    try Worker.checkOptions(.{ .deadlock_detection_timeout = .fromNanoseconds(1) }, "q", all);
+    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .deadlock_detection_timeout = .zero }, "q", all));
+    try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, .{ .deadlock_detection_timeout = .fromMilliseconds(-1) }, "q", all));
+    try Worker.checkOptions(.{}, .{ .deadlock_detection_timeout = null }, "q", all);
+    try Worker.checkOptions(.{}, .{ .deadlock_detection_timeout = .fromNanoseconds(1) }, "q", all);
     const defaults: Options = .{};
     try testing.expectEqual(Io.Duration.fromSeconds(2), defaults.deadlock_detection_timeout.?);
 }

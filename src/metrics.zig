@@ -12,12 +12,15 @@
 //!         ...
 //!     }
 //!
-//! `client.metrics()` records with the runtime's default attributes (`service_name`), an
-//! activity's `ctx.metrics()` adds `namespace`, `task_queue`, `activity_type`, and
-//! `workflow_type`, and a workflow's adds `namespace`, `task_queue`, and `workflow_type` (the
+//! `client.metrics()` records with the runtime's default attributes (`service_name`) and the
+//! global tags, an activity's `ctx.metrics()` adds `namespace`, `task_queue`,
+//! `activity_type`, and `workflow_type` (left out for a standalone activity, which has no
+//! workflow), and a workflow's adds `namespace`, `task_queue`, and `workflow_type` (the
 //! attributes sdk-core's own metrics carry) and records nothing while
-//! the workflow replays history, so each value is recorded once. Without an exporter every
-//! handler is `Handler.noop`.
+//! the workflow replays history, so each value is recorded once (`testing.WorkflowReplayer`
+//! records them anyway: every task it runs is a replay). Outbound interceptors can replace
+//! what `ctx.metrics()` returns (`interceptor.WorkflowOutbound.metrics` and the activity and
+//! Nexus entries). Without an exporter every handler is `Handler.noop`.
 //!
 //! Attributes are a struct literal (`.{ .currency = "usd", .retries = 3 }`; strings,
 //! integers, floats, bools, and enums, which are recorded by tag name) or a slice of
@@ -64,8 +67,11 @@ pub const Tag = bridge.bytes.MetadataEntry;
 /// Where a client's metrics go (`client.Options.metrics`).
 pub const Options = struct {
     exporter: Exporter,
-    /// Attributes added to every metric. Applied by the Prometheus and OpenTelemetry
-    /// exporters; a custom handler adds its own, so they must be empty with `.custom`.
+    /// Attributes added to every metric, as strings. Applied by the Prometheus and
+    /// OpenTelemetry exporters; with `.custom`, the SDK adds them first to every attribute
+    /// set the handler receives without a base (and records a metric with no attributes
+    /// against a set holding only them), so a metric's own attribute of the same key
+    /// replaces a tag. Copied.
     global_tags: []const Tag = &.{},
     /// Prefix of sdk-core's metric names. Empty uses "temporal_". Metrics recorded through
     /// a `Handler` keep their names.

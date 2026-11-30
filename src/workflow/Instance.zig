@@ -94,8 +94,9 @@ entry: workflow.Registered,
 info: workflow.Info = undefined,
 logger: log.Logger = .{},
 /// The worker's handler until initialization, then one with the run's attributes that is
-/// silent while replaying, freed by `destroy`.
+/// silent while replaying (unless `metrics_during_replay`), freed by `destroy`.
 metrics: metrics_mod.Handler = .noop,
+metrics_during_replay: bool = false,
 now_ns: i96 = 0,
 /// How many activations `activate` has begun, for telling whether memory a call borrowed for
 /// the activation it was made in is still valid (see `ActivityState.activity_type`).
@@ -430,7 +431,7 @@ pub const SignalChannel = struct {
 
     fn handlerCall(context: *const anyopaque, args: *const anyopaque) anyerror!void {
         const ch: *SignalChannel = @ptrCast(@alignCast(@constCast(context)));
-        const run = ch.inst.currentHandler() orelse return error.HandlerNotFound;
+        const run = ch.inst.currentHandler() orelse return error.NotHandlerCoroutine;
         run.taken = true;
         return ch.push(run.kind.signal.signal, args);
     }
@@ -471,6 +472,7 @@ const UpdateResponseContext = struct { protocol_instance_id: []const u8, context
 
 /// A running signal or update handler coroutine. Arena memory.
 const HandlerRun = struct {
+    inst: *Instance,
     name: []const u8,
     kind: union(enum) {
         signal: struct { handler: SignalHandler, signal: *const Signal },
@@ -486,6 +488,13 @@ const HandlerRun = struct {
     trace: []const usize = &.{},
     /// Set when a signal channel's handler appended the signal to its channel.
     taken: bool = false,
+    /// `Context.propagated` in this handler (`handlerPropagated`); null for the run's.
+    propagated: ?*const propagation.Values = null,
+
+    /// The run's inbound interceptors, ending in this handler (`handler_root`).
+    fn inboundNext(run: *HandlerRun) interceptor.WorkflowInbound.Next {
+        return .{ .chain = run.inst.inbound, .root = .{ .ptr = run, .vtable = &handler_root } };
+    }
 };
 
 /// The failure a coroutine chose with `Context.fail` or `Context.failWith`; the later call
@@ -736,6 +745,9 @@ pub const Options = struct {
     /// What the workflow's metrics handler records through. Borrowed: must outlive the
     /// instance.
     metrics: metrics_mod.Handler = .noop,
+    /// For the SDK's use: record through `metrics` while the run replays history too. Only
+    /// the replayer sets it, since every task it runs is a replay.
+    metrics_during_replay: bool = false,
     /// Send the run's versioning behavior with its completions: only a worker whose
     /// deployment uses worker versioning may (the server rejects it from any other).
     send_versioning_behavior: bool = false,
@@ -771,6 +783,7 @@ pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) !*In
     inst.propagators = options.propagators;
     inst.interceptors = options.interceptors;
     inst.metrics = options.metrics;
+    inst.metrics_during_replay = options.metrics_during_replay;
     inst.propagated = .init(inst.arena());
     inst.converter_context = .{ .values = &inst.propagated, .namespace = inst.namespace };
     return inst;
@@ -1152,7 +1165,7 @@ pub fn setDynamicQueryHandler(inst: *Instance, handler: DynamicQueryHandler, con
 /// comes from `out`.
 fn answerQuery(inst: *Instance, q: *const act_pb.QueryWorkflow, out: Allocator) !cmd_pb.QueryResult {
     const header: converter.Header = try .fromEntries(out, q.headers.items);
-    var section: ReadOnlySection = .{ .memory = out };
+    var section: ReadOnlySection = .{ .memory = out, .propagated = try inst.handlerPropagated(out, header, "a query") };
     inst.wio.beginReadOnly(&section.io);
     const result = inst.inboundNext().handleQuery(.{
         .query_type = q.query_type,
@@ -1205,6 +1218,9 @@ const ReadOnlySection = struct {
     update_handler: ?UpdateHandler = null,
     pending_failure: ?PendingFailure = null,
     last_failure: ?*const Failure = null,
+    /// `Context.propagated` in the query handler or validator (`handlerPropagated`); null
+    /// for the run's.
+    propagated: ?*const propagation.Values = null,
 
     /// The failure that describes the handler's or validator's error `err`: the one it chose
     /// with `ctx.fail` or `ctx.failWith`, or that of the future whose error it returned, as
@@ -1684,7 +1700,12 @@ fn openSession(inst: *Instance, payloads: []const converter.Payload) error{OutOf
 /// handler. A signal whose arguments don't decode is dropped there, the same way on replay.
 fn startSignalHandler(inst: *Instance, handler: SignalHandler, signal: *const Signal) error{OutOfMemory}!void {
     const run = try inst.arena().create(HandlerRun);
-    run.* = .{ .name = signal.name, .kind = .{ .signal = .{ .handler = handler, .signal = signal } } };
+    run.* = .{
+        .inst = inst,
+        .name = signal.name,
+        .kind = .{ .signal = .{ .handler = handler, .signal = signal } },
+        .propagated = try inst.handlerPropagated(inst.arena(), signal.header, "a signal"),
+    };
     try inst.startHandler(run);
 }
 
@@ -1762,8 +1783,9 @@ pub fn setDynamicUpdateHandler(inst: *Instance, handler: UpdateHandler, context_
 /// update in history was accepted. Otherwise accepts it and spawns its handler coroutine.
 fn startUpdate(inst: *Instance, handler: UpdateHandler, update: *const Update) error{OutOfMemory}!void {
     const a = inst.arena();
+    const propagated = try inst.handlerPropagated(a, update.header, "an update");
     if (update.run_validator) {
-        var section: ReadOnlySection = .{ .update = update, .update_handler = handler };
+        var section: ReadOnlySection = .{ .update = update, .update_handler = handler, .propagated = propagated };
         inst.wio.beginReadOnly(&section.io);
         const result = inst.inboundNext().validateUpdate(update.input(&inst.converter_context));
         inst.wio.endReadOnly(&section.io);
@@ -1776,7 +1798,7 @@ fn startUpdate(inst: *Instance, handler: UpdateHandler, update: *const Update) e
     try inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .accepted = .{} });
     inst.accepted_update = true;
     const run = try a.create(HandlerRun);
-    run.* = .{ .name = update.name, .kind = .{ .update = .{ .handler = handler, .update = update } } };
+    run.* = .{ .inst = inst, .name = update.name, .kind = .{ .update = .{ .handler = handler, .update = update } }, .propagated = propagated };
     try inst.startHandler(run);
 }
 
@@ -1853,7 +1875,7 @@ pub fn releaseHandlers(inst: *Instance) error{OutOfMemory}!void {
 fn handlerMain(inst: *Instance, run: *HandlerRun) void {
     switch (run.kind) {
         .signal => |s| {
-            const result = inst.inboundNext().handleSignal(.{ .signal_name = s.signal.name, .args = .{ .payloads = s.signal.args, .context = &inst.converter_context }, .header = s.signal.header });
+            const result = run.inboundNext().handleSignal(.{ .signal_name = s.signal.name, .args = .{ .payloads = s.signal.args, .context = &inst.converter_context }, .header = s.signal.header });
             inst.removeHandler(run);
             result catch |err| {
                 if (inst.evicting) return;
@@ -1868,7 +1890,7 @@ fn handlerMain(inst: *Instance, run: *HandlerRun) void {
         },
         .update => |u| {
             const a = inst.arena();
-            const result = inst.inboundNext().executeUpdate(u.update.input(&inst.converter_context));
+            const result = run.inboundNext().executeUpdate(u.update.input(&inst.converter_context));
             inst.removeHandler(run);
             if (inst.evicting) return;
             const response: cmd_pb.UpdateResponse.response_union = if (result) |payload|
@@ -1956,6 +1978,27 @@ fn failureTraceText(inst: *Instance, out: Allocator, addresses: []const usize) e
     if (sdk_work) inst.sched.sdk_work.store(true, .release);
     defer if (sdk_work) inst.sched.sdk_work.store(false, .release);
     return failure_mod.addressesText(out, addresses);
+}
+
+/// The values a handler of a message with `header` sees in `Context.propagated`: the run's,
+/// with the keys the propagators extract from `header` replaced, in `a`. Null, for the run's
+/// own, when there are no propagators or `header` has no fields. The values the entries point
+/// to stay in the run's arena, which outlives `a`.
+fn handlerPropagated(inst: *Instance, a: Allocator, header: converter.Header, comptime what: []const u8) error{OutOfMemory}!?*const propagation.Values {
+    if (inst.propagators.len == 0 or header.fields.len == 0) return null;
+    const values = try a.create(propagation.Values);
+    values.* = .init(a);
+    try values.entries.appendSlice(a, inst.propagated.entries.items);
+    try propagation.extractAll(inst.propagators, a, header, values, what);
+    return values;
+}
+
+/// `Context.propagated`: the values of the query handler or update validator running now,
+/// else those of the calling signal or update handler's message, else the run's.
+pub fn currentPropagated(inst: *Instance) *const propagation.Values {
+    if (inst.readOnly()) |r| return r.propagated orelse &inst.propagated;
+    if (inst.currentHandler()) |run| if (run.propagated) |p| return p;
+    return &inst.propagated;
 }
 
 /// The handler run executing now, or null in the workflow function, the coroutines it
@@ -2124,7 +2167,7 @@ fn initialize(inst: *Instance, init: *const act_pb.InitializeWorkflow, run_id: [
         .task_queue = inst.task_queue,
         .workflow_type = inst.info.workflow_type,
     });
-    inst.metrics.replaying = &inst.replaying;
+    inst.metrics.replaying = if (inst.metrics_during_replay) null else &inst.replaying;
     if (init.memo) |m| {
         const fields = try a.alloc(converter.Field, m.fields.items.len);
         for (m.fields.items, fields) |entry, *f| f.* = .{
@@ -2327,11 +2370,18 @@ fn builtWorkflowFailure(inst: *Instance, out: Allocator, err: anyerror) !Failure
 // ---------------------------------------------------------------- continue-as-new
 
 /// Encodes `args` into the arena and passes the request through the outbound interceptors to
-/// `recordContinueAsNew`.
-pub fn requestContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: anytype) sa.EncodeError!void {
+/// `recordContinueAsNew`. An error, an interceptor's own included, leaves the request that was
+/// recorded before the call, if any, even when the interceptor called `next` first.
+pub fn requestContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: anytype) anyerror!void {
     if (inst.wio.refuse("continueAsNew")) return;
     const context = try inst.contextWith(.{ .workflow_type = workflow_type });
     const out = try inst.outgoing(context, args);
+    const before = inst.continue_as_new;
+    const before_codec_fields = inst.continue_as_new_codec_fields;
+    errdefer {
+        inst.continue_as_new = before;
+        inst.continue_as_new_codec_fields = before_codec_fields;
+    }
     return inst.outboundNext().continueAsNew(.{ .workflow_type = workflow_type, .options = options, .args = out.args, .header = out.header });
 }
 
@@ -2514,7 +2564,7 @@ fn outgoing(inst: *Instance, context: *const converter.Context, args: anytype) e
     const payloads = try converter.toPayloadsWithContext(a, context, args);
     const header = try a.create(converter.HeaderWriter);
     header.* = .init(a);
-    try propagation.injectAll(inst.propagators, a, &inst.propagated, header);
+    try propagation.injectAll(inst.propagators, a, inst.currentPropagated(), header);
     return .{ .args = .{ .payloads = payloads.items, .context = context }, .header = header };
 }
 
@@ -2593,6 +2643,12 @@ fn outboundNext(inst: *Instance) interceptor.WorkflowOutbound.Next {
 pub fn currentLogger(inst: *Instance) log.Logger {
     if (inst.outbound.len == 0) return inst.workflowLogger();
     return inst.outboundNext().logger(.{});
+}
+
+/// The metrics handler workflow code gets: the run's, through the outbound interceptors.
+pub fn currentMetrics(inst: *Instance) metrics_mod.Handler {
+    if (inst.outbound.len == 0) return inst.metrics;
+    return inst.outboundNext().metrics(.{});
 }
 
 /// Encodes `args` and schedules an activity through the outbound interceptors.
@@ -2818,7 +2874,7 @@ pub fn nexusCodecContext(inst: *const Instance, seq: u32) ?*const converter.Cont
 /// modified; a new list is arena memory.
 fn nexusHeadersWithPropagated(inst: *Instance, headers: []const client.NexusHeader) error{OutOfMemory}![]const client.NexusHeader {
     const a = inst.arena();
-    const value = (try propagation.injectNexusHeader(inst.propagators, a, &inst.propagated)) orelse return headers;
+    const value = (try propagation.injectNexusHeader(inst.propagators, a, inst.currentPropagated())) orelse return headers;
     var out: std.ArrayList(client.NexusHeader) = try .initCapacity(a, headers.len + 1);
     for (headers) |h| if (!std.ascii.eqlIgnoreCase(h.name, propagation.nexus_header_name)) out.appendAssumeCapacity(h);
     out.appendAssumeCapacity(.{ .name = propagation.nexus_header_name, .value = value });
@@ -3939,19 +3995,60 @@ fn rootExecuteWorkflow(ptr: *anyopaque, input: interceptor.ExecuteWorkflowInput,
     return inst.entry.invoke(&inst.ctx, input.args.payloads);
 }
 
-/// The handler run of the calling coroutine, for the chains that end in a handler. An
-/// interceptor that calls `next` from another coroutine gets `error.HandlerNotFound`.
-fn handlerOfCaller(inst: *Instance, comptime kind: std.meta.Tag(@FieldType(HandlerRun, "kind"))) error{HandlerNotFound}!@FieldType(@FieldType(HandlerRun, "kind"), @tagName(kind)) {
-    const run = inst.currentHandler() orelse {
-        inst.logger.warn("a workflow interceptor called next for a " ++ @tagName(kind) ++ " from another coroutine than the handler's; call it from the coroutine the interceptor was called on", .{});
-        return error.HandlerNotFound;
-    };
-    return @field(run.kind, @tagName(kind));
+/// The root of a handler run's inbound chain: its pointer is the run, so a `next` kept and
+/// called later names the handler it was handed out for.
+const handler_root: interceptor.WorkflowInbound.VTable = .{
+    .executeWorkflow = handlerRootExecuteWorkflow,
+    .handleSignal = handlerRootHandleSignal,
+    .handleQuery = handlerRootHandleQuery,
+    .validateUpdate = handlerRootValidateUpdate,
+    .executeUpdate = handlerRootExecuteUpdate,
+};
+
+fn handlerRootHandleSignal(ptr: *anyopaque, input: interceptor.HandleSignalInput, _: interceptor.WorkflowInbound.Next) anyerror!void {
+    const run: *HandlerRun = @ptrCast(@alignCast(ptr));
+    return handleSignalOf(run.inst, run, input);
+}
+
+fn handlerRootExecuteUpdate(ptr: *anyopaque, input: interceptor.UpdateInput, _: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+    const run: *HandlerRun = @ptrCast(@alignCast(ptr));
+    return executeUpdateOf(run.inst, run, input);
+}
+
+fn handlerRootExecuteWorkflow(ptr: *anyopaque, input: interceptor.ExecuteWorkflowInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+    const run: *HandlerRun = @ptrCast(@alignCast(ptr));
+    return rootExecuteWorkflow(run.inst, input, next);
+}
+
+fn handlerRootHandleQuery(ptr: *anyopaque, input: interceptor.HandleQueryInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+    const run: *HandlerRun = @ptrCast(@alignCast(ptr));
+    return rootHandleQuery(run.inst, input, next);
+}
+
+fn handlerRootValidateUpdate(ptr: *anyopaque, input: interceptor.UpdateInput, next: interceptor.WorkflowInbound.Next) anyerror!void {
+    const run: *HandlerRun = @ptrCast(@alignCast(ptr));
+    return rootValidateUpdate(run.inst, input, next);
+}
+
+/// `named`, the handler run whose chain's `next` was called (null for a chain that ends in no
+/// handler, such as the workflow function's), when it is a run of `kind` and the calling
+/// coroutine is its own. An interceptor that calls `next` from another coroutine (one that
+/// isn't a handler's, or is another handler's of either kind, say after keeping `next` from
+/// an earlier call) gets `error.NotHandlerCoroutine`, and no handler runs.
+fn handlerOfNext(inst: *Instance, named: ?*HandlerRun, comptime kind: std.meta.Tag(@FieldType(HandlerRun, "kind"))) error{NotHandlerCoroutine}!*HandlerRun {
+    if (named) |run| if (run.kind == kind and inst.currentHandler() == run) return run;
+    inst.logger.warn("a workflow interceptor called next for a " ++ @tagName(kind) ++ " from another coroutine than the handler's; call it from the coroutine the interceptor was called on", .{});
+    return error.NotHandlerCoroutine;
 }
 
 fn rootHandleSignal(ptr: *anyopaque, input: interceptor.HandleSignalInput, _: interceptor.WorkflowInbound.Next) anyerror!void {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    const handler = (try inst.handlerOfCaller(.signal)).handler;
+    return handleSignalOf(inst, null, input);
+}
+
+fn handleSignalOf(inst: *Instance, named: ?*HandlerRun, input: interceptor.HandleSignalInput) anyerror!void {
+    const run = try handlerOfNext(inst, named, .signal);
+    const handler = run.kind.signal.handler;
     const args = handler.decode(inst.arena(), &inst.converter_context, input.signal_name, input.args.payloads) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -3992,7 +4089,12 @@ fn rootValidateUpdate(ptr: *anyopaque, input: interceptor.UpdateInput, _: interc
 
 fn rootExecuteUpdate(ptr: *anyopaque, input: interceptor.UpdateInput, _: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    const run = try inst.handlerOfCaller(.update);
+    return executeUpdateOf(inst, null, input);
+}
+
+fn executeUpdateOf(inst: *Instance, named: ?*HandlerRun, input: interceptor.UpdateInput) anyerror!converter.Payload {
+    const handler_run = try handlerOfNext(inst, named, .update);
+    const run = handler_run.kind.update;
     const a = inst.arena();
     return run.handler.call(run.handler.context, a, run.update.responseContext(inst), try run.handler.decode(a, &inst.converter_context, input.update_name, input.args.payloads));
 }
@@ -4008,6 +4110,7 @@ const outbound_root: interceptor.WorkflowOutbound.VTable = .{
     .executeNexusOperation = rootExecuteNexusOperation,
     .signalWithStartWorkflow = rootSignalWithStartWorkflow,
     .logger = rootLogger,
+    .metrics = rootMetrics,
 };
 
 fn rootExecuteActivity(ptr: *anyopaque, input: interceptor.ActivityInput, _: interceptor.WorkflowOutbound.Next) workflow.ActivityFuture(converter.Payload) {
@@ -4097,6 +4200,11 @@ fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: 
 fn rootLogger(ptr: *anyopaque, _: interceptor.LoggerInput, _: interceptor.WorkflowOutbound.Next) log.Logger {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
     return inst.workflowLogger();
+}
+
+fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.WorkflowOutbound.Next) metrics_mod.Handler {
+    const inst: *Instance = @ptrCast(@alignCast(ptr));
+    return inst.metrics;
 }
 
 /// The logger workflow code gets before the outbound interceptors: the run's `logger`, gated
@@ -12803,4 +12911,231 @@ test "nexus context: an update with a propagated context answers with it for the
     // Cleared with the activation's commands.
     _ = try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 99 } }), a);
     try testing.expect(inst.updateResponseCodecContext("u1") == null);
+}
+
+/// Calls `next` for signals and updates from a coroutine it spawns, not the handler's.
+const OffCoroutine = struct {
+    ctx: ?*workflow.Context = null,
+
+    pub fn interceptWorkflow(o: *OffCoroutine, ctx: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        o.ctx = ctx;
+        return .{ .inbound = interceptor.WorkflowInbound.from(OffCoroutine, o) };
+    }
+
+    pub fn handleSignal(o: *OffCoroutine, input: interceptor.HandleSignalInput, next: interceptor.WorkflowInbound.Next) anyerror!void {
+        const io = o.ctx.?.io();
+        var f = io.async(signalNext, .{ next, input });
+        return f.await(io);
+    }
+
+    pub fn executeUpdate(o: *OffCoroutine, input: interceptor.UpdateInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+        const io = o.ctx.?.io();
+        var f = io.async(updateNext, .{ next, input });
+        return f.await(io);
+    }
+
+    fn signalNext(next: interceptor.WorkflowInbound.Next, input: interceptor.HandleSignalInput) anyerror!void {
+        return next.handleSignal(input);
+    }
+
+    fn updateNext(next: interceptor.WorkflowInbound.Next, input: interceptor.UpdateInput) anyerror!converter.Payload {
+        return next.executeUpdate(input);
+    }
+};
+
+test "an inbound interceptor calling next for a signal or an update from another coroutine gets error.NotHandlerCoroutine" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    var impl: OffCoroutine = .{};
+    const interceptors = [_]interceptor.Worker{.from(OffCoroutine, &impl)};
+    const inst = try create(testing.allocator, UpdatesWf.registered, .{ .interceptors = &interceptors, .logger = recorder.sink() });
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "Updates", .{}), a);
+
+    // The update is accepted (its validator runs outside any coroutine), then rejected.
+    const updated = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "set", .{@as(i64, 5)}, true)), a));
+    try testing.expectEqual(@as(usize, 2), updated.len);
+    try testing.expect(try updateResponse(updated[0], "u1") == .accepted);
+    const rejected = (try updateResponse(updated[1], "u1")).rejected;
+    try testing.expect(std.mem.indexOf(u8, rejected.message, "NotHandlerCoroutine") != null);
+    try testing.expect(std.mem.indexOf(u8, recorder.message, "from another coroutine than the handler's") != null);
+
+    // The signal's error fails the workflow.
+    const signaled = commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "done", .{})), a));
+    const failed = signaled[signaled.len - 1].variant.?.fail_workflow_execution.failure.?;
+    try testing.expect(std.mem.indexOf(u8, failed.message, "NotHandlerCoroutine") != null);
+}
+
+/// Keeps each update's `next` and input, and calls them again from the next signal's
+/// handler coroutine, recording what that returns.
+const CrossHandler = struct {
+    stashed: ?struct { next: interceptor.WorkflowInbound.Next, input: interceptor.UpdateInput } = null,
+    cross: ?anyerror = null,
+
+    pub fn interceptWorkflow(c: *CrossHandler, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        return .{ .inbound = interceptor.WorkflowInbound.from(CrossHandler, c) };
+    }
+
+    pub fn executeUpdate(c: *CrossHandler, input: interceptor.UpdateInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+        c.stashed = .{ .next = next, .input = input };
+        return next.executeUpdate(input);
+    }
+
+    pub fn handleSignal(c: *CrossHandler, input: interceptor.HandleSignalInput, next: interceptor.WorkflowInbound.Next) anyerror!void {
+        if (c.stashed) |u| {
+            if (u.next.executeUpdate(u.input)) |_| {} else |err| c.cross = err;
+        }
+        return next.handleSignal(input);
+    }
+};
+
+test "an update's next called from a signal handler's coroutine gets error.NotHandlerCoroutine" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    var impl: CrossHandler = .{};
+    const interceptors = [_]interceptor.Worker{.from(CrossHandler, &impl)};
+    const inst = try create(testing.allocator, UpdatesWf.registered, .{ .interceptors = &interceptors, .logger = recorder.sink() });
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "Updates", .{}), a);
+    const updated = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "set", .{@as(i64, 5)}, true)), a));
+    try testing.expectEqualStrings("0", (try updateResponse(updated[1], "u1")).completed.data);
+    try testing.expectEqualStrings("5", completedWith(try inst.activate(&try oneJob(a, try signalJob(a, "done", .{})), a)));
+    try testing.expectEqual(@as(?anyerror, error.NotHandlerCoroutine), impl.cross);
+}
+
+/// Refuses every continue-as-new with an error of its own, after recording it through `next`
+/// when `call_next` is set.
+const RefusingContinueAsNew = struct {
+    call_next: bool,
+    calls: u32 = 0,
+
+    pub fn interceptWorkflow(r: *RefusingContinueAsNew, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        return .{ .outbound = interceptor.WorkflowOutbound.from(RefusingContinueAsNew, r) };
+    }
+
+    pub fn continueAsNew(r: *RefusingContinueAsNew, input: interceptor.ContinueAsNewInput, next: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
+        r.calls += 1;
+        if (r.call_next) try next.continueAsNew(input);
+        return error.OverQuota;
+    }
+};
+
+const RefusedContinue = struct {
+    /// "refused" when `continueAsNew` gives back the interceptor's error and nothing was
+    /// recorded; with `give_up` set, returns that error instead.
+    fn run(ctx: *workflow.Context, give_up: bool) ![]const u8 {
+        const err = ctx.continueAsNew(Def, .{}, .{give_up});
+        if (give_up) return err;
+        if (err != error.OverQuota) return err;
+        return if (ctx.instance.continue_as_new == null) "refused" else "recorded anyway";
+    }
+    const Def = workflow.Def("RefusedContinue", run);
+};
+
+test "a continue-as-new outbound interceptor's own error comes back from ctx.continueAsNew unchanged, and nothing is recorded" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]bool{ false, true }) |call_next| {
+        var impl: RefusingContinueAsNew = .{ .call_next = call_next };
+        const interceptors = [_]interceptor.Worker{.from(RefusingContinueAsNew, &impl)};
+
+        const kept = try create(testing.allocator, RefusedContinue.Def.registered, .{ .interceptors = &interceptors });
+        defer kept.destroy();
+        try testing.expectEqualStrings("\"refused\"", completedWith(try kept.activate(&try initActivation(a, "RefusedContinue", .{false}), a)));
+
+        // Returned from the workflow function, it fails the workflow like any other error.
+        const failing = try create(testing.allocator, RefusedContinue.Def.registered, .{ .interceptors = &interceptors });
+        defer failing.destroy();
+        const cmds = commandsOf(try failing.activate(&try initActivation(a, "RefusedContinue", .{true}), a));
+        for (cmds) |cmd| try testing.expect(cmd.variant.? != .continue_as_new_workflow_execution);
+        const failed = cmds[cmds.len - 1].variant.?.fail_workflow_execution.failure.?;
+        try testing.expect(std.mem.indexOf(u8, failed.message, "OverQuota") != null);
+        try testing.expectEqual(@as(u32, 2), impl.calls);
+    }
+}
+
+/// Keeps the first update's `next` and input, and calls them again from the next update's
+/// handler coroutine, recording what that returns.
+const CrossUpdate = struct {
+    stashed: ?struct { next: interceptor.WorkflowInbound.Next, input: interceptor.UpdateInput } = null,
+    cross_err: ?anyerror = null,
+    cross_result: ?[]const u8 = null,
+
+    pub fn interceptWorkflow(c: *CrossUpdate, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        return .{ .inbound = interceptor.WorkflowInbound.from(CrossUpdate, c) };
+    }
+
+    pub fn executeUpdate(c: *CrossUpdate, input: interceptor.UpdateInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+        if (c.stashed) |u| {
+            if (u.next.executeUpdate(u.input)) |p| c.cross_result = p.data else |err| c.cross_err = err;
+        } else c.stashed = .{ .next = next, .input = input };
+        return next.executeUpdate(input);
+    }
+};
+
+test "an update's next called from another update's handler coroutine gets error.NotHandlerCoroutine" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    var impl: CrossUpdate = .{};
+    const interceptors = [_]interceptor.Worker{.from(CrossUpdate, &impl)};
+    const inst = try create(testing.allocator, UpdatesWf.registered, .{ .interceptors = &interceptors, .logger = recorder.sink() });
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "Updates", .{}), a);
+    const first = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "set", .{@as(i64, 5)}, true)), a));
+    try testing.expectEqualStrings("0", (try updateResponse(first[1], "u1")).completed.data);
+    // u1's next, called from u2's coroutine, must not run u2's handler with u1's arguments.
+    const second = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u2", "set", .{@as(i64, 7)}, true)), a));
+    try testing.expectEqual(@as(?[]const u8, null), impl.cross_result);
+    try testing.expectEqual(@as(?anyerror, error.NotHandlerCoroutine), impl.cross_err);
+    try testing.expectEqualStrings("5", (try updateResponse(second[1], "u2")).completed.data);
+}
+
+/// Keeps the first signal's `next` and input, and calls them again from the next signal's
+/// handler coroutine, recording what that returns.
+const CrossSignal = struct {
+    stashed: ?struct { next: interceptor.WorkflowInbound.Next, input: interceptor.HandleSignalInput } = null,
+    cross_err: ?anyerror = null,
+    cross_calls: u32 = 0,
+
+    pub fn interceptWorkflow(c: *CrossSignal, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        return .{ .inbound = interceptor.WorkflowInbound.from(CrossSignal, c) };
+    }
+
+    pub fn handleSignal(c: *CrossSignal, input: interceptor.HandleSignalInput, next: interceptor.WorkflowInbound.Next) anyerror!void {
+        if (c.stashed) |s| {
+            c.cross_calls += 1;
+            s.next.handleSignal(s.input) catch |err| {
+                c.cross_err = err;
+            };
+        } else c.stashed = .{ .next = next, .input = input };
+        return next.handleSignal(input);
+    }
+};
+
+test "a signal's next called from another signal's handler coroutine gets error.NotHandlerCoroutine, and no handler runs twice" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    var impl: CrossSignal = .{};
+    const interceptors = [_]interceptor.Worker{.from(CrossSignal, &impl)};
+    const inst = try create(testing.allocator, CollectWf.registered, .{ .interceptors = &interceptors, .logger = recorder.sink() });
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "Collect", .{@as(usize, 2)}), a);
+    _ = try inst.activate(&try oneJob(a, try signalJob(a, "approve", .{@as([]const u8, "ann")})), a);
+    // The second signal's coroutine calls the first's `next`: refused, so "ann" isn't added again.
+    try testing.expectEqualStrings("\"ann,bob\"", completedWith(try inst.activate(&try oneJob(a, try signalJob(a, "approve", .{@as([]const u8, "bob")})), a)));
+    try testing.expectEqual(@as(u32, 1), impl.cross_calls);
+    try testing.expectEqual(@as(?anyerror, error.NotHandlerCoroutine), impl.cross_err);
 }

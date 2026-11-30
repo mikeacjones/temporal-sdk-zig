@@ -1267,6 +1267,7 @@ pub const GreetInBatches = workflow.Def("greet_in_batches", greetInBatches);
 
 Notes:
 - Only the workflow function's return continues as new; from a handler the error fails the workflow or rejects the update.
+- The result is `anyerror`: `error.ContinueAsNew` on success, `error.OutOfMemory`, `error.InvalidSearchAttribute`, or the error a workflow outbound interceptor's `continueAsNew` returned, unchanged. In that last case no continue-as-new is recorded, so returning the error fails the workflow (or the task, per `workflow_task_failure_errors`) like any other.
 - `ctx.continueAsNewSuggested()` says when the server suggests it; `historyLength` and `historySizeBytes` give the size.
 - `ContinueAsNewOptions` fields left null keep this run's values; a client waiting on the result follows the chain.
 - Experimental: `ContinueAsNewOptions.initial_versioning_behavior` routes the new run's first workflow task on a task queue with worker deployments. `.auto_upgrade` sends it to the current version (or, for its share, the ramping one), and `.ramping_version` to the ramping version, or the current one when nothing ramps; after that task the run follows its definition's versioning behavior. Null lets the server decide: a pinned run continues on its own version, and an auto-upgrade run moves only after the new run's first workflow task. A pinned versioning override on the run is inherited by the new run regardless.
@@ -2804,6 +2805,8 @@ Notes:
 - `replayHistories` replays many histories and returns a result for each instead of stopping at the first failure.
 - `replayListedWorkflows(arena, client, query)` replays every run a visibility query lists, such as `WorkflowType='greeting' AND ExecutionStatus='Completed'`, through one replay worker. It pages through the listing and fetches each run's history itself, and returns a result per run with its workflow ID, run ID, and any error and message; a listing or fetch failure ends the batch with an error. Only the results are allocated from `arena`; the histories are fetched one at a time into memory the call reuses and frees, so a batch holds the results, one listing page, and about twice the largest single history. A run with no workflow task yet, such as a cron run waiting for its next fire, gets a clean result.
 - Set `workflow_id` and `initWithOptions` to the original values when the workflow's commands depend on them.
+- `Options.logger` takes a `log.Sink` for the replayer's own lines (such as "replay failed: ...") and the replayed workflows' loggers; the default is `std.log`. Every task of a replay replays, so `ctx.logger()` writes nothing unless `Options.log_during_replay` is also set.
+- `Options.metrics` takes `metrics.Options`, as `client.Options.metrics` does: sdk-core's metrics of the replay worker and what replayed workflows record through `ctx.metrics()` go to its exporter. `ctx.metrics()` records during replay here, although a worker's doesn't. With a custom handler, the replayer's allocator must be thread-safe. A runtime that can't be created with it (a bad option, a Prometheus address in use) fails the replay with `error.ReplayFailed`, logged through `Options.logger`.
 
 #### Log recorder
 
@@ -2843,7 +2846,7 @@ Notes:
 - `count(level, message)` counts the records with that level and exactly that message.
 - A workflow's logger is silent while the workflow replays, so a message logged once is recorded once, although `getResult` replays the run.
 - The recorder is thread-safe: workflows, activities, and sdk-core log from threads of their own. It is borrowed, so declare it before the environment and `deinit` it after; it must not move once `sink()` was called. A record it can't copy for lack of memory is dropped whole and counted in `dropped`.
-- The SDK's own error logs, such as a worker's poll or shutdown failures or a lost time-skipping lock, go to `std.log` and not to the sink, so they still fail the test that causes them.
+- The SDK's own lines from the client and worker, such as a worker's poll or shutdown failures, also go to the environment's sink. Lines from the test servers and the environment itself, such as a lost time-skipping lock, go to `std.log`, so an error among them still fails the test that causes it.
 
 #### Metrics recorder
 
@@ -2924,6 +2927,7 @@ Notes:
 - A sink is called concurrently from workflow, activity, and sdk-core threads and must outlive its clients and workers.
 - A workflow's logger drops records while it replays history, and while its run is evicted from the worker's cache (its code unwinding with `error.Canceled` after the worker stops or drops the run, though nothing failed), unless `worker.Options.log_during_replay` is set. The SDK's own warning about coroutines that did not exit at eviction is not silenced by eviction: it follows the replay rule only, so it is dropped when the run's last activation replayed, unless `worker.Options.log_during_replay` is set.
 - `Logger.with` allocates from the arena it is given: in a workflow, build the logger once.
+- The SDK's own lines go to the same sink: everything the client and worker log (connection, option and RPC failures, poll and shutdown failures, a failing workflow task, the "Started Worker", "Stopped Worker" and "Worker received a stop signal, shutting down" records) goes to the client's sink, or to the worker's for a worker's lines, and `testing.WorkflowReplayer`'s go to its `Options.logger`. The lifecycle records carry their values as fields (`Namespace`, `TaskQueue`); the other lines arrive as a finished message, cut at `log.max_print_len` bytes for a sink other than the default (on a whole UTF-8 sequence and a whole escape). With the default sink each line reads as before. Lines logged before any client or option exists (`client.loadOptions`), and those of propagators, schedules, search attributes, payload converters and codecs, and the test servers, still go to `std.log`.
 - A worker logs each workflow run it evicts from its cache, with `run_id`, `reason`, `message`, and, for a run it had cached, `workflow_id` and `workflow_type`: at error for nondeterminism or a fatal core error, at warn when fetching history failed, and at debug for routine cache evictions.
 
 #### Metrics
@@ -2949,7 +2953,9 @@ const otel_metrics: temporal.metrics.Options = .{ .exporter = .{ .opentelemetry 
 Notes:
 
 - Free each instrument with `deinit` before its handler. Recording returns no error: a value whose attributes can't be allocated is dropped.
-- A workflow's handler adds `namespace`, `task_queue`, and `workflow_type` and records nothing during replay; an activity's also adds `activity_type`.
+- A workflow's handler adds `namespace`, `task_queue`, and `workflow_type` and records nothing during replay; an activity's also adds `activity_type`. A standalone activity (`Client.executeActivity`) has no workflow, so its handler has no `workflow_type`.
+- `global_tags` are added to every metric, sdk-core's included. With a custom handler the SDK adds them as string attributes first in each attribute set the handler receives without a base, and a metric's own attribute of the same key replaces the tag.
+- An outbound interceptor's `metrics` entry (`interceptor.WorkflowOutbound.metrics`, and the `ActivityOutbound` and `NexusOperationOutbound` ones) is called on every `ctx.metrics()` and returns the handler the call gets, for example one from `next.metrics(input).with(...)`. The interceptor owns a handler it makes that way: make it once and free it with `deinit` when the run, attempt or request ends, for example with a `defer` in its inbound `executeWorkflow` or `execute`.
 - Without an exporter, every handler is `Handler.noop`.
 
 #### Interceptors
@@ -2979,11 +2985,13 @@ Notes:
 
 - `from(T, impl)` builds any of them from the methods `T` declares; the others pass the call through to `next`. Activity interceptors come from `interceptActivity` the same way.
 - Workflow interceptors run as part of the workflow, again on replay, and follow the workflow rules. Query and update-validation interceptors run outside any coroutine, like their handlers, and must not block or change state.
+- `handleSignal` and `executeUpdate` run in the handler's coroutine and must call `next` from it: `next` called from a coroutine the interceptor started returns `error.NotHandlerCoroutine`, logged, and the handler doesn't run.
+- A client interceptor refuses a call by returning an `interceptor.ClientError`, or with an error of its own through `return input.refuse(error.OverQuota);`. The operation then returns `error.RpcFailed`, and the interceptor's error reaches the caller unchanged in `client.RpcOptions.refusal` on a `Client.withRpcOptions` view (`var refusal: ?anyerror = null; const view = try client.withRpcOptions(.{ .refusal = &refusal });`). Without that slot the refusal is logged as a warning through the client's `Options.logger`. The client never clears the slot, and a view with one is for one task at a time.
 - Workflow and activity interceptor inputs are type-erased (`converter.EncodedValues`, a header, options), and results are encoded payloads. A client interceptor reads each request and response as its generated protobuf type.
 - Client interceptors run on any calling thread and must be thread-safe.
 - A worker's polls, task completions and activity heartbeats go through sdk-core, not the client's request path, so they never reach client interceptors, even on a worker built on that client. To see what a worker runs, use an `interceptor.Worker`.
 
-Nexus operations are intercepted on both sides. In the calling workflow, `WorkflowOutbound.executeNexusOperation` sees each `ctx.executeNexusOperation` and `executeNexusOperationByName` call as an `interceptor.NexusOperationInput`: the service, the operation, the input encoded by the payload converter, and the options, whose `endpoint` and `headers` it may change. On the handling worker, an `interceptor.Worker` that declares `interceptNexusOperation` hands out each request's `NexusOperationInbound`, around the start and the cancel of an operation, and `NexusOperationOutbound`, around the logger the handler's `ctx.logger()` returns. A signal-with-start from a workflow (`ctx.signalWithStartWorkflow`) goes to the server's system Nexus endpoint, but `executeNexusOperation` doesn't see it: `WorkflowOutbound.signalWithStartWorkflow` does, as an `interceptor.SignalWithStartInput` with the workflow type, the signal name, the options, the workflow and signal arguments, and the header the propagators wrote, which becomes the target's header.
+Nexus operations are intercepted on both sides. In the calling workflow, `WorkflowOutbound.executeNexusOperation` sees each `ctx.executeNexusOperation` and `executeNexusOperationByName` call as an `interceptor.NexusOperationInput`: the service, the operation, the input encoded by the payload converter, and the options, whose `endpoint` and `headers` it may change. On the handling worker, an `interceptor.Worker` that declares `interceptNexusOperation` hands out each request's `NexusOperationInbound`, around the start and the cancel of an operation, and `NexusOperationOutbound`, around the logger and the metrics handler the handler's `ctx.logger()` and `ctx.metrics()` return. A signal-with-start from a workflow (`ctx.signalWithStartWorkflow`) goes to the server's system Nexus endpoint, but `executeNexusOperation` doesn't see it: `WorkflowOutbound.signalWithStartWorkflow` does, as an `interceptor.SignalWithStartInput` with the workflow type, the signal name, the options, the workflow and signal arguments, and the header the propagators wrote, which becomes the target's header.
 
 <!-- example: observability-nexus-interceptors -->
 ```zig
@@ -3069,6 +3077,7 @@ Notes:
 
 - Workers on the client use `client.Options.propagators` too.
 - A workflow's `ctx.propagated()` holds its start header's values and passes them on to every activity, child, signal, continue-as-new, and Nexus operation it sends.
+- Inside a signal handler, query handler, update validator or update handler, `ctx.propagated()` holds that message's values: the start header's, with those the propagators extract from the signal's, query's or update's header in place of the start header's for the same keys. What the handler's coroutine sends carries them; the workflow function and other coroutines keep the start header's. They are read from history, the same way on replay.
 - `Values.put` copies the value but borrows what it points to, such as a string's bytes.
 - Header fields are sent as written, without the [payload codecs](#payload-codecs), unless the propagator that writes them sets `ContextPropagator.encode_fields`: `HeaderPropagator(tenant).encoded_propagator` is `HeaderPropagator(tenant).propagator` with its field encoded. An opted-in field is encoded alone, with the same `converter.Context` as the other payloads of its call; in a workflow, by its worker when it sends the workflow's commands. Fields an interceptor or other code writes into a header (`converter.HeaderWriter.put` and `set`) are sent as written.
 - On receipt every header field is decoded by the codecs before any propagator's `extract`, interceptor or `ctx.headers()` sees it, whether its sender encoded it or not: a field the codecs encoded arrives decoded, and one they didn't arrives unchanged, as long as each codec passes through payloads it didn't encode. So `ctx.headers()` holds decoded values, and code that copies one into an outgoing header sends it as written, not encoded.
