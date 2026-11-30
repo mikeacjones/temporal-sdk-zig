@@ -472,12 +472,12 @@ fn freeOwned(o: ?bytes.Owned) void {
     if (o) |v| v.deinit();
 }
 
-fn finishStart(gpa: Allocator, runtime: Runtime, result: StartResult, tail: CaptureTail, failure: ?*?[]u8) StartError!EphemeralServer {
+fn finishStart(gpa: Allocator, runtime: Runtime, result: StartResult, attempt: u32, elapsed: Io.Duration, tail: CaptureTail, failure: ?*?[]u8) StartError!EphemeralServer {
     defer if (result.fail) |f| f.deinit();
     defer if (result.target) |t| t.deinit();
     const server = result.server orelse {
         if (failure) |f| f.* = if (result.fail) |msg|
-            failureMessage(gpa, msg.bytes(), tail) catch msg.dupe(gpa) catch null
+            failureMessage(gpa, msg.bytes(), attempt, elapsed, tail) catch msg.dupe(gpa) catch null
         else
             null;
         return error.StartFailed;
@@ -517,25 +517,31 @@ const Start = union(enum) {
     test_server: *const c.TemporalCoreTestServerOptions,
 };
 
-/// The core's start failure followed by what `tail` holds, in one of the forms
-/// `ServerOutput.discard` documents; a copy of `core_message` alone for `.no_capture_file`.
-fn failureMessage(gpa: Allocator, core_message: []const u8, tail: CaptureTail) error{OutOfMemory}![]u8 {
+/// The core's start failure, then a line giving the attempt and how long its core call took
+/// (a negative `elapsed` reads 0.000 s), then what `tail` holds, in one of the forms
+/// `ServerOutput.discard` documents; nothing after the line for `.no_capture_file`.
+fn failureMessage(gpa: Allocator, core_message: []const u8, attempt: u32, elapsed: Io.Duration, tail: CaptureTail) error{OutOfMemory}![]u8 {
+    const ms: u64 = @intCast(@max(0, elapsed.toMilliseconds()));
+    // Fits the longest line: a u32 and a u64 in decimal.
+    var timing_buf: ["\nstart attempt  failed after .000 s".len + 10 + 20]u8 = undefined;
+    const timing = std.fmt.bufPrint(&timing_buf, "\nstart attempt {d} failed after {d}.{d:0>3} s", .{ attempt, ms / 1000, ms % 1000 }) catch unreachable;
     const heading = "\nserver output (stdout and stderr";
     return switch (tail) {
-        .no_capture_file => gpa.dupe(u8, core_message),
-        .not_captured => std.mem.concat(gpa, u8, &.{ core_message, heading ++ "): not captured" }),
+        .no_capture_file => std.mem.concat(gpa, u8, &.{ core_message, timing }),
+        .not_captured => std.mem.concat(gpa, u8, &.{ core_message, timing, heading ++ "): not captured" }),
         .text => |t| if (t.total == 0)
-            std.mem.concat(gpa, u8, &.{ core_message, heading ++ "): none; nothing was written before the start failed" })
+            std.mem.concat(gpa, u8, &.{ core_message, timing, heading ++ "): none; nothing was written before the start failed" })
         else if (t.total <= capture_tail_max)
-            std.fmt.allocPrint(gpa, "{s}" ++ heading ++ ", {d} bytes):\n{s}", .{ core_message, t.total, t.bytes })
+            std.fmt.allocPrint(gpa, "{s}{s}" ++ heading ++ ", {d} bytes):\n{s}", .{ core_message, timing, t.total, t.bytes })
         else
-            std.fmt.allocPrint(gpa, "{s}" ++ heading ++ ", the last {d} of {d} bytes):\n{s}", .{ core_message, t.bytes.len, t.total, t.bytes }),
+            std.fmt.allocPrint(gpa, "{s}{s}" ++ heading ++ ", the last {d} of {d} bytes):\n{s}", .{ core_message, timing, t.bytes.len, t.total, t.bytes }),
     };
 }
 
-/// One attempt's result and, for a failed `.discard` start that was not a download failure,
-/// the tail of the server's output, which points into the caller's buffer.
-const Attempt = struct { result: StartResult, tail: CaptureTail };
+/// One attempt's result, how long its core call took until the callback, and, for a failed
+/// `.discard` start that was not a download failure, the tail of the server's output, which
+/// points into the caller's buffer.
+const Attempt = struct { result: StartResult, elapsed: Io.Duration, tail: CaptureTail };
 
 /// Makes one start through the core and waits for its callback.
 fn startOnce(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput, start: Start, tail_buf: *[capture_tail_max]u8) error{OutOfMemory}!Attempt {
@@ -545,6 +551,7 @@ fn startOnce(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput, sta
     const redirect: OutputRedirect = .begin(output);
     defer redirect.end();
     handToCore(done);
+    const started = Io.Timestamp.now(io, .awake);
     switch (start) {
         .dev => |o| c.temporal_core_ephemeral_server_start_dev_server(runtime.ptr, o, done, onStart),
         .test_server => |o| c.temporal_core_ephemeral_server_start_test_server(runtime.ptr, o, done, onStart),
@@ -552,10 +559,11 @@ fn startOnce(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput, sta
     // Uncancelable: the core reads the options from `arena` until it calls back, and startup
     // is bounded by its timeout.
     const result = done.waitUncancelable();
+    const elapsed = started.durationTo(Io.Timestamp.now(io, .awake));
     // The core kills the server and waits for it before it reports a failed start, so its
     // output is complete here. The capture file goes in `redirect.end()`, after this.
     const failed = result.server == null and if (result.fail) |f| !isDownloadFailure(f.bytes()) else false;
-    return .{ .result = result, .tail = if (failed) redirect.readTail(tail_buf) else .no_capture_file };
+    return .{ .result = result, .elapsed = elapsed, .tail = if (failed) redirect.readTail(tail_buf) else .no_capture_file };
 }
 
 // Test hook, read only when builtin.is_test. Tests that set it reset it.
@@ -604,7 +612,7 @@ fn startRetrying(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput,
         const retry = !last and result.server == null and
             if (result.fail) |f| isDownloadFailure(f.bytes()) else false;
         // A result with a server never retries, so freeing it below never drops a server.
-        if (!retry or !backoff(io, attempt)) return finishStart(gpa, runtime, result, once.tail, failure);
+        if (!retry or !backoff(io, attempt)) return finishStart(gpa, runtime, result, attempt, once.elapsed, once.tail, failure);
         result.free();
     }
 }
@@ -1093,14 +1101,63 @@ test "a dev server start on a port another socket holds reports the server's own
     defer rt.deinit();
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
+    const started = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
         .port = std.mem.bigToNative(u16, addr.port),
     }, &failure));
+    const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
     try testing.expect(std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") != null);
     try testing.expect(std.mem.indexOf(u8, message, "address already in use") != null or
         std.mem.indexOf(u8, message, "can't set frontend port") != null);
+    // The core polled for its whole 5 s startup limit before it gave up.
+    const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
+    try testing.expect(reported_ms >= 5000);
+    try testing.expect(reported_ms <= measured_ms);
+}
+
+/// The milliseconds in a failure message's "start attempt N failed after S.mmm s" line, or null
+/// when it has no such line.
+fn reportedElapsedMs(message: []const u8) ?i64 {
+    const marker = "\nstart attempt ";
+    const at = std.mem.indexOf(u8, message, marker) orelse return null;
+    const rest = message[at + marker.len ..];
+    const after = " failed after ";
+    const after_at = std.mem.indexOf(u8, rest, after) orelse return null;
+    _ = std.fmt.parseInt(u32, rest[0..after_at], 10) catch return null;
+    const value = rest[after_at + after.len ..];
+    const dot = std.mem.indexOfScalar(u8, value, '.') orelse return null;
+    if (value.len < dot + 1 + 3 + 2 or !std.mem.eql(u8, value[dot + 4 ..][0..2], " s")) return null;
+    if (value.len > dot + 6 and value[dot + 6] != '\n') return null;
+    const seconds = std.fmt.parseInt(i64, value[0..dot], 10) catch return null;
+    const millis = std.fmt.parseInt(i64, value[dot + 1 ..][0..3], 10) catch return null;
+    return seconds * 1000 + millis;
+}
+
+test "a start that fails at once reports how long the attempt took" {
+    // A missing executable fails before anything is spawned. A bad CLI argument would not fail
+    // at once: sdk-core polls for its 5 s limit without watching the process.
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    const started = Io.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .existing_path = "/nonexistent/temporal" },
+    }, &failure));
+    const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
+    const message = failure orelse return error.TestUnexpectedResult;
+    errdefer std.debug.print("failure: {s}\n", .{message});
+    const line = std.mem.indexOf(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
+    const heading = std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
+    // After the core's message, before the server-output heading.
+    try testing.expect(line > 0);
+    try testing.expect(line < heading);
+    try testing.expect(std.mem.startsWith(u8, message, bridge_failure_prefix));
+    const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
+    try testing.expect(reported_ms >= 0);
+    try testing.expect(reported_ms <= measured_ms);
 }
 
 test "arguments with newlines are rejected" {
@@ -1645,15 +1702,20 @@ test "a capture tail over 4096 bytes starts at a line start" {
 test "failure messages give the server output in each form" {
     const gpa = testing.allocator;
     const core = "Connection failed: ephemeral server did not start";
-    const cases = [_]struct { tail: CaptureTail, want: []const u8 }{
-        .{ .tail = .no_capture_file, .want = core },
-        .{ .tail = .not_captured, .want = core ++ "\nserver output (stdout and stderr): not captured" },
-        .{ .tail = .{ .text = .{ .bytes = "", .total = 0 } }, .want = core ++ "\nserver output (stdout and stderr): none; nothing was written before the start failed" },
-        .{ .tail = .{ .text = .{ .bytes = "Error: bind", .total = 12 } }, .want = core ++ "\nserver output (stdout and stderr, 12 bytes):\nError: bind" },
-        .{ .tail = .{ .text = .{ .bytes = "last line", .total = 9000 } }, .want = core ++ "\nserver output (stdout and stderr, the last 9 of 9000 bytes):\nlast line" },
+    const timing = "\nstart attempt 2 failed after 5.012 s";
+    const cases = [_]struct { attempt: u32 = 2, elapsed: Io.Duration = .fromMilliseconds(5012), tail: CaptureTail, want: []const u8 }{
+        .{ .tail = .no_capture_file, .want = core ++ timing },
+        .{ .tail = .not_captured, .want = core ++ timing ++ "\nserver output (stdout and stderr): not captured" },
+        .{ .tail = .{ .text = .{ .bytes = "", .total = 0 } }, .want = core ++ timing ++ "\nserver output (stdout and stderr): none; nothing was written before the start failed" },
+        .{ .tail = .{ .text = .{ .bytes = "Error: bind", .total = 12 } }, .want = core ++ timing ++ "\nserver output (stdout and stderr, 12 bytes):\nError: bind" },
+        .{ .tail = .{ .text = .{ .bytes = "last line", .total = 9000 } }, .want = core ++ timing ++ "\nserver output (stdout and stderr, the last 9 of 9000 bytes):\nlast line" },
+        .{ .attempt = 1, .elapsed = .fromMilliseconds(0), .tail = .no_capture_file, .want = core ++ "\nstart attempt 1 failed after 0.000 s" },
+        .{ .attempt = 1, .elapsed = .fromMilliseconds(40), .tail = .no_capture_file, .want = core ++ "\nstart attempt 1 failed after 0.040 s" },
+        .{ .attempt = 3, .elapsed = .fromMilliseconds(-7), .tail = .no_capture_file, .want = core ++ "\nstart attempt 3 failed after 0.000 s" },
+        .{ .attempt = std.math.maxInt(u32), .elapsed = .fromMilliseconds(std.math.maxInt(i64)), .tail = .no_capture_file, .want = core ++ "\nstart attempt 4294967295 failed after 9223372036854775.807 s" },
     };
     for (cases) |case| {
-        const got = try failureMessage(gpa, core, case.tail);
+        const got = try failureMessage(gpa, core, case.attempt, case.elapsed, case.tail);
         defer gpa.free(got);
         try testing.expectEqualStrings(case.want, got);
     }
@@ -1665,9 +1727,9 @@ fn checkFallbackToNull(r: *const OutputRedirect, null_id: FdId) !void {
     var buf: [capture_tail_max]u8 = undefined;
     const tail = r.readTail(&buf);
     if (tail != .not_captured) return error.TestUnexpectedResult;
-    const message = try failureMessage(testing.allocator, "core", tail);
+    const message = try failureMessage(testing.allocator, "core", 1, .fromMilliseconds(0), tail);
     defer testing.allocator.free(message);
-    if (!std.mem.eql(u8, message, "core\nserver output (stdout and stderr): not captured")) return error.TestUnexpectedResult;
+    if (!std.mem.eql(u8, message, "core\nstart attempt 1 failed after 0.000 s\nserver output (stdout and stderr): not captured")) return error.TestUnexpectedResult;
 }
 
 test "a discard redirect whose capture file cannot be made falls back to /dev/null" {
