@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const activity = @import("activity.zig");
+const client_mod = @import("client.zig");
 const workflow = @import("workflow.zig");
 const converter = @import("converter.zig");
 const failure_mod = @import("failure.zig");
@@ -1063,4 +1064,71 @@ test "WorkflowReplayer replays a signal-with-start shaped by a workflow outbound
     try testing.expectEqualStrings("go+in", try converter.fromPayload([]const u8, a, request.input.?.payloads.items[0]));
     try testing.expectEqualStrings("one+sig", try converter.fromPayload([]const u8, a, request.signal_input.?.payloads.items[0]));
     try testing.expectEqualStrings("via", request.header.?.fields.items[0].key);
+}
+
+/// Refuses every TerminateWorkflowExecution with an error of its own.
+const OverQuota = struct {
+    pub fn call(_: *OverQuota, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+        if (std.mem.eql(u8, input.method, "TerminateWorkflowExecution")) return input.refuse(error.OverQuota);
+        return next.call(input);
+    }
+};
+
+test "a client interceptor's own refusal error reaches the caller through RpcOptions.refusal, or is logged without a slot" {
+    var over_quota: OverQuota = .{};
+    const interceptors = [_]interceptor.Client{interceptor.Client.from(OverQuota, &over_quota)};
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    // Nothing listens on the port: a refused call never connects.
+    var c = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = "127.0.0.1:1", .core_log_level = null, .interceptors = &interceptors, .logger = recorder.sink() });
+    defer c.close();
+
+    var refusal: ?anyerror = null;
+    var view = try c.withRpcOptions(.{ .refusal = &refusal });
+    try testing.expectError(error.RpcFailed, view.terminateWorkflow("wf-refused", "", "over quota"));
+    try testing.expectEqual(@as(?anyerror, error.OverQuota), refusal);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(0, (try recorder.records(arena.allocator())).len);
+
+    // Without a slot, the refusal is logged once through the client's sink.
+    try testing.expectError(error.RpcFailed, c.terminateWorkflow("wf-refused", "", "over quota"));
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(1, records.len);
+    try testing.expectEqual(std.log.Level.warn, records[0].level);
+    try testing.expectEqualStrings("TerminateWorkflowExecution was refused by a client interceptor: OverQuota", records[0].message);
+}
+
+/// Refuses only the first try of each call.
+const RefuseFirstTry = struct {
+    tries: u32 = 0,
+    pub fn call(r: *RefuseFirstTry, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+        r.tries += 1;
+        if (r.tries == 1) return input.refuse(error.OverQuota);
+        return next.call(input);
+    }
+};
+
+/// Tries `next` again after it fails.
+const RetryOnce = struct {
+    pub fn call(_: *RetryOnce, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+        next.call(input) catch return next.call(input);
+    }
+};
+
+test "a refusal of an earlier try is not reported when a retried call reaches the server and fails there" {
+    var retry: RetryOnce = .{};
+    var refuse: RefuseFirstTry = .{};
+    const interceptors = [_]interceptor.Client{ interceptor.Client.from(RetryOnce, &retry), interceptor.Client.from(RefuseFirstTry, &refuse) };
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    // Nothing listens on the port, so the retried call fails connecting.
+    var c = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = "127.0.0.1:1", .core_log_level = null, .interceptors = &interceptors, .logger = recorder.sink(), .rpc_timeout = .fromMilliseconds(200) });
+    defer c.close();
+    var refusal: ?anyerror = null;
+    var view = try c.withRpcOptions(.{ .refusal = &refusal });
+    try testing.expectError(error.RpcFailed, view.terminateWorkflow("wf-retried", "", "retried"));
+    try testing.expectEqual(@as(u32, 2), refuse.tries);
+    try testing.expectEqual(@as(?anyerror, null), refusal);
 }

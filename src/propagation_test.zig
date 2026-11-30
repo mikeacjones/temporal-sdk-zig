@@ -383,3 +383,96 @@ test "a schedule update whose callback changes a start action's header field in 
     const stored = try converter.Header.fromEntries(a, described.schedule.?.action.?.start_workflow.?.header.?.fields.items);
     try testing.expectEqualStrings("\"globex\"", stored.get("tenant").?.data);
 }
+
+const user = propagation.key([]const u8, "user");
+const two_propagators = [_]propagation.ContextPropagator{ propagation.HeaderPropagator(tenant).propagator, propagation.HeaderPropagator(user).propagator };
+
+const HandlerFixtures = struct {
+    const Note = workflow.SignalDef("note", fn () void);
+    const Peek = workflow.QueryDef("peek", fn () []const u8);
+    const Ask = workflow.UpdateDef("ask", fn () []const u8);
+
+    /// "<tenant>/<user>" as `ctx.propagated()` holds them here.
+    fn seen(ctx: *workflow.Context) ![]const u8 {
+        const v = ctx.propagated();
+        return std.fmt.allocPrint(ctx.allocator(), "{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
+    }
+
+    fn whoAmI(ctx: *activity.Context) ![]const u8 {
+        const v = ctx.propagated();
+        return std.fmt.allocPrint(ctx.allocator(), "{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
+    }
+    const WhoAmI = activity.Def("PropagationHandlerWhoAmI", whoAmI);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        signal_saw: ?[]const u8 = null,
+
+        fn note(s: *State) !void {
+            s.signal_saw = try seen(s.ctx);
+        }
+        fn peek(s: *State) ![]const u8 {
+            return seen(s.ctx);
+        }
+        fn validate(s: *State) !void {
+            if (!std.mem.eql(u8, s.ctx.propagated().get(user) orelse "none", "dave")) return error.ValidatorSawAnotherUser;
+        }
+        fn ask(s: *State) ![]const u8 {
+            const own = try seen(s.ctx);
+            const sent = try s.ctx.executeActivity(WhoAmI, Fixtures.opts, .{}).get();
+            return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity={s}", .{ own, sent });
+        }
+        fn noted(s: *const State) bool {
+            return s.signal_saw != null;
+        }
+    };
+
+    /// Reports what its signal handler saw, once signaled, and what the workflow function sees.
+    fn handlers(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setSignalHandler(Note, s, State.note);
+        try ctx.setQueryHandler(Peek, s, State.peek);
+        try ctx.setUpdateHandlerWithValidator(Ask, s, State.ask, State.validate);
+        try ctx.await(s, State.noted);
+        return std.fmt.allocPrint(ctx.allocator(), "signal={s} workflow={s}", .{ s.signal_saw.?, try seen(ctx) });
+    }
+    const Handlers = workflow.Def("PropagationHandlers", handlers);
+};
+
+test "signal, query and update handlers see their message's propagated values over the start header's, and send them" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .propagators = &two_propagators });
+    defer env.deinit();
+    try env.registerWorkflow(HandlerFixtures.Handlers);
+    try env.registerActivity(HandlerFixtures.WhoAmI);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+
+    var start: propagation.Values = .init(a);
+    try start.put(tenant, "acme");
+    var run = try env.startWorkflow(HandlerFixtures.Handlers, .{ .id = "propagation-handlers", .task_queue = "", .context = &start }, .{});
+    defer run.deinit();
+
+    // A query's header replaces the start header's tenant.
+    var query: propagation.Values = .init(a);
+    try query.put(tenant, "initech");
+    try testing.expectEqualStrings("initech/none", try c.queryWorkflowWithOptions(HandlerFixtures.Peek, a, "propagation-handlers", "", .{}, .{ .context = &query }));
+    // A query without a header sees the start header's.
+    try testing.expectEqualStrings("acme/none", try c.queryWorkflow(HandlerFixtures.Peek, a, "propagation-handlers", "", .{}));
+
+    // The validator and the handler see the update's user beside the start header's tenant,
+    // and the activity the handler starts gets both.
+    var update: propagation.Values = .init(a);
+    try update.put(user, "dave");
+    var asked = try c.updateWorkflow(HandlerFixtures.Ask, "propagation-handlers", "", .{}, .{ .context = &update });
+    defer asked.deinit();
+    try testing.expectEqualStrings("acme/dave activity=acme/dave", try asked.get(a));
+
+    // The signal carries a key the start header lacks; the workflow function keeps the run's.
+    var signal: propagation.Values = .init(a);
+    try signal.put(user, "bob");
+    try c.signalWorkflowWithOptions(HandlerFixtures.Note, "propagation-handlers", "", .{}, .{ .context = &signal });
+    try testing.expectEqualStrings("signal=acme/bob workflow=acme/none", try env.getResult(HandlerFixtures.Handlers, &run, a, null));
+}

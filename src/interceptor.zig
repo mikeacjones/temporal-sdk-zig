@@ -153,7 +153,10 @@ pub const ExecuteWorkflowInput = struct {
 };
 
 /// A signal, run inside its handler's coroutine. An interceptor that returns without calling
-/// `next` drops the signal; an error fails the workflow as a handler's error would.
+/// `next` drops the signal; an error fails the workflow as a handler's error would. `next`
+/// must be called from the handler's coroutine, the one the interceptor was called on:
+/// called from another (one the interceptor spawned, or another handler's after keeping
+/// `next`) it returns `error.NotHandlerCoroutine` and the signal reaches no handler.
 pub const HandleSignalInput = struct {
     signal_name: []const u8,
     args: EncodedValues,
@@ -170,6 +173,8 @@ pub const HandleQueryInput = struct {
 
 /// An update: validated outside any coroutine (`validateUpdate`, skipped on replay), then run
 /// in its handler's coroutine (`executeUpdate`). An error from either rejects the update.
+/// `executeUpdate`'s `next` must be called from the handler's coroutine, the one the
+/// interceptor was called on: called from another it returns `error.NotHandlerCoroutine`.
 pub const UpdateInput = struct {
     update_name: []const u8,
     update_id: []const u8,
@@ -184,9 +189,13 @@ pub const WorkflowInbound = struct {
 
     pub const VTable = struct {
         executeWorkflow: ?*const fn (ptr: *anyopaque, input: ExecuteWorkflowInput, next: Next) anyerror!Payload = null,
+        /// Runs in the signal handler's coroutine. Call `next` from that coroutine: from
+        /// another it returns `error.NotHandlerCoroutine`.
         handleSignal: ?*const fn (ptr: *anyopaque, input: HandleSignalInput, next: Next) anyerror!void = null,
         handleQuery: ?*const fn (ptr: *anyopaque, input: HandleQueryInput, next: Next) anyerror!Payload = null,
         validateUpdate: ?*const fn (ptr: *anyopaque, input: UpdateInput, next: Next) anyerror!void = null,
+        /// Runs in the update handler's coroutine. Call `next` from that coroutine: from
+        /// another it returns `error.NotHandlerCoroutine`.
         executeUpdate: ?*const fn (ptr: *anyopaque, input: UpdateInput, next: Next) anyerror!Payload = null,
     };
 
@@ -321,7 +330,10 @@ pub const WorkflowOutbound = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
-    pub const ContinueAsNewError = error{ OutOfMemory, InvalidSearchAttribute };
+    /// What `continueAsNew` can fail with: `error.OutOfMemory`, `error.InvalidSearchAttribute`,
+    /// or an error of the interceptor's own, which `ctx.continueAsNew` and
+    /// `continueAsNewByName` return unchanged without recording the request.
+    pub const ContinueAsNewError = anyerror;
 
     pub const VTable = struct {
         executeActivity: ?*const fn (ptr: *anyopaque, input: ActivityInput, next: Next) workflow.ActivityFuture(Payload) = null,
@@ -600,8 +612,9 @@ pub const NexusOperationOutbound = struct {
 // ---------------------------------------------------------------- client
 
 /// What a client call can fail with; an interceptor refuses a call by returning one of these
-/// (`error.RpcFailed` is reported as the server refusing it). See the client's operations
-/// for what each means to its caller.
+/// (`error.RpcFailed` is reported as the server refusing it), or with an error of its own
+/// through `ClientCall.refuse`. See the client's operations for what each means to its
+/// caller.
 pub const ClientError = error{ OutOfMemory, Canceled, RpcFailed, AlreadyExists, NotFound, InvalidResponse, CodecFailed };
 
 /// One request a client sends to the server. Every client operation is made of these: one
@@ -623,6 +636,17 @@ pub const ClientCall = struct {
     request_type: []const u8,
     response_ptr: *anyopaque,
     response_type: []const u8,
+    /// Set by `refuse`: the error an interceptor refused the call with.
+    refusal: ?anyerror = null,
+
+    /// Refuses the call with `err`, an error of the interceptor's own:
+    /// `return input.refuse(error.OverQuota);`. Returns `error.RpcFailed`, which the client
+    /// operation returns; the caller reads `err` from `client.RpcOptions.refusal` on a
+    /// `Client.withRpcOptions` view, and without one the client logs it as a warning.
+    pub fn refuse(c: *ClientCall, err: anyerror) ClientError {
+        c.refusal = err;
+        return error.RpcFailed;
+    }
 
     /// The request as its generated message type, such as
     /// `proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest`, or null if it

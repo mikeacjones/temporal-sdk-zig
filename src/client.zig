@@ -3221,6 +3221,9 @@ pub const Client = struct {
 
             fn end(ptr: *anyopaque, input: *interceptor.ClientCall, _: interceptor.Client.Next) RpcError!void {
                 const e: *@This() = @ptrCast(@alignCast(ptr));
+                // The call goes out after all: a refusal of an earlier try (an outer
+                // interceptor retrying `next` after an inner one refused) no longer stands.
+                input.refusal = null;
                 const r = input.request(Request).?;
                 var marked = e.header_fields;
                 if (comptime carriesHeader(Request)) if (input.header) |w| {
@@ -3232,8 +3235,22 @@ pub const Client = struct {
         };
         var end: End = .{ .client = c, .status = status, .values = values, .header_fields = header_fields, .response_codecs = response_codecs, .coding = coding };
         const next: interceptor.Client.Next = .{ .chain = c.interceptors, .root = .{ .ptr = &end, .vtable = &End.vtable } };
-        try next.call(&call);
+        next.call(&call) catch |err| {
+            if (call.refusal) |refusal| c.reportRefusal(method, refusal);
+            return err;
+        };
         return resp;
+    }
+
+    /// Hands the error a client interceptor refused a call of `method` with
+    /// (`interceptor.ClientCall.refuse`) to the view's `RpcOptions.refusal`, or logs it when
+    /// the view has no slot.
+    fn reportRefusal(c: *const Client, comptime method: []const u8, refusal: anyerror) void {
+        if (c.rpc_options) |o| if (o.refusal) |slot| {
+            slot.* = refusal;
+            return;
+        };
+        c.sdkLog().print(.warn, method ++ " was refused by a client interceptor: {t}", .{refusal});
     }
 
     /// Fills `context`'s workflow and activity fields from those `r` names, for the codecs.
@@ -4001,6 +4018,12 @@ pub const RpcOptions = struct {
     /// `true` makes a workflow reset retry too, which can reset the workflow twice when the
     /// transport fails after the server applied the first attempt.
     retry: ?bool = null,
+    /// Set to the error a client interceptor refused a call of this view with
+    /// (`interceptor.ClientCall.refuse`); the call itself returns `error.RpcFailed`. Never
+    /// cleared by the client, so clear it before a call to tell whether that call set it.
+    /// Without a slot the refusal is logged as a warning through `Options.logger`. Borrowed:
+    /// must outlive the view. Use the view from one task at a time.
+    refusal: ?*?anyerror = null,
 
     fn check(o: RpcOptions, rejection: *Rejection) error{InvalidOptions}!void {
         if (o.timeout) |t| if (t.nanoseconds <= 0)
