@@ -169,7 +169,28 @@ jobs:
 
       # A test that hangs fails by name instead of holding the job until GitHub's six-hour limit.
       - name: Unit tests
+        id: unit-tests
         run: zig build test $TARGET_ARGS -Doptimize=${{ matrix.optimize }} --test-timeout 10m --summary all
+
+      # A dev server start that fails on macOS says how long the attempt took; this adds what
+      # the machine was doing: bind refusals in the system log, and its load and memory. The
+      # hosted runner reads the log as root; the self-hosted one has no sudo and reads it as
+      # the logged-in user, an administrator.
+      - name: Show macOS bind refusals and load after failed unit tests
+        if: failure() && runner.os == 'macOS' && steps.unit-tests.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+          as_root=()
+          if sudo -n true 2>/dev/null; then as_root=(sudo -n); fi
+          echo "::group::log lines containing EADDRINUSE, last 30 minutes (at most 200)"
+          ${as_root[@]+"${as_root[@]}"} /usr/bin/log show --last 30m --style compact \
+            --predicate 'eventMessage CONTAINS "EADDRINUSE" AND process != "log" AND process != "sudo"' 2>&1 | tail -n 200
+          echo "::endgroup::"
+          sysctl vm.loadavg
+          vm_stat
+          exit 0
 
       # A self-hosted runner's .zig-cache also holds the gnu rows' test binaries, and when
       # nothing was rebuilt the newest one can be theirs. Those are dynamically linked against
