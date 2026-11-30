@@ -1866,9 +1866,10 @@ pub const WorkflowRunner = struct {
         var fallback_buf: [fallback_buffer_size]u8 = undefined;
         var limit_buf: [64]u8 = undefined;
         const limit = std.fmt.bufPrint(&limit_buf, "{f}", .{w.limit}) catch unreachable;
-        const message = deadlockMessage(a, workflow_type, limit) catch "workflow code ran longer than worker.Options.deadlock_detection_timeout without returning to the workflow scheduler";
-        // A dynamic workflow runs whatever type a client names, so the logged text escapes it.
-        const logged = deadlockText(a, "{f}", log_mod.escaped(workflow_type), limit) catch message;
+        const message = deadlockMessage(a, workflow_type, limit) catch deadlock_fallback_message;
+        // A dynamic workflow runs whatever type a client names, so the logged text escapes it,
+        // and falls back to the constant text, not `message`, which holds the type as it is.
+        const logged = deadlockText(a, "{f}", log_mod.escaped(workflow_type), limit) catch deadlock_fallback_message;
         r.logger.log(.err, logged, &.{
             .{ .key = "workflow_id", .value = workflow_id },
             .{ .key = "run_id", .value = w.run_id },
@@ -1878,6 +1879,9 @@ pub const WorkflowRunner = struct {
         const response = r.deadlockResponse(a, w.run_id, message) catch fallbackCompletion(w.run_id, "OutOfMemory", &fallback_buf);
         w.sender.send(w.sender.ctx, w.run_id, response);
     }
+
+    /// The deadlock message when the one naming the workflow type cannot be allocated.
+    const deadlock_fallback_message = "workflow code ran longer than worker.Options.deadlock_detection_timeout without returning to the workflow scheduler";
 
     /// The failure message of a deadlocked task, naming `workflow_type` as it is.
     fn deadlockMessage(a: Allocator, workflow_type: []const u8, limit: []const u8) error{OutOfMemory}![]const u8 {
