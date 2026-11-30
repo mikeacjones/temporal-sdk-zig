@@ -11,10 +11,6 @@ const helloworld = @import("helloworld");
 
 const task_queue = "eager_wf_start";
 
-fn runWorker(w: *temporal.worker.Worker) temporal.worker.Worker.RunError!void {
-    return w.run();
-}
-
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -34,12 +30,13 @@ pub fn main(init: std.process.Init) !void {
     defer w.deinit();
     try w.registerWorkflow(helloworld.HelloWorld);
     try w.registerActivity(helloworld.Greet);
-    var running = try io.concurrent(runWorker, .{&w});
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(io) catch {};
     }
-    w.waitUntilRunning() catch {
+    w.waitUntilRunning() catch |start_err| {
+        if (start_err == error.Canceled) return start_err;
         const err = if (running.await(io)) error.WorkerFailedToStart else |e| e;
         std.log.err("Unable to start worker: {t}", .{err});
         std.process.exit(1);

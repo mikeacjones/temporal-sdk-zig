@@ -6,10 +6,6 @@ const helloworld = @import("helloworld");
 
 const testing = std.testing;
 
-fn runWorker(w: *temporal.worker.Worker) temporal.worker.Worker.RunError!void {
-    return w.run();
-}
-
 test "a start on the worker's own client is eager, and one on another client is not" {
     var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
@@ -21,7 +17,7 @@ test "a start on the worker's own client is eager, and one on another client is 
     defer w.deinit();
     try w.registerWorkflow(helloworld.HelloWorld);
     try w.registerActivity(helloworld.Greet);
-    var running = try testing.io.concurrent(runWorker, .{&w});
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(testing.io) catch {};

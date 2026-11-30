@@ -812,27 +812,7 @@ pub const WorkflowEnvironment = struct {
     /// of the environment; the worker is owned by the environment and stopped in `deinit`.
     pub fn startWorker(env: *WorkflowEnvironment) !void {
         if (env.running != null) return;
-        const w = &env.worker;
-        // Begin the run's generation before spawning it: the task may not have entered `run`
-        // when `waitUntilRunning` below takes the mutex, and on a reused worker (a first
-        // `startWorker` that returned NothingRegistered) it would then report the previous
-        // run's failed start, and the `await` below would wait for a run that polls. `run`
-        // raises the generation again and settles the one it ends at, which this waits for.
-        {
-            w.stop_mutex.lockUncancelable(env.io);
-            defer w.stop_mutex.unlock(env.io);
-            w.run_generation += 1;
-            w.start_changed.broadcast(env.io);
-        }
-        env.running = io_tasks.concurrent(env.io, runWorker, .{w}) catch |err| {
-            // No run will settle the generation begun above; settle it so no waiter blocks.
-            w.stop_mutex.lockUncancelable(env.io);
-            defer w.stop_mutex.unlock(env.io);
-            w.started_generation = w.run_generation;
-            w.start_failed = true;
-            w.start_changed.broadcast(env.io);
-            return err;
-        };
+        env.running = try env.worker.runInBackground();
         env.worker.waitUntilRunning() catch |err| switch (err) {
             error.WorkerFailedToStart => {
                 const result = env.running.?.await(env.io);
@@ -1266,10 +1246,6 @@ pub const WorkflowEnvironment = struct {
             },
         };
         return replayer.replayHistory(history);
-    }
-
-    fn runWorker(w: *worker_mod.Worker) worker_mod.Worker.RunError!void {
-        return w.run();
     }
 };
 

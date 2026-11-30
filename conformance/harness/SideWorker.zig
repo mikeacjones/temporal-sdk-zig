@@ -61,7 +61,7 @@ pub fn start(ctx: *Context, options: temporal.worker.Options, comptime definitio
     }
     register(worker, workflows, activities, nexus_services) catch |err|
         return ctx.fail("side worker: registering definitions returned error.{t}", .{err});
-    side.running = io.concurrent(Worker.run, .{worker}) catch |err|
+    side.running = worker.runInBackground() catch |err|
         return ctx.fail("side worker: starting worker task returned error.{t}", .{err});
     started = true;
     worker.waitUntilRunning() catch |start_err| switch (start_err) {

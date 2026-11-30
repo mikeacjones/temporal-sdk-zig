@@ -819,7 +819,7 @@ fn executeWithWorker(feature: *const harness.Feature, ctx: *harness.Context) rep
         return failure(arena, "worker init returned error.{t}", .{err});
     defer worker.deinit();
     feature.register(&worker) catch |err| return failure(arena, "registering feature definitions returned error.{t}", .{err});
-    var running = io.concurrent(temporal.worker.Worker.run, .{&worker}) catch |err|
+    var running = worker.runInBackground() catch |err|
         return failure(arena, "starting worker task returned error.{t}", .{err});
     worker.waitUntilRunning() catch |start_err| {
         worker.stop();

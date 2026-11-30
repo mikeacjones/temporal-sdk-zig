@@ -36,8 +36,8 @@ test "workers: a worker runs a workflow until it is stopped" {
     try w.registerWorkflow(Greeting);
     try w.registerActivity(Greet);
 
-    // `run` returns once `stop` is called and in-flight work has finished.
-    var running = try io.concurrent(Worker.run, .{&w});
+    // Await the run after stopping it so in-flight work finishes before deinit.
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(io) catch |err|
@@ -64,7 +64,7 @@ test "workers: a worker with its options set runs a workflow" {
     defer configured.deinit();
     try testing.expectEqual(@as(usize, 20), configured.options.max_concurrent_activity_executions);
     // The core accepts every option: the worker starts polling and runs a workflow.
-    var running = try testing.io.concurrent(Worker.run, .{&configured});
+    var running = try configured.runInBackground();
     defer {
         configured.stop();
         running.await(testing.io) catch {};
@@ -259,7 +259,7 @@ test "workers: a session runs its activities on one host" {
 
     var w = try initCardWorker(testing.allocator, testing.io, &client);
     defer w.deinit();
-    var running = try testing.io.concurrent(Worker.run, .{&w});
+    var running = try w.runInBackground();
     defer {
         w.stop();
         running.await(testing.io) catch {};

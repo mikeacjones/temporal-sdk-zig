@@ -7,14 +7,16 @@
 //!     try w.registerActivity(Greet);
 //!     try w.runUntilSignal(); // stops on SIGINT or SIGTERM
 //!
-//! To start and stop a worker without blocking, run `run` on a concurrent task; there is no
-//! separate start function. `run`'s error, such as `error.PollFailed`, arrives at `await`:
+//! To run a worker alongside other work, use `runInBackground`. The run's error, such as
+//! `error.PollFailed`, arrives at `await`:
 //!
-//!     var running = try io.concurrent(temporal.worker.Worker.run, .{&w});
+//!     var running = try w.runInBackground();
+//!     defer {
+//!         w.stop();
+//!         running.await(io) catch |err|
+//!             std.log.err("worker failed: {t} {s}", .{ err, w.fatalMessage() orelse "" });
+//!     }
 //!     try w.waitUntilRunning();
-//!     // ... the worker polls while this code does other work ...
-//!     w.stop();
-//!     try running.await(io); // error.PollFailed if polling failed; see fatalMessage
 //!
 //! Workflow activations of different runs are processed in parallel, each on a task of its
 //! own and on its run's deterministic Io; `max_concurrent_workflow_task_executions` bounds how
@@ -407,15 +409,10 @@ pub const Worker = struct {
     /// couldn't be allocated). See `fatalMessage`.
     fatal: ?PollError = null,
     fatal_message: ?[]u8 = null,
-    /// The current or last run's number: `run` raises it when it starts. Guarded by
-    /// `stop_mutex`. `testing.WorkflowEnvironment` also raises it, and settles it if the spawn
-    /// fails, before it spawns `run` on another task, so its `waitUntilRunning` can't report
-    /// the previous run; it is never lowered, and a run settles the number it ends at.
+    /// The current or last run's number. A background run reserves it before scheduling.
+    /// Guarded by `stop_mutex`.
     run_generation: u64 = 0,
-    /// The number of the last run that settled its start (`settleStart`): it registered the
-    /// worker with its client and started polling, or it failed before getting there
-    /// (`start_failed`). A run settles once, so this equals `run_generation` once the current
-    /// run has settled. Guarded by `stop_mutex`; see `waitUntilRunning`.
+    /// The last run to report whether it completed startup. Guarded by `stop_mutex`.
     started_generation: u64 = 0,
     /// Whether run `started_generation` failed to start. Guarded by `stop_mutex`.
     start_failed: bool = false,
@@ -666,29 +663,45 @@ pub const Worker = struct {
     /// error once it has shut down the cores it created, and it polls nothing (`waitUntilRunning`
     /// reports it as failed to start). To poll again, make a new Worker.
     ///
-    /// `waitUntilRunning` reports this run while it is active and until the next `run` begins;
-    /// a waiter blocked across a run boundary reports the run it sees when it is woken (see
-    /// `waitUntilRunning`). A run begins only when its task enters `run`, so on a reused Worker,
-    /// `waitUntilRunning` called right after `io.concurrent(run)` may report the previous
-    /// run's outcome, such as its failed start. To retry a start that failed, make a new
-    /// Worker and run that.
+    /// Use `runInBackground` to schedule a run and then wait for that run's startup.
     pub fn run(w: *Worker) RunError!void {
-        {
-            w.stop_mutex.lockUncancelable(w.io);
-            defer w.stop_mutex.unlock(w.io);
-            if (w.fatal_message) |m| w.gpa.free(m);
-            w.fatal_message = null;
-            w.fatal = null;
-            // The last run's poll failure or failed loop start shut that run down; it doesn't
-            // stop this one. Everything that run started has ended, and runs don't overlap. A
-            // `stop` racing with this takes the same mutex, so it is kept either way.
-            w.stopping.store(w.stop_requested, .release);
-            // A new run: `waitUntilRunning` now waits for this one to settle.
-            w.run_generation += 1;
-            w.start_changed.broadcast(w.io);
-        }
-        var running = false;
-        defer if (!running) w.settleStart(true);
+        w.reserveRun();
+        return w.runReserved();
+    }
+
+    /// Reserves a new run before scheduling it on the Worker's Io. After this returns,
+    /// `waitUntilRunning` observes the new run even if its task has yet to enter it.
+    /// If the Io refuses the task, this returns `error.ConcurrencyUnavailable` and
+    /// `waitUntilRunning` reports that the attempt failed to start.
+    ///
+    /// Only one run may be active at a time, including one that is scheduled. Keep the
+    /// Worker and its client alive until the returned future completes. Call `stop`
+    /// to end the run, then await the future on the Worker's Io for its result.
+    pub fn runInBackground(w: *Worker) Io.ConcurrentError!Io.Future(RunError!void) {
+        w.reserveRun();
+        return io_tasks.concurrent(w.io, runReserved, .{w}) catch |err| {
+            _ = w.settleStart(false);
+            return err;
+        };
+    }
+
+    fn reserveRun(w: *Worker) void {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        if (w.fatal_message) |m| w.gpa.free(m);
+        w.fatal_message = null;
+        w.fatal = null;
+        // An explicit stop survives a new run. A previous run's failure only ends that run.
+        w.stopping.store(w.stop_requested, .release);
+        w.run_generation += 1;
+        w.start_changed.broadcast(w.io);
+    }
+
+    fn runReserved(w: *Worker) RunError!void {
+        var start_settled = false;
+        defer if (!start_settled) {
+            _ = w.settleStart(false);
+        };
         if (!w.hasWorkflows() and !w.hasActivities() and !w.hasNexusServices()) return error.NothingRegistered;
         const registered: Registered = .{ .workflows = w.hasWorkflows(), .activities = w.hasActivities(), .nexus = w.hasNexusServices() };
         try checkOptions(w.logger(), w.options, w.task_queue, registered);
@@ -788,19 +801,8 @@ pub const Worker = struct {
             w.core_ptrs = @splat(null);
             w.stop_mutex.unlock(w.io);
         }
-        // Stopped first, the worker has started nothing (`waitUntilRunning` says so), but
-        // its loops still run: a core is finalized only after each of its pollers has seen
-        // the shutdown `stop` began, and one finalized without ever being polled for
-        // activities never finishes. They return at once.
-        // `awaitDebugInfo` checks `stopping` only while it waits for the read: check it here too,
-        // so a run after `stop` never reports that it started.
-        if (w.awaitDebugInfo() and !w.stopping.load(.acquire)) {
-            w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
-            if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
-            running = true;
-            w.settleStart(false);
-        } else w.logger().info("Worker stopped before it polled", .{ .TaskQueue = w.task_queue });
-
+        // Even after a stop, the loops must poll to observe shutdown before Core can finalize.
+        const debug_ready = w.awaitDebugInfo();
         var workflows_done = if (w.hasWorkflows()) try io_tasks.concurrent(w.io, workflowLoop, .{ w, core }) else null;
         // Once a loop polls a core, returning early would free the core worker under it: shut
         // down like a normal stop, drain every poller (finalizing waits for each to return
@@ -837,6 +839,14 @@ pub const Worker = struct {
             }
             activityLoop(w, c.core, c.task_queue);
         }
+        start_settled = true;
+        if (w.settleStart(debug_ready and start_failed == null)) {
+            w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
+            if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
+        } else if (start_failed == null) {
+            w.logger().info("Worker stopped during startup", .{ .TaskQueue = w.task_queue });
+        }
+
         if (workflows_done) |*f| f.await(w.io);
         if (nexus_done) |*f| f.await(w.io);
         for (activity_loops[0..core_count]) |*loop| if (loop.*) |*f| f.await(w.io);
@@ -873,14 +883,17 @@ pub const Worker = struct {
         if (shutdown_failed) |err| return err;
     }
 
-    /// Records how the current run's start ended, for `waitUntilRunning`, and wakes its waiters.
-    /// Called once per run: when it starts polling, or when it returns without having done so.
-    fn settleStart(w: *Worker, failed: bool) void {
+    /// Publishes the result of startup once. The mutex orders readiness with `stop` and
+    /// any terminal poll failure that the launched loops have already recorded.
+    fn settleStart(w: *Worker, launched: bool) bool {
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
+        std.debug.assert(w.started_generation < w.run_generation);
+        const ready = launched and !w.stop_requested and w.fatal == null;
         w.started_generation = w.run_generation;
-        w.start_failed = failed;
+        w.start_failed = !ready;
         w.start_changed.broadcast(w.io);
+        return ready;
     }
 
     /// Whether this worker puts stack traces in failures, which read the executable's debug
@@ -1296,22 +1309,15 @@ pub const Worker = struct {
         w.shutDownRun();
     }
 
-    /// Waits until `run` (on another task) has registered the worker with its client and
-    /// started polling, for example before an eager workflow start, which only reaches a worker
-    /// the client already knows. Returns `error.WorkerFailedToStart` if `run` returned before
-    /// getting there (its error says why).
+    /// Waits until the Worker registers with its client and launches every configured local
+    /// poll loop. The server may observe polling or deployment membership later.
+    /// Returns `error.WorkerFailedToStart` if startup fails or stops before readiness.
+    /// Read the run's result for its error, if any.
     ///
-    /// It reports the run that is active when it is called, or else the most recent run;
-    /// before any run, it waits for the first. So once a run has returned, it reports that run
-    /// (a failed start, even when an earlier run polled) until the next `run` begins, and then
-    /// waits for the new one. A waiter blocked when one run ends and the next begins reports
-    /// whichever run it sees once it is woken: the run that ended if it was woken before the
-    /// next began, otherwise the new one. A run after `stop` polls nothing, so it reports
-    /// `error.WorkerFailedToStart`.
-    ///
-    /// On a reused Worker, calling it right after `io.concurrent(run)` may report the previous
-    /// run's outcome: the new task may not have entered `run` yet. To retry a start that
-    /// failed, make a new Worker, start its `run`, and wait on that.
+    /// Reports the active run or the most recent one, and waits for the first if none has
+    /// started. Use `runInBackground` before waiting on a reused Worker: it reserves the new
+    /// run before scheduling it. A task that calls `run` reserves its run only on entry.
+    /// If another run begins while a waiter is waking, the waiter observes the newer run.
     pub fn waitUntilRunning(w: *Worker) error{ Canceled, WorkerFailedToStart }!void {
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
@@ -6396,6 +6402,112 @@ test "waitUntilRunning reports the current run, not a first run that failed to s
     try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
 }
 
+/// Holds the background task before it enters the Worker and observes whether the readiness
+/// waiter parks while that task is held. Only the first launch is held.
+const HeldWorkerTask = struct {
+    const Start = *const fn (context: *const anyopaque, result: *anyopaque) void;
+
+    var inner: Io = undefined;
+    var vtable: Io.VTable = undefined;
+    var start_task: ?Start = null;
+    var release: Io.Event = .unset;
+    var observed: Io.Event = .unset;
+    var waiting: std.atomic.Value(bool) = .init(false);
+
+    fn io(base: Io) Io {
+        inner = base;
+        start_task = null;
+        release.reset();
+        observed.reset();
+        waiting.store(false, .release);
+        vtable = base.vtable.*;
+        vtable.concurrent = concurrent;
+        vtable.futexWait = futexWait;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn concurrent(
+        userdata: ?*anyopaque,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) Io.ConcurrentError!*Io.AnyFuture {
+        if (start_task == null) {
+            start_task = start;
+            return inner.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, runHeld);
+        }
+        return inner.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+    }
+
+    fn runHeld(context: *const anyopaque, result: *anyopaque) void {
+        release.waitUncancelable(inner);
+        start_task.?(context, result);
+    }
+
+    fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+        waiting.store(true, .release);
+        observed.set(inner);
+        return inner.vtable.futexWait(userdata, ptr, expected, timeout);
+    }
+
+    fn waitForStart(w: *Worker) error{ Canceled, WorkerFailedToStart }!void {
+        defer observed.set(inner);
+        return w.waitUntilRunning();
+    }
+};
+
+test "background Worker readiness waits for a delayed second run after NothingRegistered" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    const io = HeldWorkerTask.io(testing.io);
+    var w = try Worker.init(testing.allocator, io, &client, "delayed-worker-retry", .{ .failure_stack_traces = false });
+    defer w.deinit();
+    try testing.expectError(error.NothingRegistered, w.run());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    try w.registerActivity(HelloTest.Greet);
+
+    var running = try w.runInBackground();
+    defer {
+        w.stop();
+        HeldWorkerTask.release.set(testing.io);
+        running.await(io) catch {};
+    }
+    var waiter = try testing.io.concurrent(HeldWorkerTask.waitForStart, .{&w});
+    defer waiter.cancel(testing.io) catch {};
+    HeldWorkerTask.observed.waitUncancelable(testing.io);
+    try testing.expect(HeldWorkerTask.waiting.load(.acquire));
+    HeldWorkerTask.release.set(testing.io);
+    try waiter.await(testing.io);
+
+    w.stop();
+    try running.await(io);
+    try w.waitUntilRunning();
+}
+
+test "background Worker readiness settles a refused task launch and permits another run" {
+    var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = "127.0.0.1:1" });
+    defer client.close();
+    const io = ScarceConcurrency.io(testing.io, 0);
+    var w = try Worker.init(testing.allocator, io, &client, "refused-worker-launch", .{});
+    defer w.deinit();
+
+    try testing.expectError(error.ConcurrencyUnavailable, w.runInBackground());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+
+    ScarceConcurrency.allowed.store(1, .release);
+    var running = try w.runInBackground();
+    try testing.expectError(error.NothingRegistered, running.await(io));
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    try testing.expectEqual(@as(u64, 2), w.started_generation);
+}
+
 test "runUntilSignal returns a poll failure after shutting down" {
     try expectPollFailureReturned(HelloTest.runWorkerUntilSignal, "poll-failure-signal");
     SignalWatcher.mutex.lockUncancelable(testing.io);
@@ -6476,11 +6588,11 @@ test "a worker's Started Worker and Stopped Worker records reach its sink" {
             running.await(testing.io) catch {};
             return err;
         };
+        w.stop();
+        try running.await(testing.io);
         const started = try onlyInfoRecord(recorder, "Started Worker");
         try testing.expectEqualStrings(client.namespace, started.get("Namespace").?);
         try testing.expectEqualStrings(task_queue, started.get("TaskQueue").?);
-        w.stop();
-        try running.await(testing.io);
         const stopped = try onlyInfoRecord(recorder, "Stopped Worker");
         try testing.expectEqualStrings(client.namespace, stopped.get("Namespace").?);
         try testing.expectEqualStrings(task_queue, stopped.get("TaskQueue").?);

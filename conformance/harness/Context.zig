@@ -133,7 +133,7 @@ pub fn startWorkerWith(ctx: *Context, options: temporal.worker.Options) error{ F
         gpa.destroy(restarted);
     }
     definition.register(worker) catch |err| return ctx.fail("startWorker: registering feature definitions returned error.{t}", .{err});
-    restarted.running = io.concurrent(Worker.run, .{worker}) catch |err|
+    restarted.running = worker.runInBackground() catch |err|
         return ctx.fail("startWorker: starting worker task returned error.{t}", .{err});
     started = true;
     worker.waitUntilRunning() catch |start_err| switch (start_err) {
