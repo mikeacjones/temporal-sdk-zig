@@ -57,8 +57,12 @@ test "an hourly cron child runs on the hour and hands each run's time to the nex
     // The time-skipping server starts a cron workflow's first run at once (a real server waits
     // for the first schedule time) and later runs at the schedule's times. Starting at half
     // past the hour, the parent's two hours cover that run and the next two hourly
-    // boundaries. The child can run once more after the parent returns, before the server
-    // terminates it, so later runs are left out.
+    // boundaries. Later runs are left out: the time-skipping server may fire one or more of
+    // the child's schedule times between the parent's close and the re-lock in `getResult`,
+    // and it applies no parent-close policy, so the child keeps running. See the README's
+    // time-skipping note on pending timers between a run closing and its result being read,
+    // and the SDK test "time-skipping WorkflowEnvironment: a cron child keeps running after
+    // its parent closes" in src/testing.zig.
     Recorder.mutex.lockUncancelable(testing.io);
     defer Recorder.mutex.unlock(testing.io);
     const end = start + 2 * ns_per_hour;

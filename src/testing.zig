@@ -213,6 +213,27 @@ fn executable(existing_path: []const u8, version: []const u8) bridge.EphemeralSe
     return .{ .download = .{ .version = version } };
 }
 
+/// The name of the first field of the options struct `options` whose value differs from its
+/// declared default, or null when every field has its default. Strings compare by content,
+/// so a default spelled from another pointer is still the default; other slices compare by
+/// length (their defaults are empty); everything else with `==`.
+fn nonDefaultField(options: anytype) ?[]const u8 {
+    const T = @TypeOf(options);
+    const defaults: T = .{};
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        const value = @field(options, name);
+        const default = @field(defaults, name);
+        const same = if (@TypeOf(value) == []const u8)
+            std.mem.eql(u8, value, default)
+        else switch (@typeInfo(@TypeOf(value))) {
+            .pointer => |p| if (p.size == .slice) value.len == default.len else @compileError("nonDefaultField: unsupported field " ++ name),
+            else => value == default,
+        };
+        if (!same) return name;
+    }
+    return null;
+}
+
 /// The custom search attributes a `WorkflowEnvironment` dev server registers, one of each
 /// type. The dev server has none of its own.
 pub const custom_search_attributes = [_]bridge.EphemeralServer.SearchAttribute{
@@ -367,12 +388,18 @@ pub const WorkflowEnvironment = struct {
     };
 
     pub const Options = struct {
-        /// Extra arguments for the dev server's `temporal server start-dev`, such as
-        /// `DevServer.standalone_activity_args`.
-        dev_server_extra_args: []const []const u8 = &.{},
-        /// The dev server's Temporal CLI version (`DevServer.Options.cli_version`), such as
-        /// `DevServer.nexus_context_cli_version`. Dev server only.
-        dev_server_cli_version: []const u8 = "default",
+        /// Options of the dev server `start` and `startWithOptions` run, such as
+        /// `.extra_args = &DevServer.standalone_activity_args` or
+        /// `.cli_version = DevServer.nexus_context_cli_version`. The environment registers
+        /// `custom_search_attributes` as well as `dev_server.search_attributes`, which must not
+        /// repeat their names. Borrowed: its strings and slices must outlive the environment.
+        /// `startTimeSkippingWithOptions` returns `error.InvalidOptions` unless every field has
+        /// its default.
+        dev_server: DevServer.Options = .{},
+        /// Options of the time-skipping test server `startTimeSkipping` and
+        /// `startTimeSkippingWithOptions` run. Borrowed like `dev_server`. `startWithOptions`
+        /// returns `error.InvalidOptions` unless every field has its default.
+        test_server: TestServer.Options = .{},
         /// The client's payload codecs (`client.Options.codecs`), which its worker and the
         /// replay of each finished workflow use too. Borrowed: they must outlive the
         /// environment.
@@ -385,7 +412,8 @@ pub const WorkflowEnvironment = struct {
         /// the environment.
         failure_converter: ?converter.FailureConverter = null,
         /// Where the client's sdk-core logs and the worker's workflow and activity logs go
-        /// (`client.Options.logger`). Borrowed: it must outlive the environment.
+        /// (`client.Options.logger`), such as a `LogRecorder`'s sink, which lets a test log at
+        /// error level and read the records. Borrowed: it must outlive the environment.
         logger: ?log_mod.Sink = null,
         /// The client's context propagators (`client.Options.propagators`), which its worker
         /// and replays use too. Borrowed: they must outlive the environment.
@@ -408,8 +436,10 @@ pub const WorkflowEnvironment = struct {
         return create(gpa, io, .dev, .{});
     }
 
-    /// `start` with options.
+    /// `start` with options. `test_server` is for the time-skipping test server only: one
+    /// that isn't all defaults returns `error.InvalidOptions` before any server starts.
     pub fn startWithOptions(gpa: Allocator, io: Io, options: Options) !*WorkflowEnvironment {
+        try expectDefault("startWithOptions", "test_server", "startTimeSkippingWithOptions", options.test_server);
         return create(gpa, io, .dev, options);
     }
 
@@ -418,18 +448,22 @@ pub const WorkflowEnvironment = struct {
         return create(gpa, io, .time_skipping, .{});
     }
 
-    /// `startTimeSkipping` with the client's options: codecs, the failure attribute
-    /// encoding, the failure converter, a logger, propagators, worker and client interceptors, and metrics, as
-    /// `startWithOptions` takes them. `dev_server_extra_args` is for the dev server only: a
-    /// non-empty one returns `error.InvalidOptions` before any server starts.
+    /// `startTimeSkipping` with options: `test_server` for the server, and the client's
+    /// codecs, failure attribute encoding, failure converter, logger, propagators, worker and
+    /// client interceptors, and metrics, as `startWithOptions` takes them. `dev_server` is for
+    /// the dev server only: one that isn't all defaults returns `error.InvalidOptions` before
+    /// any server starts.
     pub fn startTimeSkippingWithOptions(gpa: Allocator, io: Io, options: Options) !*WorkflowEnvironment {
-        if (options.dev_server_extra_args.len > 0) {
-            log.warn("WorkflowEnvironment.startTimeSkippingWithOptions: dev_server_extra_args ({d} arguments) applies only to the dev server (startWithOptions); the time-skipping test server takes none", .{options.dev_server_extra_args.len});
-            return error.InvalidOptions;
-        }
-        if (!std.mem.eql(u8, options.dev_server_cli_version, "default"))
-            log.warn("WorkflowEnvironment.startTimeSkippingWithOptions: dev_server_cli_version \"{s}\" applies only to the dev server (startWithOptions); the time-skipping test server ignores it", .{options.dev_server_cli_version});
+        try expectDefault("startTimeSkippingWithOptions", "dev_server", "startWithOptions", options.dev_server);
         return create(gpa, io, .time_skipping, options);
+    }
+
+    /// Returns `error.InvalidOptions`, with a warning naming the first field that differs,
+    /// unless `value`, the option `option` of `function`, is all defaults.
+    fn expectDefault(comptime function: []const u8, comptime option: []const u8, comptime takes_it: []const u8, value: anytype) error{InvalidOptions}!void {
+        const field = nonDefaultField(value) orelse return;
+        log.warn("WorkflowEnvironment." ++ function ++ ": " ++ option ++ ".{s} is set, but " ++ option ++ " applies only to the server WorkflowEnvironment." ++ takes_it ++ " starts", .{field});
+        return error.InvalidOptions;
     }
 
     /// Makes an environment on the server `client` is connected to, in `client`'s namespace,
@@ -471,11 +505,16 @@ pub const WorkflowEnvironment = struct {
         env.time_lock_lost = false;
         var client_options = switch (kind) {
             .dev => blk: {
-                env.server = .{ .dev = try DevServer.start(gpa, io, .{ .search_attributes = &custom_search_attributes, .extra_args = options.dev_server_extra_args, .cli_version = options.dev_server_cli_version }) };
+                var dev_options = options.dev_server;
+                const own = options.dev_server.search_attributes;
+                const joined = if (own.len == 0) null else try std.mem.concat(gpa, bridge.EphemeralServer.SearchAttribute, &.{ &custom_search_attributes, own });
+                defer if (joined) |j| gpa.free(j);
+                dev_options.search_attributes = joined orelse &custom_search_attributes;
+                env.server = .{ .dev = try DevServer.start(gpa, io, dev_options) };
                 break :blk env.server.clientOptions();
             },
             .time_skipping => blk: {
-                env.server = .{ .time_skipping = try TestServer.start(gpa, io, .{}) };
+                env.server = .{ .time_skipping = try TestServer.start(gpa, io, options.test_server) };
                 break :blk env.server.time_skipping.clientOptions();
             },
         };
@@ -549,7 +588,7 @@ pub const WorkflowEnvironment = struct {
     /// `impl` takes the same parameters. It takes `Activity`'s name, so `Activity` itself
     /// must not be registered too (`error.AlreadyRegistered`).
     pub fn registerActivityAs(env: *WorkflowEnvironment, comptime Activity: type, comptime impl: anytype) !void {
-        return env.worker.registerActivityImpl(activity.Def(Activity.activity_name, impl).registered);
+        return env.worker.registerActivityAs(Activity, impl);
     }
 
     /// Registers a dynamic workflow. See `Worker.registerDynamicWorkflow`.
@@ -628,7 +667,7 @@ pub const WorkflowEnvironment = struct {
         args: Workflow.Args,
     ) !client_mod.WorkflowRun(Workflow.Result) {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         var generated_id: ?[]u8 = null;
         defer if (generated_id) |id| env.gpa.free(id);
         return env.client.executeWorkflow(Workflow, try env.startOptions(Workflow.workflow_name, options, &generated_id), args);
@@ -661,7 +700,7 @@ pub const WorkflowEnvironment = struct {
         args: anytype,
     ) !client_mod.WorkflowRun(Result) {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         var generated_id: ?[]u8 = null;
         defer if (generated_id) |id| env.gpa.free(id);
         return env.client.executeWorkflowByName(Result, workflow_type, try env.startOptions(workflow_type, options, &generated_id), args);
@@ -680,7 +719,7 @@ pub const WorkflowEnvironment = struct {
     /// without the timer firing.
     pub fn queryWorkflow(env: *WorkflowEnvironment, comptime Query: type, arena: Allocator, workflow_id: []const u8, args: Query.Args) !Query.Result {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         return env.client.queryWorkflow(Query, arena, workflow_id, "", args);
     }
 
@@ -704,7 +743,7 @@ pub const WorkflowEnvironment = struct {
         failure: ?*?failure_mod.Failure,
     ) !Update.Result {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         var handle = try env.client.updateWorkflow(Update, workflow_id, "", args, .{});
         defer handle.deinit();
         return handle.get(arena) catch |err| {
@@ -728,7 +767,7 @@ pub const WorkflowEnvironment = struct {
         signal_args: Signal.Args,
     ) !client_mod.WorkflowRun(Workflow.Result) {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         var generated_id: ?[]u8 = null;
         defer if (generated_id) |id| env.gpa.free(id);
         return env.client.signalWithStartWorkflow(Workflow, try env.startOptions(Workflow.workflow_name, options, &generated_id), args, Signal, signal_args);
@@ -751,20 +790,32 @@ pub const WorkflowEnvironment = struct {
         update_options: client_mod.UpdateOptions,
     ) !client_mod.WorkflowUpdateHandle(Update.Result) {
         try env.checkTimeLock();
-        try env.ensureWorker();
+        try env.startWorker();
         var generated_id: ?[]u8 = null;
         defer if (generated_id) |id| env.gpa.free(id);
         return env.client.updateWithStartWorkflow(Workflow, try env.startOptions(Workflow.workflow_name, options, &generated_id), args, Update, update_args, update_options);
     }
 
-    /// Starts the worker if it isn't running, and waits until it polls (so an eager start
-    /// reaches it). A worker that fails to start returns its error here.
-    fn ensureWorker(env: *WorkflowEnvironment) !void {
+    /// Starts the environment's worker if it isn't running, and waits until it polls (so an
+    /// eager start reaches it). It is idempotent: once the worker runs, it returns at once.
+    /// The `start*`, `execute*`, `signalWithStart*` and `updateWithStart*` helpers call it.
+    ///
+    /// Call it for runs a test starts some other way, from a client or a schedule:
+    /// `env.task_queue` is the queue the worker polls and `env.client` the client to start
+    /// them with (`env.client.executeWorkflow`, or a schedule action with
+    /// `.task_queue = env.task_queue` through `env.client.createSchedule`). Wait for such a
+    /// run with `getResultByName` (or `getResult`) on `env.client.getWorkflow(...)`.
+    ///
+    /// It returns `error.NothingRegistered` when nothing is registered; the environment can
+    /// then register and call it again. A worker that fails to start returns its error here.
+    /// It does not touch the time-skipping server's time lock. Not thread-safe, like the rest
+    /// of the environment; the worker is owned by the environment and stopped in `deinit`.
+    pub fn startWorker(env: *WorkflowEnvironment) !void {
         if (env.running != null) return;
         const w = &env.worker;
         // Begin the run's generation before spawning it: the task may not have entered `run`
         // when `waitUntilRunning` below takes the mutex, and on a reused worker (a first
-        // `ensureWorker` that returned NothingRegistered) it would then report the previous
+        // `startWorker` that returned NothingRegistered) it would then report the previous
         // run's failed start, and the `await` below would wait for a run that polls. `run`
         // raises the generation again and settles the one it ends at, which this waits for.
         {
@@ -831,7 +882,13 @@ pub const WorkflowEnvironment = struct {
     /// server has no call that locks together with the run's close. So `env.now()` afterwards
     /// is only guaranteed to be no earlier than the close. For the close time, use
     /// `close_time` from `env.client.describeWorkflow(arena, run.id, run.run_id)`, or
-    /// `ctx.now()` inside the workflow.
+    /// `ctx.now()` inside the workflow. Child and cron runs can start in that window too: the
+    /// server may fire one or more pending timers, such as a cron child's next schedule time,
+    /// before the re-lock, as many as fall due while the close is read. The time-skipping
+    /// server doesn't apply a parent-close policy, so a child of a closed run, cron or not,
+    /// keeps running and runs again on every later time skip (`env.sleep`, a later
+    /// `getResult`); the dev server applies the policy. A test that counts a child's runs
+    /// counts those up to its parent's close.
     pub fn getResult(
         env: *WorkflowEnvironment,
         comptime Workflow: type,
@@ -1240,11 +1297,17 @@ pub const ActivityEnvironment = struct {
     /// What `ctx.metrics()` returns, such as a custom handler that keeps what the activity
     /// records. Borrowed.
     metrics: metrics_mod.Handler = .noop,
-    /// Where `ctx.logger()` writes, such as a sink that keeps the records for the test to read.
-    /// Messages carry the context fields a worker adds, taken from `info`. Null writes to
-    /// `std.log` with no context fields. Borrowed: it must outlive the activities it logs for,
-    /// and be thread-safe, since activities run on tasks of their own.
+    /// Where `ctx.logger()` writes, such as a `LogRecorder`'s sink, which keeps the records for
+    /// the test to read. Messages carry the context fields a worker adds, taken from `info`.
+    /// Null writes to `std.log` with no context fields. Borrowed: it must outlive the
+    /// activities it logs for, and be thread-safe, since activities run on tasks of their own.
     logger: ?log_mod.Sink = null,
+    /// What `ctx.headers()` returns: the header the activity was "scheduled with". Build it
+    /// with `converter.HeaderWriter`. Borrowed: it must outlive the calls.
+    header: converter.Header = .{},
+    /// Run on `header` before each activity, as a worker runs its client's propagators:
+    /// what they extract is `ctx.propagated()`. Borrowed.
+    propagators: []const propagation.ContextPropagator = &.{},
     /// Guards `running` and `worker_stopped`, which `cancel` and `stopWorker` share with the
     /// activities running from other threads.
     mutex: Io.Mutex = .init,
@@ -1324,6 +1387,11 @@ pub const ActivityEnvironment = struct {
         ctx.converter_context_.values = &ctx.propagated_;
         // As a worker does for an activity a Nexus handler started.
         if (info.nexus_context) |n| ctx.result_converter_context_ = .{ .values = &ctx.propagated_, .namespace = info.workflow_namespace, .nexus = n };
+        // As `decodeActivityStart` in worker.zig does: a field that doesn't decode is logged
+        // and skipped, and only running out of memory fails the call, before the activity runs.
+        ctx.header_ = env.header;
+        ctx.propagated_ = .init(arena);
+        try propagation.extractAll(env.propagators, arena, env.header, &ctx.propagated_, "an ActivityEnvironment activity");
         var run: Running = .{ .ctx = &ctx };
         {
             env.mutex.lockUncancelable(env.io);
@@ -1382,6 +1450,136 @@ pub const ActivityEnvironment = struct {
         env.worker_stopped = true;
         var it = env.running;
         while (it) |r| : (it = r.next) r.ctx.notifyWorkerStop();
+    }
+};
+
+/// A thread-safe `log.Sink` that keeps a copy of every record it receives, for a test to read.
+///
+/// Zig's test runner fails a test that logs at error level through `std.log`, where the
+/// default sink writes. Give the environment or client this sink instead, and a test can
+/// exercise a workflow or activity that logs at error level and check what it logged.
+pub const LogRecorder = struct {
+    io: Io,
+    mutex: Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Record) = .empty,
+    /// Records lost because copying them ran out of memory.
+    dropped: usize = 0,
+
+    pub const Record = struct {
+        level: log_mod.Level,
+        message: []const u8,
+        /// The call's fields, then the logger's context fields, as the sink received them.
+        fields: []const log_mod.Field,
+
+        /// The value of the last field named `key`, or null.
+        pub fn get(rec: Record, key: []const u8) ?[]const u8 {
+            var i = rec.fields.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, rec.fields[i].key, key)) return rec.fields[i].value;
+            }
+            return null;
+        }
+    };
+
+    pub fn init(gpa: Allocator, io: Io) LogRecorder {
+        return .{ .io = io, .arena = .init(gpa) };
+    }
+
+    /// Frees every record. No client, worker or environment may still use the sink.
+    pub fn deinit(r: *LogRecorder) void {
+        r.arena.deinit();
+        r.* = undefined;
+    }
+
+    /// Borrowed: the recorder must outlive every client, worker and environment given the
+    /// sink, and must not move after this call, since the sink holds its address.
+    pub fn sink(r: *LogRecorder) log_mod.Sink {
+        return .{ .ptr = r, .vtable = &.{ .log = write } };
+    }
+
+    /// The records so far, oldest first. The slice comes from `arena`; the strings it points
+    /// to are the recorder's and stay valid until `deinit`.
+    pub fn records(r: *LogRecorder, arena: Allocator) error{OutOfMemory}![]Record {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        return arena.dupe(Record, r.entries.items);
+    }
+
+    /// How many records so far have this level and exactly this message.
+    pub fn count(r: *LogRecorder, level: log_mod.Level, message: []const u8) usize {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        var n: usize = 0;
+        for (r.entries.items) |rec| {
+            if (rec.level == level and std.mem.eql(u8, rec.message, message)) n += 1;
+        }
+        return n;
+    }
+
+    fn write(ptr: ?*anyopaque, level: log_mod.Level, message: []const u8, fields: []const log_mod.Field) void {
+        const r: *LogRecorder = @ptrCast(@alignCast(ptr.?));
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        // A sink can't report an error, so a record that doesn't fit is dropped whole and
+        // counted; what was copied of it stays in the arena until `deinit`.
+        r.keep(level, message, fields) catch {
+            r.dropped += 1;
+        };
+    }
+
+    fn keep(r: *LogRecorder, level: log_mod.Level, message: []const u8, fields: []const log_mod.Field) error{OutOfMemory}!void {
+        const a = r.arena.allocator();
+        const copy = try a.alloc(log_mod.Field, fields.len);
+        for (fields, copy) |f, *c| c.* = .{ .key = try a.dupe(u8, f.key), .value = try a.dupe(u8, f.value) };
+        try r.entries.append(a, .{ .level = level, .message = try a.dupe(u8, message), .fields = copy });
+    }
+};
+
+/// A thread-safe `metrics.Handler` that keeps every metric and value recorded through it.
+///
+/// Give its `handler()` to `ActivityEnvironment.metrics`, or to a client or environment as
+/// `.metrics = .{ .exporter = .{ .custom = r.handler() } }`, and a test can read back what a
+/// workflow, an activity or sdk-core recorded. Every method but `init` and `deinit` may be
+/// called from any thread: sdk-core records from threads of its own.
+pub const MetricsRecorder = struct {
+    recorder: bridge.metric.TestRecorder,
+
+    /// One recorded value: `metric.definition` (name, description, unit, kind), `value`,
+    /// and `attributes`: every attribute in the order it was set, base attributes first,
+    /// duplicate keys included. `get(key)` returns the value of the last attribute named
+    /// `key`, as a `metrics.AttributeValue`, or null.
+    pub const Record = bridge.metric.TestRecorder.Record;
+
+    pub fn init(gpa: Allocator) MetricsRecorder {
+        return .{ .recorder = .init(gpa) };
+    }
+
+    /// Frees every metric and record. Call it after the client or environment using the
+    /// handler is closed: the core frees its metric and attribute handles into the recorder
+    /// while closing.
+    pub fn deinit(r: *MetricsRecorder) void {
+        r.recorder.deinit();
+        r.* = undefined;
+    }
+
+    /// For `ActivityEnvironment.metrics`, or `.metrics = .{ .exporter = .{ .custom = r.handler() } }`.
+    /// Borrowed: the recorder must outlive the client or environment, and must not move after
+    /// this call, since the handler holds its address. Every copy shares this one recorder.
+    pub fn handler(r: *MetricsRecorder) metrics_mod.Handler {
+        return .{ .ptr = &r.recorder, .vtable = &bridge.metric.TestRecorder.vtable };
+    }
+
+    /// The records of the metric named `name`, oldest first. The slice comes from `arena`;
+    /// what it points to is the recorder's, valid until `deinit`.
+    pub fn recordsOf(r: *MetricsRecorder, arena: Allocator, name: []const u8) error{OutOfMemory}![]Record {
+        return r.recorder.recordsOf(arena, name);
+    }
+
+    /// Whether a metric named `name` was created, recorded to or not.
+    pub fn hasMetric(r: *MetricsRecorder, name: []const u8) bool {
+        return r.recorder.hasMetric(name);
     }
 };
 
@@ -1971,6 +2169,7 @@ const Fixtures = struct {
 
     /// Waits until the run's history has a started timer (its first workflow task is done).
     fn waitForTimer(c: *client_mod.Client, id: []const u8, run_id: []const u8) !void {
+        const wait: Wait = .begin(.fromMilliseconds(20));
         while (true) {
             var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
             defer scratch.deinit();
@@ -1979,7 +2178,7 @@ const Fixtures = struct {
                 .timer_started_event_attributes => return,
                 else => {},
             };
-            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            try wait.again("workflow {s} run {s} to start a timer", .{ id, run_id });
         }
     }
 
@@ -2605,7 +2804,7 @@ const GateFixtures = struct {
         var id_buf: [64]u8 = undefined;
         const id = try std.fmt.bufPrint(&id_buf, "gate-{t}-{s}-{s}", .{ call, if (bounded) "bounded" else "canceled", env.task_queue });
         const update_id = "pass-ann";
-        try env.ensureWorker();
+        try env.startWorker();
         if (call != .update_with_start) {
             var run = try env.startWorkflow(Gate, .{ .id = id, .task_queue = "" }, .{});
             run.deinit();
@@ -2625,6 +2824,7 @@ const GateFixtures = struct {
         }
         // The update must reach the workflow before the wait ends, or there would be no
         // update left running to read.
+        const wait: Wait = .begin(.fromMilliseconds(20));
         while (true) {
             var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
             defer scratch.deinit();
@@ -2633,7 +2833,7 @@ const GateFixtures = struct {
                 else => |e| return e,
             };
             if (waiting > 0) break;
-            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            try wait.again("workflow {s} to be waiting on update {s}", .{ id, update_id });
         }
 
         const start = Io.Clock.awake.now(testing.io);
@@ -3279,12 +3479,51 @@ test "WorkflowEnvironment runs a workflow with a test double for its activity" {
     try testing.expectEqualStrings("Hello from the test double!", result);
 }
 
+const SecondQueueFixtures = struct {
+    const task_queue = "doubles-second-queue";
+
+    fn hello(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        // The schedule-to-close timeout bounds the test: if the second worker never polls,
+        // the activity times out and the workflow fails instead of waiting forever.
+        const greeting = ctx.executeActivity(Fixtures.Greet, .{
+            .task_queue = task_queue,
+            .start_to_close_timeout = .fromSeconds(10),
+            .schedule_to_close_timeout = .fromSeconds(30),
+        }, .{name});
+        return greeting.get();
+    }
+    const Hello = workflow.Def("HelloOnSecondQueue", hello);
+
+    /// Answers with the task queue it ran on, so the test sees which worker ran it.
+    fn greetDouble(ctx: *activity.Context, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(ctx.allocator(), "double for {s} on {s}", .{ name, ctx.info().task_queue });
+    }
+};
+
+test "a workflow whose activity runs on a second worker runs the stand-in registered there" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(SecondQueueFixtures.Hello);
+    var w = try worker_mod.Worker.init(testing.allocator, testing.io, &env.client, SecondQueueFixtures.task_queue, .{});
+    defer w.deinit();
+    try w.registerActivityAs(Fixtures.Greet, SecondQueueFixtures.greetDouble);
+    var running = try testing.io.concurrent(WorkflowEnvironment.runWorker, .{&w});
+    defer {
+        w.stop();
+        running.await(testing.io) catch {};
+    }
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const result = try env.executeWorkflow(SecondQueueFixtures.Hello, .{"Temporal"}, arena.allocator(), null);
+    try testing.expectEqualStrings("double for Temporal on " ++ SecondQueueFixtures.task_queue, result);
+}
+
 test "WorkflowEnvironment runs a workflow after its first start failed with NothingRegistered" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
-    try testing.expectError(error.NothingRegistered, env.ensureWorker());
+    try testing.expectError(error.NothingRegistered, env.startWorker());
     try testing.expect(env.running == null);
-    // Without the generation begun before the spawn, `ensureWorker` saw the first run's failed
+    // Without the generation begun before the spawn, `startWorker` saw the first run's failed
     // start and then awaited the new run, which polls until stopped. The bound stops the
     // worker, so that shows as `error.WorkerFailedToStart` here rather than a hung suite.
     const Bound = struct {
@@ -3619,34 +3858,6 @@ test "ActivityEnvironment's info has no timeouts, retry policy or priority unles
 }
 
 const EnvironmentLogFixtures = struct {
-    /// Keeps copies of the records it gets, for a test to read.
-    const Recorder = struct {
-        arena: std.heap.ArenaAllocator,
-        mutex: Io.Mutex = .init,
-        records: std.ArrayList(Record) = .empty,
-
-        const Record = struct { level: log_mod.Level, message: []const u8, fields: []const log_mod.Field };
-
-        fn sink(r: *Recorder) log_mod.Sink {
-            return .{ .ptr = r, .vtable = &.{ .log = write } };
-        }
-
-        fn write(ptr: ?*anyopaque, level: log_mod.Level, message: []const u8, fields: []const log_mod.Field) void {
-            const r: *Recorder = @ptrCast(@alignCast(ptr.?));
-            r.mutex.lockUncancelable(testing.io);
-            defer r.mutex.unlock(testing.io);
-            const a = r.arena.allocator();
-            const copy = a.alloc(log_mod.Field, fields.len) catch @panic("out of memory");
-            for (fields, copy) |f, *c| c.* = .{ .key = a.dupe(u8, f.key) catch @panic("out of memory"), .value = a.dupe(u8, f.value) catch @panic("out of memory") };
-            r.records.append(a, .{ .level = level, .message = a.dupe(u8, message) catch @panic("out of memory"), .fields = copy }) catch @panic("out of memory");
-        }
-
-        fn field(rec: Record, key: []const u8) ?[]const u8 {
-            for (rec.fields) |f| if (std.mem.eql(u8, f.key, key)) return f.value;
-            return null;
-        }
-    };
-
     fn chatty(ctx: *activity.Context, order: u32) !void {
         ctx.logger().info("charging", .{ .order = order });
         // Through std.log this would fail the test that runs it.
@@ -3674,8 +3885,8 @@ const EnvironmentLogFixtures = struct {
 test "ActivityEnvironment.logger receives an activity's info and error logs with the worker's context fields" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var recorder: EnvironmentLogFixtures.Recorder = .{ .arena = .init(testing.allocator) };
-    defer recorder.arena.deinit();
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
     var env: ActivityEnvironment = .init(testing.io);
     env.logger = recorder.sink();
     env.info.activity_id = "act-7";
@@ -3685,36 +3896,139 @@ test "ActivityEnvironment.logger receives an activity's info and error logs with
     env.info.workflow_type = "Checkout";
 
     try env.executeActivity(EnvironmentLogFixtures.Chatty, .{@as(u32, 42)}, arena.allocator());
-    const records = recorder.records.items;
+    const records = try recorder.records(arena.allocator());
     try testing.expectEqual(2, records.len);
     try testing.expectEqual(log_mod.Level.info, records[0].level);
     try testing.expectEqualStrings("charging", records[0].message);
     try testing.expectEqual(log_mod.Level.err, records[1].level);
     try testing.expectEqualStrings("card declined", records[1].message);
-    const Rec = EnvironmentLogFixtures.Recorder;
     for (records) |rec| {
-        try testing.expectEqualStrings("42", Rec.field(rec, "order").?);
-        try testing.expectEqualStrings("act-7", Rec.field(rec, "ActivityID").?);
-        try testing.expectEqualStrings("Chatty", Rec.field(rec, "ActivityType").?);
-        try testing.expectEqualStrings("3", Rec.field(rec, "Attempt").?);
-        try testing.expectEqualStrings("Checkout", Rec.field(rec, "WorkflowType").?);
-        try testing.expectEqualStrings("wf-9", Rec.field(rec, "WorkflowID").?);
-        try testing.expectEqualStrings("run-9", Rec.field(rec, "RunID").?);
+        try testing.expectEqualStrings("42", rec.get("order").?);
+        try testing.expectEqualStrings("act-7", rec.get("ActivityID").?);
+        try testing.expectEqualStrings("Chatty", rec.get("ActivityType").?);
+        try testing.expectEqualStrings("3", rec.get("Attempt").?);
+        try testing.expectEqualStrings("Checkout", rec.get("WorkflowType").?);
+        try testing.expectEqualStrings("wf-9", rec.get("WorkflowID").?);
+        try testing.expectEqualStrings("run-9", rec.get("RunID").?);
     }
 
     // A method activity, standalone (no workflow): no empty workflow fields, as on a worker.
     env.info.workflow_id = "";
     var shop: EnvironmentLogFixtures.Shop = .{ .name = "corner" };
     try env.executeActivityWith(EnvironmentLogFixtures.shop_acts.open, &shop, .{}, arena.allocator());
-    try testing.expectEqual(3, recorder.records.items.len);
-    const rec = recorder.records.items[2];
+    const all = try recorder.records(arena.allocator());
+    try testing.expectEqual(3, all.len);
+    const rec = all[2];
     try testing.expectEqual(log_mod.Level.err, rec.level);
     try testing.expectEqualStrings("shop closed", rec.message);
-    try testing.expectEqualStrings("corner", Rec.field(rec, "shop").?);
-    try testing.expectEqualStrings("act-7", Rec.field(rec, "ActivityID").?);
-    try testing.expectEqualStrings("Shop.open", Rec.field(rec, "ActivityType").?);
-    try testing.expectEqual(null, Rec.field(rec, "WorkflowID"));
-    try testing.expectEqual(null, Rec.field(rec, "RunID"));
+    try testing.expectEqualStrings("corner", rec.get("shop").?);
+    try testing.expectEqualStrings("act-7", rec.get("ActivityID").?);
+    try testing.expectEqualStrings("Shop.open", rec.get("ActivityType").?);
+    try testing.expectEqual(null, rec.get("WorkflowID"));
+    try testing.expectEqual(null, rec.get("RunID"));
+}
+
+const LogRecorderFixtures = struct {
+    fn declined(ctx: *workflow.Context, order: u32) ![]const u8 {
+        // Through std.log this would fail the test that runs it.
+        ctx.logger().err("payment declined", .{ .order = order });
+        return "declined";
+    }
+    const Declined = workflow.Def("LogRecorderDeclined", declined);
+
+    fn declinedActivity(ctx: *activity.Context, order: u32) !void {
+        ctx.logger().err("payment declined", .{ .order = order });
+    }
+    const DeclinedActivity = activity.Def("LogRecorderDeclinedActivity", declinedActivity);
+
+    fn logMany(r: *LogRecorder, task: usize) void {
+        const l: log_mod.Logger = .{ .sink = r.sink() };
+        for (0..100) |i| l.info("tick", .{ .task = task, .i = i });
+    }
+};
+
+test "WorkflowEnvironment with a LogRecorder sink: a workflow's error log passes the test and is recorded once" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .logger = recorder.sink() });
+    defer env.deinit();
+    try env.registerWorkflow(LogRecorderFixtures.Declined);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("declined", try env.executeWorkflow(LogRecorderFixtures.Declined, .{7}, a, null));
+    // getResult replayed the run; the workflow's logger is silent during replay.
+    try testing.expectEqual(1, recorder.count(.err, "payment declined"));
+    for (try recorder.records(a)) |rec| {
+        if (rec.level != .err or !std.mem.eql(u8, rec.message, "payment declined")) continue;
+        try testing.expectEqualStrings("7", rec.get("order").?);
+        try testing.expectEqualStrings("LogRecorderDeclined", rec.get("WorkflowType").?);
+    }
+    try testing.expectEqual(0, recorder.dropped);
+}
+
+test "ActivityEnvironment with a LogRecorder sink: an activity's error log passes the test and is counted" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    env.logger = recorder.sink();
+    try env.executeActivity(LogRecorderFixtures.DeclinedActivity, .{9}, arena.allocator());
+    try testing.expectEqual(1, recorder.count(.err, "payment declined"));
+    try testing.expectEqual(0, recorder.count(.warn, "payment declined"));
+    try testing.expectEqual(0, recorder.count(.err, "payment"));
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(1, records.len);
+    try testing.expectEqualStrings("9", records[0].get("order").?);
+    try testing.expectEqualStrings("LogRecorderDeclinedActivity", records[0].get("ActivityType").?);
+}
+
+test "LogRecorder copies each record, and Record.get returns the last field with the key" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var message = "changing".*;
+    var value = "first".*;
+    const fields = [_]log_mod.Field{ .{ .key = "k", .value = &value }, .{ .key = "k", .value = "second" } };
+    recorder.sink().log(.warn, &message, &fields);
+    @memset(&message, 'x');
+    @memset(&value, 'y');
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(1, records.len);
+    try testing.expectEqualStrings("changing", records[0].message);
+    try testing.expectEqualStrings("first", records[0].fields[0].value);
+    try testing.expectEqualStrings("second", records[0].get("k").?);
+    try testing.expectEqual(null, records[0].get("missing"));
+    try testing.expectEqual(1, recorder.count(.warn, "changing"));
+}
+
+test "LogRecorder keeps every record logged from several tasks at once" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var group: Io.Group = .init;
+    defer group.cancel(testing.io);
+    for (0..4) |task| try group.concurrent(testing.io, LogRecorderFixtures.logMany, .{ &recorder, task });
+    try group.await(testing.io);
+    try testing.expectEqual(400, recorder.count(.info, "tick"));
+    try testing.expectEqual(0, recorder.dropped);
+}
+
+test "LogRecorder drops a record it cannot copy whole, counts it, and does not leak" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var recorder: LogRecorder = .init(failing.allocator(), testing.io);
+    defer recorder.deinit();
+    const l: log_mod.Logger = .{ .sink = recorder.sink() };
+    l.err("lost", .{ .a = "1" });
+    l.err("lost", .{});
+    try testing.expectEqual(2, recorder.dropped);
+    try testing.expectEqual(0, recorder.count(.err, "lost"));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(0, (try recorder.records(arena.allocator())).len);
 }
 
 test "ActivityEnvironment without a logger gives the activity the default std.log logger" {
@@ -4165,17 +4479,19 @@ const VersionFixtures = struct {
 
     /// Waits until `h`'s latest routing change has reached its task queues.
     fn awaitRouting(h: *const client_mod.WorkerDeploymentHandle) !void {
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
             if ((try h.describe(arena.allocator())).routing_update != .in_progress) return;
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            try wait.again("the routing change of deployment {s} to reach its task queues", .{h.name});
         }
     }
 
     /// Waits until the server knows version `build_id` of `h`'s deployment: its worker
     /// has polled.
     fn awaitVersion(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8) !void {
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
@@ -4184,7 +4500,7 @@ const VersionFixtures = struct {
                 else => return err,
             };
             if (d) |desc| for (desc.versions) |v| if (std.mem.eql(u8, v.version.build_id, build_id)) return;
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            try wait.again("version {s} of deployment {s} to be listed", .{ build_id, h.name });
         }
     }
 
@@ -4192,6 +4508,7 @@ const VersionFixtures = struct {
     /// workflow tasks. That is necessary for the server to pin a workflow to the version on
     /// `task_queue`, not sufficient: see `awaitPinnable`.
     fn awaitPolled(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8, task_queue: []const u8) !void {
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
             defer scratch.deinit();
@@ -4203,7 +4520,7 @@ const VersionFixtures = struct {
             if (version) |v| for (v.task_queues) |q| {
                 if (q.type == .workflow and std.mem.eql(u8, q.name, task_queue)) return;
             };
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            try wait.again("version {s} of deployment {s} to poll task queue {s} for workflow tasks", .{ build_id, h.name, task_queue });
         }
     }
 
@@ -4214,6 +4531,7 @@ const VersionFixtures = struct {
     /// starts a workflow pinned to `version` that never runs (one-hour start delay), and
     /// terminates it once the start is accepted.
     fn awaitPinnable(c: *client_mod.Client, version: deployment_mod.Version, task_queue: []const u8) !void {
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
@@ -4235,7 +4553,7 @@ const VersionFixtures = struct {
             }, &failure) catch |err| switch (err) {
                 // The server's own key for this refusal (ErrPinnedVersionNotInTaskQueueSubstring).
                 error.FailedPrecondition => if (std.mem.indexOf(u8, failure.?.message, "is not present in task queue") != null) {
-                    try testing.io.sleep(.fromMilliseconds(100), .awake);
+                    try wait.again("task queue {s} to accept a workflow pinned to version {s} of deployment {s}", .{ task_queue, version.build_id, version.deployment_name });
                     continue;
                 } else return err,
                 else => return err,
@@ -5007,13 +5325,17 @@ const RunWatch = struct {
         pub fn executeWorkflow(r: *Run, input: interceptor.ExecuteWorkflowInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
             const w = r.w;
             const id = try w.gpa.dupe(u8, r.ctx.info().run_id);
-            w.mutex.lockUncancelable(w.io);
-            defer w.mutex.unlock(w.io);
-            const list = if (r.ctx.isReplaying()) &w.replayed else &w.live;
-            list.append(w.gpa, id) catch |err| {
-                w.gpa.free(id);
-                return err;
-            };
+            {
+                // Released before the workflow runs: another run, such as a child, may start
+                // while this one waits.
+                w.mutex.lockUncancelable(w.io);
+                defer w.mutex.unlock(w.io);
+                const list = if (r.ctx.isReplaying()) &w.replayed else &w.live;
+                list.append(w.gpa, id) catch |err| {
+                    w.gpa.free(id);
+                    return err;
+                };
+            }
             return next.executeWorkflow(input);
         }
     };
@@ -5414,25 +5736,10 @@ test "client: cancel ends a run canceled, after any cleanup the workflow does" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const timerStarted = struct {
-        fn wait(c: *client_mod.Client, id: []const u8, run_id: []const u8) !void {
-            while (true) {
-                var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-                defer scratch.deinit();
-                const history = try c.fetchHistory(scratch.allocator(), id, run_id);
-                for (history.events.items) |event| switch (event.attributes orelse continue) {
-                    .timer_started_event_attributes => return,
-                    else => {},
-                };
-                try testing.io.sleep(.fromMilliseconds(20), .awake);
-            }
-        }
-    }.wait;
-
     // A workflow that doesn't catch the cancellation ends canceled at once.
     var sleeper = try env.startWorkflow(Fixtures.Sleeper, .{ .task_queue = "" }, .{std.time.s_per_hour});
     defer sleeper.deinit();
-    try timerStarted(&env.client, sleeper.id, sleeper.run_id);
+    try Fixtures.waitForTimer(&env.client, sleeper.id, sleeper.run_id);
     try env.client.cancelWorkflow(sleeper.id, "", "no longer needed");
     try testing.expectError(error.WorkflowCanceled, env.getResult(Fixtures.Sleeper, &sleeper, a, null));
     const history = try env.client.fetchHistory(a, sleeper.id, sleeper.run_id);
@@ -5449,7 +5756,7 @@ test "client: cancel ends a run canceled, after any cleanup the workflow does" {
     // A workflow that catches it runs its cleanup activity, then ends canceled.
     var cleaner = try env.startWorkflow(Fixtures.CleanUpOnCancel, .{ .task_queue = "" }, .{std.time.s_per_hour});
     defer cleaner.deinit();
-    try timerStarted(&env.client, cleaner.id, cleaner.run_id);
+    try Fixtures.waitForTimer(&env.client, cleaner.id, cleaner.run_id);
     try env.client.cancelWorkflow(cleaner.id, cleaner.run_id, "");
     try testing.expectError(error.WorkflowCanceled, env.getResult(Fixtures.CleanUpOnCancel, &cleaner, a, null));
     const cleaned = try env.client.fetchHistory(a, cleaner.id, cleaner.run_id);
@@ -7379,17 +7686,56 @@ test "search attributes set at start are read and upserted by the workflow; desc
     try testing.expectError(error.InvalidPayload, sa.get(a, search_attributes.key(.keyword, Fixtures.priority.name)));
 }
 
-/// Polls `countWorkflows(query)` until it reports `want`, for at most 30 s: visibility
-/// catches up with starts and upserts a moment later.
-fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-    var tries: usize = 0;
-    while (try c.countWorkflows(query) != want) : (tries += 1) {
-        if (tries == 300) {
-            log.err("countWorkflows(\"{s}\") never reached {d}", .{ query, want });
-            return error.TestUnexpectedResult;
-        }
-        try testing.io.sleep(.fromMilliseconds(100), .awake);
+/// How long a condition wait in this file's tests may take.
+const wait_limit: Io.Duration = .fromSeconds(30);
+
+/// A condition wait that gives up `wait_limit` after it began, on the awake clock.
+const Wait = struct {
+    deadline: Io.Clock.Timestamp,
+    interval: Io.Duration,
+
+    fn begin(interval: Io.Duration) Wait {
+        return .{ .deadline = .fromNow(testing.io, .{ .raw = wait_limit, .clock = .awake }), .interval = interval };
     }
+
+    /// Sleeps `interval` before the next try. Once the limit has passed it logs
+    /// "timed out after 30 s waiting for " ++ what (formatted with args) with log.err
+    /// and returns error.TestUnexpectedResult.
+    fn again(w: Wait, comptime what: []const u8, args: anytype) error{ TestUnexpectedResult, Canceled }!void {
+        try testing.io.sleep(w.interval, .awake);
+        if (!w.expired()) return;
+        log.err("timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()} ++ args);
+        return error.TestUnexpectedResult;
+    }
+
+    /// Whether `wait_limit` has passed since `begin`.
+    fn expired(w: Wait) bool {
+        return w.deadline.durationFromNow(testing.io).raw.nanoseconds <= 0;
+    }
+};
+
+test "Wait sleeps its interval between tries and expires wait_limit after it began" {
+    const fresh: Wait = .begin(.fromMilliseconds(5));
+    try testing.expect(!fresh.expired());
+    const before = Io.Clock.awake.now(testing.io);
+    try fresh.again("nothing in particular", .{});
+    try testing.expect(before.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds >= 5 * std.time.ns_per_ms);
+    // The deadline is `wait_limit` out on the awake clock, give or take the time this test took.
+    const left = fresh.deadline.durationFromNow(testing.io).raw;
+    try testing.expect(left.nanoseconds <= wait_limit.nanoseconds);
+    try testing.expect(left.nanoseconds > wait_limit.nanoseconds - 10 * std.time.ns_per_s);
+    try testing.expectEqual(Io.Clock.awake, fresh.deadline.clock);
+    // A wait whose limit has passed gives up; `again` would log and return an error, which
+    // can't run here because an error log fails a test.
+    const late: Wait = .{ .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }), .interval = fresh.interval };
+    try testing.expect(late.expired());
+}
+
+/// Polls `countWorkflows(query)` until it reports `want`, for at most `wait_limit`:
+/// visibility catches up with starts and upserts a moment later.
+fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
+    const wait: Wait = .begin(.fromMilliseconds(100));
+    while (try c.countWorkflows(query) != want) try wait.again("countWorkflows(\"{s}\") to reach {d}", .{ query, want });
 }
 
 test "client: list and count workflows by a visibility query on search attributes, a page at a time" {
@@ -7480,15 +7826,11 @@ const ScheduleFixtures = struct {
     /// Polls `describe` until the schedule has taken `want` actions, for at most 30 s, and
     /// returns that description.
     fn waitForActions(handle: *const client_mod.ScheduleHandle, arena: Allocator, want: i64) !schedule.Description {
-        var tries: usize = 0;
-        while (true) : (tries += 1) {
+        const wait: Wait = .begin(.fromMilliseconds(100));
+        while (true) {
             const d = try handle.describe(arena);
             if (d.info.action_count >= want) return d;
-            if (tries == 300) {
-                log.err("schedule {s} took {d} actions, want {d}", .{ handle.id, d.info.action_count, want });
-                return error.TestUnexpectedResult;
-            }
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
+            try wait.again("schedule {s} to take {d} actions; it took {d}", .{ handle.id, want, d.info.action_count });
         }
     }
 };
@@ -7497,7 +7839,7 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(ScheduleFixtures.ScheduledBy);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -7556,10 +7898,9 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     // The update replaces the schedule's search attributes.
     // The update replaces the schedule's search attributes once the server has applied it,
     // a moment after it returns.
-    var polls: usize = 0;
-    while (try d.search_attributes.get(a, Fixtures.priority) == null) : (polls += 1) {
-        if (polls == 300) return error.TestUnexpectedResult;
-        try testing.io.sleep(.fromMilliseconds(100), .awake);
+    const applied: Wait = .begin(.fromMilliseconds(100));
+    while (try d.search_attributes.get(a, Fixtures.priority) == null) {
+        try applied.again("schedule {s} to show its updated search attributes", .{id});
         d = try handle.describe(a);
     }
     try testing.expectEqual(@as(?i64, 2), try d.search_attributes.get(a, Fixtures.priority));
@@ -7592,16 +7933,15 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     try testing.expectEqual(@as(usize, 2), backfilled);
 
     // Listing is eventually consistent: wait until the schedule shows up.
-    var tries: usize = 0;
-    const listed = while (true) : (tries += 1) {
+    const listing: Wait = .begin(.fromMilliseconds(100));
+    const listed = while (true) {
         var it = try env.client.listSchedules(.{ .page_size = 1 });
         defer it.deinit();
         const found = while (try it.next(a)) |entry| {
             if (std.mem.eql(u8, entry.id, id)) break entry;
         } else null;
         if (found) |entry| if (std.mem.eql(u8, entry.note, "Unpaused")) break entry;
-        if (tries == 300) return error.TestUnexpectedResult;
-        try testing.io.sleep(.fromMilliseconds(100), .awake);
+        try listing.again("schedule {s} to be listed with the note \"Unpaused\"", .{id});
     };
     try testing.expectEqualStrings("ScheduledBy", listed.workflow_type);
     try testing.expect(!listed.paused);
@@ -7611,6 +7951,40 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     try handle.delete();
     try testing.expectError(error.NotFound, handle.describe(a));
     try testing.expectError(error.NotFound, handle.trigger(.unspecified));
+}
+
+test "WorkflowEnvironment.startWorker serves a run a schedule starts on env.task_queue" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    // Before anything is registered there is nothing to serve, and the environment stays usable.
+    try testing.expectError(error.NothingRegistered, env.startWorker());
+    try env.registerWorkflow(ScheduleFixtures.ScheduledBy);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.allocPrint(a, "start-worker-{s}", .{env.task_queue});
+
+    // No spec: the schedule only takes the action it is triggered for.
+    var handle = try env.client.createSchedule(id, .{ .schedule = .{
+        .action = try schedule.startWorkflowByName(a, "ScheduledBy", .{"triggered"}, .{
+            .id = "start-worker-run",
+            .task_queue = env.task_queue,
+            .run_timeout = .fromSeconds(30),
+        }),
+        .spec = .{},
+    } });
+    defer handle.deinit();
+    defer handle.delete() catch {};
+    try env.startWorker();
+    try env.startWorker();
+    try handle.trigger(.unspecified);
+
+    const d = try ScheduleFixtures.waitForActions(&handle, a, 1);
+    const started = d.info.recent_actions[0].workflow;
+    var run = try env.client.getWorkflow([]const u8, started.workflow_id, started.run_id);
+    defer run.deinit();
+    const want = try std.fmt.allocPrint(a, "triggered from {s}, scheduled time known: true", .{id});
+    try testing.expectEqualStrings(want, try env.getResultByName([]const u8, &run, a, null));
 }
 
 test "an activity signals its own workflow through ctx.client()" {
@@ -7673,6 +8047,7 @@ test "time-skipping WorkflowEnvironment keeps time locked until a result is awai
     defer run.deinit();
 
     // Wait for the timer to start; with time locked it must not have fired.
+    const wait: Wait = .begin(.fromMilliseconds(20));
     while (true) {
         var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
         defer scratch.deinit();
@@ -7684,7 +8059,7 @@ test "time-skipping WorkflowEnvironment keeps time locked until a result is awai
             else => {},
         };
         if (started) break;
-        try testing.io.sleep(.fromMilliseconds(20), .awake);
+        try wait.again("workflow {s} run {s} to start a timer", .{ run.id, run.run_id });
     }
     try testing.expect(start.durationTo(try env.now()).nanoseconds < std.time.ns_per_hour);
 
@@ -7896,29 +8271,8 @@ const StandaloneFixtures = struct {
     }
     const Charge = activity.Def("Charge", charge);
 
-    /// Bounds one named wait of a test.
-    const wait_limit: Io.Duration = .fromSeconds(30);
     /// Set by `stop`: the looping fixtures return, whatever happened to their cancel.
     var abandon: std.atomic.Value(bool) = .init(false);
-
-    /// A named wait that gives up `wait_limit` after it began.
-    const Wait = struct {
-        deadline: Io.Clock.Timestamp,
-        what: []const u8,
-
-        fn begin(what: []const u8) Wait {
-            return .{ .deadline = .fromNow(testing.io, .{ .raw = wait_limit, .clock = .awake }), .what = what };
-        }
-
-        /// Sleeps before the next try; once the limit has passed, logs `what` and returns
-        /// `error.Timeout` instead.
-        fn again(w: Wait) error{ Timeout, Canceled }!void {
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
-            if (w.deadline.durationFromNow(testing.io).raw.nanoseconds > 0) return;
-            log.err("timed out after {d} s waiting for {s}", .{ wait_limit.toSeconds(), w.what });
-            return error.Timeout;
-        }
-    };
 
     /// Heartbeats until it is canceled.
     fn hold(ctx: *activity.Context) !void {
@@ -7932,8 +8286,8 @@ const StandaloneFixtures = struct {
 
     /// Waits until a worker has started the activity, for at most `wait_limit`.
     fn waitUntilStarted(handle: anytype, arena: Allocator) !void {
-        const wait: Wait = .begin("the activity to start");
-        while ((try handle.describe(arena)).last_started_time == null) try wait.again();
+        const wait: Wait = .begin(.fromMilliseconds(100));
+        while ((try handle.describe(arena)).last_started_time == null) try wait.again("the activity to start", .{});
     }
 
     /// The first line of a test that runs a looping heartbeating fixture.
@@ -7954,24 +8308,18 @@ const StandaloneFixtures = struct {
     }
 
     fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-        var tries: usize = 0;
-        while (try c.countActivities(query) != want) : (tries += 1) {
-            if (tries == 300) {
-                log.err("countActivities(\"{s}\") never reached {d}", .{ query, want });
-                return error.TestUnexpectedResult;
-            }
-            try testing.io.sleep(.fromMilliseconds(100), .awake);
-        }
+        const wait: Wait = .begin(.fromMilliseconds(100));
+        while (try c.countActivities(query) != want) try wait.again("countActivities(\"{s}\") to reach {d}", .{ query, want });
     }
 };
 
 test "client: standalone activities run without a workflow; get, describe, cancel, terminate, list and count them" {
     StandaloneFixtures.reset();
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &DevServer.standalone_activity_args });
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8072,17 +8420,14 @@ const StandaloneFollowUpFixtures = struct {
     }
     const Beat = activity.Def("Beat", beat);
 
-    /// Waits up to `StandaloneFixtures.wait_limit` for the activity's status to be `want`;
-    /// `what` names the wait in the log when it isn't.
+    /// Waits up to `wait_limit` for the activity's status to be `want`; `what` names the
+    /// wait in the log when it isn't.
     fn waitForStatus(handle: anytype, arena: Allocator, want: client_mod.ActivityExecutionStatus, what: []const u8) !client_mod.ActivityDescription {
-        const wait: StandaloneFixtures.Wait = .begin(what);
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             const d = try handle.describe(arena);
             if (d.status == want) return d;
-            wait.again() catch |err| {
-                log.err("{s}: activity {s} stayed {t}, never {t}", .{ what, d.activity_id, d.status, want });
-                return err;
-            };
+            try wait.again("{s}: activity {s} is {t}, not {t}", .{ what, d.activity_id, d.status, want });
         }
     }
 };
@@ -8134,13 +8479,13 @@ const StandaloneContextFixtures = struct {
 
 test "client: a standalone activity's handle decodes its result and failure with the activity type it was started with" {
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
-        .dev_server_extra_args = &DevServer.standalone_activity_args,
+        .dev_server = .{ .extra_args = &DevServer.standalone_activity_args },
         .failure_converter = StandaloneContextFixtures.converter_value,
     });
     defer env.deinit();
     try env.registerActivity(StandaloneContextFixtures.Echo);
     try env.registerActivity(StandaloneContextFixtures.Refuse);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8167,11 +8512,11 @@ test "client: a standalone activity starts with a delay, a priority and a summar
     StandaloneFixtures.reset();
     const zlib: converter.ZlibCodec = .{ .always_encode = true };
     const codecs = [_]converter.PayloadCodec{zlib.codec()};
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &DevServer.standalone_activity_args, .codecs = &codecs });
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args }, .codecs = &codecs });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8235,11 +8580,11 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     StandaloneFixtures.reset();
     const zlib: converter.ZlibCodec = .{ .always_encode = true };
     const codecs = [_]converter.PayloadCodec{zlib.codec()};
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &DevServer.standalone_activity_args, .codecs = &codecs });
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args }, .codecs = &codecs });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFollowUpFixtures.Beat);
     try env.registerActivity(StandaloneFixtures.Charge);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8250,11 +8595,11 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     defer beat.deinit();
     errdefer beat.terminate("test failed") catch {};
     const beating = blk: {
-        const wait: StandaloneFixtures.Wait = .begin("beat's first heartbeat details to show in describe");
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             const d = try beat.describe(a);
             if (d.heartbeat_details.len() > 0) break :blk d;
-            try wait.again();
+            try wait.again("beat's first heartbeat details to show in describe", .{});
         }
     };
     const progress = try beating.heartbeat_details.get(Progress, a, 0);
@@ -8267,11 +8612,11 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     const paused = try StandaloneFollowUpFixtures.waitForStatus(&beat, a, .paused, "beat to be paused after the first pause");
     // The worker ended the running attempt as a pause, not a cancellation.
     const ended = blk: {
-        const wait: StandaloneFixtures.Wait = .begin("the paused attempt's failure to show in describe");
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             const d = try beat.describe(a);
             if (d.raw.last_failure) |f| break :blk f;
-            try wait.again();
+            try wait.again("the paused attempt's failure to show in describe", .{});
         }
     };
     const ended_type = failure_mod.applicationType(ended) orelse {
@@ -8284,12 +8629,12 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     try testing.expectEqual(client_mod.ActivityExecutionStatus.paused, (try beat.describe(a)).status);
     try beat.unpause(.{ .reason = "maintenance over" });
     {
-        const wait: StandaloneFixtures.Wait = .begin("beat to run a second attempt after the first unpause");
+        const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             const d = try beat.describe(a);
             if (d.status == .running and d.attempt > 1 and d.last_started_time != null and
                 d.last_started_time.?.nanoseconds > paused.last_started_time.?.nanoseconds) break;
-            try wait.again();
+            try wait.again("beat to run a second attempt after the first unpause", .{});
         }
     }
     // Unpausing an activity that isn't paused does nothing.
@@ -8328,7 +8673,7 @@ test "client: ActivityHandle.delete returns once the server has removed the reco
         "--dynamic-config-value", "history.transferProcessorMaxPollRPS=1",
         "--dynamic-config-value", "history.transferProcessorMaxPollHostRPS=1",
     };
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &args });
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &args } });
     defer env.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -8380,10 +8725,10 @@ const PauseThenCancelFixtures = struct {
 
 test "client: cancelling a standalone activity while its pause reaches the running attempt cancels it" {
     StandaloneFixtures.reset();
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &DevServer.standalone_activity_args });
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(PauseThenCancelFixtures.Hold);
-    try env.ensureWorker();
+    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -8397,8 +8742,8 @@ test "client: cancelling a standalone activity while its pause reaches the runni
     // paused has ended: the caller asked for a cancellation, so the activity must end
     // canceled, not as a failure of the attempt the pause ended.
     try held.pause("hold on");
-    const learning: StandaloneFixtures.Wait = .begin("the running attempt to learn of the pause");
-    while (!PauseThenCancelFixtures.learned.isSet()) try learning.again();
+    const learning: Wait = .begin(.fromMilliseconds(100));
+    while (!PauseThenCancelFixtures.learned.isSet()) try learning.again("the running attempt to learn of the pause", .{});
     // A failure from here on releases the attempt in `StandaloneFixtures.stop`.
     try held.cancel("no longer needed");
     PauseThenCancelFixtures.release.set(testing.io);
@@ -8462,6 +8807,77 @@ test "time-skipping WorkflowEnvironment: a cron child is still pending when its 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expect(try env.executeWorkflow(ChildFixtures.CronParent, .{}, arena.allocator(), null));
+}
+
+test "time-skipping WorkflowEnvironment: a cron child keeps running after its parent closes" {
+    var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watch.deinit();
+    const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{ .worker_interceptors = &interceptors });
+    defer env.deinit();
+    try env.registerWorkflow(ChildFixtures.CronParent);
+    try env.registerWorkflow(ChildFixtures.CronChild);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Skip to half past the hour, so neither the parent's start nor its close two hours later
+    // falls near the child's hourly schedule times.
+    const ns_per_hour: i96 = std.time.ns_per_hour;
+    const now = (try env.now()).nanoseconds;
+    try env.sleep(.fromNanoseconds(@mod(@divFloor(ns_per_hour, 2) - now, ns_per_hour)));
+
+    var parent = try env.startWorkflow(ChildFixtures.CronParent, .{}, .{});
+    defer parent.deinit();
+    try testing.expect(try env.getResult(ChildFixtures.CronParent, &parent, a, null));
+
+    // The server's record of the parent: when it closed, and its cron child's first run.
+    const parent_history = try env.client.fetchHistory(a, parent.id, parent.run_id);
+    const parent_events = parent_history.events.items;
+    const closed_at = RetryDelayFixtures.nanos(parent_events[parent_events.len - 1].event_time);
+    var child: ?proto.temporal.api.common.v1.WorkflowExecution = null;
+    for (parent_events) |event| switch (event.attributes orelse continue) {
+        .child_workflow_execution_started_event_attributes => |attrs| child = attrs.workflow_execution,
+        else => {},
+    };
+    const child_id = (child orelse return error.TestUnexpectedResult).workflow_id;
+
+    // Each cron run of the child is created when the one before it closes and waits for its
+    // schedule time; it ran if the server scheduled it a workflow task. The time-skipping
+    // server runs the first at once, so starting at half past the hour the parent's two hours
+    // cover that run and two hourly ones. Runs after the close are ones the server may start
+    // between the close and the re-lock in `getResult`, firing one or more pending timers:
+    // as many schedule times as fall due before the re-lock arrives, so they are not
+    // counted. The server applies no parent-close policy, so the child keeps running.
+    var before: usize = 0;
+    var run_id = child.?.run_id;
+    var runs: usize = 0;
+    // Time is locked again, so the chain is finite; the guard only stops a server that loops.
+    while (run_id.len > 0) : (runs += 1) {
+        if (runs == 1000) return error.TestUnexpectedResult;
+        var first_task: ?i96 = null;
+        var next: []const u8 = "";
+        for ((try env.client.fetchHistory(a, child_id, run_id)).events.items) |event| switch (event.attributes orelse continue) {
+            .workflow_task_scheduled_event_attributes => {
+                if (first_task == null) first_task = RetryDelayFixtures.nanos(event.event_time);
+            },
+            .workflow_execution_completed_event_attributes => |attrs| next = attrs.new_execution_run_id,
+            .workflow_execution_continued_as_new_event_attributes => |attrs| next = attrs.new_execution_run_id,
+            else => {},
+        };
+        if (first_task) |at| {
+            if (at <= closed_at) before += 1;
+        }
+        run_id = next;
+    }
+    try testing.expectEqual(3, before);
+
+    // The time-skipping server applies no parent-close policy: the child's latest run is still
+    // open after its parent closed. The dev server would have ended it.
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, child_id, "")).status);
+
+    // The worker started the parent and the child's three runs live, and any later ones.
+    try testing.expect(watch.count(false) >= 4);
 }
 
 test "replay runs a workflow under its real workflow ID" {
@@ -8903,7 +9319,8 @@ test "client: heartbeating an async activity reports its cancellation once the w
 
     // Canceling the run cancels the activity, and the workflow waits for it to report.
     try env.client.cancelWorkflow(run.id, run.run_id, "testing async activity cancellation");
-    while (!try env.client.recordActivityHeartbeat(token, @as(u32, 2))) try testing.io.sleep(.fromMilliseconds(20), .awake);
+    const wait: Wait = .begin(.fromMilliseconds(20));
+    while (!try env.client.recordActivityHeartbeat(token, @as(u32, 2))) try wait.again("a heartbeat to report activity {s} of workflow {s} canceled", .{ id.activity_id, run.id });
     try testing.expect(try env.client.recordActivityHeartbeatById(id, {}));
     try env.client.reportActivityCancellationById(id, @as([]const u8, "stopped at step 2"));
     try testing.expectError(error.WorkflowCanceled, env.getResult(AsyncFixtures.Approve, &run, a, null));
@@ -9741,10 +10158,107 @@ test "time-skipping env.now() after getResult is no earlier than the run's close
     }
 }
 
-test "startTimeSkippingWithOptions refuses the dev server's extra arguments" {
-    // The refusal is logged as a warning.
+test "each start refuses the other server's options before starting a server" {
+    // Each refusal is logged as a warning.
     testing.log_level = .err;
-    try testing.expectError(error.InvalidOptions, WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{ .dev_server_extra_args = &DevServer.standalone_activity_args }));
+    const ts = WorkflowEnvironment.startTimeSkippingWithOptions;
+    try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } }));
+    // A CLI version used to be only a warning here.
+    try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .cli_version = DevServer.nexus_context_cli_version } }));
+    try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .port = 7233 } }));
+    const dev = WorkflowEnvironment.startWithOptions;
+    try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .extra_args = &.{"--enable-time-skipping"} } }));
+    try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .version = "v1.40.0" } }));
+    try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .port = 7233 } }));
+}
+
+test "server options count as default by value, strings by content" {
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(DevServer.Options{}));
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(TestServer.Options{}));
+    // The defaults spelled from other memory are still the defaults.
+    const namespace = try testing.allocator.dupe(u8, "default");
+    defer testing.allocator.free(namespace);
+    const version = try testing.allocator.dupe(u8, build_options.test_server_version);
+    defer testing.allocator.free(version);
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(DevServer.Options{ .namespace = namespace, .cli_version = namespace[0..] }));
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(TestServer.Options{ .version = version, .extra_args = &.{} }));
+
+    try testing.expectEqualStrings("namespace", nonDefaultField(DevServer.Options{ .namespace = "other" }).?);
+    try testing.expectEqualStrings("search_attributes", nonDefaultField(DevServer.Options{ .search_attributes = &custom_search_attributes }).?);
+    try testing.expectEqualStrings("ui", nonDefaultField(DevServer.Options{ .ui = true }).?);
+    try testing.expectEqualStrings("log_level", nonDefaultField(DevServer.Options{ .log_level = "warn" }).?);
+    // The first field that differs is the one named.
+    try testing.expectEqualStrings("cli_version", nonDefaultField(DevServer.Options{ .cli_version = "latest", .extra_args = &.{"x"} }).?);
+    try testing.expectEqualStrings("extra_args", nonDefaultField(DevServer.Options{ .extra_args = &.{"x"} }).?);
+    try testing.expectEqualStrings("version", nonDefaultField(TestServer.Options{ .version = "default" }).?);
+    try testing.expectEqualStrings("port", nonDefaultField(TestServer.Options{ .port = 1 }).?);
+    try testing.expectEqualStrings("existing_path", nonDefaultField(TestServer.Options{ .existing_path = "/bin/false" }).?);
+}
+
+const ServerOptionFixtures = struct {
+    /// More events than the suggestion limit the test sets, and far fewer than the dev
+    /// server's own.
+    const history_limit = 200;
+
+    /// Sleeps a millisecond at a time until the server suggests continuing as new, and returns
+    /// the history length then; 0 if the history passed `history_limit` events first.
+    fn untilSuggested(ctx: *workflow.Context) !u32 {
+        while (!ctx.continueAsNewSuggested()) {
+            if (ctx.historyLength() > history_limit) return 0;
+            try ctx.io().sleep(.fromMilliseconds(1), .awake);
+        }
+        return ctx.historyLength();
+    }
+    const UntilSuggested = workflow.Def("UntilSuggested", untilSuggested);
+};
+
+test "startWithOptions: dev_server.extra_args set the dev server's dynamic config" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .dev_server = .{ .extra_args = &.{ "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20" } },
+    });
+    defer env.deinit();
+    try env.registerWorkflow(ServerOptionFixtures.UntilSuggested);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const length = try env.executeWorkflow(ServerOptionFixtures.UntilSuggested, .{}, arena.allocator(), null);
+    // The suggestion came once the history reached the configured 20 events.
+    try testing.expect(length >= 20);
+    try testing.expect(length < ServerOptionFixtures.history_limit);
+}
+
+test "startWithOptions: dev_server.search_attributes are registered with the custom ones" {
+    const extra = [_]bridge.EphemeralServer.SearchAttribute{.{ .name = "ExtraKeywordField", .type = .Keyword }};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .search_attributes = &extra } });
+    defer env.deinit();
+    // Both lists are usable in a visibility query; an unregistered name fails the query.
+    for ([_][]const u8{ "ExtraKeywordField = 'x'", "CustomKeywordField = 'x'" }) |query| {
+        try testing.expectEqual(@as(u64, 0), try env.client.countWorkflows(query));
+    }
+}
+
+test "startTimeSkippingWithOptions: test_server.extra_args reach the test server" {
+    // sdk-core starts the server without this flag, so time is locked until the environment
+    // unlocks it; with it the server skips time on its own, without getResult.
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{
+        .test_server = .{ .extra_args = &.{"--enable-time-skipping"} },
+    });
+    defer env.deinit();
+    try env.registerWorkflow(Fixtures.Sleeper);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const hours = 2;
+    var run = try env.startWorkflow(Fixtures.Sleeper, .{}, .{hours * std.time.s_per_hour});
+    defer run.deinit();
+    const wait: Wait = .begin(.fromMilliseconds(50));
+    var described = try env.client.describeWorkflow(a, run.id, run.run_id);
+    while (described.status == .running) {
+        try wait.again("workflow {s} to finish its {d} h sleep without getResult", .{ run.id, hours });
+        described = try env.client.describeWorkflow(a, run.id, run.run_id);
+    }
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.completed, described.status);
+    try testing.expect(described.start_time.?.durationTo(described.close_time.?).nanoseconds >= hours * std.time.ns_per_hour);
 }
 
 /// Tags every payload it encodes with the propagated key ID in its context, as an encryption
@@ -10356,10 +10870,10 @@ test "WorkflowEnvironment.getResultWithOptions: without following runs a run han
     }
 }
 
-test "ActivityEnvironment.executeActivity adds only error.Canceled to the activity's own errors" {
+test "ActivityEnvironment.executeActivity adds only error.Canceled and error.OutOfMemory to the activity's own errors" {
     // An activity that can only fail with error.Declined: the environment's call may add
-    // error.Canceled (a canceled task), and with no logger set it has nothing to allocate,
-    // so callers that switch exhaustively over its errors still compile as before.
+    // error.Canceled (a canceled task) and error.OutOfMemory (extracting the propagated
+    // values from `header`), and nothing else.
     const S = struct {
         fn declined(_: *activity.Context, fail: bool) error{Declined}!void {
             if (fail) return error.Declined;
@@ -10372,7 +10886,7 @@ test "ActivityEnvironment.executeActivity adds only error.Canceled to the activi
     const E = @typeInfo(@TypeOf(env.executeActivity(S.Declined, .{false}, arena.allocator()))).error_union.error_set;
     const names = comptime @typeInfo(E).error_set.error_names.?;
     for (names) |name| {
-        if (!std.mem.eql(u8, name, "Declined") and !std.mem.eql(u8, name, "Canceled")) {
+        if (!std.mem.eql(u8, name, "Declined") and !std.mem.eql(u8, name, "Canceled") and !std.mem.eql(u8, name, "OutOfMemory")) {
             std.debug.print("executeActivity added error.{s} to the activity's errors\n", .{name});
             return error.TestUnexpectedError;
         }
@@ -10380,10 +10894,97 @@ test "ActivityEnvironment.executeActivity adds only error.Canceled to the activi
     try env.executeActivity(S.Declined, .{false}, arena.allocator());
 
     // Setting a logger builds its context fields without allocating, so it adds nothing either.
-    var recorder: EnvironmentLogFixtures.Recorder = .{ .arena = .init(testing.allocator) };
-    defer recorder.arena.deinit();
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
     env.logger = recorder.sink();
     const Logged = @typeInfo(@TypeOf(env.executeActivity(S.Declined, .{false}, arena.allocator()))).error_union.error_set;
     try testing.expect(Logged == E);
     try testing.expectError(error.Declined, env.executeActivity(S.Declined, .{true}, arena.allocator()));
+}
+
+test "ActivityEnvironment.header is what the activity's ctx.headers() returns" {
+    const S = struct {
+        fn readHeader(ctx: *activity.Context, name: []const u8) !?[]const u8 {
+            const field = ctx.headers().get(name) orelse return null;
+            return try converter.fromPayload([]const u8, ctx.allocator(), field);
+        }
+        const ReadHeader = activity.Def("ReadHeader", readHeader);
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: converter.HeaderWriter = .init(a);
+    try w.set("x-tenant", "acme");
+    var env: ActivityEnvironment = .init(testing.io);
+    env.header = w.header();
+    try testing.expectEqualStrings("acme", (try env.executeActivity(S.ReadHeader, .{"x-tenant"}, a)).?);
+    try testing.expectEqual(null, try env.executeActivity(S.ReadHeader, .{"x-other"}, a));
+}
+
+test "ActivityEnvironment.propagators extract from header into the activity's ctx.propagated()" {
+    const S = struct {
+        const tenant = propagation.key([]const u8, "x-tenant");
+        fn readTenant(ctx: *activity.Context) error{}!?[]const u8 {
+            return ctx.propagated().get(tenant);
+        }
+        const ReadTenant = activity.Def("ReadTenant", readTenant);
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: converter.HeaderWriter = .init(a);
+    try w.set("x-tenant", "acme");
+    var env: ActivityEnvironment = .init(testing.io);
+    env.header = w.header();
+    // Without propagators the header is there but nothing is extracted from it.
+    try testing.expectEqual(null, try env.executeActivity(S.ReadTenant, .{}, a));
+    env.propagators = &.{propagation.HeaderPropagator(S.tenant).propagator};
+    try testing.expectEqualStrings("acme", (try env.executeActivity(S.ReadTenant, .{}, a)).?);
+}
+
+test "ActivityEnvironment returns a propagator's out-of-memory before the activity runs" {
+    const S = struct {
+        var ran: bool = false;
+        fn mark(_: *activity.Context) error{}!void {
+            ran = true;
+        }
+        const Mark = activity.Def("Mark", mark);
+
+        fn inject(_: ?*anyopaque, _: Allocator, _: *const propagation.Values, _: *converter.HeaderWriter) error{OutOfMemory}!void {}
+        fn extract(_: ?*anyopaque, _: Allocator, _: converter.Header, _: *propagation.Values) converter.DecodeError!void {
+            return error.OutOfMemory;
+        }
+        const vtable: propagation.ContextPropagator.VTable = .{ .inject = inject, .extract = extract };
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    env.propagators = &.{.{ .ptr = null, .vtable = &S.vtable }};
+    S.ran = false;
+    try testing.expectError(error.OutOfMemory, env.executeActivity(S.Mark, .{}, arena.allocator()));
+    try testing.expect(!S.ran);
+    // Nothing was left linked: a later call with no propagators runs the activity.
+    try testing.expectEqual(null, env.running);
+    env.propagators = &.{};
+    try env.executeActivity(S.Mark, .{}, arena.allocator());
+    try testing.expect(S.ran);
+}
+
+test "ActivityEnvironment skips a propagator whose field doesn't decode and runs the activity" {
+    const S = struct {
+        const tenant = propagation.key(u32, "x-tenant");
+        fn readTenant(ctx: *activity.Context) error{}!?u32 {
+            return ctx.propagated().get(tenant);
+        }
+        const ReadTenant = activity.Def("ReadTenant", readTenant);
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: converter.HeaderWriter = .init(a);
+    try w.set("x-tenant", "not a number");
+    var env: ActivityEnvironment = .init(testing.io);
+    env.header = w.header();
+    env.propagators = &.{propagation.HeaderPropagator(S.tenant).propagator};
+    try testing.expectEqual(null, try env.executeActivity(S.ReadTenant, .{}, a));
 }

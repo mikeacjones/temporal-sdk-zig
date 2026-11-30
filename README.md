@@ -1246,7 +1246,7 @@ Notes:
 - `get`'s errors (`workflow.SignalWithStartError`): `error.WorkflowExecutionAlreadyStarted` when the ID is taken in a way `id_reuse_policy` forbids, such as a closed run under `.reject_duplicate`; `error.SignalWithStartFailed` for any other refusal or failure; `error.Canceled` when the waiting coroutine is canceled (the call is canceled and `get` waits until it is) or the run is evicted; `error.InvalidOptions` (logged, nothing sent) for an empty ID or name, `.fail`, a negative timeout or start delay, `start_delay` with `cron_schedule`, or a search attribute value that can't be indexed; and `error.InvalidPayload` when the server's answer doesn't decode. After the first three, `sent.failure()` holds the server's failure.
 - The target is in this workflow's namespace.
 - The workflow's arguments and the signal's arguments are converted with the target's converter context (namespace, `id` and workflow type). The worker's payload codecs encode them, the memo and the header fields marked for the codecs (see [Context propagation](#context-propagation)) inside the request, with that same context, so the target decodes its start as usual.
-- The server must enable `history.enableSignalWithStartFromWorkflow`. On a dev server, pass `--dynamic-config-value history.enableSignalWithStartFromWorkflow=true` in `testing.DevServer.Options.extra_args`, or in `WorkflowEnvironment.Options.dev_server_extra_args`, as the example's test does. Without it, the server refuses to complete the workflow task that sends the call ("SignalWithStart operation is disabled", logged by the worker as a warning): the task is retried until the setting is on, and `get` waits meanwhile.
+- The server must enable `history.enableSignalWithStartFromWorkflow`. On a dev server, pass `--dynamic-config-value history.enableSignalWithStartFromWorkflow=true` in `testing.DevServer.Options.extra_args`, or in `WorkflowEnvironment.Options.dev_server.extra_args`, as the example's test does. Without it, the server refuses to complete the workflow task that sends the call ("SignalWithStart operation is disabled", logged by the worker as a warning): the task is retried until the setting is on, and `get` waits meanwhile.
 - The time-skipping test server doesn't support it: test with a dev server (`WorkflowEnvironment.startWithOptions`) or a real server.
 - The call is a Nexus operation on the server's system endpoint, recorded in history as one, but interceptors see it on `WorkflowOutbound.signalWithStartWorkflow`, not `executeNexusOperation`. Replay checks that the call is still made, not its arguments, as for every Nexus operation.
 
@@ -1664,6 +1664,7 @@ Notes:
 - Workflows call method activities as fields of the `defs` value (`greeter.greetLoudly`). `registerActivities` and `registerActivityWith` take an instance that must outlive the worker and be safe to use from several activities at once.
 - No pub declaration of the struct may depend on its own `defs(...)`: declare the result outside the struct, or it fails to compile with a dependency loop.
 - Registering a name twice returns `error.AlreadyRegistered`; names starting with `__temporal_` return `error.ReservedActivityName`.
+- `registerActivityAs(Activity, impl)` registers `impl`, which takes `Activity`'s parameters, under `Activity`'s name: a test double on a worker of its own, such as a second worker on another task queue in a test. Registering `Activity` itself as well, in either order, returns `error.AlreadyRegistered`.
 
 #### Context
 
@@ -2273,7 +2274,7 @@ const EndpointKeyCodec = struct {
 Notes:
 
 - The result and failure of a workflow-run or activity-run operation come from the workflow or activity the handler started, which encodes them, and an activity its heartbeat details, with the caller's `nexus` when the server propagated it with the start. Their arguments, signals, queries and other payloads keep their own context. An update whose task carries a propagated context, from a handler of another SDK, answers with it too.
-- Only a server that propagates the context does this; the stable dev server doesn't yet. `testing.DevServer.nexus_context_cli_version` names a Temporal CLI build whose dev server does; pass it as `WorkflowEnvironment.Options.dev_server_cli_version` or `DevServer.Options.cli_version`. Against another server the started workflow or activity encodes with its own context while the caller decodes with the Nexus one, so a codec that chooses its key by endpoint needs such a server, or payloads that say which key decodes them.
+- Only a server that propagates the context does this; the stable dev server doesn't yet. `testing.DevServer.nexus_context_cli_version` names a Temporal CLI build whose dev server does; pass it as `WorkflowEnvironment.Options.dev_server.cli_version` or `DevServer.Options.cli_version`. Against another server the started workflow or activity encodes with its own context while the caller decodes with the Nexus one, so a codec that chooses its key by endpoint needs such a server, or payloads that say which key decodes them.
 - A client reading a history (`Client.fetchHistory`, `historyIterator`, and so the test environment's replays) decodes each Nexus operation's events with the operation's context, and the close event of a run, or the completion of an update, that carried a propagated context with that context, across pages. `WorkflowRun.get` decodes a Nexus-started run's result and failure with the context the server sends with it, and so do an update's handle (`WorkflowUpdateHandle.get`) and a standalone activity's handle (`ActivityHandle.get`) when the server sends a propagated context with the outcome; without one they decode with the workflow's or the activity's context. `ActivityHandle.describe` decodes the heartbeat details and the last failure (`raw.last_failure`, passed through the failure converter) of an activity a Nexus handler started with the propagated context, and `heartbeat_details.context` is that context; its summary keeps the activity's. A standalone Nexus operation's handle (`NexusOperationHandle.get`) decodes the result and failure with the propagated context the server sends with them, or without one with `handle.nexus_context`: the endpoint, service and operation `Client.executeNexusOperation` started it with (null for the system endpoint). A handle from `Client.getNexusOperationHandle` has no `nexus_context` and, without a propagated context, decodes with the namespace alone. `Client.describeWorkflow` decodes each pending Nexus operation's last attempt failures (`raw.pending_nexus_operations`) with that operation's context. A workflow's `signalWithStartWorkflow`, which the SDK sends as a Nexus operation of its own, keeps the run's context.
 - `nexus` is null for every other payload, including those of a workflow that `workflow.Context.converterContext` returns in a Nexus-started run.
 
@@ -2541,10 +2542,12 @@ test "testing: a workflow with a test double for its activity" {
 Notes:
 
 - Every workflow `executeWorkflow` or `getResult` waits for that completes, fails, is canceled, or times out is then replayed from its history, so a test also fails with `error.Nondeterminism`. A terminated run, or any other error, returns before the replay.
-- `registerActivityAs` runs a double under the activity's name; registering the activity as well returns `error.AlreadyRegistered`.
+- `registerActivityAs` runs a double under the activity's name on the environment's worker; registering the activity as well returns `error.AlreadyRegistered`. For an activity a workflow schedules on another task queue, start a `Worker` on `&env.client` for that queue and call its `registerActivityAs` (see [Activities](#activities)).
 - `startWorkflow` returns the run without waiting, for tests that signal, query, or update it before `getResult`.
+- `startWorker` starts the environment's worker and waits until it polls, for runs a test starts another way: from `env.client` or from a schedule whose action names `env.task_queue`. It does nothing once the worker runs, and returns `error.NothingRegistered` before anything is registered. Wait for such a run with `getResultByName` (or `getResult`) on `env.client.getWorkflow(...)`, which replays it like any other.
 - `createNexusEndpoint` creates a Nexus endpoint on the dev server that routes to a namespace and task queue (the environment's by default), for workflows that call [Nexus operations](#calling-operations-from-workflows); a name that exists returns `error.AlreadyExists`. `testing.createNexusEndpoint(client, name, target)` does the same through any client, for a server without an environment such as a `testing.DevServer`; its target names both the namespace, which must exist on the server, and the task queue.
-- `startWithOptions` takes extra dev server arguments, codecs, a logger, propagators, worker and client interceptors, and metrics, borrowed for the environment's life. `startTimeSkippingWithOptions` takes the same options for the [time-skipping test server](#time-skipping), except the dev server arguments.
+- `startWithOptions` takes the dev server's options as `dev_server`, a `testing.DevServer.Options`: `extra_args` such as `&.{ "--dynamic-config-value", "limit.historyCount.suggestContinueAsNew=20" }` for a test that needs a server setting, `cli_version`, `search_attributes`, and the rest. The environment registers `custom_search_attributes` as well as `dev_server.search_attributes`, whose names must differ from them. It also takes codecs, a logger, propagators, worker and client interceptors, and metrics. All are borrowed for the environment's life. `startTimeSkippingWithOptions` takes the same options for the [time-skipping test server](#time-skipping), with `test_server` in place of `dev_server`.
+- Each start refuses the other server's options: `startWithOptions` with a `test_server`, or `startTimeSkippingWithOptions` with a `dev_server`, that has any field set to something other than its default returns `error.InvalidOptions` before any server starts, with a warning naming the field.
 
 `getResult` and `getResultByName` follow a run's continue-as-new, cron, and retry runs to the last one and replay that run. `getResultWithOptions` and `getResultByNameWithOptions` take `client.WorkflowRun.GetOptions`: with `.follow_runs = false` they wait for the run the handle names alone (for a handle without a run ID, the run that is latest when the call starts) and replay that run, so a run that continued as new is replayed and then returns `error.WorkflowContinuedAsNew`, while a run that failed and was retried, or a cron run that finished, returns its own failure or result: what the workflow code did in that run decides, whatever its retry policy or cron schedule. On the time-skipping test server they unlock time skipping for the wait and lock it again, as `getResult` does.
 
@@ -2628,9 +2631,10 @@ Notes:
 - Signals, queries, and updates leave time locked, so a workflow waiting for one doesn't skip to its timeout.
 - `env.now()` is the server's time, skipped time included.
 - After `getResult` (or `executeWorkflow`), `env.now()` is only guaranteed to be no earlier than the run's close: until the time lock is taken back, the server may skip on to its next pending timer, which may be years later. That includes timers the run itself left behind, such as an `awaitTimeout` timeout canceled when its condition came true, and the timers and default run timeouts of other open runs, which may then time out. For the close time, read `close_time` from `env.client.describeWorkflow(arena, run.id, run.run_id)`, or `ctx.now()` inside the workflow.
+- For the same reason one or more pending timers can fire between a run closing and its result being read, as many as fall due before the time lock is taken back: a parent's hourly cron child can run again one or more times before `executeWorkflow` returns. The time-skipping server doesn't apply a parent-close policy, so a child of a closed run, cron or not, keeps running and runs again on every later time skip (`env.sleep`, a later `getResult` or `executeWorkflow`); the dev server does apply the policy. A test that counts a child's runs counts those up to its parent's close, which the child's history shows, or ends the child itself through `env.client`.
 - The test server is downloaded once and cached. By default it's the newest release the SDK's own tests pass with (v1.41.1 in this release), not sdk-core's choice, because a new release reaches every machine without a cached copy at once: v1.41.0 never delivers a workflow task that carries an update, so a test that sends one, or uses update-with-start, waits forever. Choose another with `.@"test-server-version" = "v1.40.0"` in the SDK's `b.dependency` arguments (spelled as the build option is: Zig only logs an argument the SDK doesn't declare, such as `.test_server_version`, and builds on without it) (`"default"` for the release sdk-core picks, usually the newest), or for a single server with `testing.TestServer.Options.version`.
 
-`WorkflowEnvironment.startTimeSkippingWithOptions` takes the options `startWithOptions` takes: codecs, the failure attribute encoding, a logger, propagators, worker and client interceptors, and metrics, which the worker and the replay of each finished run use too:
+`WorkflowEnvironment.startTimeSkippingWithOptions` takes the test server's options as `test_server`, a `testing.TestServer.Options` (`version`, `existing_path`, `port`, `extra_args`), and the client options `startWithOptions` takes: codecs, the failure attribute encoding, a logger, propagators, worker and client interceptors, and metrics, which the worker and the replay of each finished run use too:
 
 <!-- example: testing-time-skipping-options -->
 ```zig
@@ -2667,7 +2671,8 @@ test "testing: time skipping with a codec and a worker interceptor" {
 
 Notes:
 
-- `dev_server_extra_args` applies only to the dev server: a non-empty one returns `error.InvalidOptions` before any server starts.
+- `dev_server` applies only to the dev server: one with any field other than its default returns `error.InvalidOptions` before any server starts.
+- `test_server.extra_args` are appended to the test server's command line after its port. The environment relies on the server starting with time locked, so don't pass `--enable-time-skipping`: with it, time skips whenever every workflow waits on a timer, not only while the test waits on a result.
 - The options are borrowed for the environment's life.
 
 #### Activity environment
@@ -2691,7 +2696,8 @@ test "testing: an activity on its own" {
 Notes:
 
 - The result comes from the arena passed in; the failure a `ctx.fail` call describes isn't exposed.
-- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` to control what the activity sees; `info.activity_type` is always the activity's name. Its timeouts and `retry_policy` start out null and its `priority` zero.
+- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` (such as a [`LogRecorder`](#log-recorder)'s sink) to control what the activity sees; `info.activity_type` is always the activity's name. Its timeouts and `retry_policy` start out null and its `priority` zero.
+- Set `header` (built with `converter.HeaderWriter`) to give the activity the header it was "scheduled with", which `ctx.headers()` returns, and `propagators` to extract values from it before each call, as a worker runs its client's propagators: what they extract is `ctx.propagated()`. A field that doesn't decode is logged at warn and skipped, as on a worker; a propagator that runs out of memory makes the call return `error.OutOfMemory` before the activity runs. Both are borrowed.
 - `executeActivity` takes the environment by pointer (`var env`) and runs the activity on a task of its own while it waits; canceling the calling task cancels the activity, without a `cancelReason`.
 
 `cancel(reason)` cancels the running activity as a worker does, and `stopWorker()` fires the worker-stop signal:
@@ -2740,37 +2746,10 @@ Notes:
 - `cancel` reaches the activities running at the time, from any thread; with none running it does nothing. An activity already canceled keeps its first reason.
 - After `stopWorker`, every activity the environment runs, now or later, sees `isWorkerStopping()` true.
 
-Set `logger` to a `log.Sink` to read or silence what the activity logs through `ctx.logger()`:
+Set `logger` to a `log.Sink`, such as a [`testing.LogRecorder`](#log-recorder)'s, to read or silence what the activity logs through `ctx.logger()`:
 
 <!-- example: testing-activity-logger -->
 ```zig
-/// Keeps the levels and `ActivityID` fields of the records it gets. The activity logs from a
-/// task of its own, so the sink takes a lock.
-const Captured = struct {
-    mutex: std.Io.Mutex = .init,
-    levels: [4]temporal.log.Level = undefined,
-    ids: [4][16]u8 = undefined,
-    count: usize = 0,
-
-    fn sink(c: *Captured) temporal.log.Sink {
-        return .{ .ptr = c, .vtable = &.{ .log = record } };
-    }
-
-    fn record(ptr: ?*anyopaque, level: temporal.log.Level, _: []const u8, fields: []const temporal.log.Field) void {
-        const c: *Captured = @ptrCast(@alignCast(ptr.?));
-        c.mutex.lockUncancelable(testing.io);
-        defer c.mutex.unlock(testing.io);
-        if (c.count == c.levels.len) return;
-        c.levels[c.count] = level;
-        for (fields) |f| if (std.mem.eql(u8, f.key, "ActivityID")) {
-            // The fields are only valid during the call: copy what the test reads.
-            const n = @min(f.value.len, c.ids[0].len);
-            @memcpy(c.ids[c.count][0..n], f.value[0..n]);
-        };
-        c.count += 1;
-    }
-};
-
 fn charge(ctx: *activity.Context, amount: u32) !void {
     ctx.logger().info("charging", .{ .amount = amount });
     ctx.logger().err("card declined", .{ .amount = amount }); // through std.log, this fails the test
@@ -2779,16 +2758,18 @@ fn charge(ctx: *activity.Context, amount: u32) !void {
 test "testing: read what an activity logs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var captured: Captured = .{};
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
     var env: ActivityEnvironment = .init(testing.io);
-    env.logger = captured.sink();
+    env.logger = recorder.sink();
     env.info.activity_id = "charge-1";
 
     try env.executeActivity(activity.Def("charge", charge), .{@as(u32, 10)}, arena.allocator());
-    try testing.expectEqual(2, captured.count);
-    try testing.expectEqual(.info, captured.levels[0]);
-    try testing.expectEqual(.err, captured.levels[1]);
-    try testing.expectEqualStrings("charge-1", captured.ids[1][0.."charge-1".len]);
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(2, records.len);
+    try testing.expectEqual(.info, records[0].level);
+    try testing.expectEqual(1, recorder.count(.err, "card declined"));
+    try testing.expectEqualStrings("charge-1", records[1].get("ActivityID").?);
 }
 ```
 
@@ -2796,7 +2777,7 @@ Notes:
 
 - Each record carries the context fields a worker adds: `ActivityID`, `ActivityType`, and `Attempt`, then `WorkflowType`, `WorkflowID`, and `RunID` when `info.workflow_id` isn't empty, all taken from `info`.
 - Without `logger`, the activity logs to `std.log` with no context fields, where an error-level message fails the Zig test that runs it.
-- The sink is borrowed and must outlive the activities it receives records from. It is called from the activity's task, so it must be thread-safe, and the message and fields are only valid during the call.
+- The sink is borrowed and must outlive the activities it receives records from. It is called from the activity's task, so it must be thread-safe, and the message and fields are only valid during the call. `LogRecorder` is thread-safe and copies them.
 
 #### Replaying histories
 
@@ -2824,10 +2805,91 @@ Notes:
 - `replayListedWorkflows(arena, client, query)` replays every run a visibility query lists, such as `WorkflowType='greeting' AND ExecutionStatus='Completed'`, through one replay worker. It pages through the listing and fetches each run's history itself, and returns a result per run with its workflow ID, run ID, and any error and message; a listing or fetch failure ends the batch with an error. Only the results are allocated from `arena`; the histories are fetched one at a time into memory the call reuses and frees, so a batch holds the results, one listing page, and about twice the largest single history. A run with no workflow task yet, such as a cron run waiting for its next fire, gets a clean result.
 - Set `workflow_id` and `initWithOptions` to the original values when the workflow's commands depend on them.
 
+#### Log recorder
+
+Workflow and activity loggers write to `std.log` by default, and Zig's test runner fails a test that logs at error level through `std.log`, even when the test's own checks pass. A test of a workflow or activity that logs an error on purpose gives the environment a `testing.LogRecorder`'s sink instead; the recorder keeps a copy of every record for the test to check:
+
+<!-- example: testing-log-recorder -->
+```zig
+fn checkout(ctx: *workflow.Context, order: u32) ![]const u8 {
+    ctx.logger().err("payment declined", .{ .order = order }); // through std.log, this fails the test
+    return "declined";
+}
+const Checkout = workflow.Def("checkout", checkout);
+
+test "testing: a workflow that logs an error" {
+    // Declared before the environment, so it outlives it.
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .logger = recorder.sink() });
+    defer env.deinit();
+    try env.registerWorkflow(Checkout);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("declined", try env.executeWorkflow(Checkout, .{7}, arena.allocator(), null));
+    // Once, though getResult replayed the run: a workflow's logger is silent during replay.
+    try testing.expectEqual(1, recorder.count(.err, "payment declined"));
+    for (try recorder.records(arena.allocator())) |rec| {
+        if (rec.level == .err) try testing.expectEqualStrings("checkout", rec.get("WorkflowType").?);
+    }
+}
+```
+
+Notes:
+
+- `WorkflowEnvironment.startWithOptions` and `startTimeSkippingWithOptions` take the sink as `.logger`; it receives the worker's workflow and activity logs and sdk-core's logs. `ActivityEnvironment` takes it as `env.logger`.
+- `records(arena)` returns the records so far, oldest first, each with its `level`, `message`, and `fields`: the call's fields, then the logger's context fields such as `WorkflowType`, `WorkflowID`, and `RunID`. `rec.get(key)` returns a field's value. The slice comes from `arena`; the strings are the recorder's and stay valid until `deinit`.
+- `count(level, message)` counts the records with that level and exactly that message.
+- A workflow's logger is silent while the workflow replays, so a message logged once is recorded once, although `getResult` replays the run.
+- The recorder is thread-safe: workflows, activities, and sdk-core log from threads of their own. It is borrowed, so declare it before the environment and `deinit` it after; it must not move once `sink()` was called. A record it can't copy for lack of memory is dropped whole and counted in `dropped`.
+- The SDK's own error logs, such as a worker's poll or shutdown failures or a lost time-skipping lock, go to `std.log` and not to the sink, so they still fail the test that causes them.
+
 #### Metrics recorder
-<!-- stub: temporal-sdk-zig-d51.11.15 -->
-Not implemented yet.
-A thread-safe `testing.MetricsRecorder` handler that keeps recorded metrics for tests to check.
+
+A test that checks what a workflow or activity records gives the environment a `testing.MetricsRecorder`'s handler; the recorder keeps every metric created through it and every value recorded, for the test to read back:
+
+<!-- example: testing-metrics-recorder -->
+```zig
+fn ship(ctx: *workflow.Context, items: u32) !u32 {
+    const shipped = try ctx.metrics().counter("orders_shipped", .{ .description = "Orders shipped" });
+    defer shipped.deinit();
+    shipped.add(1, .{ .carrier = "zigpost" });
+    return items;
+}
+const Ship = workflow.Def("ship", ship);
+
+test "testing: check what a workflow records" {
+    // Declared before the environment, so it outlives it.
+    var recorder: MetricsRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .metrics = .{ .exporter = .{ .custom = recorder.handler() } },
+    });
+    defer env.deinit();
+    try env.registerWorkflow(Ship);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(3, try env.executeWorkflow(Ship, .{3}, arena.allocator(), null));
+    // Once, though getResult replayed the run: a replaying workflow records nothing.
+    const shipped = try recorder.recordsOf(arena.allocator(), "orders_shipped");
+    try testing.expectEqual(1, shipped.len);
+    try testing.expectEqual(temporal.metrics.Value{ .unsigned = 1 }, shipped[0].value);
+    try testing.expectEqualStrings("zigpost", shipped[0].get("carrier").?.string);
+    try testing.expectEqualStrings("ship", shipped[0].get("workflow_type").?.string);
+    // sdk-core's own metrics arrive too, with the default `temporal_` prefix.
+    try testing.expect(recorder.hasMetric("temporal_workflow_completed"));
+}
+```
+
+Notes:
+
+- `WorkflowEnvironment.startWithOptions` and `startTimeSkippingWithOptions` take the handler as `.metrics = .{ .exporter = .{ .custom = recorder.handler() } }`, and so does `client.Options.metrics`; it receives the workflow's, the activity's, and sdk-core's metrics. `ActivityEnvironment` takes it as `env.metrics = recorder.handler()`.
+- `recordsOf(arena, name)` returns the values recorded to the metric named `name`, oldest first. Each record has `metric.definition` (name, description, unit, kind), `value`, and `attributes`, flattened with later keys replacing earlier ones; `rec.get(key)` returns an attribute's `metrics.AttributeValue` or null. The slice comes from `arena`; what it points to is the recorder's and stays valid until `deinit`.
+- `hasMetric(name)` says whether a metric with that name was created, whether or not anything was recorded to it.
+- A replaying workflow records nothing, so a value recorded once is kept once, although `getResult` replays the run.
+- The recorder is thread-safe: sdk-core records from threads of its own. It is borrowed, so declare it before the environment or client and `deinit` it after closing them, since closing frees the core's metric handles into it. It must not move once `handler()` was called, and every copy of the handler shares the one recorder.
 
 ### Observability
 
@@ -2919,6 +2981,7 @@ Notes:
 - Workflow interceptors run as part of the workflow, again on replay, and follow the workflow rules. Query and update-validation interceptors run outside any coroutine, like their handlers, and must not block or change state.
 - Workflow and activity interceptor inputs are type-erased (`converter.EncodedValues`, a header, options), and results are encoded payloads. A client interceptor reads each request and response as its generated protobuf type.
 - Client interceptors run on any calling thread and must be thread-safe.
+- A worker's polls, task completions and activity heartbeats go through sdk-core, not the client's request path, so they never reach client interceptors, even on a worker built on that client. To see what a worker runs, use an `interceptor.Worker`.
 
 Nexus operations are intercepted on both sides. In the calling workflow, `WorkflowOutbound.executeNexusOperation` sees each `ctx.executeNexusOperation` and `executeNexusOperationByName` call as an `interceptor.NexusOperationInput`: the service, the operation, the input encoded by the payload converter, and the options, whose `endpoint` and `headers` it may change. On the handling worker, an `interceptor.Worker` that declares `interceptNexusOperation` hands out each request's `NexusOperationInbound`, around the start and the cancel of an operation, and `NexusOperationOutbound`, around the logger the handler's `ctx.logger()` returns. A signal-with-start from a workflow (`ctx.signalWithStartWorkflow`) goes to the server's system Nexus endpoint, but `executeNexusOperation` doesn't see it: `WorkflowOutbound.signalWithStartWorkflow` does, as an `interceptor.SignalWithStartInput` with the workflow type, the signal name, the options, the workflow and signal arguments, and the header the propagators wrote, which becomes the target's header.
 
@@ -3264,7 +3327,7 @@ Notes:
 - `signalWithStartWorkflow` needs an explicit `options.id`: an empty one returns `error.InvalidOptions` (a non-retryable `internal` when returned), since a generated ID would start a new workflow on every retried request. An empty `options.task_queue` uses the worker's task queue. Its result says whether the call started the run; a retried request finds the run the first attempt started.
 - Signals sent through `ctx.client()` carry their own request IDs: they aren't limited to one per request, and a retried request delivers them again.
 - The activity a handler starts, and the workflow it signals, carry links to the caller's scheduling event; the operation's response carries links to the started activity and to the signal, which the caller's history records. The server returns a link for a signal only when its signal backlinks are enabled (see the next note).
-- The dev server needs `testing.DevServer.standalone_activity_args` and `testing.DevServer.activity_callback_args` for activity-run operations, and `testing.DevServer.signal_link_args` for links to signals, all passed as `extra_args` (or `WorkflowEnvironment.Options.dev_server_extra_args`).
+- The dev server needs `testing.DevServer.standalone_activity_args` and `testing.DevServer.activity_callback_args` for activity-run operations, and `testing.DevServer.signal_link_args` for links to signals, all passed as `extra_args` (or `WorkflowEnvironment.Options.dev_server.extra_args`).
 
 #### Calling operations from workflows
 

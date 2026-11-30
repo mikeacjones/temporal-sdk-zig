@@ -124,7 +124,7 @@ Don't open a public issue for a suspected security vulnerability. Report it priv
 
 Maintainers review pull requests for correctness, determinism, compatibility with existing workflow histories, test coverage, documentation, and long-term maintainability. Review may ask for changes before a pull request can be merged, and it may take some time.
 
-CI is the final gate. `.github/workflows/ci.yml` checks formatting, the core version pins, the generated samples index, README.md's examples, and the changelog fragments and trailers, and runs `zig build test` in Debug and ReleaseSafe; `.github/workflows/samples.yml` runs `zig build samples-test` on Linux and macOS. If CI fails, update the pull request, or ask for help if the failure looks unrelated to your change. Some CI runs may wait for a maintainer to approve them.
+CI is the final gate. `.github/workflows/ci.yml` checks formatting, the core version pins, the generated samples index, README.md's examples, and the changelog fragments and trailers, and runs `zig build test` in Debug and ReleaseSafe; `.github/workflows/samples.yml` runs `zig build samples-test` on Linux and macOS. The arm64 jobs run on the project's own machine ([.github/runners/README.md](.github/runners/README.md)), the x86_64 jobs on GitHub's runners. If CI fails, update the pull request, or ask for help if the failure looks unrelated to your change. Some CI runs may wait for a maintainer to approve them.
 
 ## Inactive Pull Requests
 

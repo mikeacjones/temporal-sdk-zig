@@ -273,7 +273,7 @@ Each feature is demonstrated by a sample under `samples/`, validated against a d
 - `.review/` holds the review tooling: `reports.sh` runs the checks and the scanners (gitleaks, osv-scanner, cargo-deny, shellcheck, actionlint, typos, zlint) on a change, `install.sh` installs them, and the `.toml` files are their settings. It isn't part of the SDK and isn't in the release tarball.
 - `docs/` holds maintainer documentation.
 - `CONTRIBUTING.md` is the guide for issues and pull requests; `.github/PULL_REQUEST_TEMPLATE.md` and `.github/ISSUE_TEMPLATE/` hold the pull request and issue templates.
-- `.github/workflows/` runs CI (`ci.yml`) and the samples suite (`samples.yml`), and, when dispatched by hand, builds and publishes the core bundles (`core-bundles.yml`) and releases the SDK (`release.yml`).
+- `.github/workflows/` runs CI (`ci.yml`) and the samples suite (`samples.yml`), and, when dispatched by hand, builds and publishes the core bundles (`core-bundles.yml`) and releases the SDK (`release.yml`). Their arm64 jobs run on self-hosted runners, which `.github/runners/README.md` describes: read it before changing a job's `runs-on`, checkout or cache steps.
 - `tools/release-smoke/` is a project that depends on a release tarball, built by `scripts/smoke-release.sh`.
 - `CHANGELOG.md` is assembled from the `changelog/` fragments when a release is prepared, not edited by ordinary changes; `docs/upgrading.md` holds the before and after code for breaking changes. [docs/releasing.md](docs/releasing.md) has the version and support policy and the release sequence.
 
