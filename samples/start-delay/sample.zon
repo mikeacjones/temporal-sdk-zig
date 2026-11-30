@@ -6,4 +6,8 @@
     .starter_args = .{"3"},
     .timeout_seconds = 60,
     .imports = .{"helloworld"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use task queue `startdelay`; the Zig port uses `start-delay`." },
+        .go_worker = .{ .unpaired = "The Go programs use task queue `startdelay`; the Zig port uses `start-delay`." },
+    },
 }

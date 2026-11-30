@@ -5,4 +5,8 @@
     .expect = .{"Workflow completed"},
     .timeout_seconds = 90,
     .tests = .{"retry_activity_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use workflow type `RetryWorkflow` and activity `BatchProcessingActivity`; the Zig port uses `RetryActivity` and `ProcessBatch`." },
+        .go_worker = .{ .unpaired = "The Go programs use workflow type `RetryWorkflow` and activity `BatchProcessingActivity`; the Zig port uses `RetryActivity` and `ProcessBatch`." },
+    },
 }

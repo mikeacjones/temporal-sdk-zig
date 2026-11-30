@@ -8,4 +8,7 @@
     },
     .timeout_seconds = 60,
     .tests = .{"sleep_for_days_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter waits for a `complete` signal that no samples-go program sends; the Zig starter sends `complete` itself." },
+    },
 }

@@ -13,4 +13,8 @@
     },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "samples-go has no shoppingcart starter: its `ui` program is an interactive web server; the Zig starter drives the cart itself." },
+        .go_worker = .{ .unpaired = "The Go update returns `CartState` with the untagged field `Items`; the Zig starter decodes `items`." },
+    },
 }

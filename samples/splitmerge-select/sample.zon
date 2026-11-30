@@ -4,4 +4,8 @@
     .expect = .{"Workflow result: items=15 sum=55"},
     .timeout_seconds = 60,
     .tests = .{"splitmerge_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use task queue `split-merge-selector` and workflow type `SampleSplitMergeSelectorWorkflow`; the Zig port uses `splitmerge-select` and `SplitMergeSelect`." },
+        .go_worker = .{ .unpaired = "The Go programs use task queue `split-merge-selector` and workflow type `SampleSplitMergeSelectorWorkflow`; the Zig port uses `splitmerge-select` and `SplitMergeSelect`." },
+    },
 }

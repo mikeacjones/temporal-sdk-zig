@@ -5,4 +5,8 @@
     .expect = .{"DSL workflow completed"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs pass the DSL as `Workflow` with untagged fields `Variables` (a map) and `Root`; the Zig port's `Definition` has `variables` (a list of name and value pairs) and `root`." },
+        .go_worker = .{ .unpaired = "The Go programs pass the DSL as `Workflow` with untagged fields `Variables` (a map) and `Root`; the Zig port's `Definition` has `variables` (a list of name and value pairs) and `root`." },
+    },
 }

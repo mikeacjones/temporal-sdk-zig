@@ -12,4 +12,8 @@
     .timeout_seconds = 60,
     .tests = .{"recovery_test.zig"},
     .programs = .{ "query", "signal" },
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `TripWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it." },
+        .go_worker = .{ .unpaired = "The Go `RecoverWorkflow` takes `Params` with untagged fields `ID`, `Type` and `Concurrency`; the Zig starter sends `workflow_type` and `concurrency`." },
+    },
 }

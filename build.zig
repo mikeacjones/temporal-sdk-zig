@@ -152,7 +152,11 @@ pub fn build(b: *std.Build) void {
         openTelemetryModules(b, target, optimize, temporal, opentelemetry)
     else
         null;
-    if (have_samples) addSampleSteps(b, target, optimize, temporal, test_step, test_filters, have_conformance, if (b.isRoot()) otel else null);
+    if (have_samples) addSampleSteps(b, target, optimize, temporal, test_step, test_filters, have_conformance, if (b.isRoot()) otel else null, .{
+        .core_lib = core_lib_opt,
+        .core_bundle = core_bundle_opt,
+        .protoc = protoc_opt,
+    });
     if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, test_step, test_filters, hang_report);
     if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
@@ -1370,7 +1374,7 @@ fn findFuzzTargets(b: *std.Build) []const FuzzTarget {
 
 /// `otel` is null outside a root checkout and while opentelemetry-zig is being fetched; the
 /// samples that set `.opentelemetry` in sample.zon are then left out.
-fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, temporal: *std.Build.Module, test_step: *std.Build.Step, test_filters: []const []const u8, have_conformance: bool, otel: ?OpenTelemetryModules) void {
+fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, temporal: *std.Build.Module, test_step: *std.Build.Step, test_filters: []const []const u8, have_conformance: bool, otel: ?OpenTelemetryModules, forwarded: ConformanceForwarded) void {
     // zig build fmt
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -1410,8 +1414,47 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     run_samples.addDirectoryArg(b.path("."));
     run_samples.addDirectoryArg(b.addWriteFiles().getDirectory());
     run_samples.has_side_effects = true;
-    if (b.option([]const u8, "sample", "Only validate this sample in samples-test")) |only| run_samples.addArgs(&.{ "--only", only });
+    const only = b.option([]const u8, "sample", "Only validate this sample in samples-test and samples-cross");
+    if (only) |name| run_samples.addArgs(&.{ "--only", name });
     samples_test_step.dependOn(&run_samples.step);
+
+    // zig build samples-cross
+    //
+    // Pairs each sample whose sample.zon declares `.cross` with its samples-go counterpart:
+    // the Go starter with the Zig worker, and the Zig starter with the Go worker. samples-go is
+    // a lazy dependency, so the outer build runs a nested `zig build samples-cross
+    // -Dsamples-go=true`, and only that one requests it, as the conformance steps do with the
+    // features suite. The Go lookup decides only this step: no other step depends on it.
+    const samples_cross_step = b.step("samples-cross", "Pair each samples-go starter and worker with the Zig sample's worker and starter against a dev server (needs Go and a free 127.0.0.1:7233)");
+    const with_samples_go = b.option(bool, "samples-go", "Internal option set by the samples-cross step on its nested build") orelse false;
+    const no_go = "zig build samples-cross needs the Go toolchain to build the samples-go programs, and found no `go` on PATH. Install Go (https://go.dev/dl/) and run it again; zig build test and zig build samples-test do not need Go.";
+    var run_cross: ?*std.Build.Step.Run = null;
+    if (!with_samples_go) {
+        if (b.findProgram(.{ .names = &.{"go"} }) == null) {
+            samples_cross_step.dependOn(&b.addFail(no_go).step);
+        } else {
+            const nested = nestedConformanceBuild(b, "samples-cross", "-Dsamples-go=true", optimize, forwarded);
+            if (only) |name| nested.addArg(b.fmt("-Dsample={s}", .{name}));
+            samples_cross_step.dependOn(&nested.step);
+        }
+    } else if (b.findProgram(.{ .names = &.{"go"} })) |go| {
+        if (b.lazyDependency("samples_go", .{})) |samples_go| {
+            const run = b.addRunArtifact(runner);
+            run.addDirectoryArg(b.path("."));
+            run.addDirectoryArg(b.addWriteFiles().getDirectory());
+            run.has_side_effects = true;
+            if (only) |name| run.addArgs(&.{ "--only", name });
+            run.addArg("--cross");
+            run.addDirectoryArg(samples_go.path(""));
+            run.addArgs(&.{ "--go", go });
+            // Ninety pairings' failure logs outgrow what zig build keeps of a step's stderr.
+            run.stdio = .inherit;
+            samples_cross_step.dependOn(&run.step);
+            run_cross = run;
+        }
+    } else {
+        samples_cross_step.dependOn(&b.addFail(no_go).step);
+    }
 
     // The OTLP collector that receives the spans of the samples with `otlp_spans`.
     if (otel) |modules| {
@@ -1491,8 +1534,11 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
             const exe = b.addExecutable(.{ .name = b.fmt("{s}-{s}", .{ sample.name, program }), .root_module = module });
             samples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
             if (i >= run_programs.len) continue;
-            run_samples.addArg(b.fmt("{s}:{s}", .{ sample.name, program }));
-            run_samples.addArtifactArg(if (dispatch != null and inDispatch(sample)) dispatch.? else exe);
+            const artifact = if (dispatch != null and inDispatch(sample)) dispatch.? else exe;
+            for ([_]?*std.Build.Step.Run{ run_samples, run_cross }) |maybe_run| if (maybe_run) |run| {
+                run.addArg(b.fmt("{s}:{s}", .{ sample.name, program }));
+                run.addArtifactArg(artifact);
+            };
         }
         for (sample.tests) |test_file| {
             const t = b.addTest(.{
@@ -1639,14 +1685,14 @@ fn addConformanceSteps(
         const clear = b.addSystemCommand(&.{ "rm", "-f", "--" });
         clear.addFileArg2(report_path, .{ .make_absolute = true });
         clear.has_side_effects = true;
-        const nested = nestedConformanceBuild(b, "conformance", optimize, forwarded);
+        const nested = nestedConformanceBuild(b, "conformance", "-Dconformance-suite=true", optimize, forwarded);
         if (record) nested.addArg("-Drecord-histories=true");
         for (patterns) |pattern| nested.addArg(b.fmt("-Dfeature={s}", .{pattern}));
         nested.step.dependOn(&clear.step);
         step.dependOn(&nested.step);
-        map_step.dependOn(&nestedConformanceBuild(b, "conformance-map", optimize, forwarded).step);
+        map_step.dependOn(&nestedConformanceBuild(b, "conformance-map", "-Dconformance-suite=true", optimize, forwarded).step);
         if (patterns.len == 0) {
-            const nested_check = nestedConformanceBuild(b, "conformance-check", optimize, forwarded);
+            const nested_check = nestedConformanceBuild(b, "conformance-check", "-Dconformance-suite=true", optimize, forwarded);
             nested_check.step.dependOn(&clear.step);
             check_step.dependOn(&nested_check.step);
         }
@@ -1711,8 +1757,11 @@ fn addConformanceSteps(
     }
 }
 
-fn nestedConformanceBuild(b: *std.Build, step_name: []const u8, optimize: std.builtin.OptimizeMode, forwarded: ConformanceForwarded) *std.Build.Step.Run {
-    const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", step_name, "-Dconformance-suite=true", "--prefix" });
+/// A nested `zig build <step_name> <internal_flag>`, such as "-Dconformance-suite=true", that
+/// forwards the optimize mode and the core options. Only the nested build, which sets the
+/// internal flag, requests its lazy dependency.
+fn nestedConformanceBuild(b: *std.Build, step_name: []const u8, internal_flag: []const u8, optimize: std.builtin.OptimizeMode, forwarded: ConformanceForwarded) *std.Build.Step.Run {
+    const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", step_name, internal_flag, "--prefix" });
     nested.addFileArg2(b.graph.path(.install_prefix, ""), .{ .make_absolute = true });
     nested.removeEnvironmentVariable("DESTDIR");
     nested.setCwd(b.path(""));

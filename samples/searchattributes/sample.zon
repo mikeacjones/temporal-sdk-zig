@@ -13,4 +13,7 @@
     },
     .timeout_seconds = 60,
     .tests = .{"searchattributes_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `SearchAttributesWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it." },
+    },
 }

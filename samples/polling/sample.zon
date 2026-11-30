@@ -12,4 +12,8 @@
     .starter_args = .{ "1000", "100" },
     .timeout_seconds = 120,
     .tests = .{ "frequent_test.zig", "infrequent_test.zig", "periodic_sequence_test.zig" },
+    .cross = .{
+        .go_starter = .{ .unpaired = "samples-go splits the sample into `polling/frequent`, `polling/infrequent` and `polling/periodic_sequence`, each with a starter and a worker of its own; the Zig port has one starter and one worker for all three." },
+        .go_worker = .{ .unpaired = "samples-go splits the sample into `polling/frequent`, `polling/infrequent` and `polling/periodic_sequence`, each with a starter and a worker of its own; the Zig port has one starter and one worker for all three." },
+    },
 }

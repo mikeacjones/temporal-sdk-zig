@@ -4,4 +4,7 @@
     .expect = .{ "Workflow Execution cancelled", "Workflow canceled", "Cleanup activity completed" },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `YourWorkflow` and exits without waiting for its result; the cancel comes from the separate Go `cancel` program, while the Zig starter cancels the workflow and checks how it ended." },
+    },
 }

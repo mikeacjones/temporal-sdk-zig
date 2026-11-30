@@ -1,6 +1,6 @@
 # Contributor guidance for `temporal-sdk-zig`
 
-This repository is an unofficial Temporal SDK for Zig, built on Temporal's Rust Core SDK. It is a standalone, Zig-first SDK: it aims for feature parity with Temporal's other SDKs, with every feature expressed the Zig way rather than copied from another language. PARITY.md explains how parity is measured, maps every feature that more than one of Temporal's official SDKs offers to this SDK's status (supported, partial, missing, or not applicable) with its release stage, and lists the samples; it is the only file that names other SDKs. Use this document as the quick reference for coding-agent work and pull requests. Task tracking with beads is described in `CLAUDE.md`.
+This repository is an unofficial Temporal SDK for Zig, built on Temporal's Rust Core SDK. It is a standalone, Zig-first SDK: it aims for feature parity with Temporal's other SDKs, with every feature expressed the Zig way rather than copied from another language. PARITY.md explains how parity is measured, maps every feature that more than one of Temporal's official SDKs offers to this SDK's status (supported, partial, missing, or not applicable) with its release stage, and lists the samples; it is the only file that names other SDKs, apart from `samples/README.md` and the `.cross` fields of `sample.zon`, which describe how `zig build samples-cross` pairs the samples with samples-go. Use this document as the quick reference for coding-agent work and pull requests. Task tracking with beads is described in `CLAUDE.md`.
 
 ## Requirements for coding agents
 
@@ -11,6 +11,7 @@ This repository is an unofficial Temporal SDK for Zig, built on Temporal's Rust 
   - `zig build test -Doptimize=ReleaseSafe` is required for changes to the workflow runtime, fibers, or the bridge. Fiber code has failed only under optimization before.
   - `zig build fmt` checks formatting.
   - `zig build samples-test` builds the samples and validates them against a dev server.
+  - `zig build samples-cross` pairs each sample whose `sample.zon` declares `.cross` with its samples-go counterpart (the Go starter with the Zig worker, and the Zig starter with the Go worker) against a dev server of its own on 127.0.0.1:7233. It needs the Go toolchain, network on the first run (to fetch samples-go and its Go modules), and a free port 7233; `samples/README.md` lists the pairings that cannot run and why. No other step needs Go.
   - `zig build readme-check` checks that README.md's code blocks equal their regions in `examples/readme/` (`zig build test` runs that comparison too) and runs `scripts/parity-check-test.sh` and `scripts/parity-check.sh`, and `scripts/test-server-version-check.sh` (with its tests, `scripts/test-server-version-check-test.sh`), which fails when the release README.md names as the default test server, "(<tag> in this release)", isn't build.zig's `verified_test_server_version`; `zig build readme` rewrites the code blocks.
   - `scripts/check-core-version.sh` checks that the sdk-core pin, the cargo workspace in `deps/`, and the proto list agree.
   - `.review/reports.sh [--base <ref>] [--quick] [--all]` writes the review reports for a change into `.review/out/`: the diff, the checks above, and the scanners' output. Reviewers read `INDEX.txt` there before the code. `.review/install.sh` installs the scanners.
@@ -223,7 +224,7 @@ A report is a `WARNING: ThreadSanitizer: ...` block on stderr with the stacks of
 - Never edit README.md's code in place. Examples live in `examples/readme/` between `// example: <id>` and `// end-example`: change the region, then run `zig build readme`. `zig build test` compiles and runs the examples, and `zig build readme-check` fails when README.md and the regions differ.
 - Sample status goes in PARITY.md, not README.md: a new sample adds a row there, and a sample with no Zig equivalent is listed there with the reason.
 - A commit that lands a feature, or part of one, updates its row in PARITY.md's feature table in the same commit: a supported row links the README.md section or the sample that shows it.
-- README.md names no other SDK. PARITY.md is the only file that names other SDKs.
+- README.md names no other SDK. PARITY.md is the only file that names other SDKs, apart from `samples/README.md` and the `.cross` fields of `sample.zon`, which serve `zig build samples-cross`.
 
 ## Samples are the parity bar
 

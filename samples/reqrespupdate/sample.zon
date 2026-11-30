@@ -12,4 +12,7 @@
     },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `UppercaseWorkflow` and exits without waiting for its result; the requests come from the separate Go `request` program, which runs until interrupted, while the Zig starter sends three requests and checks the answers." },
+    },
 }

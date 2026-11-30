@@ -4,4 +4,8 @@
     .expect = .{"Workflow completed"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use workflow type `MultiChoiceWorkflow`; the Zig port uses `MultiChoice`." },
+        .go_worker = .{ .unpaired = "The Go programs use workflow type `MultiChoiceWorkflow`; the Zig port uses `MultiChoice`." },
+    },
 }

@@ -4,4 +4,8 @@
     .expect = .{"Workflow result: Child workflow execution completed after 5 runs"},
     .timeout_seconds = 60,
     .tests = .{"parent_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `SampleParentWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it." },
+        .go_worker = .{ .unpaired = "The Go `SampleParentWorkflow` returns only an error, with no result; the Zig starter expects the parent's string result." },
+    },
 }

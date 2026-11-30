@@ -11,4 +11,8 @@
     },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "samples-go has no synchronous-proxy starter: its `ui` program reads the order from stdin; the Zig starter places the order with fixed answers." },
+        .go_worker = .{ .unpaired = "The Go `UpdateOrderWorkflow` returns `OrderStatus` with untagged fields `OrderID` and `Stage`; the Zig starter decodes `order_id` and `stage`." },
+    },
 }

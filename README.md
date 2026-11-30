@@ -3484,6 +3484,7 @@ Releases follow [SemVer 2.0](https://semver.org/spec/v2.0.0.html) and are tagged
 zig build test           # unit tests; builds the Rust core with cargo on first run
 zig build fmt            # check formatting
 zig build samples-test   # build the samples and validate them against a dev server
+zig build samples-cross  # pair the samples with their counterparts in another language (needs Go)
 zig build readme-check   # check that README.md's code blocks equal their examples
 zig build readme         # rewrite README.md's code blocks from examples/readme
 ```

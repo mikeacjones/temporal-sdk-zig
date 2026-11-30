@@ -5,4 +5,8 @@
     .expect = .{ "First cron run completed: RunTime=", "Terminated the cron workflow" },
     .timeout_seconds = 120,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go programs use workflow type `SampleCronWorkflow`; the Zig port uses `Cron`." },
+        .go_worker = .{ .unpaired = "The Go programs use workflow type `SampleCronWorkflow`; the Zig port uses `Cron`." },
+    },
 }

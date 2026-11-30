@@ -8,4 +8,8 @@
     },
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter sends `TransactionRequest` with untagged fields `SourceAccount`, `TargetAccount` and `Amount`; the Zig workflow decodes `source_account`, `target_account` and `amount`." },
+        .go_worker = .{ .unpaired = "The Go update returns `Transaction` with untagged fields `ID` and `Status`; the Zig starter decodes `id` and `status`." },
+    },
 }

@@ -5,4 +5,7 @@
     .expect = .{ "Query result: waiting on timer", "Terminated the query workflow" },
     .timeout_seconds = 60,
     .tests = .{"query_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `QueryWorkflow` and exits without waiting for its result; the query comes from the separate Go `query/query` program, while the Zig starter queries the workflow itself." },
+    },
 }

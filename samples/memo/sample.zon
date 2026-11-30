@@ -7,4 +7,8 @@
     },
     .timeout_seconds = 60,
     .tests = .{"memo_workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `MemoWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it." },
+        .go_worker = .{ .unpaired = "The Go `MemoWorkflow` returns only an error, with no result; the Zig starter expects the memo entries as the workflow's result." },
+    },
 }

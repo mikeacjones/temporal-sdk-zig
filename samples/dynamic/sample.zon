@@ -5,4 +5,7 @@
     .expect = .{"Workflow completed"},
     .timeout_seconds = 60,
     .tests = .{"workflow_test.zig"},
+    .cross = .{
+        .go_starter = .{ .unpaired = "The Go starter only starts workflow `SampleGreetingsWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it." },
+    },
 }
