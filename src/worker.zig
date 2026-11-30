@@ -3269,13 +3269,28 @@ fn nexusHeaders(a: Allocator, entries: anytype) error{OutOfMemory}![]const nexus
     return out;
 }
 
-/// Turns a request's outcome into its completion and sends it. A handler the worker
-/// canceled that gave up with `error.Canceled` acknowledges the cancel instead (see
-/// `nexus.Context`).
+/// Turns a request's outcome into its completion and sends it.
 fn completeNexusRequest(w: *Worker, core: bridge.Worker, req: *NexusRequest, outcome: NexusOutcome) void {
+    const logger = req.ctx.logger_;
     const a = req.arena.allocator();
-    const ctx = &req.ctx;
+    const completion = nexusCompletion(w, a, req.task_token, &req.ctx, outcome) catch
+        return dropNexusTask(w, core, req.task_token, logger);
+    sendNexusCompletion(w, core, a, completion, logger);
+}
+
+/// The completion of a request that came to `outcome`. A request past its deadline, and a
+/// handler the worker canceled that gave up with `error.Canceled`, acknowledge the cancel
+/// instead (see `nexus.Context`).
+fn nexusCompletion(w: *Worker, a: Allocator, token: []const u8, ctx: *nexus.Context, outcome: NexusOutcome) error{OutOfMemory}!wire.Completion {
     const logger = ctx.logger_;
+    // The server's matching service can still take a response that arrives just after the
+    // deadline (it picks at random between the response and its own timeout when both are
+    // ready), and that would decide the operation by an attempt it has already timed out and
+    // is retrying.
+    if (ctx.cancelReason() == .timed_out) {
+        logger.debug("Nexus request's deadline passed; sending no response", .{ .Outcome = @tagName(outcome) });
+        return wire.ackCancel(token);
+    }
     const handler_error: ?nexus.HandlerError = switch (outcome) {
         .start => |r| if (r == .handler_error) r.handler_error else null,
         .cancel => |r| if (r == .handler_error) r.handler_error else null,
@@ -3284,25 +3299,25 @@ fn completeNexusRequest(w: *Worker, core: bridge.Worker, req: *NexusRequest, out
     if (handler_error) |e| {
         if (wire.canceledByWorker(ctx, e)) {
             logger.debug("Nexus handler canceled; acknowledging the cancel", .{ .Reason = @tagName(ctx.cancelReason().?) });
-            return sendNexusCompletion(w, core, a, wire.ackCancel(req.task_token), logger);
+            return wire.ackCancel(token);
         }
         logger.warn("Nexus request failed", .{ .Error = e.message, .Type = e.type.wireName(), .Retryable = e.retryable() });
     }
     if (outcome == .start and outcome.start == .operation_error)
         logger.debug("Nexus operation ended unsuccessfully", .{ .Error = outcome.start.operation_error.failure.message, .State = @tagName(outcome.start.operation_error.state) });
-    var completion = switch (outcome) {
-        .start => |r| wire.startCompletion(a, req.task_token, r, logger),
-        .cancel => |r| wire.cancelCompletion(a, req.task_token, r),
-        .failed => |e| wire.failedCompletion(a, req.task_token, e),
-    } catch return dropNexusTask(w, core, req.task_token, logger);
+    var completion = try switch (outcome) {
+        .start => |r| wire.startCompletion(a, token, r, logger),
+        .cancel => |r| wire.cancelCompletion(a, token, r),
+        .failed => |e| wire.failedCompletion(a, token, e),
+    };
     encodeNexusFailure(w, a, &completion, ctx) catch |err| {
         logger.warn("Preparing the Nexus request's failure (the client's failure converter, encoded attributes and codecs) failed; sending it without its details", .{ .Error = @errorName(err) });
-        completion = wire.failedCompletion(a, req.task_token, .{
+        completion = try wire.failedCompletion(a, token, .{
             .type = .internal,
             .message = std.fmt.allocPrint(a, "preparing the failure of Nexus operation \"{s}\" of service \"{s}\" with the client's failure converter, encoded attributes and codecs failed: {t}", .{ ctx.info_.operation, ctx.info_.service, err }) catch "preparing the Nexus request's failure with the client's failure converter, encoded attributes and codecs failed",
-        }) catch return dropNexusTask(w, core, req.task_token, logger);
+        });
     };
-    sendNexusCompletion(w, core, a, completion, logger);
+    return completion;
 }
 
 /// Passes the completion's failure, if it has one, through the client's failure converter
@@ -7763,6 +7778,43 @@ test "a Nexus task that ran out of memory decoding fails retryably, a malformed 
     var small: [8]u8 = undefined;
     try testing.expectEqualStrings("the worker ran out of memory decoding the Nexus request", undecodableNexusError(error.OutOfMemory, "queue", &small).message);
     try testing.expectEqualStrings("the worker couldn't decode the Nexus request", undecodableNexusError(error.InvalidInput, "queue", &small).message);
+}
+
+test "a Nexus request the core timed out sends no response, whatever its handler returned after the cancel" {
+    var client = undefinedClient();
+    client.codecs = &.{};
+    client.encode_failure_attributes = false;
+    client.failure_converter = null;
+    var w = try Worker.init(testing.allocator, testing.io, &client, "nexus", .{});
+    defer w.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const outcomes = [_]NexusOutcome{
+        .{ .start = .{ .succeeded = .{ .result = try converter.toPayload(a, @as([]const u8, "late result")) } } },
+        .{ .start = .{ .started = .{ .token = "operation-token" } } },
+        .{ .start = .{ .operation_error = .{ .state = .failed, .failure = .{ .message = "late failure", .type = "Late", .non_retryable = true } } } },
+        .{ .start = .{ .handler_error = .{ .type = .internal, .message = "late handler error" } } },
+        .{ .cancel = .requested },
+        .{ .failed = .{ .type = .bad_request, .message = "late refusal", .retry = .non_retryable } },
+    };
+    for (outcomes) |outcome| {
+        var ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "svc", .operation = "op" }, .logger_ = .{ .sink = .{ .ptr = null, .vtable = &.{ .log = struct {
+            fn f(_: ?*anyopaque, _: log_mod.Level, _: []const u8, _: []const log_mod.Field) void {}
+        }.f } } } };
+        // On time, and when the worker is shutting down (the server still waits), the
+        // outcome is sent.
+        try testing.expect((try nexusCompletion(&w, a, "token", &ctx, outcome)).status.? != .ack_cancel);
+        var stopping = ctx;
+        try testing.expect(stopping.setCancelReason(.worker_shutdown));
+        try testing.expect((try nexusCompletion(&w, a, "token", &stopping, outcome)).status.? != .ack_cancel);
+        // Past the request's deadline the server may still take a response that arrives a
+        // moment late, so none is sent: the server's retry decides the operation.
+        try testing.expect(ctx.setCancelReason(.timed_out));
+        const late = try nexusCompletion(&w, a, "token", &ctx, outcome);
+        try testing.expectEqualStrings("token", late.task_token);
+        try testing.expect(late.status.? == .ack_cancel);
+    }
 }
 
 test "evictions are logged by reason unless a callback takes them" {
