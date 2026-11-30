@@ -192,10 +192,22 @@ jobs:
           vm_stat
           exit 0
 
+      # A self-hosted runner's .zig-cache also holds the gnu rows' test binaries, and when
+      # nothing was rebuilt the newest one can be theirs. Those are dynamically linked against
+      # glibc's loader (ld-linux), which a musl build never names, so skip them: the newest of
+      # the rest is a musl row's, static when the build is right and linked against ld-musl
+      # when it is not.
       - name: Check that the test binary is statically linked
         if: matrix.platform.target && contains(matrix.platform.target, 'musl')
         run: |
-          bin=$(ls -t .zig-cache/o/*/test | head -1)
+          bin=""
+          for candidate in $(ls -t .zig-cache/o/*/test); do
+            if ! file "$candidate" | grep -q 'ld-linux'; then bin=$candidate; break; fi
+          done
+          if [ -z "$bin" ]; then
+            echo "::error::no test binary built for musl in .zig-cache"
+            exit 1
+          fi
           file "$bin"
           file "$bin" | grep -Eq 'statically linked|static-pie linked'
 
