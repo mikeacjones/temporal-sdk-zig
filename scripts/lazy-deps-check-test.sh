@@ -112,6 +112,9 @@ case "$(uname -s)-$(uname -m)" in
   *) host_protoc="" ;;
 esac
 real_global="$("$offline_zig" env 2>/dev/null | sed -n 's/^ *\.global_cache_dir = "\(.*\)",$/\1/p')"
+# Absolute, so the links below resolve: `zig env` names a global cache under the working
+# directory relatively.
+[ -d "$real_global" ] && real_global="$(cd "$real_global" && pwd)"
 if [ -n "$host_protoc" ] && [ -d "$src/zig-pkg/$protobuf" ] && [ -d "$src/zig-pkg/$host_protoc" ] && [ -d "$real_global" ]; then
   mkdir -p "$tmp/global-without-packages/p"
   for entry in "$real_global"/*; do
