@@ -1138,22 +1138,61 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "hang-report-check-tool", .root_module = tool.root_module, .filters = in.test_filters })).step);
 
         // In the build runner's mode, the runner names a failed test's error on stderr before
-        // its trace, which in ReleaseSafe may be symbolized at the wrong line or be empty.
-        const fails = b.addTest(.{
-            .name = "test-runner-fixture-fails",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/checks/fixtures/test_runner/fails.zig"),
-                .target = b.graph.host,
-                .optimize = .Debug,
-            }),
-            .test_runner = runner,
+        // its trace, which in ReleaseSafe may be symbolized at the wrong line or be empty. It
+        // also prints only the failing test's own log lines and error return trace, and a test
+        // that crashes still gets its log lines printed.
+        const TestRunnerFixture = struct {
+            fn build(owner: *std.Build, name: []const u8, test_runner: std.Build.Step.Compile.TestRunner) *std.Build.Step.Compile {
+                return owner.addTest(.{
+                    .name = owner.fmt("test-runner-fixture-{s}", .{name}),
+                    .root_module = owner.createModule(.{
+                        .root_source_file = owner.path(owner.fmt("tools/checks/fixtures/test_runner/{s}.zig", .{name})),
+                        .target = owner.graph.host,
+                        .optimize = .Debug,
+                    }),
+                    .test_runner = test_runner,
+                });
+            }
+        };
+        const output_tool = checkTool(b, "test-runner-output-check", "tools/checks/test_runner_output.zig");
+        const OutputCase = struct {
+            fn add(owner: *std.Build, test_step: *std.Build.Step, check_tool: *std.Build.Step.Compile, name: []const u8, fixture: *std.Build.Step.Compile, args: []const []const u8) void {
+                const case = addCheckCase(owner, test_step, check_tool, name, 0);
+                case.addArgs(args);
+                case.addArg("--");
+                case.addArtifactArg(fixture);
+                case.addArg("--hang-report=0");
+            }
+        };
+        OutputCase.add(b, in.test_step, output_tool, "test runner names a failed test's error", TestRunnerFixture.build(b, "fails", runner), &.{
+            "fails", "1", "--has='fails.test.returns a named error' failed with error.NamedByTheRunner",
         });
-        const failure_name_tool = checkTool(b, "test-failure-name-check", "tools/checks/test_failure_name.zig");
-        const failure_name = addCheckCase(b, in.test_step, failure_name_tool, "test runner names a failed test's error", 0);
-        failure_name.addArgs(&.{ "'fails.test.returns a named error' failed with error.NamedByTheRunner", "--" });
-        failure_name.addArtifactArg(fails);
-        failure_name.addArg("--hang-report=0");
-        in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "test-failure-name-check-tool", .root_module = failure_name_tool.root_module, .filters = in.test_filters })).step);
+        // "in <function> (" is a frame's own line: the bare name also appears in a source line.
+        OutputCase.add(b, in.test_step, output_tool, "test runner reports only the failing test's log lines and trace", TestRunnerFixture.build(b, "output", runner), &.{
+            "fails", "3", "--has=b-line", "--has=in failHelperB (", "--lacks=a-line", "--lacks=c-line", "--lacks=in skipHelperA (", "--lacks=in startA (",
+        });
+        OutputCase.add(b, in.test_step, output_tool, "test runner shows a panicking test's log lines", TestRunnerFixture.build(b, "panics", runner), &.{
+            "crashes", "1", "--has=p-line", "--has=the panics fixture panicked",
+        });
+        OutputCase.add(b, in.test_step, output_tool, "test runner shows a crashing test's log lines", TestRunnerFixture.build(b, "segfaults", runner), &.{
+            "crashes", "1", "--has=s-line",
+        });
+        OutputCase.add(b, in.test_step, output_tool, "test runner shows an aborting test's log lines", TestRunnerFixture.build(b, "aborts", runner), &.{
+            "crashes", "1", "--has=x-line",
+        });
+        in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "test-runner-output-check-tool", .root_module = output_tool.root_module, .filters = in.test_filters })).step);
+        in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "test-runner-log-capture", .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/test_runner/log_capture.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }), .filters = in.test_filters })).step);
+
+        // A hanging test's log lines come before its report.
+        const logs_then_hangs = Fixture.build(b, "logs-then-hangs", "logs_then_hangs.zig", runner);
+        const hang_logs = addCheckCase(b, in.test_step, tool, "hang report shows the hanging test's log lines", 0);
+        hang_logs.addArgs(&.{ "60", "h-line", "still running after", "in waitsAfterLogging (", "--" });
+        hang_logs.addArtifactArg(logs_then_hangs);
+        hang_logs.addArg("--hang-report=2");
 
         // A test frozen while it allocates through std.testing.allocator holds std.debug's
         // unwinder lock; the report must not wait on it forever. The fixture bounds itself.
@@ -1338,7 +1377,9 @@ fn checkTool(b: *std.Build, name: []const u8, source: []const u8) *std.Build.Ste
     }) });
 }
 
-/// The project's test runner: Zig's, plus the hang report (tools/test_runner/main.zig).
+/// The project's test runner: Zig's, plus the hang report and the per-test log buffer that
+/// prints a test's log lines only when it fails, leaks, logs an error or crashes
+/// (tools/test_runner/main.zig).
 /// Null in a fetched package, which has no tools/, so its tests use Zig's runner.
 fn testRunner(b: *std.Build) ?std.Build.Step.Compile.TestRunner {
     if (!pathExists(b, "tools/test_runner")) return null;
