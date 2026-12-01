@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Tests scripts/lazy-deps-check.sh's --pkg-dir mode on made-up package directories, named by the
-# hashes build.zig.zon pins, so it changes nothing in this checkout and needs no network. Prints
-# one line per failed case and exits 1 if any failed.
+# hashes build.zig.zon pins, so it changes nothing in this checkout and needs no network. It
+# also runs the full mode with a stub for zig and, where the checkout's zig-pkg holds protobuf
+# and the host's protoc, offline with the real Zig. Prints one line per failed case and exits 1
+# if any failed.
 #
 # Usage: scripts/lazy-deps-check-test.sh
+#        ZIG=<zig> scripts/lazy-deps-check-test.sh
+#          The real-Zig case runs <zig> (default: zig on PATH); `zig build test` sets it to the
+#          Zig running the build.
 set -u
 src="$(cd "$(dirname "$0")/.." && pwd)"
 check="$src/scripts/lazy-deps-check.sh"
@@ -73,30 +78,81 @@ expect 2 "--pkg-dir without a directory" "usage: scripts/lazy-deps-check.sh" --p
 expect 2 "an unknown option" "usage: scripts/lazy-deps-check.sh" --bogus
 expect 2 "too many arguments" "usage: scripts/lazy-deps-check.sh" zig extra arguments
 
-# The full mode with a global cache under the checkout, as CI sets ZIG_GLOBAL_CACHE_DIR to its
-# .zig-cache: `zig env` then names it relatively, and links to its entries must still resolve
-# from the scratch global cache. A stub stands in for zig: `env` names the relative directory,
-# `build` fails like Zig ("NotDir") when a link in ZIG_GLOBAL_CACHE_DIR dangles or leads back
-# into a scratch directory of the check, and otherwise puts protobuf in the package directory.
-rel_global=".zig-cache/$name.$$"
-trap 'rm -rf "$tmp" "${src:?}/$rel_global"' EXIT
-mkdir -p "$src/$rel_global/h" "$src/$rel_global/o" "$src/$rel_global/p" "$src/$rel_global/lazy-deps-check.1"
-cat >"$tmp/stub-zig" <<EOF
+# The full mode with a stub for zig, steered by the environment, so these cases need neither
+# network nor this checkout's zig-pkg or global cache: each names a package directory
+# (ZIG_LOCAL_PKG_DIR) and a global cache (STUB_GLOBAL, which `env` prints) it made. The stub's
+# `fetch <dir>` puts p/<basename>.tar.gz in ZIG_GLOBAL_CACHE_DIR. Its `build` fails like Zig
+# ("NotDir") when a link in ZIG_GLOBAL_CACHE_DIR dangles or leads back into a scratch directory
+# of the check, fails unless its arguments after `--cache-dir <dir>` are STUB_ARGS, and fails
+# when protobuf is already in the package directory. Then, as Zig does, it unpacks protobuf into
+# ZIG_LOCAL_PKG_DIR only when the global cache holds its tarball, unless STUB_IGNORE_PKG_DIR is
+# set (an override Zig ignored), and creates STUB_EXTRA there too (a request the check forbids).
+cat >"$tmp/stub-zig" <<'EOF'
 #!/usr/bin/env bash
-case "\$1" in
-  env) printf '%s\n' '.{' '    .global_cache_dir = "$rel_global",' '}' ;;
+case "$1" in
+  env) printf '%s\n' '.{' "    .global_cache_dir = \"$STUB_GLOBAL\"," '}' ;;
+  fetch)
+    [ $# -eq 2 ] || exit 1
+    : >"$ZIG_GLOBAL_CACHE_DIR/p/${2##*/}.tar.gz" || exit 1
+    printf '%s\n' "${2##*/}"
+    ;;
   build)
-    for entry in "\$ZIG_GLOBAL_CACHE_DIR"/*; do
-      if [ ! -d "\$entry" ]; then echo "stub-zig: \$entry: NotDir" >&2; exit 1; fi
-      case "\${entry##*/}" in lazy-deps-check.*) echo "stub-zig: \$entry links a scratch directory" >&2; exit 1 ;; esac
+    for entry in "$ZIG_GLOBAL_CACHE_DIR"/*; do
+      if [ ! -d "$entry" ]; then echo "stub-zig: $entry: NotDir" >&2; exit 1; fi
+      case "${entry##*/}" in lazy-deps-check.*) echo "stub-zig: $entry links a scratch directory" >&2; exit 1 ;; esac
     done
-    mkdir -p "\$ZIG_LOCAL_PKG_DIR/$protobuf"
+    [ "$2 $3" = "-l --cache-dir" ] || { echo "stub-zig: unexpected arguments: $*" >&2; exit 1; }
+    shift 4
+    [ "$*" = "${STUB_ARGS:-}" ] || { echo "stub-zig: options \"$*\", want \"${STUB_ARGS:-}\"" >&2; exit 1; }
+    [ -z "${STUB_IGNORE_PKG_DIR:-}" ] || exit 0
+    if [ -e "$ZIG_LOCAL_PKG_DIR/$STUB_PROTOBUF" ]; then
+      echo "stub-zig: protobuf is in the package directory before the configure" >&2
+      exit 1
+    fi
+    if [ -e "$ZIG_GLOBAL_CACHE_DIR/p/$STUB_PROTOBUF.tar.gz" ]; then mkdir -p "$ZIG_LOCAL_PKG_DIR/$STUB_PROTOBUF"; fi
+    if [ -n "${STUB_EXTRA:-}" ]; then mkdir -p "$ZIG_LOCAL_PKG_DIR/$STUB_EXTRA"; fi
     ;;
   *) exit 1 ;;
 esac
 EOF
 chmod +x "$tmp/stub-zig"
-expect 0 "a global cache zig env names relatively" "" "$tmp/stub-zig"
+export STUB_PROTOBUF="$protobuf"
+mkdir -p "$tmp/global-with-protobuf/p" "$tmp/global-empty/p"
+: >"$tmp/global-with-protobuf/p/$protobuf.tar.gz"
+
+# A global cache under the checkout, as CI sets ZIG_GLOBAL_CACHE_DIR to its .zig-cache: `zig
+# env` then names it relatively, and links to its entries must still resolve from the scratch
+# global cache.
+rel_global=".zig-cache/$name.$$"
+trap 'rm -rf "$tmp" "${src:?}/$rel_global"' EXIT
+mkdir -p "$src/$rel_global/h" "$src/$rel_global/o" "$src/$rel_global/p" "$src/$rel_global/lazy-deps-check.1"
+: >"$src/$rel_global/p/$protobuf.tar.gz"
+STUB_GLOBAL="$rel_global" ZIG_LOCAL_PKG_DIR="$(pkg)" \
+  expect 0 "a global cache zig env names relatively" "" "$tmp/stub-zig"
+
+# A configure that ignores the package directory override: the checkout's protobuf must not
+# stand in for the one the configure should have unpacked.
+dir="$(pkg "$protobuf")"
+STUB_GLOBAL="$tmp/global-with-protobuf" ZIG_LOCAL_PKG_DIR="$dir" STUB_IGNORE_PKG_DIR=1 \
+  expect 1 "the package directory override ignored" "has no protobuf package: the package directory override did not take effect" "$tmp/stub-zig"
+
+# Protobuf only in the checkout's package directory: the check fetches it into its own global
+# cache (the stub fails if it was linked instead) and the configure unpacks it from there.
+STUB_GLOBAL="$tmp/global-empty" ZIG_LOCAL_PKG_DIR="$(pkg "$protobuf")" \
+  expect 0 "protobuf only in the package directory" "" "$tmp/stub-zig"
+
+dir="$(pkg)"
+mkdir -p "$dir/real-protobuf"
+ln -s "$dir/real-protobuf" "$dir/$protobuf"
+expect 1 "protobuf a link" "lazy-deps-check: $dir has no protobuf package: the package directory override did not take effect" --pkg-dir "$dir"
+
+# -D options are passed to the configure in order and named in the messages.
+STUB_GLOBAL="$tmp/global-with-protobuf" ZIG_LOCAL_PKG_DIR="$(pkg)" STUB_ARGS="-Dprotoc=/x -Dcore-lib=/y" \
+  expect 0 "options forwarded" "" "$tmp/stub-zig" -Dprotoc=/x -Dcore-lib=/y
+STUB_GLOBAL="$tmp/global-with-protobuf" ZIG_LOCAL_PKG_DIR="$(pkg)" STUB_ARGS="-Dprotoc=/x -Dcore-lib=/y" STUB_EXTRA="$zlinter" \
+  expect 1 "options named in a finding" "lazy-deps-check: the configuration with -Dprotoc=/x -Dcore-lib=/y fetched zlinter (" \
+  "$tmp/stub-zig" -Dprotoc=/x -Dcore-lib=/y
+expect 2 "an argument after zig that is not an option" "usage: scripts/lazy-deps-check.sh" "$tmp/stub-zig" notanoption
 
 # The full mode, offline, with Zig's global cache emptied of packages while the checkout's
 # zig-pkg still holds protobuf and the host's protoc (a cleared ~/.cache/zig, or a self-hosted
