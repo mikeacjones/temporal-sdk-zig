@@ -1138,6 +1138,12 @@ test "a missing executable fails with the core's message" {
     try testing.expect(failure.?.len > none.len);
 }
 
+/// Whether `output` holds the Temporal CLI's own words for a frontend port it cannot bind.
+fn holdsBindError(output: []const u8) bool {
+    return std.mem.indexOf(u8, output, "address already in use") != null or
+        std.mem.indexOf(u8, output, "can't set frontend port") != null;
+}
+
 test "a dev server start on a port another socket holds reports the server's own error" {
     // The CLI exits at once on the taken port and sdk-core, which does not watch it, reports
     // only its startup limit; the server's own words come from the capture file.
@@ -1148,22 +1154,59 @@ test "a dev server start on a port another socket holds reports the server's own
     try testing.expectEqual(0, std.c.bind(listener, @ptrCast(&addr), len));
     try testing.expectEqual(0, std.c.listen(listener, 1));
     try testing.expectEqual(0, std.c.getsockname(listener, @ptrCast(&addr), &len));
+    const port = std.mem.bigToNative(u16, addr.port);
 
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
+
+    // First the cached CLI itself, run directly on the held port with the arguments sdk-core
+    // gives it, waited for until it exits: its bind error is proven with no startup window,
+    // and its cold start (disk cache, first-run scan) is paid before anything is timed. The
+    // timeout only bounds a CLI that wrongly starts serving.
+    var real_buf: [SlowStartCli.path_max]u8 = undefined;
+    const real = try SlowStartCli.realCli(rt, &real_buf);
+    var port_text: [8]u8 = undefined;
+    const port_arg = try std.fmt.bufPrint(&port_text, "{d}", .{port});
+    const direct = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{
+            real,
+            "server",
+            "start-dev",
+            "--port",
+            port_arg,
+            "--namespace",
+            "default",
+            "--ip",
+            "127.0.0.1",
+            "--log-format",
+            "pretty",
+            "--log-level",
+            "warn",
+            "--headless",
+        },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+    });
+    defer testing.allocator.free(direct.stdout);
+    defer testing.allocator.free(direct.stderr);
+    if (!holdsBindError(direct.stdout) and !holdsBindError(direct.stderr)) {
+        std.debug.print("{s} on held port {d}: {any}\nstdout: {s}\nstderr: {s}\n", .{ real, port, direct.term, direct.stdout, direct.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    // Then the start through sdk-core, which reports those words from the capture file once its
+    // startup limit ends. The warm CLI reaches its bind in well under the 2 s it is given.
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
     const started = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
-        .port = std.mem.bigToNative(u16, addr.port),
+        .port = port,
         .startup_timeout_ms = 2_000,
     }, &failure));
     const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
     try testing.expect(std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") != null);
-    try testing.expect(std.mem.indexOf(u8, message, "address already in use") != null or
-        std.mem.indexOf(u8, message, "can't set frontend port") != null);
+    try testing.expect(holdsBindError(message));
     // The core polled for its whole startup limit before it gave up.
     const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
     try testing.expect(reported_ms >= 2000);
@@ -1726,16 +1769,21 @@ const SlowStartCli = struct {
     const script = @embedFile("../testdata/slow_start_server.sh");
     var seq: u32 = 0;
 
-    /// Starts and stops one ordinary dev server first, to have sdk-core download (or reuse) the
-    /// CLI into a known directory, where its file name is `temporal-<sdk_name>-<sdk_version>`.
-    fn init(cli: *SlowStartCli, rt: Runtime) !void {
-        const tmp: []const u8 = tmp: {
-            if (std.c.getenv("TMPDIR")) |d| {
-                const trimmed = std.mem.trimEnd(u8, std.mem.span(d), "/");
-                if (trimmed.len > 0) break :tmp trimmed;
-            }
-            break :tmp "/tmp";
-        };
+    /// The directory sdk-core downloads the CLI into here: `TMPDIR` with trailing slashes
+    /// trimmed, else "/tmp" (the rule `openCaptureFile` uses).
+    fn tmpDir() []const u8 {
+        if (std.c.getenv("TMPDIR")) |d| {
+            const trimmed = std.mem.trimEnd(u8, std.mem.span(d), "/");
+            if (trimmed.len > 0) return trimmed;
+        }
+        return "/tmp";
+    }
+
+    /// The path of the Temporal CLI sdk-core downloaded, written into `buf`. Starts and stops
+    /// one ordinary dev server first, to have sdk-core download (or reuse) the CLI into a known
+    /// directory, where its file name is `temporal-<sdk_name>-<sdk_version>`.
+    fn realCli(rt: Runtime, buf: *[path_max]u8) ![:0]const u8 {
+        const tmp = tmpDir();
         var failure: ?[]u8 = null;
         defer if (failure) |f| testing.allocator.free(f);
         var primer = startDevServer(testing.allocator, testing.io, rt, .{
@@ -1746,12 +1794,19 @@ const SlowStartCli = struct {
         };
         try primer.shutdown(testing.io, null);
 
-        var real_buf: [path_max]u8 = undefined;
-        const real = try std.fmt.bufPrintSentinel(&real_buf, "{s}/temporal-{s}-{s}", .{ tmp, sdk_name, sdk_version }, 0);
+        const real = try std.fmt.bufPrintSentinel(buf, "{s}/temporal-{s}-{s}", .{ tmp, sdk_name, sdk_version }, 0);
         if (std.c.access(real.ptr, std.c.X_OK) != 0) {
             std.debug.print("the Temporal CLI sdk-core downloaded is not at {s}\n", .{real});
             return error.TestUnexpectedResult;
         }
+        return real;
+    }
+
+    /// Makes the directory, after `realCli` has located the CLI to link to.
+    fn init(cli: *SlowStartCli, rt: Runtime) !void {
+        const tmp = tmpDir();
+        var real_buf: [path_max]u8 = undefined;
+        const real = try realCli(rt, &real_buf);
 
         const dir = for (0..8) |_| {
             seq +%= 1;
