@@ -36,6 +36,10 @@
 //! thread that keeps taking and releasing the lock therefore slows the report by at most
 //! `lock_wait` in all, whatever the number of frames.
 //!
+//! The test's log lines, which tools/test_runner/log_capture.zig buffers while it runs, are
+//! written before the report's first line, before any thread is frozen, so the report shows
+//! what the hanging test logged.
+//!
 //! Nothing here may end the process: every failure becomes a `test-hang-report: ` line.
 
 const builtin = @import("builtin");
@@ -43,6 +47,7 @@ const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
 const cpu_context = std.debug.cpu_context;
+const log_capture = @import("log_capture.zig");
 
 const os = builtin.os.tag;
 const is_linux = os == .linux;
@@ -304,6 +309,8 @@ const List = struct { count: usize, total: usize };
 fn report(index: usize, elapsed_seconds: u64) void {
     const name = builtin.test_functions[index].name;
     stderr_held = false;
+    // Before any thread is frozen: the buffer's lock is waited on for at most `lock_wait`.
+    log_capture.flushTo(writeStderr);
     if (!have_stacks) {
         print("'{s}' is still running after {d}s\n", .{ name, elapsed_seconds });
         print("thread stacks are not available on this OS\n", .{});
