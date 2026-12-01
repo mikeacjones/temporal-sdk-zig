@@ -73,6 +73,31 @@ expect 2 "--pkg-dir without a directory" "usage: scripts/lazy-deps-check.sh" --p
 expect 2 "an unknown option" "usage: scripts/lazy-deps-check.sh" --bogus
 expect 2 "too many arguments" "usage: scripts/lazy-deps-check.sh" zig extra arguments
 
+# The full mode with a global cache under the checkout, as CI sets ZIG_GLOBAL_CACHE_DIR to its
+# .zig-cache: `zig env` then names it relatively, and links to its entries must still resolve
+# from the scratch global cache. A stub stands in for zig: `env` names the relative directory,
+# `build` fails like Zig ("NotDir") when a link in ZIG_GLOBAL_CACHE_DIR dangles or leads back
+# into a scratch directory of the check, and otherwise puts protobuf in the package directory.
+rel_global=".zig-cache/$name.$$"
+trap 'rm -rf "$tmp" "${src:?}/$rel_global"' EXIT
+mkdir -p "$src/$rel_global/h" "$src/$rel_global/o" "$src/$rel_global/p" "$src/$rel_global/lazy-deps-check.1"
+cat >"$tmp/stub-zig" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  env) printf '%s\n' '.{' '    .global_cache_dir = "$rel_global",' '}' ;;
+  build)
+    for entry in "\$ZIG_GLOBAL_CACHE_DIR"/*; do
+      if [ ! -d "\$entry" ]; then echo "stub-zig: \$entry: NotDir" >&2; exit 1; fi
+      case "\${entry##*/}" in lazy-deps-check.*) echo "stub-zig: \$entry links a scratch directory" >&2; exit 1 ;; esac
+    done
+    mkdir -p "\$ZIG_LOCAL_PKG_DIR/$protobuf"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/stub-zig"
+expect 0 "a global cache zig env names relatively" "" "$tmp/stub-zig"
+
 # The full mode, offline, with Zig's global cache emptied of packages while the checkout's
 # zig-pkg still holds protobuf and the host's protoc (a cleared ~/.cache/zig, or a self-hosted
 # runner whose .zig-cache was emptied but whose zig-pkg was kept). `zig build core` needs no

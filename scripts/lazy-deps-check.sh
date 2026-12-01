@@ -94,10 +94,19 @@ if [ -z "$pkg_dir" ]; then
     echo "$name: cannot find Zig's global cache directory with $zig env" >&2
     exit 1
   fi
+  # `zig env` names a global cache under the working directory relatively (CI sets
+  # ZIG_GLOBAL_CACHE_DIR to the checkout's .zig-cache), and a relative link target is read from
+  # the link's own directory, so every link would dangle. Link absolute paths.
+  global="$(cd "$global" && pwd)" || exit 1
   for entry in "$global"/*; do
     [ -e "$entry" ] || continue
     base="${entry##*/}"
-    [ "$base" = p ] || ln -s "$entry" "$scratch/global/$base" || exit 1
+    case "$base" in
+      p) continue ;;
+      # This run's scratch directory and other runs', when the global cache is .zig-cache.
+      "$name".*) continue ;;
+    esac
+    ln -s "$entry" "$scratch/global/$base" || exit 1
   done
   hidden=" "
   while read -r dep hash lazy; do
