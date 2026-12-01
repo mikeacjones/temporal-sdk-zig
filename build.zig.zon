@@ -74,7 +74,8 @@
             .lazy = true,
         },
         // The OpenTelemetry SDK behind contrib/opentelemetry (module temporal_opentelemetry),
-        // fetched only with -Dopentelemetry or in a root checkout, for the contrib tests.
+        // fetched only with -Dopentelemetry. A root checkout's test, samples and samples-test
+        // steps set it on a nested build for the contrib tests and the samples that trace.
         // Upstream has no tags yet: bump the commit by hand, after checking its
         // minimum_zig_version.
         .opentelemetry = .{

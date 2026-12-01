@@ -68,9 +68,22 @@ pub fn build(b: *std.Build) void {
     });
 
     // zig build gen-proto: regenerate src/proto from the sdk-core .proto files.
+    //
+    // The pinned protoc is a lazy dependency. When cargo builds the core in this configuration
+    // it needs that package anyway, so gen-proto takes it too; when another core is linked, only
+    // a nested `zig build gen-proto -Dpinned-protoc=true` requests it, so `zig build core` with
+    // -Dcore-lib or -Dcore-bundle fetches no protoc. Zig 0.17.1 configures one graph for all
+    // steps without telling build.zig which were requested, so the gate is an option.
+    const forwarded: ForwardedOptions = .{ .core_lib = core_lib_opt, .core_bundle = core_bundle_opt, .protoc = protoc_opt };
+    const pinned_protoc = b.option(bool, "pinned-protoc", "Internal option set by the gen-proto step on its nested build") orelse false;
     if (have_submodule) {
         const gen_proto = b.step("gen-proto", "Regenerate src/proto from deps/sdk-core protos");
-        gen_proto.dependOn(genProto(b, protobuf_dep, protoc_opt));
+        const cargo_builds_core = core_lib_opt == null and core_bundle_opt == null;
+        if (protoc_opt != null or cargo_builds_core or pinned_protoc) {
+            gen_proto.dependOn(genProto(b, protobuf_dep, protoc_opt));
+        } else {
+            gen_proto.dependOn(&nestedBuild(b, "gen-proto", "-Dpinned-protoc=true", optimize, forwarded).step);
+        }
     }
 
     // Null only while the core bundle dependency is still being fetched: the build runner
@@ -144,26 +157,53 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&linux_tests.step);
     }
 
-    // opentelemetry-zig is fetched only with -Dopentelemetry, or in a root checkout for the
-    // contrib tests and the samples that trace; null too while it is being fetched.
-    const opentelemetry = b.option(bool, "opentelemetry", "Add the module temporal_opentelemetry (fetches open-telemetry/opentelemetry-zig)") orelse false;
+    // opentelemetry-zig is fetched only with -Dopentelemetry; null too while it is being
+    // fetched. In a root checkout the contrib tests, the OTLP collector's tests and the samples
+    // that trace need it, so without the option their steps run a nested build that sets it:
+    // Zig 0.17.1 configures one graph for all steps without telling build.zig which were
+    // requested, and any request at configure time fetches, so only the option may request it.
+    const opentelemetry = b.option(bool, "opentelemetry", "Add the module temporal_opentelemetry (fetches open-telemetry/opentelemetry-zig); in a checkout, build the contrib tests and the tracing samples in this build instead of a nested one") orelse false;
     const contrib_tests = b.isRoot() and pathExists(b, "contrib/opentelemetry");
-    const otel: ?OpenTelemetryModules = if (opentelemetry or contrib_tests or (b.isRoot() and have_samples))
+    const otel: ?OpenTelemetryModules = if (opentelemetry)
         openTelemetryModules(b, target, optimize, temporal, opentelemetry)
     else
         null;
-    if (have_samples) addSampleSteps(b, target, optimize, temporal, test_step, test_filters, have_conformance, if (b.isRoot()) otel else null, .{
-        .core_lib = core_lib_opt,
-        .core_bundle = core_bundle_opt,
-        .protoc = protoc_opt,
-    });
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, test_step, test_filters, hang_report);
-    if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
-        .tests = contrib_tests,
+    const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
+        .target = target,
+        .optimize = optimize,
+        .temporal = temporal,
         .test_step = test_step,
         .test_filters = test_filters,
+        .have_conformance = have_conformance,
+        .opentelemetry = opentelemetry,
+        .otel = if (b.isRoot()) otel else null,
+        .core_lib = core.lib,
+        .forwarded = forwarded,
+    }) else null;
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, test_step, test_filters, hang_report);
+    const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
+        .tests = contrib_tests,
+        .test_filters = test_filters,
         .hang_report = hang_report,
-    });
+    }) else null;
+    // zig build test-opentelemetry: the tests that need opentelemetry-zig, which test runs too.
+    if (contrib_tests) {
+        const step = b.step("test-opentelemetry", "Run contrib/opentelemetry's tests and the OTLP collector fixture's tests (fetches open-telemetry/opentelemetry-zig)");
+        if (opentelemetry) {
+            for ([_]?*std.Build.Step.Run{ contrib_run, collector_tests }) |maybe_run| if (maybe_run) |run| step.dependOn(&run.step);
+        } else {
+            // Only the nested build, which sets -Dopentelemetry, requests the dependency.
+            const nested = nestedBuild(b, "test-opentelemetry", "-Dopentelemetry=true", optimize, forwarded);
+            addTargetArgs(b, nested, target);
+            for (test_filters) |filter| nested.addArg(b.fmt("-Dtest-filter={s}", .{filter}));
+            nested.addArg(b.fmt("-Dtest-hang-report={d}", .{hang_report}));
+            nested.addArg(b.fmt("-Dtest-server-version={s}", .{test_server_version}));
+            // After this build's core exists, so two cargo processes never build at once.
+            core.lib.addStepDependencies(&nested.step);
+            step.dependOn(&nested.step);
+        }
+        test_step.dependOn(step);
+    }
     if (pathExists(b, "tools/checks")) addCheckSteps(b, .{
         .target = target,
         .optimize = optimize,
@@ -174,7 +214,7 @@ pub fn build(b: *std.Build) void {
         .core = core,
         .test_step = test_step,
         .test_filters = test_filters,
-        .forwarded = .{ .core_lib = core_lib_opt, .core_bundle = core_bundle_opt, .protoc = protoc_opt },
+        .forwarded = forwarded,
     });
     // The test of the hang-dump script CI wraps samples-test in. It needs bash and ps, so a
     // checkout runs it on hosts other than Windows; it prints a skip where ps or job control is
@@ -201,11 +241,7 @@ pub fn build(b: *std.Build) void {
         b.step("machine-watch-wiring-test", "Check that only test and core start the machine watch")
             .dependOn(&wiring_test.step);
     }
-    if (have_conformance) addConformanceSteps(b, target, optimize, temporal, test_step, argsFileFilters(b, test_filters), hang_report, .{
-        .core_lib = core_lib_opt,
-        .core_bundle = core_bundle_opt,
-        .protoc = protoc_opt,
-    });
+    if (have_conformance) addConformanceSteps(b, target, optimize, temporal, test_step, argsFileFilters(b, test_filters), hang_report, forwarded);
     // Last, so that every step the calls above hang on test_step is inside the watched window.
     addMachineWatch(b, test_step, "test", target, optimize);
     addMachineWatch(b, core_step, "core", target, optimize);
@@ -317,9 +353,9 @@ const OpenTelemetryModules = struct {
     proto: *std.Build.Module,
 };
 
-/// Resolves the lazy dependency opentelemetry-zig, so a package that depends on the SDK
-/// without `-Dopentelemetry` never fetches it, and the module `temporal_opentelemetry`, which
-/// is published when `publish` (`-Dopentelemetry`) is set. Null while the dependency is being
+/// Resolves the lazy dependency opentelemetry-zig, and the module `temporal_opentelemetry`,
+/// which is published when `publish` (`-Dopentelemetry`) is set. Called only with
+/// `-Dopentelemetry`, so no other configuration fetches it. Null while the dependency is being
 /// fetched.
 fn openTelemetryModules(
     b: *std.Build,
@@ -348,7 +384,8 @@ fn openTelemetryModules(
     };
 }
 
-/// contrib/opentelemetry's tests, in a root checkout.
+/// contrib/opentelemetry's tests, in a root checkout: returns their run, which test-opentelemetry
+/// (and through it test) depends on, or null when `tests` is false.
 fn addOpenTelemetry(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -357,31 +394,29 @@ fn addOpenTelemetry(
     modules: OpenTelemetryModules,
     in: struct {
         tests: bool,
-        test_step: *std.Build.Step,
         test_filters: []const []const u8,
         hang_report: u32,
     },
-) void {
+) ?*std.Build.Step.Run {
     const sdk = modules.sdk;
-    if (in.tests) {
-        const tests = b.addTest(.{
-            .name = "contrib-opentelemetry-tests",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("contrib/opentelemetry/root.zig"),
-                .target = target,
-                .optimize = optimize,
-                .error_tracing = testErrorTracing(optimize),
-                .imports = &.{
-                    .{ .name = "temporal", .module = temporal },
-                    .{ .name = "opentelemetry-sdk", .module = sdk },
-                    .{ .name = "opentelemetry-proto", .module = modules.proto },
-                },
-            }),
-            .filters = in.test_filters,
-            .test_runner = testRunner(b),
-        });
-        in.test_step.dependOn(&runTests(b, tests, in.hang_report).step);
-    }
+    if (!in.tests) return null;
+    const tests = b.addTest(.{
+        .name = "contrib-opentelemetry-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("contrib/opentelemetry/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .error_tracing = testErrorTracing(optimize),
+            .imports = &.{
+                .{ .name = "temporal", .module = temporal },
+                .{ .name = "opentelemetry-sdk", .module = sdk },
+                .{ .name = "opentelemetry-proto", .module = modules.proto },
+            },
+        }),
+        .filters = in.test_filters,
+        .test_runner = testRunner(b),
+    });
+    return runTests(b, tests, in.hang_report);
 }
 
 /// The files under examples/readme whose regions README.md copies, in a fixed order.
@@ -477,7 +512,7 @@ const CheckInputs = struct {
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     /// The core options of this build, which a nested build repeats to link the same core.
-    forwarded: struct { core_lib: ?[]const u8, core_bundle: ?[]const u8, protoc: ?[]const u8 },
+    forwarded: ForwardedOptions,
 };
 
 /// Correctness commands (see AGENTS.md). A fetched package has no tools/checks.
@@ -915,8 +950,37 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         colored.expectStdErrMatch("fuzz: crashes: building and replaying the corpus in process group ");
     }
 
+    // The default configuration requests no lazy dependency but the host's protoc and the
+    // target's core bundle (scripts/lazy-deps-check.sh): every command, `zig build core`
+    // included, configures the whole graph, so any other request would make each of them
+    // fetch a package it does not build. The scripts need bash.
+    if (b.isRoot() and b.graph.host.result.os.tag != .windows) {
+        const check = b.addSystemCommand(&.{ "bash", "scripts/lazy-deps-check.sh", b.graph.zig_exe });
+        check.setName("check lazy dependencies");
+        check.setCwd(b.path("."));
+        check.has_side_effects = true;
+        in.test_step.dependOn(&check.step);
+        const script_test = b.addSystemCommand(&.{ "bash", "scripts/lazy-deps-check-test.sh" });
+        script_test.setName("check lazy dependencies script");
+        script_test.setCwd(b.path("."));
+        script_test.has_side_effects = true;
+        in.test_step.dependOn(&script_test.step);
+    }
+
     // zig build lint
-    if (b.isRoot()) if (b.lazyImport(@This(), "zlinter")) |zlinter| {
+    //
+    // zlinter is a lazy dependency that only lint uses. Zig 0.17.1 configures one graph for all
+    // steps without telling build.zig which were requested, and a lazyImport at configure time
+    // fetches, so without -Dzlinter lint is a nested `zig build lint -Dzlinter=true` and only
+    // that configuration requests zlinter: `zig build core`, test and samples-test never fetch it.
+    const with_zlinter = b.option(bool, "zlinter", "Internal option set by the lint step on its nested build") orelse false;
+    if (b.isRoot() and !with_zlinter) {
+        const nested = nestedBuild(b, "lint", "-Dzlinter=true", in.optimize, in.forwarded);
+        // Arguments after `--` reach the linter, as they do without the nested build.
+        nested.addArg("--");
+        nested.addPassthruArgs();
+        b.step("lint", "Lint hand-written Zig with zlinter").dependOn(&nested.step);
+    } else if (b.isRoot()) if (b.lazyImport(@This(), "zlinter")) |zlinter| {
         var linter = zlinter.builder(b, .{});
         linter.addRule(.{ .builtin = .file_naming }, .{});
         linter.addRule(.{ .builtin = .no_comment_out_code }, .{ .severity = .@"error" });
@@ -1390,9 +1454,35 @@ fn findFuzzTargets(b: *std.Build) []const FuzzTarget {
     return targets.items;
 }
 
-/// `otel` is null outside a root checkout and while opentelemetry-zig is being fetched; the
-/// samples that set `.opentelemetry` in sample.zon are then left out.
-fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, temporal: *std.Build.Module, test_step: *std.Build.Step, test_filters: []const []const u8, have_conformance: bool, otel: ?OpenTelemetryModules, forwarded: ConformanceForwarded) void {
+const SampleInputs = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    temporal: *std.Build.Module,
+    test_step: *std.Build.Step,
+    test_filters: []const []const u8,
+    have_conformance: bool,
+    /// -Dopentelemetry: the samples that trace are built in this build. Without it, in a root
+    /// checkout that has such samples, samples and samples-test run a nested build with it.
+    opentelemetry: bool,
+    /// Null outside a root checkout, without -Dopentelemetry, and while opentelemetry-zig is
+    /// being fetched; the samples that set `.opentelemetry` in sample.zon are then left out.
+    otel: ?OpenTelemetryModules,
+    /// This build's core library, which a nested build waits for.
+    core_lib: std.Build.LazyPath,
+    forwarded: ForwardedOptions,
+};
+
+/// Returns the run of the OTLP collector fixture's tests, which test-opentelemetry depends on,
+/// or null when this build has no OpenTelemetry modules.
+fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
+    const target = in.target;
+    const optimize = in.optimize;
+    const temporal = in.temporal;
+    const test_step = in.test_step;
+    const test_filters = in.test_filters;
+    const have_conformance = in.have_conformance;
+    const otel = in.otel;
+    const forwarded = in.forwarded;
     // zig build fmt
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
@@ -1428,13 +1518,36 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     });
     // The runner's own logic (reading sample.zon, planning namespaces and endpoints).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "samples-runner", .root_module = runner.root_module, .filters = test_filters })).step);
-    const run_samples = b.addRunArtifact(runner);
-    run_samples.addDirectoryArg(b.path("."));
-    run_samples.addDirectoryArg(b.addWriteFiles().getDirectory());
-    run_samples.has_side_effects = true;
     const only = b.option([]const u8, "sample", "Only validate this sample in samples-test and samples-cross");
-    if (only) |name| run_samples.addArgs(&.{ "--only", name });
-    samples_test_step.dependOn(&run_samples.step);
+    const samples = findSamples(b);
+    // The samples that trace need opentelemetry-zig, which only a configuration with
+    // -Dopentelemetry requests (Zig 0.17.1 configures one graph for all steps without telling
+    // build.zig which were requested). Without it, in a root checkout, samples and samples-test
+    // each run one nested build that sets it and builds every sample; this build adds none.
+    const tracing = for (samples) |sample| {
+        if (sample.opentelemetry) break true;
+    } else false;
+    const direct = in.opentelemetry or !tracing or !b.isRoot();
+    var run_samples: ?*std.Build.Step.Run = null;
+    if (direct) {
+        const run = b.addRunArtifact(runner);
+        run.addDirectoryArg(b.path("."));
+        run.addDirectoryArg(b.addWriteFiles().getDirectory());
+        run.has_side_effects = true;
+        if (only) |name| run.addArgs(&.{ "--only", name });
+        samples_test_step.dependOn(&run.step);
+        run_samples = run;
+    } else {
+        const nested_test = nestedBuild(b, "samples-test", "-Dopentelemetry=true", optimize, forwarded);
+        if (only) |name| nested_test.addArg(b.fmt("-Dsample={s}", .{name}));
+        // After this build's core exists, so two cargo processes never build at once.
+        in.core_lib.addStepDependencies(&nested_test.step);
+        samples_test_step.dependOn(&nested_test.step);
+        const nested_samples = nestedBuild(b, "samples", "-Dopentelemetry=true", optimize, forwarded);
+        addTargetArgs(b, nested_samples, target);
+        in.core_lib.addStepDependencies(&nested_samples.step);
+        samples_step.dependOn(&nested_samples.step);
+    }
 
     // zig build samples-cross
     //
@@ -1451,7 +1564,9 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
         if (b.findProgram(.{ .names = &.{"go"} }) == null) {
             samples_cross_step.dependOn(&b.addFail(no_go).step);
         } else {
-            const nested = nestedConformanceBuild(b, "samples-cross", "-Dsamples-go=true", optimize, forwarded);
+            const nested = nestedBuild(b, "samples-cross", "-Dsamples-go=true", optimize, forwarded);
+            // The samples that trace are paired too, so the nested build builds them.
+            nested.addArg("-Dopentelemetry=true");
             if (only) |name| nested.addArg(b.fmt("-Dsample={s}", .{name}));
             samples_cross_step.dependOn(&nested.step);
         }
@@ -1475,6 +1590,7 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     }
 
     // The OTLP collector that receives the spans of the samples with `otlp_spans`.
+    var collector_tests: ?*std.Build.Step.Run = null;
     if (otel) |modules| {
         const collector = b.addExecutable(.{
             .name = "otlp-collector",
@@ -1485,9 +1601,13 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
                 .imports = &.{.{ .name = "opentelemetry-proto", .module = modules.proto }},
             }),
         });
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "otlp-collector", .root_module = collector.root_module, .filters = test_filters })).step);
-        run_samples.addArg("--otlp-collector");
-        run_samples.addArtifactArg(collector);
+        const tests = b.addRunArtifact(b.addTest(.{ .name = "otlp-collector", .root_module = collector.root_module, .filters = test_filters }));
+        test_step.dependOn(&tests.step);
+        collector_tests = tests;
+        if (run_samples) |run| {
+            run.addArg("--otlp-collector");
+            run.addArtifactArg(collector);
+        }
     }
 
     // samples-test runs most samples' workers and starters from one program,
@@ -1496,7 +1616,6 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     // that imports another sample's module (a file can't be in two modules) keeps programs of
     // its own. `zig build samples-index` rewrites dispatch.zig from the samples found; CI checks
     // that it is current.
-    const samples = findSamples(b);
     const dispatch_source = dispatchSource(b, samples);
     const samples_index = b.addUpdateSourceFiles();
     samples_index.addBytesToSource(dispatch_source, "samples/dispatch.zig");
@@ -1550,7 +1669,8 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
                 .imports = imports.items,
             });
             const exe = b.addExecutable(.{ .name = b.fmt("{s}-{s}", .{ sample.name, program }), .root_module = module });
-            samples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+            // Without `direct`, samples' nested build installs them.
+            if (direct) samples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
             if (i >= run_programs.len) continue;
             const artifact = if (dispatch != null and inDispatch(sample)) dispatch.? else exe;
             for ([_]?*std.Build.Step.Run{ run_samples, run_cross }) |maybe_run| if (maybe_run) |run| {
@@ -1558,7 +1678,8 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
                 run.addArtifactArg(artifact);
             };
         }
-        for (sample.tests) |test_file| {
+        // Without `direct`, samples-test's nested build runs them.
+        if (direct) for (sample.tests) |test_file| {
             const t = b.addTest(.{
                 .name = b.fmt("{s}-{s}", .{ sample.name, test_file }),
                 .root_module = b.createModule(.{
@@ -1569,11 +1690,12 @@ fn addSampleSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
                 }),
             });
             samples_test_step.dependOn(&b.addRunArtifact(t).step);
-        }
+        };
     }
+    return collector_tests;
 }
 
-const ConformanceForwarded = struct { core_lib: ?[]const u8, core_bundle: ?[]const u8, protoc: ?[]const u8 };
+const ForwardedOptions = struct { core_lib: ?[]const u8, core_bundle: ?[]const u8, protoc: ?[]const u8 };
 
 const conformance_histories = "conformance/histories";
 
@@ -1604,7 +1726,7 @@ fn addConformanceSteps(
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     hang_report: u32,
-    forwarded: ConformanceForwarded,
+    forwarded: ForwardedOptions,
 ) void {
     const patterns = b.option([]const []const u8, "feature", "Run conformance features matching this path pattern (repeatable)") orelse &.{};
     const record = b.option(bool, "record-histories", "Store the workflow histories of passing conformance features under conformance/histories") orelse false;
@@ -1703,14 +1825,14 @@ fn addConformanceSteps(
         const clear = b.addSystemCommand(&.{ "rm", "-f", "--" });
         clear.addFileArg2(report_path, .{ .make_absolute = true });
         clear.has_side_effects = true;
-        const nested = nestedConformanceBuild(b, "conformance", "-Dconformance-suite=true", optimize, forwarded);
+        const nested = nestedBuild(b, "conformance", "-Dconformance-suite=true", optimize, forwarded);
         if (record) nested.addArg("-Drecord-histories=true");
         for (patterns) |pattern| nested.addArg(b.fmt("-Dfeature={s}", .{pattern}));
         nested.step.dependOn(&clear.step);
         step.dependOn(&nested.step);
-        map_step.dependOn(&nestedConformanceBuild(b, "conformance-map", "-Dconformance-suite=true", optimize, forwarded).step);
+        map_step.dependOn(&nestedBuild(b, "conformance-map", "-Dconformance-suite=true", optimize, forwarded).step);
         if (patterns.len == 0) {
-            const nested_check = nestedConformanceBuild(b, "conformance-check", "-Dconformance-suite=true", optimize, forwarded);
+            const nested_check = nestedBuild(b, "conformance-check", "-Dconformance-suite=true", optimize, forwarded);
             nested_check.step.dependOn(&clear.step);
             check_step.dependOn(&nested_check.step);
         }
@@ -1777,8 +1899,12 @@ fn addConformanceSteps(
 
 /// A nested `zig build <step_name> <internal_flag>`, such as "-Dconformance-suite=true", that
 /// forwards the optimize mode and the core options. Only the nested build, which sets the
-/// internal flag, requests its lazy dependency.
-fn nestedConformanceBuild(b: *std.Build, step_name: []const u8, internal_flag: []const u8, optimize: std.builtin.OptimizeMode, forwarded: ConformanceForwarded) *std.Build.Step.Run {
+/// internal flag, requests its lazy dependency: Zig 0.17.1 configures one graph for all steps
+/// and does not tell build.zig which steps were requested, so a step whose package must not be
+/// fetched by every command runs in a nested build gated on an option. A nested build's
+/// failure (its non-zero exit) fails the step, with its output inherited. The outer command's
+/// --test-timeout, --summary and -j do not reach it.
+fn nestedBuild(b: *std.Build, step_name: []const u8, internal_flag: []const u8, optimize: std.builtin.OptimizeMode, forwarded: ForwardedOptions) *std.Build.Step.Run {
     const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", step_name, internal_flag, "--prefix" });
     nested.addFileArg2(b.graph.path(.install_prefix, ""), .{ .make_absolute = true });
     nested.removeEnvironmentVariable("DESTDIR");
@@ -1790,6 +1916,13 @@ fn nestedConformanceBuild(b: *std.Build, step_name: []const u8, internal_flag: [
     if (forwarded.core_bundle) |path| nested.addArg(b.fmt("-Dcore-bundle={s}", .{path}));
     if (forwarded.protoc) |path| nested.addArg(b.fmt("-Dprotoc={s}", .{path}));
     return nested;
+}
+
+/// Forwards `-Dtarget` and `-Dcpu` to a nested build when this build's target is not native.
+fn addTargetArgs(b: *std.Build, nested: *std.Build.Step.Run, target: std.Build.ResolvedTarget) void {
+    if (target.query.isNative()) return;
+    nested.addArg(b.fmt("-Dtarget={s}", .{target.query.zigTriple(b.allocator) catch @panic("OOM")}));
+    if (!target.query.isNativeCpu()) nested.addArg(b.fmt("-Dcpu={s}", .{target.query.serializeCpuAlloc(b.allocator) catch @panic("OOM")}));
 }
 
 fn findStoredHistories(b: *std.Build) []const []const u8 {
