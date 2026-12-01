@@ -1,18 +1,22 @@
 //! Zig 0.17.1's default test runner (lib/compiler/test_runner.zig), with the hang report of
 //! tools/test_runner/hang_report.zig: a test still running after `--hang-report=<seconds>`
-//! gets its name, elapsed time and every thread's stack printed to stderr, and goes on.
+//! gets its name, elapsed time and every thread's stack printed to stderr, and goes on. And
+//! with the per-test log buffer of tools/test_runner/log_capture.zig: each test starts with a
+//! fresh error return trace, and its std.log lines reach stderr only when it fails, leaks, logs
+//! an error, hangs or crashes, just before the runner reports it.
 //!
 //! Every change from upstream is marked with a `// temporal-sdk-zig:` comment. On a Zig
 //! upgrade, copy the new upstream file over this one and reapply the marked changes.
 const builtin = @import("builtin");
 const hang_report = @import("hang_report.zig"); // temporal-sdk-zig: the hang report
+const log_capture = @import("log_capture.zig"); // temporal-sdk-zig: the per-test log buffer
 
 const std = @import("std");
 const Io = std.Io;
 const fatal = std.process.fatal;
 const testing = std.testing;
 const assert = std.debug.assert;
-const panic = std.debug.panic;
+const panicFmt = std.debug.panic; // temporal-sdk-zig: `panic` is the root panic namespace below
 const fuzz_abi = std.Build.abi.fuzz;
 
 pub const std_options: std.Options = .{
@@ -22,7 +26,14 @@ pub const std_options: std.Options = .{
 // temporal-sdk-zig: std.debug's SelfInfo behind a forwarding wrapper (see hang_report.zig).
 pub const debug = struct {
     pub const SelfInfo = hang_report.SelfInfo;
+    pub const handleSegfault = log_capture.handleSegfault; // temporal-sdk-zig: a crashing test's log lines
 };
+
+// temporal-sdk-zig: a panicking test's log lines reach stderr before the panic (std/lang.zig's switch).
+pub const panic = switch (builtin.zig_backend) { // temporal-sdk-zig: a panicking test's log lines
+    .stage2_loongarch, .stage2_powerpc, .stage2_riscv64 => std.debug.simple_panic, // temporal-sdk-zig: as std/lang.zig
+    else => std.debug.FullPanic(log_capture.panic), // temporal-sdk-zig: a panicking test's log lines
+}; // temporal-sdk-zig: a panicking test's log lines
 
 var log_err_count: usize = 0;
 var fba: std.heap.FixedBufferAllocator = .init(&fba_buffer);
@@ -53,10 +64,10 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
 
     if (need_simple) {
-        return mainSimple() catch |err| panic("test failure: {t}", .{err});
+        return mainSimple() catch |err| panicFmt("test failure: {t}", .{err}); // temporal-sdk-zig: std.debug.panic, renamed
     }
 
-    const args = init.args.toSlice(fba.allocator()) catch |err| panic("unable to parse command line args: {t}", .{err});
+    const args = init.args.toSlice(fba.allocator()) catch |err| panicFmt("unable to parse command line args: {t}", .{err}); // temporal-sdk-zig: std.debug.panic, renamed
 
     var listen = false;
     var opt_cache_dir: ?[]const u8 = null;
@@ -74,7 +85,7 @@ pub fn main(init: std.process.Init.Minimal) void {
             hang_report_seconds = std.fmt.parseUnsigned(u32, arg["--hang-report=".len..], 10) catch
                 @panic("unable to parse --hang-report command line argument");
         } else {
-            panic("unrecognized command line argument: {s}", .{arg});
+            panicFmt("unrecognized command line argument: {s}", .{arg}); // temporal-sdk-zig: std.debug.panic, renamed
         }
     }
 
@@ -85,9 +96,10 @@ pub fn main(init: std.process.Init.Minimal) void {
 
     // temporal-sdk-zig: start the hang report's watchdog (never while fuzzing).
     if (!builtin.fuzz and hang_report_seconds != 0) hang_report.start(hang_report_seconds);
+    if (!builtin.fuzz) log_capture.start(); // temporal-sdk-zig: the per-test log buffer's SIGABRT handler
 
     if (listen) {
-        return mainServer(init) catch |err| panic("internal test runner failure: {t}", .{err});
+        return mainServer(init) catch |err| panicFmt("internal test runner failure: {t}", .{err}); // temporal-sdk-zig: std.debug.panic, renamed
     } else {
         return mainTerminal(init);
     }
@@ -158,6 +170,8 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 try server.serveStringMessage(.test_started, &.{});
 
                 const TestResults = std.zig.Server.Message.TestResults;
+                if (@errorReturnTrace()) |t| t.index = 0; // temporal-sdk-zig: a fresh error return trace per test
+                log_capture.begin(); // temporal-sdk-zig: buffer the test's log lines
                 hang_report.begin(index); // temporal-sdk-zig: the hang report watches the test
                 const result = test_fn.func();
                 hang_report.end(); // temporal-sdk-zig: the hang report watches the test
@@ -167,6 +181,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 } else |err| switch (err) {
                     error.SkipZigTest => .skip,
                     else => s: {
+                        log_capture.flush(); // temporal-sdk-zig: the failed test's log lines before its report
                         std.debug.print("'{s}' failed with error.{t}\n", .{ test_fn.name, err }); // temporal-sdk-zig: name the failed test's error
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
@@ -176,6 +191,8 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 };
                 testing.io_instance.deinit();
                 const leak_count = testing.allocator_instance.deinit();
+                if (status == .fail or leak_count != 0 or log_err_count != 0) log_capture.flush(); // temporal-sdk-zig: a leak or an error log is reported too
+                log_capture.end(); // temporal-sdk-zig: discard a passing or skipped test's log lines
                 try server.serveTestResults(.{
                     .index = index,
                     .flags = .{
@@ -252,7 +269,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                                 break;
                             }
                         } else {
-                            panic("fuzz test {s} no longer exists", .{name});
+                            panicFmt("fuzz test {s} no longer exists", .{name}); // temporal-sdk-zig: std.debug.panic, renamed
                         }
 
                         if (main_instance) {
@@ -294,6 +311,9 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
 
     var leaks: usize = 0;
     for (test_fn_list, 0..) |test_fn, i| {
+        const log_err_before = log_err_count; // temporal-sdk-zig: whether this test logged an error
+        if (@errorReturnTrace()) |t| t.index = 0; // temporal-sdk-zig: a fresh error return trace per test
+        log_capture.begin(); // temporal-sdk-zig: buffer the test's log lines
         testing.allocator_instance = .init(std.heap.page_allocator, .{
             .canary = 0xc3a701ba,
             .check_write_after_free = true,
@@ -304,7 +324,10 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
         });
         defer {
             testing.io_instance.deinit();
-            if (testing.allocator_instance.deinit() != 0) leaks += 1;
+            const leaked = testing.allocator_instance.deinit() != 0; // temporal-sdk-zig: a leak flushes the log lines
+            if (leaked) leaks += 1; // temporal-sdk-zig: a leak flushes the log lines
+            if (leaked or log_err_count != log_err_before) log_capture.flush(); // temporal-sdk-zig: a leak or an error log is reported too
+            log_capture.end(); // temporal-sdk-zig: discard a passing or skipped test's log lines
         }
         testing.log_level = .warn;
         testing.environ = init.environ;
@@ -317,6 +340,8 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
         hang_report.begin(i); // temporal-sdk-zig: the hang report watches the test
         const result = test_fn.func();
         hang_report.end(); // temporal-sdk-zig: the hang report watches the test
+        const failed = if (result) |_| false else |err| err != error.SkipZigTest; // temporal-sdk-zig: the test's log lines before its result
+        if (failed or log_err_count != log_err_before) log_capture.flush(); // temporal-sdk-zig: the test's log lines before its result
         if (result) |_| {
             ok_count += 1;
             test_node.end();
@@ -379,7 +404,7 @@ pub fn log(
         log_err_count +|= 1;
     }
     if (@backingInt(message_level) <= @backingInt(testing.log_level)) {
-        std.debug.print(
+        log_capture.record( // temporal-sdk-zig: buffered while a test runs
             "[" ++ @tagName(scope) ++ "] (" ++ @tagName(message_level) ++ "): " ++ format ++ "\n",
             args,
         );
@@ -457,7 +482,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
         @disableInstrumentation();
 
         fuzz_runner.server.serveU32Message(.fuzz_test_change, i) catch |e| switch (e) {
-            error.WriteFailed => panic("failed to write to stdout: {t}", .{stdout_writer.err.?}),
+            error.WriteFailed => panicFmt("failed to write to stdout: {t}", .{stdout_writer.err.?}), // temporal-sdk-zig: std.debug.panic, renamed
         };
 
         testing.allocator_instance = .init(std.heap.page_allocator, .{
@@ -497,7 +522,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
         @disableInstrumentation();
         const bytes = bytes_slice.toSlice();
         fuzz_runner.server.serveBroadcastFuzzInputMessage(test_i, bytes) catch |e| switch (e) {
-            error.WriteFailed => panic("failed to write to stdout: {t}", .{stdout_writer.err.?}),
+            error.WriteFailed => panicFmt("failed to write to stdout: {t}", .{stdout_writer.err.?}), // temporal-sdk-zig: std.debug.panic, renamed
         };
     }
 
@@ -534,7 +559,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
             error.Canceled => |e| return e,
             error.ReadFailed => {
                 if (stdin_reader.err.? == error.Canceled) return error.Canceled;
-                panic("failed to read from stdin: {t}", .{stdin_reader.err.?});
+                panicFmt("failed to read from stdin: {t}", .{stdin_reader.err.?}); // temporal-sdk-zig: std.debug.panic, renamed
             },
             error.EndOfStream => @panic("unexpected end of stdin"),
         }
@@ -548,7 +573,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
         while (true) {
             const hdr = try server.receiveMessage();
             if (hdr.tag != .new_fuzz_input) {
-                panic("unexpected message: {x}\n", .{@backingInt(hdr.tag)});
+                panicFmt("unexpected message: {x}\n", .{@backingInt(hdr.tag)}); // temporal-sdk-zig: std.debug.panic, renamed
             }
             const test_i = try server.receiveBody_u32();
             const input_len = hdr.bytes_len - 4;
