@@ -26,9 +26,9 @@
 //! 4. `Instance.destroy` logs the "did not exit on eviction" warning exactly when that count
 //!    is nonzero, with that count.
 //!
-//! `strict` is the property bead 4u1o needs. It is off on main, which cancels only the root
-//! and handler coroutines on eviction, by design, so helpers blocked in a wait stay alive and
-//! are reported. The stack pool is set to 0 (`max_pooled_stacks`), so every finished
+//! `strict` is on: eviction cancels every unfinished coroutine (`Instance.teardown`), so only
+//! a program with a cancel-protected wait may leave coroutines behind, and those are reported.
+//! The stack pool is set to 0 (`max_pooled_stacks`), so every finished
 //! coroutine's stack is unmapped at once and a write into it faults.
 //!
 //! A failing case prints `eviction_property_test: seed=<n> k=<k|end> strict=<bool>` and the
@@ -59,9 +59,9 @@ const done_pb = proto.coresdk.workflow_completion;
 
 // ---------------------------------------------------------------- constants
 
-/// The stricter property bead 4u1o needs: teardown returns 0 for every program whose
-/// `protected` is false. Off on main, which cancels only the root and handler coroutines.
-const strict = false;
+/// The stricter property: teardown returns 0 for every program whose `protected` is false.
+/// Turn it off only to check a teardown that cancels just the root and handler coroutines.
+const strict = true;
 
 /// Rerun one case: set to `.{ .seed = <seed>, .k = <k> }`, run
 /// `zig build test -Dtest-filter=eviction_property_test`, and set back to null before committing.
@@ -73,23 +73,7 @@ const first_seed: u64 = 1;
 const seed_count: u64 = 256;
 /// Seeds that crash main, each with the bug bead that tracks it. Empty unless the test finds one.
 const Excluded = struct { seed: u64, bead: []const u8 };
-const excluded = [_]Excluded{
-    .{ .seed = 32, .bead = root_select_left },
-    .{ .seed = 42, .bead = root_select_left },
-    .{ .seed = 71, .bead = root_select_left },
-    .{ .seed = 84, .bead = root_select_left },
-    .{ .seed = 105, .bead = root_select_left },
-    .{ .seed = 112, .bead = root_select_left },
-    .{ .seed = 128, .bead = root_select_left },
-    .{ .seed = 132, .bead = root_select_left },
-    .{ .seed = 138, .bead = root_select_left },
-    .{ .seed = 155, .bead = root_select_left },
-};
-/// Main's teardown cancels the root, which returns from a canceled `select.await()` (as
-/// TimerRace does) and frees its stack, then wakes every activity waiter: an activity case of
-/// that Select ends and puts its result into the freed stack (SEGV with the pool at 0). The
-/// same holds for a case left by a workflow that was canceled before the eviction.
-const root_select_left = "temporal-sdk-zig-10i";
+const excluded = [_]Excluded{};
 
 const max_depth = 3; // helpers below the root
 const max_ops = 5; // ops per coroutine
@@ -907,7 +891,7 @@ test "generated coroutine programs survive eviction at every activation" {
         var k: u32 = 0;
         while (k <= n) : (k += 1) _ = try runCase(&program, k);
     }
-    // Not vacuous: some runs complete, and some evictions leave nothing and some (on main) do.
+    // Not vacuous: some runs complete, and some evictions leave nothing (and, without strict, some do).
     try testing.expect(seen.completed_runs > 0);
     try testing.expect(seen.zero_stuck > 0);
     if (!strict) try testing.expect(seen.nonzero_stuck > 0);
