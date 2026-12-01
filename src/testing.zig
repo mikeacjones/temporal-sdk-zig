@@ -8425,6 +8425,7 @@ const StandaloneFixtures = struct {
         abandon.store(false, .release);
         PauseThenCancelFixtures.learned = .unset;
         PauseThenCancelFixtures.release = .unset;
+        StandaloneFollowUpFixtures.held = .unset;
         testing.log_level = .debug;
     }
 
@@ -8433,6 +8434,7 @@ const StandaloneFixtures = struct {
     fn stop(env: *WorkflowEnvironment) void {
         abandon.store(true, .release);
         PauseThenCancelFixtures.release.set(testing.io);
+        StandaloneFollowUpFixtures.held.set(testing.io);
         env.deinit();
         testing.log_level = .warn;
     }
@@ -8549,6 +8551,29 @@ const StandaloneFollowUpFixtures = struct {
         return error.TestAbandoned;
     }
     const Beat = activity.Def("Beat", beat);
+
+    /// Set by the test, or by `StandaloneFixtures.stop`, to let `HeldBeat` heartbeat again.
+    var held: Io.Event = .unset;
+
+    /// Heartbeats its progress once, holds until `held` is set, then runs as `beat` does: a
+    /// heartbeat after a long gap, as a loaded host can send one.
+    fn heldBeat(ctx: *activity.Context) ![]const u8 {
+        ctx.heartbeat(Progress{ .step = 3, .note = "halfway" });
+        held.waitUncancelable(ctx.io());
+        return beat(ctx);
+    }
+    const HeldBeat = activity.Def("HeldBeat", heldBeat);
+
+    /// Starts the worker and then `Activity` (`Beat` or `HeldBeat`) as `id`, set up so that
+    /// only a pause can end its attempt early. It has no heartbeat timeout: with one, the
+    /// worker sends its heartbeats 0.8 times that timeout apart, and a heartbeat late by the
+    /// remaining fifth on a loaded host times the attempt out before its pause ends it. The
+    /// worker sends heartbeats 100 ms apart instead, so a pause reaches the attempt quickly.
+    fn startBeat(env: *WorkflowEnvironment, comptime Activity: type, id: []const u8) !client_mod.ActivityHandle(Activity.Result) {
+        env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
+        try env.startWorker();
+        return env.client.executeActivity(Activity, .{ .id = id, .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60) }, .{});
+    }
 
     /// Waits up to `wait_limit` for the activity's status to be `want`; `what` names the
     /// wait in the log when it isn't.
@@ -8714,14 +8739,13 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFollowUpFixtures.Beat);
     try env.registerActivity(StandaloneFixtures.Charge);
-    try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const c = &env.client;
     const Progress = StandaloneFollowUpFixtures.Progress;
 
-    var beat = try c.executeActivity(StandaloneFollowUpFixtures.Beat, .{ .id = "beat", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(2) }, .{});
+    var beat = try StandaloneFollowUpFixtures.startBeat(env, StandaloneFollowUpFixtures.Beat, "beat");
     defer beat.deinit();
     errdefer beat.terminate("test failed") catch {};
     const beating = blk: {
@@ -8792,6 +8816,48 @@ test "client: a standalone activity can be paused, unpaused and deleted, and rep
     try testing.expectError(error.NotFound, missing.pause("nothing"));
     try testing.expectError(error.NotFound, missing.unpause(.{}));
     try testing.expectError(error.NotFound, missing.delete());
+}
+
+test "client: a paused standalone activity's attempt ends as a pause however late its next heartbeat reaches the server" {
+    StandaloneFixtures.reset();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
+    defer StandaloneFixtures.stop(env);
+    try env.registerActivity(StandaloneFollowUpFixtures.HeldBeat);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+
+    var held = try StandaloneFollowUpFixtures.startBeat(env, StandaloneFollowUpFixtures.HeldBeat, "held-beat");
+    defer held.deinit();
+    errdefer held.terminate("test failed") catch {};
+    {
+        const wait: Wait = .begin(.fromMilliseconds(100));
+        while ((try held.describe(a)).heartbeat_details.len() == 0) try wait.again("held-beat's first heartbeat details to show in describe", .{});
+    }
+    try held.pause("maintenance");
+    // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
+    // 2 s heartbeat timeout the activity once had: an activity nobody polls for, with a 3 s
+    // schedule-to-close started after that heartbeat, times out after any such timer.
+    const nobody_polls = try std.fmt.allocPrint(a, "{s}-unpolled", .{env.task_queue});
+    var outlast = try c.executeActivity(StandaloneFixtures.Charge, .{ .id = "outlast-heartbeat-timeout", .task_queue = nobody_polls, .schedule_to_close_timeout = .fromSeconds(3) }, .{ "c-0", 1 });
+    defer outlast.deinit();
+    _ = try StandaloneFollowUpFixtures.waitForStatus(&outlast, a, .timed_out, "the unpolled activity to time out");
+    // A failure from here on releases the attempt in `StandaloneFixtures.stop`.
+    StandaloneFollowUpFixtures.held.set(testing.io);
+    const ended = blk: {
+        const wait: Wait = .begin(.fromMilliseconds(100));
+        while (true) {
+            const d = try held.describe(a);
+            if (d.raw.last_failure) |f| break :blk f;
+            try wait.again("the paused attempt's failure to show in describe", .{});
+        }
+    };
+    const ended_type = failure_mod.applicationType(ended) orelse {
+        log.err("the paused attempt ended with a {t} failure, not an application failure: {s}", .{ ended.failure_info orelse return error.TestUnexpectedResult, ended.message });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expectEqualStrings("ActivityPause", ended_type);
 }
 
 test "client: ActivityHandle.delete returns once the server has removed the record, for a running and a closed activity" {
