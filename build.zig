@@ -1060,6 +1060,24 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
 
         in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "hang-report-check-tool", .root_module = tool.root_module, .filters = in.test_filters })).step);
 
+        // In the build runner's mode, the runner names a failed test's error on stderr before
+        // its trace, which in ReleaseSafe may be symbolized at the wrong line or be empty.
+        const fails = b.addTest(.{
+            .name = "test-runner-fixture-fails",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/checks/fixtures/test_runner/fails.zig"),
+                .target = b.graph.host,
+                .optimize = .Debug,
+            }),
+            .test_runner = runner,
+        });
+        const failure_name_tool = checkTool(b, "test-failure-name-check", "tools/checks/test_failure_name.zig");
+        const failure_name = addCheckCase(b, in.test_step, failure_name_tool, "test runner names a failed test's error", 0);
+        failure_name.addArgs(&.{ "'fails.test.returns a named error' failed with error.NamedByTheRunner", "--" });
+        failure_name.addArtifactArg(fails);
+        failure_name.addArg("--hang-report=0");
+        in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "test-failure-name-check-tool", .root_module = failure_name_tool.root_module, .filters = in.test_filters })).step);
+
         // A test frozen while it allocates through std.testing.allocator holds std.debug's
         // unwinder lock; the report must not wait on it forever. The fixture bounds itself.
         const busy = Fixture.build(b, "busy", "busy.zig", runner);
