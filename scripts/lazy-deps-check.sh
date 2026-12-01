@@ -9,49 +9,62 @@
 #
 # It configures into a fresh package directory and a fresh cache, then compares the package
 # directory with build.zig.zon: for every dependency with `.lazy = true` whose name does not
-# start with protoc- or core-, a directory named by its hash must not exist. The directory of
-# the protobuf dependency must exist, which shows the package directory override took effect.
+# start with protoc- or core-, a directory named by its hash must not exist. The protobuf
+# dependency is the control: it is never linked into the fresh package directory, so the
+# configure itself must unpack it there, and its directory must exist and be a real directory,
+# not a link. That shows the package directory override took effect.
 #
 # Zig unpacks every package it finds in the global cache's p/ into the package directory,
 # requested or not, so the configure gets a global cache of its own: links to every entry of
 # Zig's, except that its p/ holds no package of a lazy dependency the check forbids. A request
 # for one then fetches it from its URL into the package directory, which the check reports (or,
 # offline, the configure fails). The packages of the checkout's own package directory
-# (ZIG_LOCAL_PKG_DIR, default zig-pkg/) are linked into the fresh one under the same rule, so no
+# (ZIG_LOCAL_PKG_DIR, default zig-pkg/) are linked into the fresh one under the same rule,
+# except protobuf: when Zig's global cache has no protobuf tarball, `<zig> fetch` packs the
+# checkout's copy into the fresh global cache's p/, from which the configure unpacks it. So no
 # network is needed once either that directory or Zig's global cache holds protobuf and the
 # host's protoc, as for `zig build core`.
 #
-# Usage: scripts/lazy-deps-check.sh [<zig>]
+# Usage: scripts/lazy-deps-check.sh [<zig> [-D<option>...]]
 #          Configures with <zig> (default: zig) in .zig-cache/lazy-deps-check.<pid>/, removed on
-#          every exit, and checks the package directory it filled. Zig's global cache is the
-#          one `<zig> env` names (ZIG_GLOBAL_CACHE_DIR, when set).
+#          every exit, and checks the package directory it filled. The -D options (`zig build
+#          test` passes its -Dcore-lib, -Dcore-bundle and -Dprotoc) are passed to the configure
+#          in order; with none, the check covers the default configuration. Zig's global cache
+#          is the one `<zig> env` names (ZIG_GLOBAL_CACHE_DIR, when set); a relative one is read
+#          from the checkout root, where the script runs Zig.
 #        scripts/lazy-deps-check.sh --pkg-dir <dir>
 #          Only checks <dir> (for scripts/lazy-deps-check-test.sh).
-# Exits 0 when clean, 1 on a problem or a failed configure, 2 on bad arguments. Prints nothing
-# on success, and one line on stderr per problem.
+# Exits 0 when clean, 1 on a problem or a failed configure or fetch, 2 on bad arguments. Prints
+# nothing on success, and one line on stderr per problem.
 set -uo pipefail
 name="lazy-deps-check"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 usage() {
-  echo "usage: scripts/lazy-deps-check.sh [<zig>] | --pkg-dir <dir>" >&2
+  echo "usage: scripts/lazy-deps-check.sh [<zig> [-D<option>...]] | --pkg-dir <dir>" >&2
   exit 2
 }
 
 pkg_dir=""
 zig=zig
-case $# in
-  0) ;;
-  1)
-    case "$1" in -*) usage ;; esac
-    zig="$1"
-    ;;
-  2)
-    [ "$1" = "--pkg-dir" ] && [ -n "$2" ] || usage
-    pkg_dir="$2"
-    ;;
-  *) usage ;;
-esac
+opts=()
+if [ $# -ge 1 ] && [ "$1" = --pkg-dir ]; then
+  [ $# -eq 2 ] && [ -n "$2" ] || usage
+  pkg_dir="$2"
+elif [ $# -ge 1 ]; then
+  case "$1" in -*) usage ;; esac
+  zig="$1"
+  shift
+  for opt in "$@"; do
+    case "$opt" in -D*) ;; *) usage ;; esac
+  done
+  opts=("$@")
+fi
+if [ ${#opts[@]} -eq 0 ]; then
+  config="the default configuration"
+else
+  config="the configuration with ${opts[*]}"
+fi
 
 cd "$root" || exit 1
 
@@ -109,8 +122,10 @@ if [ -z "$pkg_dir" ]; then
     ln -s "$entry" "$scratch/global/$base" || exit 1
   done
   hidden=" "
+  protobuf=""
   while read -r dep hash lazy; do
     if forbidden "$dep" "$lazy"; then hidden="$hidden$hash "; fi
+    if [ "$dep" = protobuf ]; then protobuf="$hash"; fi
   done <<EOF
 $deps
 EOF
@@ -123,7 +138,8 @@ EOF
   # The checkout's own package directory too: a build reads its packages from there and never
   # copies them into the global cache, so a checkout whose global cache was cleared (or a
   # runner that keeps zig-pkg but not ~/.cache/zig) builds offline, and the check must too.
-  # Linked, not copied (core bundles are large); the forbidden ones are left out, as above.
+  # Linked, not copied (core bundles are large); the forbidden ones are left out, as above, and
+  # so is protobuf, which the configure must unpack itself.
   mkdir -p "$scratch/pkg" || exit 1
   local_pkg="${ZIG_LOCAL_PKG_DIR:-zig-pkg}"
   case "$local_pkg" in /*) ;; *) local_pkg="$root/$local_pkg" ;; esac
@@ -131,12 +147,24 @@ EOF
     [ -e "$entry" ] || continue
     base="${entry##*/}"
     case "$hidden" in *" $base "*) continue ;; esac
+    [ "$base" = "$protobuf" ] && continue
     ln -s "$entry" "$scratch/pkg/$base" || exit 1
   done
+  # Offers the checkout's protobuf through the fresh global cache, with no network. Without
+  # --save, so the fetch changes neither zig-pkg nor build.zig.zon. A copy whose hash does not
+  # match leaves no tarball, and the configure then fetches protobuf from its URL.
+  if [ -n "$protobuf" ] && [ ! -e "$scratch/global/p/$protobuf.tar.gz" ] && [ -d "$local_pkg/$protobuf" ]; then
+    if ! ZIG_GLOBAL_CACHE_DIR="$PWD/$scratch/global" \
+      "$zig" fetch "$local_pkg/$protobuf" >"$scratch/fetch.log" 2>&1; then
+      cat "$scratch/fetch.log" >&2
+      echo "$name: $zig fetch $local_pkg/$protobuf failed" >&2
+      exit 1
+    fi
+  fi
   if ! ZIG_GLOBAL_CACHE_DIR="$PWD/$scratch/global" ZIG_LOCAL_PKG_DIR="$scratch/pkg" \
-    "$zig" build -l --cache-dir "$scratch/cache" >"$scratch/configure.log" 2>&1; then
+    "$zig" build -l --cache-dir "$scratch/cache" ${opts[@]+"${opts[@]}"} >"$scratch/configure.log" 2>&1; then
     cat "$scratch/configure.log" >&2
-    echo "$name: zig build -l failed in the default configuration" >&2
+    echo "$name: zig build -l failed in $config" >&2
     exit 1
   fi
   pkg_dir="$scratch/pkg"
@@ -146,12 +174,13 @@ status=0
 have_protobuf=0
 while read -r dep hash lazy; do
   if [ "$dep" = protobuf ]; then
-    [ -d "$pkg_dir/$hash" ] && have_protobuf=1
+    # A real directory: a link would be the checkout's copy, not one the configure unpacked.
+    [ -d "$pkg_dir/$hash" ] && [ ! -L "$pkg_dir/$hash" ] && have_protobuf=1
     continue
   fi
   forbidden "$dep" "$lazy" || continue
   if [ -e "$pkg_dir/$hash" ]; then
-    echo "$name: the default configuration fetched $dep ($hash), which no default step may need at configure time" >&2
+    echo "$name: $config fetched $dep ($hash), which no default step may need at configure time" >&2
     status=1
   fi
 done <<EOF

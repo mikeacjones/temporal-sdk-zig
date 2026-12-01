@@ -953,15 +953,22 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
     // The default configuration requests no lazy dependency but the host's protoc and the
     // target's core bundle (scripts/lazy-deps-check.sh): every command, `zig build core`
     // included, configures the whole graph, so any other request would make each of them
-    // fetch a package it does not build. The scripts need bash.
+    // fetch a package it does not build. The scripts need bash. The core options are forwarded
+    // as nestedBuild does, so a build given -Dprotoc, -Dcore-lib or -Dcore-bundle does not need
+    // the pinned protoc for the check's own configure.
     if (b.isRoot() and b.graph.host.result.os.tag != .windows) {
         const check = b.addSystemCommand(&.{ "bash", "scripts/lazy-deps-check.sh", b.graph.zig_exe });
+        if (in.forwarded.core_lib) |path| check.addArg(b.fmt("-Dcore-lib={s}", .{path}));
+        if (in.forwarded.core_bundle) |path| check.addArg(b.fmt("-Dcore-bundle={s}", .{path}));
+        if (in.forwarded.protoc) |path| check.addArg(b.fmt("-Dprotoc={s}", .{path}));
         check.setName("check lazy dependencies");
         check.setCwd(b.path("."));
         check.has_side_effects = true;
         in.test_step.dependOn(&check.step);
         const script_test = b.addSystemCommand(&.{ "bash", "scripts/lazy-deps-check-test.sh" });
         script_test.setName("check lazy dependencies script");
+        // The real-Zig case runs this Zig, not whichever zig is first on PATH.
+        script_test.setEnvironmentVariable("ZIG", b.graph.zig_exe);
         script_test.setCwd(b.path("."));
         script_test.has_side_effects = true;
         in.test_step.dependOn(&script_test.step);
