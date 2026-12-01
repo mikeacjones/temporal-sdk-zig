@@ -152,3 +152,119 @@ jobs:
             .zig-cache/*
             !.zig-cache/cargo-target
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+
+  # Pairs the samples with their samples-go counterparts. Hosted only: the pairings share one
+  # dev server on 127.0.0.1:7233, and on the self-hosted Mac other work uses that port. The
+  # steps are samples-test's, plus Go.
+  samples-cross:
+    runs-on: ubuntu-latest
+    # The hang dump below fires before this limit.
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      # Builds the samples-go starters and workers. Its module cache is keyed on a go.sum in
+      # the checkout, and samples-go's is in zig-pkg instead, so the modules are fetched on
+      # every run.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '>=1.26.6'
+          cache: false
+
+      # The cache samples-test and ci.yml's unit-test rows share. It holds what
+      # scripts/fetch-packages.sh fetches, which leaves out samples-go: the nested build of
+      # samples-cross fetches that on every run.
+      - name: Restore the fetched packages
+        id: zig-pkg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-pkg
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'scripts/fetch-packages.sh') }}
+
+      - name: Fetch the packages
+        id: fetch-packages
+        if: steps.zig-pkg.outputs.cache-hit != 'true'
+        run: scripts/fetch-packages.sh
+
+      - name: Save the fetched packages
+        if: steps.fetch-packages.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-pkg
+          key: ${{ steps.zig-pkg.outputs.cache-primary-key }}
+
+      - name: Install the Rust toolchain pinned in deps/rust-toolchain.toml
+        run: rustup toolchain install --profile minimal
+        working-directory: deps
+
+      - name: Date the sdk-core sources so cargo reuses the cached build
+        run: find deps -exec touch -h -t 200001010000 {} +
+
+      # The key samples-test and the native x86_64 Linux unit-test rows use: one cargo build
+      # serves them all.
+      - name: Restore the sdk-core cargo build
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .zig-cache/cargo-target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('CORE_VERSION', 'deps/Cargo.lock', 'deps/rust-toolchain.toml') }}
+
+      - name: Restore the Zig cache
+        id: zig-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .zig-cache/*
+            !.zig-cache/cargo-target
+          key: zig-${{ runner.os }}-${{ runner.arch }}-samples-cross-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
+          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-samples-cross-${{ hashFiles('build.zig.zon') }}-
+
+      - name: Build the core
+        id: core
+        run: zig build core --summary all
+
+      - name: Install gdb for hang stack dumps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+
+      - name: Pair the samples with samples-go against a dev server
+        run: scripts/run-with-hang-dump.sh 2400 zig build samples-cross --summary all
+
+      - name: Save the sdk-core cargo build
+        if: always() && steps.core.outcome == 'success' && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .zig-cache/cargo-target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Measure the Zig cache
+        id: zig-size
+        if: always() && steps.core.outcome == 'success' && steps.zig-cache.outcome == 'success' && steps.zig-cache.outputs.cache-hit != 'true'
+        run: |
+          kib=$(find .zig-cache -mindepth 1 -maxdepth 1 ! -name cargo-target -print0 | xargs -0 du -sk | awk '{ n += $1 } END { print n + 0 }')
+          echo "Zig cache without the cargo build: $((kib / 1024)) MiB"
+          echo "fits=$([ "$kib" -le 2097152 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Save the Zig cache
+        if: always() && steps.zig-size.outputs.fits == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .zig-cache/*
+            !.zig-cache/cargo-target
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
