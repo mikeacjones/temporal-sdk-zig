@@ -972,6 +972,12 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         script_test.setCwd(b.path("."));
         script_test.has_side_effects = true;
         in.test_step.dependOn(&script_test.step);
+        // CI's hosted jobs run scripts/fetch-packages.sh to fill the zig-pkg cache they build from.
+        const fetch_test = b.addSystemCommand(&.{ "bash", "scripts/fetch-packages-test.sh" });
+        fetch_test.setName("fetch packages script");
+        fetch_test.setCwd(b.path("."));
+        fetch_test.has_side_effects = true;
+        in.test_step.dependOn(&fetch_test.step);
     }
 
     // zig build lint
@@ -1951,7 +1957,8 @@ fn addConformanceSteps(
 /// and does not tell build.zig which steps were requested, so a step whose package must not be
 /// fetched by every command runs in a nested build gated on an option. A nested build's
 /// failure (its non-zero exit) fails the step, with its output inherited. The outer command's
-/// --test-timeout, --summary and -j do not reach it.
+/// --test-timeout, --summary and -j do not reach it. A nested build that a step CI runs must
+/// have its internal flag listed in scripts/fetch-packages.sh, or every CI run fetches its package.
 fn nestedBuild(b: *std.Build, step_name: []const u8, internal_flag: []const u8, optimize: std.builtin.OptimizeMode, forwarded: ForwardedOptions) *std.Build.Step.Run {
     const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", step_name, internal_flag, "--prefix" });
     nested.addFileArg2(b.graph.path(.install_prefix, ""), .{ .make_absolute = true });
