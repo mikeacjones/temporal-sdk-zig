@@ -310,7 +310,9 @@ pub const ManagerOptions = struct {
 
 /// What a routing change replaced. Memory from the call's arena.
 pub const RoutingChange = struct {
-    /// The version that was current (or ramping); null for unversioned workers.
+    /// The version that was current (or ramping); null for unversioned workers. It is the
+    /// routing read just before the change when the server answers that nothing changed,
+    /// which is also its answer to a call that was sent twice.
     previous: ?Version,
     /// The previous ramp percentage, for `setRampingVersion`.
     previous_percentage: f32 = 0,
