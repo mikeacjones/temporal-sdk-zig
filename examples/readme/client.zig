@@ -570,6 +570,93 @@ fn slowGreeter(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(ctx.allocator(), "{s}, {s}!", .{ s.greeting, name });
 }
 
+/// Test support, not an example: what the reset run's history must hold before the
+/// test may take the time it resets back to.
+const ResetBeforeReady = struct {
+    changes: std.ArrayList(temporal.proto.temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes) = .empty,
+    /// Whether a workflow task of the run has completed.
+    task_completed: bool = false,
+    /// The latest event_time of the events seen so far: the server's clock, not the
+    /// test's. The latest, not the newest event's: the server writes an options change
+    /// that came during a workflow task after the task's completion, with the earlier
+    /// time it came at.
+    latest: ?Io.Timestamp = null,
+
+    /// Takes the next event, oldest first; true once three option changes and a
+    /// completed workflow task have been seen.
+    fn add(ready: *ResetBeforeReady, arena: Allocator, event: temporal.proto.temporal.api.history.v1.HistoryEvent) Allocator.Error!bool {
+        if (event.event_type == .EVENT_TYPE_WORKFLOW_TASK_COMPLETED) ready.task_completed = true;
+        if (event.attributes) |attrs| {
+            if (attrs == .workflow_execution_options_updated_event_attributes) try ready.changes.append(arena, attrs.workflow_execution_options_updated_event_attributes);
+            if (event.event_time) |t| {
+                const time: Io.Timestamp = .{ .nanoseconds = @as(i96, t.seconds) * std.time.ns_per_s + t.nanos };
+                if (ready.latest == null or time.nanoseconds > ready.latest.?.nanoseconds) ready.latest = time;
+            }
+        }
+        return ready.changes.items.len >= 3 and ready.task_completed;
+    }
+};
+
+test "client: the reset-before time is taken only after a workflow task completed" {
+    const history_v1 = temporal.proto.temporal.api.history.v1;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const changed: @FieldType(history_v1.HistoryEvent, "attributes") = .{ .workflow_execution_options_updated_event_attributes = .{} };
+    const Step = struct { @FieldType(history_v1.HistoryEvent, "event_type"), i64, @FieldType(history_v1.HistoryEvent, "attributes") };
+    // After the reset of the run's first workflow task, the run's history has no completed
+    // workflow task. Under load the worker is late to poll, and the options changes come
+    // while the new task is only scheduled, so the server writes them before the task
+    // starts: the order of the failing CI runs. The times are in microseconds.
+    const late_worker = [_]Step{
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 100, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 101, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_STARTED, 102, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_FAILED, 110, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 111, null },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 112, changed },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 113, changed },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 114, changed },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_STARTED, 120, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 121, null },
+    };
+    // A change that comes while a task runs is written after the task's completion with
+    // the earlier time it came at, as a passing run's history showed.
+    const buffered = [_]Step{
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 100, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 101, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_STARTED, 102, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_FAILED, 110, null },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 111, changed },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 112, null },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_STARTED, 113, null },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 114, changed },
+        .{ .EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 116, null },
+        .{ .EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 115, changed },
+    };
+    for ([_][]const Step{ &late_worker, &buffered }) |steps| {
+        var ready: ResetBeforeReady = .{};
+        var events: std.ArrayList(history_v1.HistoryEvent) = .empty;
+        var was_ready = false;
+        for (steps, 1..) |step, id| {
+            const event: history_v1.HistoryEvent = .{
+                .event_id = @intCast(id),
+                .event_type = step[0],
+                .event_time = .{ .seconds = 1000, .nanos = @intCast(step[1] * std.time.ns_per_us) },
+                .attributes = step[2] orelse .{ .workflow_execution_started_event_attributes = .{} },
+            };
+            try events.append(arena, event);
+            const is_ready = try ready.add(arena, event);
+            // Ready stays ready; the third change alone is not enough.
+            try std.testing.expect(is_ready or !was_ready);
+            if (ready.changes.items.len == 3 and !ready.task_completed) try std.testing.expect(!is_ready);
+            if (is_ready) try std.testing.expect(temporal.client.resetPointEventId(events.items, .{ .last_workflow_task_at_or_before = ready.latest.? }) != null);
+            was_ready = is_ready;
+        }
+        try std.testing.expect(was_ready);
+    }
+}
+
 test "client: examples against a dev server" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -680,23 +767,22 @@ test "client: examples against a dev server" {
     // The greetings worker is unversioned: an auto-upgrade override needs no versioned worker.
     try overrideVersioning(&client, arena, "greeter-reset");
     // The server records a change once any workflow task in progress has ended, so follow
-    // the history until both are there.
-    var changes: std.ArrayList(temporal.proto.temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes) = .empty;
+    // the history until both are there, and until a workflow task of this run has
+    // completed: the reset left it none, and resetting to a time needs one at or before it.
+    var ready: ResetBeforeReady = .{};
     var events = try client.historyIterator(reset.id, reset.run_id, .{ .wait_new_event = true });
     defer events.deinit();
+    while (!try ready.add(arena, (try events.next(arena)) orelse return error.TestUnexpectedResult)) {}
     // The first is the reset's post-reset operation.
-    while (changes.items.len < 3) {
-        const event = (try events.next(arena)) orelse return error.TestUnexpectedResult;
-        const attrs = event.attributes orelse continue;
-        if (attrs == .workflow_execution_options_updated_event_attributes) try changes.append(arena, attrs.workflow_execution_options_updated_event_attributes);
-    }
+    const changes = ready.changes;
     try std.testing.expectEqual(1, (changes.items[0].priority orelse return error.TestUnexpectedResult).priority_key);
     const set = changes.items[1].versioning_override orelse return error.TestUnexpectedResult;
     try std.testing.expect((set.override orelse return error.TestUnexpectedResult) == .auto_upgrade);
     try std.testing.expectEqual(5, (changes.items[1].priority orelse return error.TestUnexpectedResult).priority_key);
     try std.testing.expect(changes.items[2].unset_versioning_override);
-    // Before the update and the signal, which a reset to this time reapplies.
-    const before_update = Io.Timestamp.now(io, .real);
+    // Before the update and the signal, which a reset to this time reapplies. The server's
+    // own time of an event already in the history, so no second clock is compared.
+    const before_update = ready.latest.?;
     var update = try client.updateWorkflow(SetGreeting, reset.id, reset.run_id, .{"Hi"}, .{});
     defer update.deinit();
     try std.testing.expectEqualStrings("Hello", try update.get(arena));

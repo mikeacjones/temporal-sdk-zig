@@ -167,6 +167,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 } else |err| switch (err) {
                     error.SkipZigTest => .skip,
                     else => s: {
+                        std.debug.print("'{s}' failed with error.{t}\n", .{ test_fn.name, err }); // temporal-sdk-zig: name the failed test's error
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
                         }
