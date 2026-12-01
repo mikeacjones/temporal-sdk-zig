@@ -59,7 +59,8 @@ pub const DevServerOptions = struct {
     search_attributes: []const SearchAttribute = &.{},
     /// Extra command-line arguments for the server.
     extra_args: []const []const u8 = &.{},
-    /// 0 uses the core default.
+    /// Milliseconds the server gets to accept a connection once spawned. 0 uses
+    /// `default_startup_timeout_ms` (60 s); sdk-core's own 5 s default is never used.
     startup_timeout_ms: u64 = 0,
     /// Where the server's stdout and stderr go. See `ServerOutput`.
     output: ServerOutput = .discard,
@@ -70,10 +71,17 @@ pub const TestServerOptions = struct {
     /// 0 picks a free port.
     port: u16 = 0,
     extra_args: []const []const u8 = &.{},
+    /// Milliseconds the server gets to accept a connection once spawned. 0 uses
+    /// `default_startup_timeout_ms` (60 s); sdk-core's own 5 s default is never used.
     startup_timeout_ms: u64 = 0,
     /// Where the server's stdout and stderr go. See `ServerOutput`.
     output: ServerOutput = .discard,
 };
+
+/// How long a server gets to accept a connection when the caller sets no startup timeout:
+/// 60 s, the length of 600 connection attempts 100 ms apart. sdk-core's own default is 5 s,
+/// which a cold `temporal server start-dev` on a loaded host exceeds without writing anything.
+pub const default_startup_timeout_ms: u64 = 60_000;
 
 pub const StartError = error{ OutOfMemory, InvalidOptions, StartFailed };
 
@@ -83,8 +91,10 @@ const sdk_version = @import("../temporal.zig").version;
 /// Starts a dev server and waits for it to accept connections. The runtime must outlive the
 /// server. A start that fails while downloading or unpacking the server executable is retried,
 /// up to 3 attempts in all, 1 s and then 2 s apart, slept on `io`; any other failure returns
-/// after one attempt. A cancel during that sleep stops the retries. On `error.StartFailed`,
-/// `failure` (if given) receives the last attempt's message, allocated with `gpa`.
+/// after one attempt. A cancel during that sleep stops the retries. Each attempt waits,
+/// uncancelably, up to the startup timeout (`DevServerOptions.startup_timeout_ms`, 60 s by
+/// default) for the server to accept a connection. On `error.StartFailed`, `failure` (if
+/// given) receives the last attempt's message, allocated with `gpa`.
 pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -113,7 +123,9 @@ pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServ
 
 /// Starts the time-skipping test server. See `startDevServer`. With `options.port` 0 on macOS,
 /// the port is picked here rather than by sdk-core (see `pickTestServerPort`); when none can be
-/// picked, `error.StartFailed` comes back with the reason in `failure`.
+/// picked, `error.StartFailed` comes back with the reason in `failure`. Each attempt waits,
+/// uncancelably, up to the startup timeout (`TestServerOptions.startup_timeout_ms`, 60 s by
+/// default) for the server to accept a connection.
 pub fn startTestServer(gpa: Allocator, io: Io, runtime: Runtime, options: TestServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -472,12 +484,12 @@ fn freeOwned(o: ?bytes.Owned) void {
     if (o) |v| v.deinit();
 }
 
-fn finishStart(gpa: Allocator, runtime: Runtime, result: StartResult, attempt: u32, elapsed: Io.Duration, tail: CaptureTail, failure: ?*?[]u8) StartError!EphemeralServer {
+fn finishStart(gpa: Allocator, runtime: Runtime, start: Start, result: StartResult, attempt: u32, elapsed: Io.Duration, tail: CaptureTail, failure: ?*?[]u8) StartError!EphemeralServer {
     defer if (result.fail) |f| f.deinit();
     defer if (result.target) |t| t.deinit();
     const server = result.server orelse {
         if (failure) |f| f.* = if (result.fail) |msg|
-            failureMessage(gpa, msg.bytes(), attempt, elapsed, tail) catch msg.dupe(gpa) catch null
+            failureMessage(gpa, msg.bytes(), attempt, elapsed, tail, startupTimeout(start, msg.bytes())) catch msg.dupe(gpa) catch null
         else
             null;
         return error.StartFailed;
@@ -511,20 +523,46 @@ fn isDownloadFailure(message: []const u8) bool {
     return false;
 }
 
+/// True when the core's start failure is its startup timeout: the server was spawned but
+/// accepted no connection in time. Read behind `bridge_failure_prefix` as `isDownloadFailure`
+/// reads it.
+fn isStartupTimeout(message: []const u8) bool {
+    const core_message = if (std.mem.startsWith(u8, message, bridge_failure_prefix)) message[bridge_failure_prefix.len..] else message;
+    return std.mem.startsWith(u8, core_message, "ephemeral server at ") and
+        std.mem.indexOf(u8, core_message, " did not start within ") != null;
+}
+
 /// What one attempt starts.
 const Start = union(enum) {
     dev: *const c.TemporalCoreDevServerOptions,
     test_server: *const c.TemporalCoreTestServerOptions,
 };
 
+/// The startup timeout a start was given, and the public option that sets it.
+const StartupTimeout = struct { ms: u64, option: []const u8 };
+
+/// The timeout `start` handed the core, when `message` says the start ran out of it; else null.
+fn startupTimeout(start: Start, message: []const u8) ?StartupTimeout {
+    if (!isStartupTimeout(message)) return null;
+    return switch (start) {
+        .dev => |o| .{ .ms = o.test_server.*.startup_timeout_millis, .option = "testing.DevServer.Options.startup_timeout" },
+        .test_server => |o| .{ .ms = o.startup_timeout_millis, .option = "testing.TestServer.Options.startup_timeout" },
+    };
+}
+
 /// The core's start failure, then a line giving the attempt and how long its core call took
-/// (a negative `elapsed` reads 0.000 s), then what `tail` holds, in one of the forms
-/// `ServerOutput.discard` documents; nothing after the line for `.no_capture_file`.
-fn failureMessage(gpa: Allocator, core_message: []const u8, attempt: u32, elapsed: Io.Duration, tail: CaptureTail) error{OutOfMemory}![]u8 {
+/// (a negative `elapsed` reads 0.000 s), then, when `timeout` is given (the start ran out of
+/// it), a line giving the timeout and the option that raises it, then what `tail` holds, in
+/// one of the forms `ServerOutput.discard` documents; nothing more for `.no_capture_file`.
+fn failureMessage(gpa: Allocator, core_message: []const u8, attempt: u32, elapsed: Io.Duration, tail: CaptureTail, timeout: ?StartupTimeout) error{OutOfMemory}![]u8 {
     const ms: u64 = @intCast(@max(0, elapsed.toMilliseconds()));
-    // Fits the longest line: a u32 and a u64 in decimal.
-    var timing_buf: ["\nstart attempt  failed after .000 s".len + 10 + 20]u8 = undefined;
-    const timing = std.fmt.bufPrint(&timing_buf, "\nstart attempt {d} failed after {d}.{d:0>3} s", .{ attempt, ms / 1000, ms % 1000 }) catch unreachable;
+    // Fits the longest lines: a u32 and a u64 in decimal, then a u64 and the option's name.
+    var timing_buf: ["\nstart attempt  failed after .000 s".len + 10 + 20 + "\nthe server was given .000 s to start; raise  for a slower host".len + 20 + 64]u8 = undefined;
+    var timing = std.fmt.bufPrint(&timing_buf, "\nstart attempt {d} failed after {d}.{d:0>3} s", .{ attempt, ms / 1000, ms % 1000 }) catch unreachable;
+    if (timeout) |t| {
+        const line = std.fmt.bufPrint(timing_buf[timing.len..], "\nthe server was given {d}.{d:0>3} s to start; raise {s} for a slower host", .{ t.ms / 1000, t.ms % 1000, t.option }) catch unreachable;
+        timing = timing_buf[0 .. timing.len + line.len];
+    }
     const heading = "\nserver output (stdout and stderr";
     return switch (tail) {
         .no_capture_file => std.mem.concat(gpa, u8, &.{ core_message, timing }),
@@ -557,7 +595,7 @@ fn startOnce(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput, sta
         .test_server => |o| c.temporal_core_ephemeral_server_start_test_server(runtime.ptr, o, done, onStart),
     }
     // Uncancelable: the core reads the options from `arena` until it calls back, and startup
-    // is bounded by its timeout.
+    // is bounded by its timeout (`default_startup_timeout_ms` unless the caller set one).
     const result = done.waitUncancelable();
     const elapsed = started.durationTo(Io.Timestamp.now(io, .awake));
     // The core kills the server and waits for it before it reports a failed start, so its
@@ -612,7 +650,7 @@ fn startRetrying(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput,
         const retry = !last and result.server == null and
             if (result.fail) |f| isDownloadFailure(f.bytes()) else false;
         // A result with a server never retries, so freeing it below never drops a server.
-        if (!retry or !backoff(io, attempt)) return finishStart(gpa, runtime, result, attempt, once.elapsed, once.tail, failure);
+        if (!retry or !backoff(io, attempt)) return finishStart(gpa, runtime, start, result, attempt, once.elapsed, once.tail, failure);
         result.free();
     }
 }
@@ -1008,7 +1046,7 @@ fn testServerOptions(
         .port = port,
         .extra_args = bytes.ref(joined),
         .download_ttl_seconds = 0,
-        .startup_timeout_millis = startup_timeout_ms,
+        .startup_timeout_millis = if (startup_timeout_ms == 0) default_startup_timeout_ms else startup_timeout_ms,
     };
     switch (executable) {
         .existing_path => |p| {
@@ -1100,9 +1138,15 @@ test "a missing executable fails with the core's message" {
     try testing.expect(failure.?.len > none.len);
 }
 
+/// Whether `output` holds the Temporal CLI's own words for a frontend port it cannot bind.
+fn holdsBindError(output: []const u8) bool {
+    return std.mem.indexOf(u8, output, "address already in use") != null or
+        std.mem.indexOf(u8, output, "can't set frontend port") != null;
+}
+
 test "a dev server start on a port another socket holds reports the server's own error" {
     // The CLI exits at once on the taken port and sdk-core, which does not watch it, reports
-    // only its 5 s timeout; the server's own words come from the capture file.
+    // only its startup limit; the server's own words come from the capture file.
     const listener = socketCloexec(std.c.AF.INET) orelse return error.TestUnexpectedResult;
     defer _ = std.c.close(listener);
     var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f00_0001) };
@@ -1110,24 +1154,62 @@ test "a dev server start on a port another socket holds reports the server's own
     try testing.expectEqual(0, std.c.bind(listener, @ptrCast(&addr), len));
     try testing.expectEqual(0, std.c.listen(listener, 1));
     try testing.expectEqual(0, std.c.getsockname(listener, @ptrCast(&addr), &len));
+    const port = std.mem.bigToNative(u16, addr.port);
 
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
+
+    // First the cached CLI itself, run directly on the held port with the arguments sdk-core
+    // gives it, waited for until it exits: its bind error is proven with no startup window,
+    // and its cold start (disk cache, first-run scan) is paid before anything is timed. The
+    // timeout only bounds a CLI that wrongly starts serving.
+    var real_buf: [SlowStartCli.path_max]u8 = undefined;
+    const real = try SlowStartCli.realCli(rt, &real_buf);
+    var port_text: [8]u8 = undefined;
+    const port_arg = try std.fmt.bufPrint(&port_text, "{d}", .{port});
+    const direct = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{
+            real,
+            "server",
+            "start-dev",
+            "--port",
+            port_arg,
+            "--namespace",
+            "default",
+            "--ip",
+            "127.0.0.1",
+            "--log-format",
+            "pretty",
+            "--log-level",
+            "warn",
+            "--headless",
+        },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+    });
+    defer testing.allocator.free(direct.stdout);
+    defer testing.allocator.free(direct.stderr);
+    if (!holdsBindError(direct.stdout) and !holdsBindError(direct.stderr)) {
+        std.debug.print("{s} on held port {d}: {any}\nstdout: {s}\nstderr: {s}\n", .{ real, port, direct.term, direct.stdout, direct.stderr });
+        return error.TestUnexpectedResult;
+    }
+
+    // Then the start through sdk-core, which reports those words from the capture file once its
+    // startup limit ends. The warm CLI reaches its bind in well under the 2 s it is given.
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
     const started = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
-        .port = std.mem.bigToNative(u16, addr.port),
+        .port = port,
+        .startup_timeout_ms = 2_000,
     }, &failure));
     const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
     try testing.expect(std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") != null);
-    try testing.expect(std.mem.indexOf(u8, message, "address already in use") != null or
-        std.mem.indexOf(u8, message, "can't set frontend port") != null);
-    // The core polled for its whole 5 s startup limit before it gave up.
+    try testing.expect(holdsBindError(message));
+    // The core polled for its whole startup limit before it gave up.
     const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
-    try testing.expect(reported_ms >= 5000);
+    try testing.expect(reported_ms >= 2000);
     try testing.expect(reported_ms <= measured_ms);
 }
 
@@ -1151,7 +1233,7 @@ fn reportedElapsedMs(message: []const u8) ?i64 {
 
 test "a start that fails at once reports how long the attempt took" {
     // A missing executable fails before anything is spawned. A bad CLI argument would not fail
-    // at once: sdk-core polls for its 5 s limit without watching the process.
+    // at once: sdk-core polls for its startup limit without watching the process.
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var failure: ?[]u8 = null;
@@ -1650,6 +1732,171 @@ test "download failures are recognized behind the bridge's prefix" {
     try testing.expect(!isDownloadFailure(""));
 }
 
+test "startup timeout failures are recognized behind the bridge's prefix" {
+    try testing.expect(isStartupTimeout("Connection failed: ephemeral server at 127.0.0.1:35209 did not start within 5s; last connection error: tcp connect error"));
+    try testing.expect(isStartupTimeout("ephemeral server at 127.0.0.1:1 did not start within 60s; last connection error: x"));
+    try testing.expect(!isStartupTimeout("Connection failed: failed to download ephemeral server executable: timed out"));
+    try testing.expect(!isStartupTimeout("Connection failed: failed to start server: No such file or directory"));
+    try testing.expect(!isStartupTimeout("Connection failed: ephemeral server at 127.0.0.1:1 exited"));
+    try testing.expect(!isStartupTimeout(""));
+}
+
+test "no startup timeout set gives the core 60 s, and an explicit one reaches the C options unchanged" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(60_000, default_startup_timeout_ms);
+    const cases = [_]struct { set: u64, want: u64 }{
+        .{ .set = 0, .want = default_startup_timeout_ms },
+        .{ .set = 1, .want = 1 },
+        .{ .set = 2_000, .want = 2_000 },
+        .{ .set = std.math.maxInt(u64), .want = std.math.maxInt(u64) },
+    };
+    for (cases) |case| {
+        const opts = try testServerOptions(arena, .{ .download = .{} }, 0, &.{}, case.set);
+        try testing.expectEqual(case.want, opts.startup_timeout_millis);
+    }
+}
+
+/// A directory holding `temporal`, the wrapper script `src/testdata/slow_start_server.sh` (which
+/// waits 8 s and then runs the real CLI), and `real`, a link to the Temporal CLI sdk-core
+/// downloaded. It makes a dev server start that needs more than 8 s.
+const SlowStartCli = struct {
+    dir: [path_max:0]u8 = undefined,
+    dir_len: usize = 0,
+
+    const path_max = 1024;
+    const script = @embedFile("../testdata/slow_start_server.sh");
+    var seq: u32 = 0;
+
+    /// The directory sdk-core downloads the CLI into here: `TMPDIR` with trailing slashes
+    /// trimmed, else "/tmp" (the rule `openCaptureFile` uses).
+    fn tmpDir() []const u8 {
+        if (std.c.getenv("TMPDIR")) |d| {
+            const trimmed = std.mem.trimEnd(u8, std.mem.span(d), "/");
+            if (trimmed.len > 0) return trimmed;
+        }
+        return "/tmp";
+    }
+
+    /// The path of the Temporal CLI sdk-core downloaded, written into `buf`. Starts and stops
+    /// one ordinary dev server first, to have sdk-core download (or reuse) the CLI into a known
+    /// directory, where its file name is `temporal-<sdk_name>-<sdk_version>`.
+    fn realCli(rt: Runtime, buf: *[path_max]u8) ![:0]const u8 {
+        const tmp = tmpDir();
+        var failure: ?[]u8 = null;
+        defer if (failure) |f| testing.allocator.free(f);
+        var primer = startDevServer(testing.allocator, testing.io, rt, .{
+            .executable = .{ .download = .{ .dest_dir = tmp } },
+        }, &failure) catch |err| {
+            std.debug.print("dev server failed to start: {s}\n", .{failure orelse "(no message)"});
+            return err;
+        };
+        try primer.shutdown(testing.io, null);
+
+        const real = try std.fmt.bufPrintSentinel(buf, "{s}/temporal-{s}-{s}", .{ tmp, sdk_name, sdk_version }, 0);
+        if (std.c.access(real.ptr, std.c.X_OK) != 0) {
+            std.debug.print("the Temporal CLI sdk-core downloaded is not at {s}\n", .{real});
+            return error.TestUnexpectedResult;
+        }
+        return real;
+    }
+
+    /// Makes the directory, after `realCli` has located the CLI to link to.
+    fn init(cli: *SlowStartCli, rt: Runtime) !void {
+        const tmp = tmpDir();
+        var real_buf: [path_max]u8 = undefined;
+        const real = try realCli(rt, &real_buf);
+
+        const dir = for (0..8) |_| {
+            seq +%= 1;
+            const d = try std.fmt.bufPrintSentinel(&cli.dir, "{s}/temporal-zig-slow-start-{d}-{d}", .{ tmp, std.c.getpid(), seq }, 0);
+            if (std.c.mkdir(d.ptr, 0o700) == 0) break d;
+            if (std.c.errno(@as(c_int, -1)) != .EXIST) return error.TestUnexpectedResult;
+        } else return error.TestUnexpectedResult;
+        cli.dir_len = dir.len;
+        errdefer cli.deinit();
+
+        var path_buf: [path_max]u8 = undefined;
+        const wrapper = try cli.file(&path_buf, "temporal");
+        const flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
+        const fd = std.c.open(wrapper.ptr, flags, @as(c_uint, 0o700));
+        if (fd < 0) return error.TestUnexpectedResult;
+        // Closed before any start, so no spawned server holds it open for writing.
+        defer _ = std.c.close(fd);
+        try writeAll(fd, script);
+        if (std.c.symlink(real.ptr, (try cli.file(&path_buf, "real")).ptr) != 0) return error.TestUnexpectedResult;
+    }
+
+    fn file(cli: *const SlowStartCli, buf: *[path_max]u8, name: []const u8) ![:0]const u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ cli.dir[0..cli.dir_len], name }, 0);
+    }
+
+    /// The wrapper's path, for `Executable.existing_path`.
+    fn wrapperPath(cli: *const SlowStartCli, buf: *[path_max]u8) ![]const u8 {
+        return cli.file(buf, "temporal");
+    }
+
+    fn deinit(cli: *SlowStartCli) void {
+        var buf: [path_max]u8 = undefined;
+        for ([_][]const u8{ "temporal", "real" }) |name| {
+            if (cli.file(&buf, name)) |path| {
+                _ = std.c.unlink(path.ptr);
+            } else |_| {}
+        }
+        _ = std.c.rmdir(cli.dir[0..cli.dir_len :0].ptr);
+    }
+};
+
+test "a dev server that takes 8 s to start listening starts with no startup timeout set" {
+    // On a loaded host a cold `temporal server start-dev` took more than sdk-core's own 5 s to
+    // listen, and the start failed with "did not start within 5s". The wrapper stands in for
+    // that host; with no timeout set the start must wait for it.
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var cli: SlowStartCli = .{};
+    try cli.init(rt);
+    defer cli.deinit();
+    var path_buf: [SlowStartCli.path_max]u8 = undefined;
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    var server = startDevServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .existing_path = try cli.wrapperPath(&path_buf) },
+    }, &failure) catch |err| {
+        std.debug.print("dev server failed to start: {s}\n", .{failure orelse "(no message)"});
+        return err;
+    };
+    try server.shutdown(testing.io, null);
+}
+
+test "a 2 s startup timeout ends a start that needs 8 s and names the option" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var cli: SlowStartCli = .{};
+    try cli.init(rt);
+    defer cli.deinit();
+    var path_buf: [SlowStartCli.path_max]u8 = undefined;
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    test_start_attempts.store(0, .monotonic);
+    try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .existing_path = try cli.wrapperPath(&path_buf) },
+        .startup_timeout_ms = 2_000,
+    }, &failure));
+    const message = failure orelse return error.TestUnexpectedResult;
+    errdefer std.debug.print("failure: {s}\n", .{message});
+    try testing.expectEqual(1, test_start_attempts.load(.monotonic));
+    try testing.expect(std.mem.indexOf(u8, message, "did not start within 2s") != null);
+    const line = "\nthe server was given 2.000 s to start; raise testing.DevServer.Options.startup_timeout for a slower host";
+    const line_at = std.mem.indexOf(u8, message, line) orelse return error.TestUnexpectedResult;
+    const attempt_at = std.mem.indexOf(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
+    const heading_at = std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
+    try testing.expect(attempt_at < line_at and line_at < heading_at);
+    const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
+    try testing.expect(reported_ms >= 2000);
+    try testing.expect(reported_ms < 8000);
+}
+
 /// What an fd points at, by its device and inode. Zig 0.17.1's std.c has no `fstat` or `Stat`
 /// on Linux (std goes through statx there), so Linux asks statx for the same two fields.
 const FdId = struct { dev: u64, ino: u64 };
@@ -1914,7 +2161,9 @@ test "failure messages give the server output in each form" {
     const gpa = testing.allocator;
     const core = "Connection failed: ephemeral server did not start";
     const timing = "\nstart attempt 2 failed after 5.012 s";
-    const cases = [_]struct { attempt: u32 = 2, elapsed: Io.Duration = .fromMilliseconds(5012), tail: CaptureTail, want: []const u8 }{
+    const timeout_line = "\nthe server was given 2.000 s to start; raise testing.DevServer.Options.startup_timeout for a slower host";
+    const dev_timeout: StartupTimeout = .{ .ms = 2000, .option = "testing.DevServer.Options.startup_timeout" };
+    const cases = [_]struct { attempt: u32 = 2, elapsed: Io.Duration = .fromMilliseconds(5012), tail: CaptureTail, timeout: ?StartupTimeout = null, want: []const u8 }{
         .{ .tail = .no_capture_file, .want = core ++ timing },
         .{ .tail = .not_captured, .want = core ++ timing ++ "\nserver output (stdout and stderr): not captured" },
         .{ .tail = .{ .text = .{ .bytes = "", .total = 0 } }, .want = core ++ timing ++ "\nserver output (stdout and stderr): none; nothing was written before the start failed" },
@@ -1924,9 +2173,14 @@ test "failure messages give the server output in each form" {
         .{ .attempt = 1, .elapsed = .fromMilliseconds(40), .tail = .no_capture_file, .want = core ++ "\nstart attempt 1 failed after 0.040 s" },
         .{ .attempt = 3, .elapsed = .fromMilliseconds(-7), .tail = .no_capture_file, .want = core ++ "\nstart attempt 3 failed after 0.000 s" },
         .{ .attempt = std.math.maxInt(u32), .elapsed = .fromMilliseconds(std.math.maxInt(i64)), .tail = .no_capture_file, .want = core ++ "\nstart attempt 4294967295 failed after 9223372036854775.807 s" },
+        // A startup timeout: its line comes between the attempt line and the output heading.
+        .{ .tail = .no_capture_file, .timeout = dev_timeout, .want = core ++ timing ++ timeout_line },
+        .{ .tail = .{ .text = .{ .bytes = "Error: bind", .total = 12 } }, .timeout = dev_timeout, .want = core ++ timing ++ timeout_line ++ "\nserver output (stdout and stderr, 12 bytes):\nError: bind" },
+        .{ .tail = .{ .text = .{ .bytes = "", .total = 0 } }, .timeout = .{ .ms = 60_500, .option = "testing.TestServer.Options.startup_timeout" }, .want = core ++ timing ++ "\nthe server was given 60.500 s to start; raise testing.TestServer.Options.startup_timeout for a slower host" ++ "\nserver output (stdout and stderr): none; nothing was written before the start failed" },
+        .{ .attempt = std.math.maxInt(u32), .elapsed = .fromMilliseconds(std.math.maxInt(i64)), .tail = .no_capture_file, .timeout = .{ .ms = std.math.maxInt(u64), .option = "testing.TestServer.Options.startup_timeout" }, .want = core ++ "\nstart attempt 4294967295 failed after 9223372036854775.807 s\nthe server was given 18446744073709551.615 s to start; raise testing.TestServer.Options.startup_timeout for a slower host" },
     };
     for (cases) |case| {
-        const got = try failureMessage(gpa, core, case.attempt, case.elapsed, case.tail);
+        const got = try failureMessage(gpa, core, case.attempt, case.elapsed, case.tail, case.timeout);
         defer gpa.free(got);
         try testing.expectEqualStrings(case.want, got);
     }
@@ -1938,7 +2192,7 @@ fn checkFallbackToNull(r: *const OutputRedirect, null_id: FdId) !void {
     var buf: [capture_tail_max]u8 = undefined;
     const tail = r.readTail(&buf);
     if (tail != .not_captured) return error.TestUnexpectedResult;
-    const message = try failureMessage(testing.allocator, "core", 1, .fromMilliseconds(0), tail);
+    const message = try failureMessage(testing.allocator, "core", 1, .fromMilliseconds(0), tail, null);
     defer testing.allocator.free(message);
     if (!std.mem.eql(u8, message, "core\nstart attempt 1 failed after 0.000 s\nserver output (stdout and stderr): not captured")) return error.TestUnexpectedResult;
 }

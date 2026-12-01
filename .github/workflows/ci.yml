@@ -108,6 +108,31 @@ jobs:
           version: 0.17.1
           use-cache: false
 
+      # The packages build.zig.zon pins that this job's builds read, about 20 MiB: one cache per
+      # runner kind, shared by every row and by samples.yml. Kept apart from the Zig cache, which
+      # is large and evicted; every job reads this one, so it stays. Saved straight after the
+      # fetch and only when it succeeded, before the Zig cache is restored, so it holds exactly
+      # what scripts/fetch-packages.sh fetched.
+      - name: Restore the fetched packages
+        id: zig-pkg
+        if: ${{ !matrix.platform.local }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-pkg
+          key: zig-pkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'scripts/fetch-packages.sh') }}
+
+      - name: Fetch the packages
+        id: fetch-packages
+        if: ${{ !matrix.platform.local && steps.zig-pkg.outputs.cache-hit != 'true' }}
+        run: scripts/fetch-packages.sh
+
+      - name: Save the fetched packages
+        if: steps.fetch-packages.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: zig-pkg
+          key: ${{ steps.zig-pkg.outputs.cache-primary-key }}
+
       - name: Install the Rust toolchain pinned in deps/rust-toolchain.toml
         run: rustup toolchain install --profile minimal
         working-directory: deps
@@ -139,8 +164,8 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform.target || 'native' }}-${{ hashFiles('CORE_VERSION', 'deps/Cargo.lock', 'deps/rust-toolchain.toml') }}
 
       # Everything in .zig-cache but the cargo build (compiled std, libc and libc++, and earlier
-      # builds), and the packages Zig fetched into zig-pkg. A `!` pattern can't exclude part of
-      # a listed directory, so list the directory's entries instead. build.zig.zon's hash starts
+      # builds); zig-pkg has a cache of its own above. A `!` pattern can't exclude part of a
+      # listed directory, so list the directory's entries instead. build.zig.zon's hash starts
       # a new cache when the Zig version or a dependency changes.
       - name: Restore the Zig cache
         id: zig-cache
@@ -150,7 +175,6 @@ jobs:
           path: |
             .zig-cache/*
             !.zig-cache/cargo-target
-            zig-pkg
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform.name }}-${{ matrix.optimize }}-${{ hashFiles('build.zig.zon') }}-${{ github.sha }}
           restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-${{ matrix.platform.name }}-${{ matrix.optimize }}-${{ hashFiles('build.zig.zon') }}-
 
@@ -224,12 +248,14 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       # Each run restores the newest cache and adds this commit's builds to it. Past 2 GiB it
-      # isn't saved, so later runs keep restoring the last cache under the limit.
+      # isn't saved, so later runs keep restoring the last cache under the limit. A job whose
+      # core build failed saves nothing: its near-empty cache would take this commit's key, and
+      # a rerun would restore it as an exact hit.
       - name: Measure the Zig cache
         id: zig-size
-        if: always() && steps.zig-cache.outcome == 'success' && steps.zig-cache.outputs.cache-hit != 'true'
+        if: always() && steps.core.outcome == 'success' && steps.zig-cache.outcome == 'success' && steps.zig-cache.outputs.cache-hit != 'true'
         run: |
-          kib=$( (find .zig-cache -mindepth 1 -maxdepth 1 ! -name cargo-target; ls -d zig-pkg 2>/dev/null) | xargs du -sk | awk '{ n += $1 } END { print n + 0 }')
+          kib=$(find .zig-cache -mindepth 1 -maxdepth 1 ! -name cargo-target -print0 | xargs -0 du -sk | awk '{ n += $1 } END { print n + 0 }')
           echo "Zig cache without the cargo build: $((kib / 1024)) MiB"
           echo "fits=$([ "$kib" -le 2097152 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
@@ -240,7 +266,6 @@ jobs:
           path: |
             .zig-cache/*
             !.zig-cache/cargo-target
-            zig-pkg
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
 
       # A self-hosted runner's .zig-cache is never restored or saved, only added to, so empty
