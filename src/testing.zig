@@ -92,6 +92,11 @@ pub const DevServer = struct {
         /// Extra arguments for `temporal server start-dev`, such as
         /// `standalone_activity_args`.
         extra_args: []const []const u8 = &.{},
+        /// How long the server gets to accept a connection, counted from when its process is
+        /// spawned (a download before that is not counted). `start` waits at most this long and
+        /// cannot be canceled while it waits. Must be positive: zero or a negative duration
+        /// returns `error.InvalidOptions`. A positive duration under 1 ms counts as 1 ms.
+        startup_timeout: Io.Duration = .fromMilliseconds(bridge.EphemeralServer.default_startup_timeout_ms),
     };
 
     /// Experimental: a `cli_version` whose server propagates a Nexus caller's context to the
@@ -116,21 +121,12 @@ pub const DevServer = struct {
     pub const signal_link_args = [_][]const u8{ "--dynamic-config-value", "history.enableCHASMSignalBacklinks=true" };
 
     pub fn start(gpa: Allocator, io: Io, options: Options) !DevServer {
+        const server_options = try devServerOptions(options);
         var message: ?[]u8 = null;
         defer if (message) |m| gpa.free(m);
         const runtime = try bridge.Runtime.init(gpa, .{}, &message);
         errdefer runtime.deinit();
-        const server = bridge.EphemeralServer.startDevServer(gpa, io, runtime, .{
-            .executable = executable(options.existing_path, options.cli_version),
-            .namespace = options.namespace,
-            .ip = options.ip,
-            .port = options.port,
-            .ui = options.ui,
-            .database_filename = options.database_filename,
-            .search_attributes = options.search_attributes,
-            .log_level = options.log_level,
-            .extra_args = options.extra_args,
-        }, &message) catch |err| {
+        const server = bridge.EphemeralServer.startDevServer(gpa, io, runtime, server_options, &message) catch |err| {
             log.err("starting the dev server failed: {s}", .{message orelse @errorName(err)});
             return err;
         };
@@ -173,18 +169,20 @@ pub const TestServer = struct {
         /// 0 picks a free port.
         port: u16 = 0,
         extra_args: []const []const u8 = &.{},
+        /// How long the server gets to accept a connection, counted from when its process is
+        /// spawned (a download before that is not counted). `start` waits at most this long and
+        /// cannot be canceled while it waits. Must be positive: zero or a negative duration
+        /// returns `error.InvalidOptions`. A positive duration under 1 ms counts as 1 ms.
+        startup_timeout: Io.Duration = .fromMilliseconds(bridge.EphemeralServer.default_startup_timeout_ms),
     };
 
     pub fn start(gpa: Allocator, io: Io, options: Options) !TestServer {
+        const server_options = try testServerOptions(options);
         var message: ?[]u8 = null;
         defer if (message) |m| gpa.free(m);
         const runtime = try bridge.Runtime.init(gpa, .{}, &message);
         errdefer runtime.deinit();
-        const server = bridge.EphemeralServer.startTestServer(gpa, io, runtime, .{
-            .executable = executable(options.existing_path, options.version),
-            .port = options.port,
-            .extra_args = options.extra_args,
-        }, &message) catch |err| {
+        const server = bridge.EphemeralServer.startTestServer(gpa, io, runtime, server_options, &message) catch |err| {
             log.err("starting the time-skipping test server failed: {s}", .{message orelse @errorName(err)});
             return err;
         };
@@ -213,10 +211,46 @@ fn executable(existing_path: []const u8, version: []const u8) bridge.EphemeralSe
     return .{ .download = .{ .version = version } };
 }
 
+/// `Options.startup_timeout` in milliseconds for the bridge. `owner` is "DevServer" or
+/// "TestServer", for the log line.
+fn startupTimeoutMs(comptime owner: []const u8, timeout: Io.Duration) error{InvalidOptions}!u64 {
+    if (timeout.nanoseconds <= 0) {
+        // A warning, as `WorkflowEnvironment.expectDefault` logs its refusals: the error return
+        // is what the caller acts on.
+        log.warn("testing." ++ owner ++ ".Options.startup_timeout must be positive, not {f}", .{timeout});
+        return error.InvalidOptions;
+    }
+    return std.math.cast(u64, @max(@divTrunc(timeout.nanoseconds, std.time.ns_per_ms), 1)) orelse std.math.maxInt(u64);
+}
+
+fn devServerOptions(options: DevServer.Options) error{InvalidOptions}!bridge.EphemeralServer.DevServerOptions {
+    return .{
+        .executable = executable(options.existing_path, options.cli_version),
+        .namespace = options.namespace,
+        .ip = options.ip,
+        .port = options.port,
+        .ui = options.ui,
+        .database_filename = options.database_filename,
+        .search_attributes = options.search_attributes,
+        .log_level = options.log_level,
+        .extra_args = options.extra_args,
+        .startup_timeout_ms = try startupTimeoutMs("DevServer", options.startup_timeout),
+    };
+}
+
+fn testServerOptions(options: TestServer.Options) error{InvalidOptions}!bridge.EphemeralServer.TestServerOptions {
+    return .{
+        .executable = executable(options.existing_path, options.version),
+        .port = options.port,
+        .extra_args = options.extra_args,
+        .startup_timeout_ms = try startupTimeoutMs("TestServer", options.startup_timeout),
+    };
+}
+
 /// The name of the first field of the options struct `options` whose value differs from its
 /// declared default, or null when every field has its default. Strings compare by content,
 /// so a default spelled from another pointer is still the default; other slices compare by
-/// length (their defaults are empty); everything else with `==`.
+/// length (their defaults are empty); durations by their nanoseconds; everything else with `==`.
 fn nonDefaultField(options: anytype) ?[]const u8 {
     const T = @TypeOf(options);
     const defaults: T = .{};
@@ -225,6 +259,8 @@ fn nonDefaultField(options: anytype) ?[]const u8 {
         const default = @field(defaults, name);
         const same = if (@TypeOf(value) == []const u8)
             std.mem.eql(u8, value, default)
+        else if (@TypeOf(value) == Io.Duration)
+            value.nanoseconds == default.nanoseconds
         else switch (@typeInfo(@TypeOf(value))) {
             .pointer => |p| if (p.size == .slice) value.len == default.len else @compileError("nonDefaultField: unsupported field " ++ name),
             else => value == default,
@@ -10296,10 +10332,12 @@ test "each start refuses the other server's options before starting a server" {
     // A CLI version used to be only a warning here.
     try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .cli_version = DevServer.nexus_context_cli_version } }));
     try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .port = 7233 } }));
+    try testing.expectError(error.InvalidOptions, ts(testing.allocator, testing.io, .{ .dev_server = .{ .startup_timeout = .fromSeconds(2) } }));
     const dev = WorkflowEnvironment.startWithOptions;
     try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .extra_args = &.{"--enable-time-skipping"} } }));
     try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .version = "v1.40.0" } }));
     try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .port = 7233 } }));
+    try testing.expectError(error.InvalidOptions, dev(testing.allocator, testing.io, .{ .test_server = .{ .startup_timeout = .fromSeconds(2) } }));
 }
 
 test "server options count as default by value, strings by content" {
@@ -10323,6 +10361,39 @@ test "server options count as default by value, strings by content" {
     try testing.expectEqualStrings("version", nonDefaultField(TestServer.Options{ .version = "default" }).?);
     try testing.expectEqualStrings("port", nonDefaultField(TestServer.Options{ .port = 1 }).?);
     try testing.expectEqualStrings("existing_path", nonDefaultField(TestServer.Options{ .existing_path = "/bin/false" }).?);
+    // Durations compare by value.
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(DevServer.Options{ .startup_timeout = .fromMilliseconds(60_000) }));
+    try testing.expectEqual(@as(?[]const u8, null), nonDefaultField(TestServer.Options{ .startup_timeout = .fromSeconds(60) }));
+    try testing.expectEqualStrings("startup_timeout", nonDefaultField(DevServer.Options{ .startup_timeout = .fromSeconds(2) }).?);
+    try testing.expectEqualStrings("startup_timeout", nonDefaultField(TestServer.Options{ .startup_timeout = .fromSeconds(2) }).?);
+}
+
+test "a server's startup timeout reaches the bridge options unchanged" {
+    try testing.expectEqual(2_500, (try devServerOptions(.{ .startup_timeout = .fromMilliseconds(2_500) })).startup_timeout_ms);
+    try testing.expectEqual(2_500, (try testServerOptions(.{ .startup_timeout = .fromMilliseconds(2_500) })).startup_timeout_ms);
+    try testing.expectEqual(60_000, (try devServerOptions(.{})).startup_timeout_ms);
+    try testing.expectEqual(60_000, (try testServerOptions(.{})).startup_timeout_ms);
+    try testing.expectEqual(1, (try devServerOptions(.{ .startup_timeout = .fromMicroseconds(500) })).startup_timeout_ms);
+    try testing.expectEqual(1, (try testServerOptions(.{ .startup_timeout = .fromNanoseconds(1) })).startup_timeout_ms);
+    try testing.expectEqual(std.math.maxInt(u64), (try devServerOptions(.{ .startup_timeout = .max })).startup_timeout_ms);
+    try testing.expectEqual(std.math.maxInt(u64), (try testServerOptions(.{ .startup_timeout = .max })).startup_timeout_ms);
+    // The other fields are passed as before.
+    const dev = try devServerOptions(.{ .existing_path = "/bin/temporal", .port = 7, .log_level = "warn" });
+    try testing.expectEqualStrings("/bin/temporal", dev.executable.existing_path);
+    try testing.expectEqual(7, dev.port);
+    try testing.expectEqualStrings("warn", dev.log_level);
+    // Each rejection is logged as a warning.
+    testing.log_level = .err;
+    try testing.expectError(error.InvalidOptions, devServerOptions(.{ .startup_timeout = .zero }));
+    try testing.expectError(error.InvalidOptions, testServerOptions(.{ .startup_timeout = .zero }));
+    try testing.expectError(error.InvalidOptions, devServerOptions(.{ .startup_timeout = .fromMilliseconds(-1) }));
+    try testing.expectError(error.InvalidOptions, testServerOptions(.{ .startup_timeout = .fromSeconds(-5) }));
+}
+
+test "a zero startup timeout is refused before any server starts" {
+    testing.log_level = .err;
+    try testing.expectError(error.InvalidOptions, DevServer.start(testing.allocator, testing.io, .{ .startup_timeout = .zero }));
+    try testing.expectError(error.InvalidOptions, TestServer.start(testing.allocator, testing.io, .{ .startup_timeout = .fromSeconds(-1) }));
 }
 
 const ServerOptionFixtures = struct {
