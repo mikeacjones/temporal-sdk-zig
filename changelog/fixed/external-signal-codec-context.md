@@ -1,0 +1,1 @@
+Payload codecs now get the target workflow's `converter.Context` for a signal sent with `workflow.Context.signalExternalWorkflow` or a child's handle, with the child's type for a child; before, they got the sender's, so a context-sensitive codec on the receiving worker refused the signal.

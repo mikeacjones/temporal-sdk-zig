@@ -1658,7 +1658,9 @@ pub const WorkflowRunner = struct {
     }
 
     /// Encodes the completion's payloads: an activity's, local activity's or child's start
-    /// command with that call's context (as the payload hooks got), the rest with the run's.
+    /// command with that call's context (as the payload hooks got), a signal to another
+    /// workflow with the target's (`Instance.signalExternalCodecContext`), the rest with the
+    /// run's.
     /// Of a command's header fields only those its outbound call marked for the codecs
     /// (`Instance.commandHeaderCodecFields`) are encoded; the rest are sent as written.
     fn encodeCompletionPayloads(r: *WorkflowRunner, completion: *done_pb.WorkflowActivationCompletion, inst: *const Instance, a: Allocator, io: Io) converter.CodecError!void {
@@ -2141,9 +2143,11 @@ fn jobCodecContext(inst: *const Instance, job: *const act_pb.WorkflowActivationJ
 }
 
 /// The codec context of a command that schedules an activity, local activity or Nexus
-/// operation or starts a child workflow: that call's, as its payload hooks got it. For the
-/// run's closing command and an update's response, the propagated Nexus context they are
-/// converted with, when there is one. Null for every other command.
+/// operation or starts a child workflow: that call's, as its payload hooks got it. For a
+/// signal to another workflow, the target's: its workflow ID, as the receiving worker
+/// decodes the signal. For the run's closing command and an update's response, the
+/// propagated Nexus context they are converted with, when there is one. Null for every
+/// other command.
 fn commandCodecContext(inst: *const Instance, cmd: *const proto.coresdk.workflow_commands.WorkflowCommand) ?*const converter.Context {
     const variant = cmd.variant orelse return null;
     return switch (variant) {
@@ -2151,6 +2155,7 @@ fn commandCodecContext(inst: *const Instance, cmd: *const proto.coresdk.workflow
         .schedule_local_activity => |c| inst.activityCodecContext(c.seq),
         .start_child_workflow_execution => |c| inst.childCodecContext(c.seq),
         .schedule_nexus_operation => |c| inst.nexusCodecContext(c.seq),
+        .signal_external_workflow_execution => |c| inst.signalExternalCodecContext(c.seq),
         .complete_workflow_execution, .fail_workflow_execution => inst.resultCodecContext(),
         .update_response => |c| inst.updateResponseCodecContext(c.protocol_instance_id),
         else => null,
@@ -7454,6 +7459,87 @@ test "the workflow runner codes a Nexus operation's schedule command and resolut
     // The run's own result keeps the run's context.
     try expectCall(&recorder, "encode tenant=- ns/CallNexus/wf-1");
     try expectNoCall(&recorder, operation);
+}
+
+const SignalCodecTest = struct {
+    const Approve = workflow.SignalDef("approve", fn (approver: []const u8) void);
+
+    fn byId(ctx: *workflow.Context) !void {
+        try ctx.signalExternalWorkflow(Approve, "target", "", .{"ann"}).get();
+    }
+    const ById = workflow.Def("SignalById", byId);
+
+    fn kid(ctx: *workflow.Context) !void {
+        _ = ctx;
+    }
+    const Kid = workflow.Def("Kid", kid);
+
+    /// Signals its child once the child has started, in a later activation than its start.
+    fn toChild(ctx: *workflow.Context) !void {
+        const child = ctx.executeChildWorkflow(Kid, .{ .id = "kid-1" }, .{});
+        _ = try child.started();
+        try (try child.signal(Approve, .{"ann"})).get();
+        try child.get();
+    }
+    const ToChild = workflow.Def("SignalKid", toChild);
+};
+
+test "the workflow runner encodes a signal to another workflow with the target's context" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recorder: ContextRecordingCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{recorder.codec()};
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, SignalCodecTest.ById.workflow_name, SignalCodecTest.ById.registered);
+    try workflows.put(testing.allocator, SignalCodecTest.ToChild.workflow_name, SignalCodecTest.ToChild.registered);
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .codecs = &codecs,
+    };
+    defer runner.deinit();
+    var bytes: Io.Writer.Allocating = .init(a);
+
+    // By workflow ID: the target's ID, and no type, which the sender can't know.
+    {
+        const init: act_pb.InitializeWorkflow = .{ .workflow_type = "SignalById", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        try act.encode(&bytes.writer, a);
+        const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+        const cmd = completion.status.?.successful.commands.items[0].variant.?.signal_external_workflow_execution;
+        try testing.expectEqualStrings("target", cmd.target.?.workflow_execution.workflow_id);
+        try expectCall(&recorder, "encode tenant=- ns//target");
+        try expectNoCall(&recorder, "encode tenant=- ns/SignalById/wf-1");
+    }
+
+    // Through a child's handle: the child's ID and type, as its worker decodes the signal.
+    {
+        recorder.calls.clearRetainingCapacity();
+        bytes.clearRetainingCapacity();
+        const init: act_pb.InitializeWorkflow = .{ .workflow_type = "SignalKid", .workflow_id = "wf-2", .randomness_seed = 7, .attempt = 1 };
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-2", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        try act.encode(&bytes.writer, a);
+        const first = (try runner.handle(bytes.written(), a, testing.io)).completion;
+        try testing.expect(first.status.?.successful.commands.items[0].variant.? == .start_child_workflow_execution);
+
+        recorder.calls.clearRetainingCapacity();
+        bytes.clearRetainingCapacity();
+        var started: act_pb.WorkflowActivation = .{ .run_id = "run-2", .timestamp = .{ .seconds = 1_700_000_001 } };
+        try started.jobs.append(a, .{ .variant = .{ .resolve_child_workflow_execution_start = .{ .seq = 1, .status = .{ .succeeded = .{ .run_id = "kid-run" } } } } });
+        try started.encode(&bytes.writer, a);
+        const second = (try runner.handle(bytes.written(), a, testing.io)).completion;
+        const cmd = second.status.?.successful.commands.items[0].variant.?.signal_external_workflow_execution;
+        try testing.expectEqualStrings("kid-1", cmd.target.?.child_workflow_id);
+        try expectCall(&recorder, "encode tenant=- ns/Kid/kid-1");
+        try expectNoCall(&recorder, "encode tenant=- ns/SignalKid/wf-2");
+    }
 }
 
 test "the workflow runner codes the result of a run started with a propagated Nexus context with it" {
