@@ -6036,9 +6036,14 @@ pub const WorkerDeploymentHandle = struct {
     /// memory comes from `arena`. The call also describes the deployment, so client
     /// interceptors see a DescribeWorkerDeployment call before each routing change. That
     /// description is `RoutingChange.previous` when the server answers that the requested
-    /// version was already current, as it answers a call sent twice. With no conflict token,
-    /// another client making the same version current between the two calls is reported as
-    /// if this call had made it current.
+    /// version was already current, as it answers a call sent twice. So another client
+    /// making the same version current between the two calls is reported as if this call
+    /// had made it current, with or without `options.conflict_token`: the server gives that
+    /// answer before it checks the token when this client's identity made the last call the
+    /// server accepted, a call that changed nothing included (`Options.identity`, by default
+    /// shared by the clients of one process), and with no token whatever the identity. Only
+    /// a token and an identity that differs from the other client's make the call fail
+    /// instead (`error.RpcFailed`, a conflict token mismatch).
     pub fn setCurrentVersion(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: ?[]const u8, options: deployment.RoutingOptions) WorkerDeploymentError!deployment.RoutingChange {
         const c = h.client;
         const before = try h.routingBefore(arena);
@@ -6059,7 +6064,9 @@ pub const WorkerDeploymentHandle = struct {
     /// `build_id` instead; null ramps unversioned workers. A new ramping version replaces
     /// the previous one. The result's memory comes from `arena`. Like `setCurrentVersion`, it
     /// describes the deployment first, and reports the ramp from before the call when the
-    /// server answers that the requested ramp was already in place.
+    /// server answers that the requested ramp was already in place, with the same limit:
+    /// another client setting the same ramp between the two calls is reported as if this
+    /// call had set it, a conflict token notwithstanding.
     pub fn setRampingVersion(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: ?[]const u8, percentage: f32, options: deployment.RoutingOptions) WorkerDeploymentError!deployment.RoutingChange {
         return h.ramp(arena, build_id orelse "", percentage, options);
     }

@@ -285,8 +285,11 @@ pub const VersionDescription = struct {
 /// Options of a routing change (`setCurrentVersion`, `setRampingVersion`).
 pub const RoutingOptions = struct {
     /// From `Description.conflict_token` (or an earlier `RoutingChange`): the server then
-    /// refuses the change (`error.RpcFailed`, logged) if the deployment changed since.
-    /// Empty applies it anyway.
+    /// refuses the change (`error.RpcFailed`, logged) if the deployment changed since, but
+    /// not a request for what is already in place when the client's identity made the last
+    /// call the server accepted: that one it answers as a change that changed nothing,
+    /// without checking the token. So a token does not make `RoutingChange.previous` exact
+    /// (see `WorkerDeploymentHandle.setCurrentVersion`). Empty applies the change anyway.
     conflict_token: []const u8 = "",
     /// Change the routing even if the new version's workers don't poll every task queue the
     /// current version's did. The server otherwise refuses, to catch a worker that dropped a
@@ -312,7 +315,10 @@ pub const ManagerOptions = struct {
 pub const RoutingChange = struct {
     /// The version that was current (or ramping); null for unversioned workers. It is the
     /// routing read just before the change when the server answers that nothing changed,
-    /// which is also its answer to a call that was sent twice.
+    /// which is also its answer to a call that was sent twice. Another client making the
+    /// same change between that read and the change is then reported as if this call had
+    /// made it, whether or not a conflict token was passed (see
+    /// `WorkerDeploymentHandle.setCurrentVersion`).
     previous: ?Version,
     /// The previous ramp percentage, for `setRampingVersion`.
     previous_percentage: f32 = 0,
