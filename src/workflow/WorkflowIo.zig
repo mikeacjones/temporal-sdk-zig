@@ -28,18 +28,33 @@
 //! stack is freed or reused before eviction ends (`Scheduler.keep_finished`), so a coroutine
 //! that points into the frame of one that finished, without descending from it, writes into
 //! memory nothing else uses. That makes a late write (a Select case's result into a buffer
-//! there) harmless; it doesn't make the frame's contents valid: a `std.Io.Queue` or Mutex
-//! that a returned function kept in its frame has been overwritten by what ran after it.
+//! there) harmless, but it doesn't make the frame's contents valid: what ran after the return
+//! overwrote them. So a coroutine blocked on a `std.Io` Mutex, Condition, Event, Semaphore or
+//! Queue in a frame that is gone (a handler waiting on a local of a workflow function that
+//! returned on cancellation) parks like a gone Group's member, and is freed without its
+//! defers: resumed, std.Io's cancel cleanup would read and write that frame. `cancelAll`
+//! wakes such a wait during eviction even when no cancel reaches it (uncancelable or
+//! protected), so it parks rather than leaking its stack. A parked coroutine never finishes
+//! or unlocks, and which coroutines wait on it (its future's awaiter, the canceler of its
+//! Select, the next locker of a Mutex it held) can't be told, so once eviction's rounds end
+//! with one parked this way, `parkStuck` parks every coroutine still unfinished too.
 //!
 //! Known limits, each undefined in normal operation already:
-//! - The frame check can't see a frame that was popped and then covered again by a deeper
-//!   call of the same coroutine.
+//! - The frame check (of a Group or a futex wait) can't see a frame that was popped and then
+//!   covered again by a deeper call of the same coroutine.
 //! - A coroutine that keeps starting an un-awaited child and returning (a relay) keeps one
 //!   stack per finished link for as long as the chain's newest link lives; the memory limit
 //!   counts them.
 //! - A pointer from a coroutine that does not descend from the owner into the stack of a
 //!   coroutine that finished while the workflow function was still running is not protected:
-//!   that stack was released when its owner finished.
+//!   that stack was released when its owner finished. Nor is a futex wait on such a stack seen
+//!   as gone: `stackOwner` no longer finds it, so its waiter takes the cancel and runs its
+//!   std.Io cleanup on whatever the memory holds now.
+//! - Only a coroutine in a futex wait on the gone frame parks. One canceled elsewhere that
+//!   touches a primitive there from a defer (unlocks a Mutex it holds) is not detected. That
+//!   includes a producer blocked on a full `std.Io.Queue` in a gone frame: it waits on a
+//!   Condition in its own frame, and the Queue's mutex, which its cancel cleanup relocks, is
+//!   never seen here while uncontended. It parks only if that word now reads as locked.
 
 const WorkflowIo = @This();
 
@@ -88,10 +103,18 @@ read_only: bool = false,
 start_failure: ?StartFailure = null,
 /// Set by eviction (`Instance.teardown`) and never cleared. While set, a coroutine does not go
 /// on from a wait or from `checkCancel` while coroutines it started are unfinished, and a
-/// group member whose Io.Group is in a frame that is gone parks instead of going on.
+/// group member whose Io.Group is in a frame that is gone, or a coroutine whose futex wait is
+/// on a frame that is gone, parks instead of going on.
 evicting: bool = false,
 /// How many cancel requests a wait or `checkCancel` has delivered as error.Canceled.
 cancels_delivered: u64 = 0,
+/// How many coroutines `holdForEviction` parked because their futex wait's address was in a
+/// frame that is gone (not counting those parked as members of a gone Group). For `Instance.teardown`'s warning.
+futex_parks: usize = 0,
+/// Set by `parkStuck`: every coroutine that reaches `holdForEviction` from then on parks.
+parking_stuck: bool = false,
+/// How many coroutines `parkStuck` parked. For `Instance.teardown`'s warning.
+stuck_parks: usize = 0,
 
 /// Read-only code (a query handler, an update validator) run by the host between
 /// `beginReadOnly` and `endReadOnly`. The section belongs to the coroutine it began on, or to
@@ -206,12 +229,23 @@ pub fn cancelTask(w: *WorkflowIo, task: *Task) void {
 
 /// Requests cancellation of every unfinished coroutine started through this Io, in start
 /// order. Call it outside any coroutine; `run` then lets them act on it.
+///
+/// While `evicting` is set it also wakes every futex wait whose address is in a frame that is
+/// gone (`futexFrameGone`), so that a wait no cancel reaches (uncancelable, or under cancel
+/// protection) still comes back to `holdForEviction` and parks. The wait stays on the futex
+/// list: its coroutine takes it off there, through `releaseFutexWait`.
 pub fn cancelAll(w: *WorkflowIo) void {
     assert(w.scheduler.currentFiber() == null);
     var it = w.scheduler.firstLive();
     while (it) |f| : (it = f.live_next) {
         const task: *Task = @ptrCast(@alignCast(f.user orelse continue));
         w.requestCancel(task);
+    }
+    if (!w.evicting) return;
+    var wit = w.futex_head;
+    while (wit) |wait| {
+        wit = wait.next;
+        if (w.futexFrameGone(wait)) w.wakeWait(wait);
     }
 }
 
@@ -354,6 +388,10 @@ pub const Wait = struct {
     futex_woken_ptr: ?*const u32 = null,
     // Futex wait list link and address.
     futex_ptr: ?*const u32 = null,
+    /// The address this futex wait was started on, as an integer; 0 for every other wait.
+    /// Unlike `futex_ptr` it is never cleared, so eviction can still judge the frame after
+    /// `futexWake` or `releaseFutexWait` took the wait off the list. Compared, never followed.
+    futex_addr: usize = 0,
     next: ?*Wait = null,
     prev: ?*Wait = null,
     reason: Reason,
@@ -590,7 +628,9 @@ fn block(w: *WorkflowIo, wait: *Wait, cancelable: bool) Io.Cancelable!void {
 
 /// During eviction, keeps the running coroutine from going on while coroutines it started are
 /// unfinished, so their pointers into its frames stay valid, and parks a group member whose
-/// Group's frame is gone, so it never touches that frame. Wakes meanwhile (its own wait's, a
+/// Group's frame is gone, or a coroutine whose futex wait's address (a std.Io Mutex,
+/// Condition, Event, Semaphore or Queue) is in a frame that is gone, so it never touches that
+/// frame. Wakes meanwhile (its own wait's, a
 /// cancel's) only bring it back here. Does nothing outside eviction and outside a coroutine.
 ///
 /// `wait` is the wait being blocked in, if any. A futex wake goes to a single waiter (a
@@ -607,11 +647,34 @@ fn holdForEviction(w: *WorkflowIo, wait: ?*Wait) void {
         w.settleOwedWake();
         w.scheduler.joinChildren();
     }
-    if (t.kind == .group and w.groupFrameGone(t)) {
+    const group_gone = t.kind == .group and w.groupFrameGone(t);
+    const futex_gone = !group_gone and if (wait) |wt| w.futexFrameGone(wt) else false;
+    if (group_gone or futex_gone or w.parking_stuck) {
         if (wait) |wt| w.releaseFutexWait(wt);
         w.settleOwedWake();
+        if (futex_gone) w.futex_parks += 1 else if (!group_gone) w.stuck_parks += 1;
         w.scheduler.park();
     }
+}
+
+/// Parks every unfinished coroutine that isn't parked yet, for eviction to free without its
+/// defers. Call it outside any coroutine, after the eviction rounds, only when some coroutine
+/// was parked for a gone futex frame (`futex_parks`): that one never finishes or unlocks, so a
+/// coroutine waiting for it (awaiting its future, canceling the Select or Group it is a member
+/// of, locking a Mutex it held, which Condition.wait's cancel cleanup does uncancelably) would
+/// otherwise wait forever and leak its stack. Which unfinished coroutine waits on the parked
+/// ones can't be told (a Mutex records no owner), so all of them park; a blocked one is woken
+/// and parks at the top of its wait (`holdForEviction`), and one in `joinChildren` parks once
+/// its children have.
+pub fn parkStuck(w: *WorkflowIo) void {
+    assert(w.scheduler.currentFiber() == null);
+    assert(w.evicting);
+    w.parking_stuck = true;
+    var it = w.scheduler.firstLive();
+    while (it) |f| : (it = f.live_next) {
+        if (f.state == .blocked) w.scheduler.wake(f);
+    }
+    w.run();
 }
 
 /// Takes a futex wait off the futex list before eviction holds or parks its coroutine, and
@@ -649,6 +712,21 @@ fn groupFrameGone(w: *const WorkflowIo, t: *const Task) bool {
         },
         .stack => |owner| owner.state == .done or t.group_addr < owner.sp,
     };
+}
+
+/// Whether a futex wait's address is in a coroutine frame that is gone. False for a non-futex
+/// wait, and for an address `stackOwner` doesn't find: the run's memory, static memory, or a
+/// stack released before `keep_finished` was set. The waiter's own frames are present while
+/// it waits (and its saved `sp` is stale while it runs). Otherwise the `sp` comparison is
+/// valid because the owner is suspended or done whenever the waiter is judged, and shares
+/// `groupFrameGone`'s limit for a frame popped and covered again.
+fn futexFrameGone(w: *const WorkflowIo, wait: *const Wait) bool {
+    const addr = wait.futex_addr;
+    if (addr == 0) return false;
+    const owner = w.scheduler.stackOwner(addr) orelse return false;
+    if (owner == wait.fiber) return false;
+    assert(owner.state != .running);
+    return owner.state == .done or addr < owner.sp;
 }
 
 fn newWait(w: *WorkflowIo, reason: Wait.Reason) Wait {
@@ -977,6 +1055,7 @@ fn futexWaitInner(w: *WorkflowIo, ptr: *const u32, expected: u32, timeout: Io.Ti
         .duration = duration,
     });
     wait.futex_ptr = ptr;
+    wait.futex_addr = @intFromPtr(ptr);
     w.futexEnqueue(&wait);
     defer w.futexRemove(&wait);
 
@@ -1938,6 +2017,208 @@ test "with evicting, a group member that parks passes on the futex wake it was g
     try testing.expectEqual(@as(usize, 1), sched.live);
     try testing.expectEqual(@as(usize, 1), sched.parked);
     try testing.expectEqual(@as(usize, 1), sched.abandonParked());
+    sched.deinit();
+}
+
+const OwnFrameWaiter = struct {
+    result: ?anyerror = error.Unset,
+    deferred: bool = false,
+
+    /// Waits on an Event in its own frame until canceled.
+    fn run(i: Io, st: *OwnFrameWaiter) void {
+        defer st.deferred = true;
+        var e: Io.Event = .unset;
+        e.wait(i) catch |err| {
+            st.result = err;
+            return;
+        };
+        st.result = null;
+    }
+};
+
+test "with evicting, a coroutine waiting on an Event in its own frame is canceled and runs its defers" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: OwnFrameWaiter = .{};
+    _ = try wio.spawn("wf", OwnFrameWaiter.run, .{ wio.io(), &st });
+    wio.run();
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    sched.keep_finished = true;
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    try testing.expectEqual(@as(?anyerror, error.Canceled), st.result);
+    try testing.expect(st.deferred);
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    try testing.expectEqual(@as(usize, 0), sched.parked);
+    try testing.expectEqual(@as(u64, 1), wio.cancels_delivered);
+    try testing.expectEqual(@as(usize, 0), wio.futex_parks);
+    sched.releaseKept();
+    try testing.expectEqual(@as(usize, 0), sched.abandonParked());
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    sched.deinit();
+}
+
+const FrameMutex = struct {
+    mutex: ?*Io.Mutex = null,
+    event: ?*Io.Event = null,
+    /// In the test's memory, not on a coroutine's stack.
+    release: Io.Event = .unset,
+    result: ?anyerror = error.Unset,
+    deferred: bool = false,
+
+    /// Holds a Mutex in its frame, locked, until `release` is set.
+    fn ownMutex(i: Io, st: *FrameMutex) void {
+        var m: Io.Mutex = .init;
+        m.lockUncancelable(i);
+        defer m.unlock(i);
+        st.mutex = &m;
+        defer st.mutex = null;
+        st.release.waitUncancelable(i);
+    }
+
+    fn lockMutex(i: Io, st: *FrameMutex) void {
+        defer st.deferred = true;
+        st.mutex.?.lock(i) catch |err| {
+            st.result = err;
+            return;
+        };
+        st.mutex.?.unlock(i);
+        st.result = null;
+    }
+
+    /// Keeps an Event in its frame until `release` is set, then returns.
+    fn ownEvent(i: Io, st: *FrameMutex) void {
+        var e: Io.Event = .unset;
+        st.event = &e;
+        st.release.waitUncancelable(i);
+    }
+
+    fn waitEventUncancelable(i: Io, st: *FrameMutex) void {
+        defer st.deferred = true;
+        st.event.?.waitUncancelable(i);
+        st.result = null;
+    }
+
+    fn waitEvent(i: Io, st: *FrameMutex) void {
+        st.event.?.wait(i) catch {};
+    }
+
+    /// Starts a future that waits on the owner's Event, and awaits it.
+    fn awaitEventFuture(i: Io, st: *FrameMutex) void {
+        defer st.deferred = true;
+        var f = i.async(waitEvent, .{ i, st });
+        f.await(i);
+        st.result = null;
+    }
+};
+
+test "with evicting, a coroutine waiting on a Mutex in a suspended coroutine's live frame is canceled, not parked" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: FrameMutex = .{};
+    _ = try wio.spawn("owner", FrameMutex.ownMutex, .{ wio.io(), &st });
+    wio.run();
+    _ = try wio.spawn("waiter", FrameMutex.lockMutex, .{ wio.io(), &st });
+    wio.run();
+    try testing.expectEqual(@as(usize, 2), sched.live);
+    sched.keep_finished = true;
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // The owner still waits in the Mutex's frame, so the waiter took the cancel.
+    try testing.expectEqual(@as(?anyerror, error.Canceled), st.result);
+    try testing.expect(st.deferred);
+    try testing.expectEqual(@as(usize, 0), sched.parked);
+    try testing.expectEqual(@as(u64, 1), wio.cancels_delivered);
+    try testing.expectEqual(@as(usize, 0), wio.futex_parks);
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    st.release.set(wio.io());
+    wio.run();
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    sched.releaseKept();
+    try testing.expectEqual(@as(usize, 0), sched.abandonParked());
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    sched.deinit();
+}
+
+test "with evicting, an uncancelable futex wait on a finished coroutine's frame is woken and parked" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: FrameMutex = .{};
+    _ = try wio.spawn("owner", FrameMutex.ownEvent, .{ wio.io(), &st });
+    wio.run();
+    _ = try wio.spawn("waiter", FrameMutex.waitEventUncancelable, .{ wio.io(), &st });
+    wio.run();
+    try testing.expectEqual(@as(usize, 2), sched.live);
+    // The owner returns after keep_finished is set (as the workflow function does), so its
+    // stack, with the Event's frame popped, is kept.
+    sched.keep_finished = true;
+    st.release.set(wio.io());
+    wio.run();
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.retained);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // No cancel reaches an uncancelable wait; the sweep woke it, and it parked before any of
+    // its code ran.
+    try testing.expectEqual(@as(?anyerror, error.Unset), st.result);
+    try testing.expect(!st.deferred);
+    try testing.expectEqual(@as(usize, 1), sched.parked);
+    try testing.expectEqual(@as(usize, 1), wio.futex_parks);
+    try testing.expectEqual(@as(u64, 0), wio.cancels_delivered);
+    try testing.expectEqual(wio.futex_head, null);
+    sched.releaseKept();
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    try testing.expectEqual(@as(usize, 1), sched.abandonParked());
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    sched.deinit();
+}
+
+test "with evicting, parkStuck parks a coroutine awaiting a future parked for a gone futex frame" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: FrameMutex = .{};
+    _ = try wio.spawn("owner", FrameMutex.ownEvent, .{ wio.io(), &st });
+    wio.run();
+    _ = try wio.spawn("awaiter", FrameMutex.awaitEventFuture, .{ wio.io(), &st });
+    wio.run();
+    try testing.expectEqual(@as(usize, 3), sched.live);
+    sched.keep_finished = true;
+    st.release.set(wio.io());
+    wio.run();
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // The future parked; the awaiter waits for it to finish, which it never will.
+    try testing.expectEqual(@as(usize, 1), wio.futex_parks);
+    try testing.expectEqual(@as(usize, 2), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.parked);
+    wio.parkStuck();
+    try testing.expectEqual(@as(usize, 1), wio.stuck_parks);
+    try testing.expectEqual(@as(usize, 2), sched.parked);
+    try testing.expect(!st.deferred);
+    sched.releaseKept();
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    try testing.expectEqual(@as(usize, 2), sched.abandonParked());
+    try testing.expectEqual(@as(usize, 0), sched.live);
     sched.deinit();
 }
 

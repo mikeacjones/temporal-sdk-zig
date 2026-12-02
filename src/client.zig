@@ -6004,9 +6004,10 @@ pub const ListWorkerDeploymentsOptions = struct {
 };
 
 /// A Worker Deployment on the server, from `Client.workerDeployment`. Owns its name with the
-/// client's allocator; free with `deinit`. Each method is one call to the server, so a
-/// handle can be used from several threads at once. Changes are recorded with the client's
-/// identity. Build IDs name the deployment's versions.
+/// client's allocator; free with `deinit`. Each method makes its calls to the server in
+/// turn and keeps no state on the handle, so a handle can be used from several threads at
+/// once. Changes are recorded with the client's identity. Build IDs name the deployment's
+/// versions.
 pub const WorkerDeploymentHandle = struct {
     client: *Client,
     name: []u8,
@@ -6032,9 +6033,20 @@ pub const WorkerDeploymentHandle = struct {
     /// workflow task, to version `build_id`; null routes them to unversioned workers. A
     /// version becomes known once one of its workers has polled. The change reaches the
     /// task queues a moment after this returns (`Description.routing_update`). The result's
-    /// memory comes from `arena`.
+    /// memory comes from `arena`. The call also describes the deployment, so client
+    /// interceptors see a DescribeWorkerDeployment call before each routing change. That
+    /// description is `RoutingChange.previous` when the server answers that the requested
+    /// version was already current, as it answers a call sent twice. So another client
+    /// making the same version current between the two calls is reported as if this call
+    /// had made it current, with or without `options.conflict_token`: the server gives that
+    /// answer before it checks the token when this client's identity made the last call the
+    /// server accepted, a call that changed nothing included (`Options.identity`, by default
+    /// shared by the clients of one process), and with no token whatever the identity. Only
+    /// a token and an identity that differs from the other client's make the call fail
+    /// instead (`error.RpcFailed`, a conflict token mismatch).
     pub fn setCurrentVersion(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: ?[]const u8, options: deployment.RoutingOptions) WorkerDeploymentError!deployment.RoutingChange {
         const c = h.client;
+        const before = try h.routingBefore(arena);
         const response = try h.call(wfs.SetWorkerDeploymentCurrentVersionResponse, "SetWorkerDeploymentCurrentVersion", wfs.SetWorkerDeploymentCurrentVersionRequest{
             .namespace = c.namespace,
             .deployment_name = h.name,
@@ -6044,12 +6056,17 @@ pub const WorkerDeploymentHandle = struct {
             .ignore_missing_task_queues = options.ignore_missing_task_queues,
             .allow_no_pollers = options.allow_no_pollers,
         }, arena, build_id orelse "");
+        if (h.echoes(response.previous_deployment_version, build_id orelse "")) return .{ .previous = before.current, .conflict_token = response.conflict_token };
         return .fromVersion(response.conflict_token, response.previous_deployment_version, 0);
     }
 
     /// Routes `percentage` percent (0 to 100) of what goes to the current version to version
     /// `build_id` instead; null ramps unversioned workers. A new ramping version replaces
-    /// the previous one. The result's memory comes from `arena`.
+    /// the previous one. The result's memory comes from `arena`. Like `setCurrentVersion`, it
+    /// describes the deployment first, and reports the ramp from before the call when the
+    /// server answers that the requested ramp was already in place, with the same limit:
+    /// another client setting the same ramp between the two calls is reported as if this
+    /// call had set it, a conflict token notwithstanding.
     pub fn setRampingVersion(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: ?[]const u8, percentage: f32, options: deployment.RoutingOptions) WorkerDeploymentError!deployment.RoutingChange {
         return h.ramp(arena, build_id orelse "", percentage, options);
     }
@@ -6060,8 +6077,11 @@ pub const WorkerDeploymentHandle = struct {
         return h.ramp(arena, "", 0, options);
     }
 
+    /// As `setCurrentVersion`, `previous` and `previous_percentage` are the ramp read just
+    /// before the change when the server answers that nothing changed.
     fn ramp(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: []const u8, percentage: f32, options: deployment.RoutingOptions) WorkerDeploymentError!deployment.RoutingChange {
         const c = h.client;
+        const before = try h.routingBefore(arena);
         const response = try h.call(wfs.SetWorkerDeploymentRampingVersionResponse, "SetWorkerDeploymentRampingVersion", wfs.SetWorkerDeploymentRampingVersionRequest{
             .namespace = c.namespace,
             .deployment_name = h.name,
@@ -6072,7 +6092,30 @@ pub const WorkerDeploymentHandle = struct {
             .ignore_missing_task_queues = options.ignore_missing_task_queues,
             .allow_no_pollers = options.allow_no_pollers,
         }, arena, build_id);
+        if (response.previous_percentage == percentage and h.echoes(response.previous_deployment_version, build_id))
+            return .{ .previous = before.ramping, .previous_percentage = before.ramping_percentage, .conflict_token = response.conflict_token };
         return .fromVersion(response.conflict_token, response.previous_deployment_version, response.previous_percentage);
+    }
+
+    /// The routing just before a change, for when the change's response only echoes the
+    /// request. The API is idempotent, so a change can be sent again (sdk-core resends after
+    /// a retryable status), and the server answers a change already in place, a second
+    /// arrival of one it applied included, with the requested version as the previous one.
+    /// Empty when the deployment doesn't exist yet: the change itself then decides. Memory
+    /// from `arena`.
+    fn routingBefore(h: *const WorkerDeploymentHandle, arena: Allocator) WorkerDeploymentError!deployment.Routing {
+        const d = h.describe(arena) catch |err| switch (err) {
+            error.NotFound => return .{},
+            else => |e| return e,
+        };
+        return d.routing;
+    }
+
+    /// Whether `previous`, from a routing change's response, is the version `build_id`
+    /// (empty for unversioned workers) of this deployment the change requested.
+    fn echoes(h: *const WorkerDeploymentHandle, previous: ?proto.temporal.api.deployment.v1.WorkerDeploymentVersion, build_id: []const u8) bool {
+        const v = deployment.RoutingChange.fromVersion("", previous, 0).previous orelse return build_id.len == 0;
+        return std.mem.eql(u8, v.build_id, build_id) and std.mem.eql(u8, v.deployment_name, h.name);
     }
 
     /// Version `build_id` of the deployment: its status, task queues, drainage and

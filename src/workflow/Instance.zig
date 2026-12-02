@@ -824,8 +824,14 @@ const max_eviction_rounds = 16;
 /// from a wait while coroutines it started are unfinished (`WorkflowIo.evicting`), so none
 /// returns from under them, and one held behind a child that never exits is never resumed;
 /// both are counted. A group member whose Group was in a frame that is gone (a Select on the
-/// stack of a function that returned without canceling it) is freed without running its
-/// defers, with a warning. No coroutine's stack is freed or reused until the rounds are over
+/// stack of a function that returned without canceling it), and a coroutine blocked on a
+/// std.Io Mutex, Condition, Event, Semaphore or Queue in a frame that is gone (a handler
+/// waiting on a local of a workflow function that returned on the cancel), are freed without
+/// running their defers, each kind with its own warning: resuming them would let std.Io's
+/// cancel cleanup read and write a frame that later code overwrote. Such a coroutine never
+/// finishes or unlocks, so after one of those, every coroutine still unfinished when the rounds
+/// end (it may await it, cancel its Select, or lock a Mutex it held) is freed the same way,
+/// with a third warning (`WorkflowIo.parkStuck`). No coroutine's stack is freed or reused until the rounds are over
 /// (`Scheduler.keep_finished`), so a coroutine that writes into the frame of one that returned
 /// on the cancel writes into memory nothing else uses. This takes rounds: it stops when a round changes nothing (no
 /// coroutine exited, none was started and no wait took a cancel), or after
@@ -887,13 +893,20 @@ pub fn teardown(inst: *Instance) usize {
             stale_rounds = 0;
         } else stale_rounds += 1;
     }
+    // A coroutine parked for a gone futex frame never finishes or unlocks: whatever is still
+    // waiting now may be waiting for it, so it is freed the same way rather than leaked.
+    if (inst.wio.futex_parks > 0 and inst.sched.live > inst.sched.parked) inst.wio.parkStuck();
     std.debug.assert(inst.commands.items.len == 0);
     // Nothing runs any more, so the stacks of coroutines that finished during the rounds can go.
     inst.sched.releaseKept();
     // Nothing runs any more, so nothing follows a pointer into a parked coroutine's stack
     // (its futex wait, timer or waiter entry): `destroy` frees the run without following them.
     const freed = inst.sched.abandonParked();
-    if (freed > 0) inst.logger.warn("workflow coroutines of a std.Io.Select or Group that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; cancel or await the Select or Group (Select.cancelDiscard, Group.cancel) before the function that holds it returns", .{ .count = freed });
+    // `futex_parks` counts only coroutines parked for that reason, never a gone Group's member.
+    const group_parks = freed - inst.wio.futex_parks - inst.wio.stuck_parks;
+    if (group_parks > 0) inst.logger.warn("workflow coroutines of a std.Io.Select or Group that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; cancel or await the Select or Group (Select.cancelDiscard, Group.cancel) before the function that holds it returns", .{ .count = group_parks });
+    if (inst.wio.futex_parks > 0) inst.logger.warn("workflow coroutines blocked on a std.Io Mutex, Condition, Event, Semaphore or Queue that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; keep a primitive that other coroutines wait on in the run's memory (workflow.Context.allocator), or have its waiters finish before the function that holds it returns", .{ .count = inst.wio.futex_parks });
+    if (inst.wio.stuck_parks > 0) inst.logger.warn("workflow coroutines still unfinished on eviction after a coroutine blocked on a primitive whose frame was gone had been freed (they may have been waiting for it: awaiting its future, canceling its Select or Group, or locking a Mutex it held) were freed on eviction without running their defers", .{ .count = inst.wio.stuck_parks });
     if (inst.wio.start_failure != null and inst.sched.live > 0) {
         // A failed coroutine start ran its function inline in the coroutine that started it,
         // which can leave that coroutine waiting, uncancelably, on itself: a Select case's
@@ -8023,6 +8036,222 @@ test "eviction does not let a case put its result into the stack buffer of an ar
     const left = inst.teardown();
     inst.destroy();
     try testing.expectEqual(@as(usize, 0), left);
+}
+
+// A signal handler blocks on a std.Io primitive that is a local of the workflow function, and
+// the workflow then returns on cancel_workflow. Its frame is gone: the stack is kept
+// (`rootMain` sets `keep_finished`), but SDK code that ran after the return overwrote it.
+// Eviction must not resume the handler, whose std.Io cancel cleanup (Condition.deregister, the
+// Queue's relock of its mutex) would read and write that frame.
+const FramePrimitive = struct {
+    const Poke = workflow.SignalDef("poke", fn () void);
+    /// The handler is left running on purpose: no warning when the workflow finishes, so the
+    /// tests see only eviction's.
+    const quiet: workflow.HandlerOptions = .{ .unfinished_policy = .abandon };
+    const State = struct {
+        io: std.Io,
+        mutex: ?*std.Io.Mutex = null,
+        cond: ?*std.Io.Condition = null,
+        queue: ?*std.Io.Queue(u8) = null,
+    };
+
+    fn waitCondition(st: *State) void {
+        const m = st.mutex.?;
+        m.lock(st.io) catch return;
+        defer m.unlock(st.io);
+        st.cond.?.wait(st.io, m) catch return;
+    }
+
+    fn putQueue(st: *State) void {
+        st.queue.?.putOne(st.io, 1) catch return;
+    }
+
+    fn conditionWorkflow(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var mutex: std.Io.Mutex = .init;
+        var cond: std.Io.Condition = .init;
+        const st = try ctx.allocator().create(State);
+        st.* = .{ .io = io, .mutex = &mutex, .cond = &cond };
+        try ctx.setSignalHandlerWithOptions(Poke, st, waitCondition, quiet);
+        try io.sleep(.fromSeconds(3600), .awake);
+        return "done";
+    }
+
+    fn queueWorkflow(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var buf: [1]u8 = undefined;
+        var queue: std.Io.Queue(u8) = .init(&buf);
+        try queue.putOne(io, 0);
+        const st = try ctx.allocator().create(State);
+        st.* = .{ .io = io, .queue = &queue };
+        try ctx.setSignalHandlerWithOptions(Poke, st, putQueue, quiet);
+        try io.sleep(.fromSeconds(3600), .awake);
+        return "done";
+    }
+};
+const FramePrimitiveConditionWf = workflow.Def("FramePrimitiveCondition", FramePrimitive.conditionWorkflow);
+const FramePrimitiveQueueWf = workflow.Def("FramePrimitiveQueue", FramePrimitive.queueWorkflow);
+
+/// Runs the shape and evicts it. With `must_park`, the handler must have parked; otherwise it
+/// may also have run on (see the Queue test).
+fn expectFramePrimitiveEvicted(registered: anytype, name: []const u8, must_park: bool) !void {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, registered, .{ .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, name, .{}), a);
+    _ = try inst.activate(&try oneJob(a, try signalJob(a, "poke", .{})), a);
+    const cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{} }), a));
+    // The workflow completed as canceled; only the handler is left, blocked on its local.
+    try testing.expect(cmds[cmds.len - 1].variant.? == .cancel_workflow_execution);
+    try testing.expectEqual(@as(usize, 1), inst.sched.live);
+    try testing.expectEqual(@as(usize, 0), recorder.count);
+    try testing.expectEqual(@as(usize, 0), inst.teardown());
+    try testing.expectEqual(@as(usize, 0), inst.sched.retained);
+    try testing.expectEqual(@as(usize, 0), inst.sched.parked);
+    if (!must_park and inst.wio.futex_parks == 0) {
+        try testing.expectEqual(@as(usize, 0), recorder.count);
+        inst.destroy();
+        return;
+    }
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expectEqualStrings("workflow coroutines blocked on a std.Io Mutex, Condition, Event, Semaphore or Queue that was on the stack of a coroutine that had already returned were freed on eviction without running their defers; keep a primitive that other coroutines wait on in the run's memory (workflow.Context.allocator), or have its waiters finish before the function that holds it returns", recorder.message);
+    try testing.expectEqualStrings("1", recorder.get("count").?);
+    inst.destroy();
+}
+
+test "eviction parks a handler blocked on a Condition local to a workflow that returned on cancel_workflow" {
+    try expectFramePrimitiveEvicted(FramePrimitiveConditionWf.registered, "FramePrimitiveCondition", true);
+}
+
+test "eviction parks a handler blocked on a full Queue local to a workflow that returned on cancel_workflow" {
+    // The putter's futex wait is on the Condition in its own frame (std.Io's `Put`); only the
+    // Queue's mutex and putter list are in the gone frame, and an uncontended Mutex never calls
+    // the Io, so eviction can't see them. The cancel's cleanup relocks that mutex: it parks
+    // when the overwritten word reads as locked (as under Thread Sanitizer), and otherwise
+    // takes it and goes on over whatever the frame holds now.
+    try expectFramePrimitiveEvicted(FramePrimitiveQueueWf.registered, "FramePrimitiveQueue", false);
+}
+
+// FramePrimitive's shape with an Event, but another coroutine whose own frame is present waits
+// for the one blocked on the workflow's local: the handler that started it (a future it
+// awaits, or a case of a Select of its own it cancels), or a handler that relocks a Mutex in
+// the run's memory that the blocked one holds. Eviction parks the blocked one, which never
+// finishes or unlocks; the other must still not be left waiting for it forever, or
+// `teardown` leaves it alive and its stack leaks. Canceling an Event wait touches nothing in
+// the Event, so before the parking these all ended cleanly.
+const AwaitedFramePrimitive = struct {
+    const Poke = workflow.SignalDef("poke", fn () void);
+    const Hold = workflow.SignalDef("hold", fn () void);
+    const State = struct {
+        io: std.Io,
+        event: ?*std.Io.Event = null,
+        /// In the run's memory, shared by two handlers.
+        lock: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+    };
+    const Done = union(enum) { waited: bool };
+
+    fn waitEvent(st: *State) void {
+        st.event.?.wait(st.io) catch return;
+    }
+
+    fn waitEventCase(st: *State) bool {
+        waitEvent(st);
+        return true;
+    }
+
+    fn awaitFuture(st: *State) void {
+        var f = st.io.async(waitEvent, .{st});
+        f.await(st.io);
+    }
+
+    fn awaitSelect(st: *State) void {
+        var buf: [1]Done = undefined;
+        var select: std.Io.Select(Done) = .init(st.io, &buf);
+        defer select.cancelDiscard();
+        select.async(.waited, waitEventCase, .{st});
+        _ = select.await() catch return;
+    }
+
+    /// Waits on the shared Condition; canceled, std.Io relocks `lock` uncancelably.
+    fn waitShared(st: *State) void {
+        st.lock.lock(st.io) catch return;
+        defer st.lock.unlock(st.io);
+        st.cond.wait(st.io, &st.lock) catch return;
+    }
+
+    /// Holds `lock` while it waits on the workflow's local Event.
+    fn holdLock(st: *State) void {
+        st.lock.lockUncancelable(st.io);
+        defer st.lock.unlock(st.io);
+        waitEvent(st);
+    }
+
+    fn lockWorkflow(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var event: std.Io.Event = .unset;
+        const st = try ctx.allocator().create(State);
+        st.* = .{ .io = io, .event = &event };
+        try ctx.setSignalHandlerWithOptions(Poke, st, waitShared, FramePrimitive.quiet);
+        try ctx.setSignalHandlerWithOptions(Hold, st, holdLock, FramePrimitive.quiet);
+        try io.sleep(.fromSeconds(3600), .awake);
+        return "done";
+    }
+
+    fn run(ctx: *workflow.Context, handler: fn (*State) void) ![]const u8 {
+        const io = ctx.io();
+        var event: std.Io.Event = .unset;
+        const st = try ctx.allocator().create(State);
+        st.* = .{ .io = io, .event = &event };
+        try ctx.setSignalHandlerWithOptions(Poke, st, handler, FramePrimitive.quiet);
+        try io.sleep(.fromSeconds(3600), .awake);
+        return "done";
+    }
+
+    fn futureWorkflow(ctx: *workflow.Context) ![]const u8 {
+        return run(ctx, awaitFuture);
+    }
+
+    fn selectWorkflow(ctx: *workflow.Context) ![]const u8 {
+        return run(ctx, awaitSelect);
+    }
+};
+const AwaitedFramePrimitiveFutureWf = workflow.Def("AwaitedFramePrimitiveFuture", AwaitedFramePrimitive.futureWorkflow);
+const AwaitedFramePrimitiveSelectWf = workflow.Def("AwaitedFramePrimitiveSelect", AwaitedFramePrimitive.selectWorkflow);
+const AwaitedFramePrimitiveLockWf = workflow.Def("AwaitedFramePrimitiveLock", AwaitedFramePrimitive.lockWorkflow);
+
+fn expectAwaitedFramePrimitiveEvicted(registered: anytype, name: []const u8, hold: bool) !void {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+    defer recorder.arena.deinit();
+    const inst = try create(testing.allocator, registered, .{ .logger = recorder.sink() });
+    _ = try inst.activate(&try initActivation(a, name, .{}), a);
+    _ = try inst.activate(&try oneJob(a, try signalJob(a, "poke", .{})), a);
+    if (hold) _ = try inst.activate(&try oneJob(a, try signalJob(a, "hold", .{})), a);
+    const cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{} }), a));
+    // The workflow completed as canceled; two coroutines are left.
+    try testing.expect(cmds[cmds.len - 1].variant.? == .cancel_workflow_execution);
+    try testing.expectEqual(@as(usize, 2), inst.sched.live);
+    const left = inst.teardown();
+    inst.destroy();
+    try testing.expectEqual(@as(usize, 0), left);
+}
+
+test "eviction does not leave a handler awaiting a future it started that is blocked on an Event local to a workflow that returned on cancel_workflow" {
+    try expectAwaitedFramePrimitiveEvicted(AwaitedFramePrimitiveFutureWf.registered, "AwaitedFramePrimitiveFuture", false);
+}
+
+test "eviction does not leave a handler canceling its Select whose case is blocked on an Event local to a workflow that returned on cancel_workflow" {
+    try expectAwaitedFramePrimitiveEvicted(AwaitedFramePrimitiveSelectWf.registered, "AwaitedFramePrimitiveSelect", false);
+}
+
+test "eviction does not leave a handler relocking a Mutex held by a handler blocked on an Event local to a workflow that returned on cancel_workflow" {
+    try expectAwaitedFramePrimitiveEvicted(AwaitedFramePrimitiveLockWf.registered, "AwaitedFramePrimitiveLock", true);
 }
 
 // Two coroutines wait on one future: first a coroutine started with `io.async`, which nothing
