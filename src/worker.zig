@@ -425,11 +425,9 @@ pub const Worker = struct {
     /// The sessions this worker holds, while `run` is active with `options.sessions`.
     session_host: ?*SessionHost = null,
     /// The process's first read of the executable's debug info, when this worker started it
-    /// (`warmDebugInfo`). `deinit` joins it; `run` doesn't, so that `stop` ends `run` at once.
+    /// (`warmDebugInfo`). `deinit` joins it; `run` neither waits for it nor joins it, so the
+    /// worker polls at once and `stop` ends `run` at once.
     debug_info_read: ?Io.Future(void) = null,
-    /// Set when `debug_info_read` ends and by `stop`: wakes `run`'s wait for the read. Never
-    /// reset (`awaitDebugInfo`).
-    debug_info_wake: Io.Event = .unset,
 
     pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{OutOfMemory}!Worker {
         return .{ .gpa = gpa, .io = io, .client = client, .task_queue = try gpa.dupe(u8, task_queue), .options = options };
@@ -706,10 +704,14 @@ pub const Worker = struct {
         const registered: Registered = .{ .workflows = w.hasWorkflows(), .activities = w.hasActivities(), .nexus = w.hasNexusServices() };
         try checkOptions(w.logger(), w.options, w.task_queue, registered);
         const strategy = try w.versioningStrategy();
-        // Read while the worker connects and creates its core; `awaitDebugInfo` waits for it
-        // before the worker polls, so no activity fails before it is done.
+        // Read in the background, from while the worker connects: the worker doesn't wait for
+        // it before it polls, as the first read can take seconds on a loaded machine and a
+        // task's deadline (a Nexus operation's or activity's schedule-to-close) counts from
+        // before the worker polls. A failure's stack trace that needs the debug info before
+        // the read ends waits only for what is left of it (`failure.addressesText` takes the
+        // reader's lock).
         if (w.readsDebugInfo() and w.debug_info_read == null and !debug_info_warm.load(.acquire))
-            w.debug_info_read = io_tasks.concurrent(w.io, warmDebugInfo, .{w}) catch null;
+            w.debug_info_read = io_tasks.concurrent(w.io, warmDebugInfo, .{}) catch null;
         var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
         defer w.gpa.free(nondeterminism_types);
@@ -802,7 +804,6 @@ pub const Worker = struct {
             w.stop_mutex.unlock(w.io);
         }
         // Even after a stop, the loops must poll to observe shutdown before Core can finalize.
-        const debug_ready = w.awaitDebugInfo();
         var workflows_done = if (w.hasWorkflows()) try io_tasks.concurrent(w.io, workflowLoop, .{ w, core }) else null;
         // Once a loop polls a core, returning early would free the core worker under it: shut
         // down like a normal stop, drain every poller (finalizing waits for each to return
@@ -840,7 +841,7 @@ pub const Worker = struct {
             activityLoop(w, c.core, c.task_queue);
         }
         start_settled = true;
-        if (w.settleStart(debug_ready and start_failed == null)) {
+        if (w.settleStart(start_failed == null)) {
             w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
             if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
         } else if (start_failed == null) {
@@ -900,23 +901,6 @@ pub const Worker = struct {
     /// info (`warmDebugInfo`).
     fn readsDebugInfo(w: *const Worker) bool {
         return w.options.failure_stack_traces and @errorReturnTrace() != null;
-    }
-
-    /// Waits until the executable's debug info is read (`warmDebugInfo`), or until `stop`;
-    /// false when stopped first. `run` calls it before it polls, so no failed activity's
-    /// completion waits for the read (bead temporal-sdk-zig-d51.1.34), and `stop` still ends
-    /// `run` at once. Reads it here when it couldn't start beside the worker.
-    fn awaitDebugInfo(w: *Worker) bool {
-        if (!w.readsDebugInfo()) return true;
-        if (w.debug_info_read == null and !debug_info_warm.load(.acquire)) warmDebugInfo(w);
-        // Never reset: both conditions only turn true, and each is stored before the event is
-        // set (`warmDebugInfo`, `stop`), so a set event means one of them holds. A reset here
-        // could be ordered after a set and lose it (store buffering on x86-TSO).
-        while (true) {
-            if (debug_info_warm.load(.acquire)) return true;
-            if (w.stopping.load(.acquire)) return false;
-            w.debug_info_wake.waitUncancelable(w.io);
-        }
     }
 
     /// Reports a poll loop that couldn't start while others already poll, and shuts every
@@ -1236,10 +1220,8 @@ pub const Worker = struct {
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
         w.stop_requested = true;
-        // Sets `stopping`, which a wait for the client's first connection or for the debug
-        // info (`awaitDebugInfo`) checks once woken.
+        // Sets `stopping`, which a wait for the client's first connection checks once woken.
         w.shutDownLocked();
-        w.debug_info_wake.set(w.io);
         if (w.waiting_for_connection) w.client.wakeConnecting();
     }
 
@@ -1250,10 +1232,8 @@ pub const Worker = struct {
         for (w.core_ptrs) |p| if (p) |ptr| bridge.c.temporal_core_worker_initiate_shutdown(ptr);
     }
 
-    /// Ends the current run without stopping the Worker: a later `run` polls again. Sets
-    /// neither `stop_requested` nor `debug_info_wake` (with `stopping` reset by the next run,
-    /// a set event would make `awaitDebugInfo` spin); it runs only once polling has started,
-    /// after `awaitDebugInfo` returned.
+    /// Ends the current run without stopping the Worker: a later `run` polls again. Doesn't
+    /// set `stop_requested`; it runs only once polling has started.
     fn shutDownRun(w: *Worker) void {
         w.stop_mutex.lockUncancelable(w.io);
         defer w.stop_mutex.unlock(w.io);
@@ -2730,8 +2710,8 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
         // Copied before anything else can return an error and add to the trace.
         const trace = if (w.options.failure_stack_traces) try failure_mod.captureTrace(a, @errorReturnTrace()) else &.{};
         var f = if (ctx.pending_failure) |p| try failure_mod.application(a, p) else try failure_mod.fromError(a, err);
-        // The worker read the debug info before it polled (`warmDebugInfo`): this only looks
-        // the addresses up.
+        // The worker started reading the debug info when it started (`warmDebugInfo`): this
+        // only looks the addresses up, or waits for what is left of that read.
         f.stack_trace = try failure_mod.addressesText(a, trace);
         if (failure_mod.applicationCategory(f) == .benign)
             ctx.logger_.debug("Activity failed", .{ .Error = f.message })
@@ -2748,15 +2728,16 @@ fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !resu
 var debug_info_warm: std.atomic.Value(bool) = .init(false);
 
 /// Reads the executable's debug info for stack traces (`failure.addressesText`), so a failed
-/// activity doesn't, then wakes `w`'s `run` (`Worker.awaitDebugInfo`). The first read loads
-/// and parses the debug info, and its time grows with the executable: bead
+/// activity doesn't read it all itself. The first read loads and parses the debug info, and
+/// its time grows with the executable and with the machine's load: bead
 /// temporal-sdk-zig-d51.1.34 measured 0.6 s alone and 2.1 s within the unit tests on an
 /// Apple-silicon Mac in Debug, all of it on the failed activity's thread before its
 /// completion, and on an x86_64 macOS runner the activity's 10 s StartToClose timeout ran
-/// out first. `Worker.run` starts it while the worker connects and doesn't poll before it
-/// ends; `Worker.deinit` joins it.
-noinline fn warmDebugInfo(w: *Worker) void {
-    defer w.debug_info_wake.set(w.io);
+/// out first. `Worker.run` starts it in the background when the worker starts and polls
+/// without waiting for it: bead temporal-sdk-zig-ww7 measured it at up to 10.8 s under load,
+/// which, waited for before polling, used up a Nexus operation's 10 s schedule-to-close. A
+/// failure's trace taken meanwhile waits for the rest of it. `Worker.deinit` joins it.
+noinline fn warmDebugInfo() void {
     defer debug_info_warm.store(true, .release);
     // Scratch that belongs to no worker or activity, freed here.
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
