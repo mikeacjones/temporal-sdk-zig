@@ -201,7 +201,7 @@ pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{
 /// the unit tests on an Apple-silicon Mac, with every allocation of the process waiting
 /// behind it, and on an x86_64 macOS runner it outlasted the activity's 10 s StartToClose
 /// timeout. With an instance of its own the SDK neither waits for nor holds std's mutex, and
-/// the worker loads it ahead of the first failure (`worker.zig`'s `warmDebugInfo`). It is
+/// the worker starts loading it as it starts (`worker.zig`'s `warmDebugInfo`). It is
 /// never freed, like std's.
 var sdk_debug_info: if (std.debug.SelfInfo == void) void else std.debug.SelfInfo = if (std.debug.SelfInfo == void) {} else .init;
 
@@ -1121,9 +1121,8 @@ const DebugInfoLock = struct {
 /// An activity that fails while the executable's debug info is still being read for the first
 /// time: `SlowFirstRead`'s test holds the SDK's debug info reader the way a slow first load
 /// does, from before the worker starts, until the worker has connected and created its core.
-/// What is left of `Worker.run` then is the wait for that read (a cold read), or, when an
-/// earlier test of the process already read the debug info, the polling that runs the
-/// activity.
+/// The worker polls without waiting for the read, so the activity may fail while the reader
+/// is held; its stack trace then waits for the read.
 const SlowFirstRead = struct {
     const activity_mod = @import("activity.zig");
     const workflow_mod = @import("workflow.zig");
@@ -1168,11 +1167,10 @@ const SlowFirstRead = struct {
         return w.core_ptrs[0] != null;
     }
 
-    /// Holds the SDK's reader until `w` has created its core, so that only the wait for the
-    /// read is left of starting it. It does not wait for the activity's failure: `Worker.run`
-    /// waits for the read before it polls, so the failure cannot arrive while the lock is
-    /// held. Released early when `seen` is set (the test's error paths set it), and never
-    /// held past `hold_limit`. Allocates nothing while it holds the lock.
+    /// Holds the SDK's reader until `w` has created its core. It does not wait for the
+    /// activity's failure, which waits for the reader when it comes first. Released early
+    /// when `seen` is set (the test's error paths set it), and never held past `hold_limit`.
+    /// Allocates nothing while it holds the lock.
     fn hold(w: *worker_mod.Worker) void {
         const io = std.Options.debug_io;
         const mutex = DebugInfoLock.mutex();
@@ -1279,9 +1277,9 @@ test "a worker stopped before run returns from run at once while the executable'
     try result;
 }
 
-/// A worker stopped after it connected and created its core, while it waits for the first
-/// read of the executable's debug info before it polls: `WaitingForRead`'s test holds the
-/// SDK's debug info reader the way a slow first load does.
+/// A worker stopped after it connected and created its core, while the process's first read
+/// of the executable's debug info is still running: `WaitingForRead`'s test holds the SDK's
+/// debug info reader the way a slow first load does.
 const WaitingForRead = struct {
     /// How long the test holds the reader at most, as a first load on a slow runner would.
     const hold_limit: std.Io.Duration = .fromSeconds(12);
@@ -1301,7 +1299,7 @@ const WaitingForRead = struct {
     }
 };
 
-test "a worker stopped while it waits for the executable's debug info before polling returns from run at once" {
+test "a worker stopped while the process's first read of its debug info is still running returns from run at once" {
     if (comptime !DebugInfoLock.holdable) return error.SkipZigTest;
     if (@errorReturnTrace() == null) return error.SkipZigTest;
     const worker_mod = @import("worker.zig");
@@ -1318,7 +1316,7 @@ test "a worker stopped while it waits for the executable's debug info before pol
     defer WaitingForRead.returned.set(testing.io);
     try WaitingForRead.held.wait(testing.io);
     var running = try testing.io.concurrent(worker_mod.Worker.run, .{&w});
-    // Until `run` has connected and created its core: what is left is the wait for the read.
+    // Until `run` has connected and created its core.
     const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
     while (true) {
         const created = created: {
@@ -1340,19 +1338,16 @@ test "a worker stopped while it waits for the executable's debug info before pol
     const waited = start.durationTo(std.Io.Clock.awake.now(testing.io));
     WaitingForRead.returned.set(testing.io);
     if (waited.nanoseconds >= 5 * std.time.ns_per_s) {
-        std.debug.print("run took {d} ms to return after stop while it waited for the debug info\n", .{waited.toMilliseconds()});
+        std.debug.print("run took {d} ms to return after stop while the debug info was loading\n", .{waited.toMilliseconds()});
         return error.TestUnexpectedResult;
     }
     try result;
-    // A worker that started the process's first read, which the test held, never polled. In
-    // a process that read the debug info before, the worker polled and `stop` ended that.
-    if (w.debug_info_read != null) try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
 }
 
 /// A worker with an activity registered, stopped after it connected and created its core,
-/// while it waits for the first read of the executable's debug info before it polls:
+/// while the process's first read of the executable's debug info is still running:
 /// `StoppedActivityWorker`'s test holds the SDK's debug info reader the way a slow first load
-/// does. The worker's core never polled for activity tasks.
+/// does.
 const StoppedActivityWorker = struct {
     const activity_mod = @import("activity.zig");
     const worker_mod = @import("worker.zig");
@@ -1386,7 +1381,7 @@ const StoppedActivityWorker = struct {
     }
 };
 
-test "a worker with an activity stopped while it waits for the executable's debug info before polling returns from run" {
+test "a worker with an activity stopped while the process's first read of its debug info is still running returns from run" {
     if (comptime !DebugInfoLock.holdable) return error.SkipZigTest;
     if (@errorReturnTrace() == null) return error.SkipZigTest;
     const worker_mod = StoppedActivityWorker.worker_mod;
@@ -1403,7 +1398,7 @@ test "a worker with an activity stopped while it waits for the executable's debu
     defer StoppedActivityWorker.returned.set(testing.io);
     try StoppedActivityWorker.held.wait(testing.io);
     var running = try testing.io.concurrent(StoppedActivityWorker.run, .{&w});
-    // Until `run` has connected and created its core: what is left is the wait for the read.
+    // Until `run` has connected and created its core.
     const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
     while (true) {
         const created = created: {
@@ -1425,7 +1420,7 @@ test "a worker with an activity stopped while it waits for the executable's debu
             // Nothing can free a hung worker: end the environment's server first, so it doesn't
             // outlive the test's process.
             env.server.dev.stop(testing.io);
-            std.debug.panic("Worker.run didn't return within {d} s of stop: a worker with an activity, stopped while it waited for the debug info, hangs", .{StoppedActivityWorker.return_limit.toSeconds()});
+            std.debug.panic("Worker.run didn't return within {d} s of stop: a worker with an activity, stopped while the debug info was loading, hangs", .{StoppedActivityWorker.return_limit.toSeconds()});
         },
         else => |e| return e,
     };

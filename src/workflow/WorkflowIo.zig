@@ -17,6 +17,29 @@
 //! `swapCancelProtection`. Delivering it consumes the request; `recancel` re-arms it. A wait
 //! that is both woken and canceled before its coroutine runs again returns `error.Canceled`;
 //! a futex wake it was given goes on to the next waiter on the same address.
+//!
+//! Eviction (`evicting`, set by `Instance.teardown`) cancels every unfinished coroutine
+//! (`cancelAll`) and ends them children first, since a coroutine's children may point into
+//! its frames (a Select's cases put their results into the Select). While it is set, a
+//! coroutine doesn't go on from a wait or `checkCancel` while coroutines it started are
+//! unfinished (`Scheduler.joinChildren`), and a group member whose `std.Io.Group` was in a
+//! frame that is gone parks (`Scheduler.park`) instead of going on, to be freed without its
+//! defers. Once the workflow function has returned, and during eviction, no coroutine's
+//! stack is freed or reused before eviction ends (`Scheduler.keep_finished`), so a coroutine
+//! that points into the frame of one that finished, without descending from it, writes into
+//! memory nothing else uses. That makes a late write (a Select case's result into a buffer
+//! there) harmless; it doesn't make the frame's contents valid: a `std.Io.Queue` or Mutex
+//! that a returned function kept in its frame has been overwritten by what ran after it.
+//!
+//! Known limits, each undefined in normal operation already:
+//! - The frame check can't see a frame that was popped and then covered again by a deeper
+//!   call of the same coroutine.
+//! - A coroutine that keeps starting an un-awaited child and returning (a relay) keeps one
+//!   stack per finished link for as long as the chain's newest link lives; the memory limit
+//!   counts them.
+//! - A pointer from a coroutine that does not descend from the owner into the stack of a
+//!   coroutine that finished while the workflow function was still running is not protected:
+//!   that stack was released when its owner finished.
 
 const WorkflowIo = @This();
 
@@ -63,6 +86,12 @@ read_only: bool = false,
 /// The first coroutine start that failed. Sticky: never cleared, since the run already went
 /// on differently than it would have with the coroutine started.
 start_failure: ?StartFailure = null,
+/// Set by eviction (`Instance.teardown`) and never cleared. While set, a coroutine does not go
+/// on from a wait or from `checkCancel` while coroutines it started are unfinished, and a
+/// group member whose Io.Group is in a frame that is gone parks instead of going on.
+evicting: bool = false,
+/// How many cancel requests a wait or `checkCancel` has delivered as error.Canceled.
+cancels_delivered: u64 = 0,
 
 /// Read-only code (a query handler, an update validator) run by the host between
 /// `beginReadOnly` and `endReadOnly`. The section belongs to the coroutine it began on, or to
@@ -175,6 +204,17 @@ pub fn cancelTask(w: *WorkflowIo, task: *Task) void {
     w.requestCancel(task);
 }
 
+/// Requests cancellation of every unfinished coroutine started through this Io, in start
+/// order. Call it outside any coroutine; `run` then lets them act on it.
+pub fn cancelAll(w: *WorkflowIo) void {
+    assert(w.scheduler.currentFiber() == null);
+    var it = w.scheduler.firstLive();
+    while (it) |f| : (it = f.live_next) {
+        const task: *Task = @ptrCast(@alignCast(f.user orelse continue));
+        w.requestCancel(task);
+    }
+}
+
 /// A blocking point for SDK code built on this Io (activity futures, signals): create it on
 /// the waiting coroutine with `newWait`, block with `waitFor`, and resume it with `wake`.
 /// `reason` says what it waits on, for `Task.waiting_on`.
@@ -279,11 +319,28 @@ pub const Task = struct {
     waiting_on: ?*const Wait = null,
     group: ?*GroupState = null,
     group_next: ?*Task = null,
+    /// For a group member: the address of its std.Io.Group, and where that is.
+    group_addr: usize = 0,
+    group_home: GroupHome = .memory,
     /// Allocation backing this Task, its context, and its result.
     memory: []u8,
     memory_align: Alignment,
 
     const Kind = enum { future, group, detached };
+
+    pub const GroupHome = union(enum) {
+        /// Not on any coroutine stack (the run's arena, static memory).
+        memory,
+        /// On the stack of this fiber: the coroutine that started the member, or one that
+        /// started that coroutine, directly or through coroutines that have since finished.
+        /// `Fiber.parent` links keep its header mapped while the member is unfinished.
+        stack: *Fiber,
+        /// On the stack of a coroutine that is none of those (a handler adding to a Group of
+        /// the workflow function, through state in the run's arena). That coroutine's stack is
+        /// not kept for the member, so `fiber` may dangle: it is only compared, never followed,
+        /// until `stackOwner` finds the same header with the same `id` (see `groupFrameGone`).
+        foreign: struct { fiber: *const Fiber, id: u32 },
+    };
 };
 
 /// A coroutine's pending block: woken by futexWake, a task finishing, a timer, or a cancel.
@@ -292,6 +349,9 @@ pub const Wait = struct {
     woken: bool = false,
     /// Set when `futexWake` chose this wait, so a wait that then fails can pass the wake on.
     futex_woken: bool = false,
+    /// The address `futexWake` woke this wait for (`futex_ptr` is cleared by then), so a wait
+    /// whose coroutine parks at eviction can pass the wake on.
+    futex_woken_ptr: ?*const u32 = null,
     // Futex wait list link and address.
     futex_ptr: ?*const u32 = null,
     next: ?*Wait = null,
@@ -351,7 +411,12 @@ fn createTask(
     };
     @memcpy(task.context, context);
     errdefer w.destroyTask(task);
-    task.fiber = w.scheduler.spawn(name, taskMain, .{ w, task }) catch return error.StackUnavailable;
+    // A top-level task (a handler, started while the root runs) holds no pointer into the
+    // stack of the coroutine running when it starts, so that stack isn't kept for it.
+    task.fiber = (if (kind == .detached)
+        w.scheduler.spawnDetached(name, taskMain, .{ w, task })
+    else
+        w.scheduler.spawn(name, taskMain, .{ w, task })) catch return error.StackUnavailable;
     task.fiber.user = task;
     return task;
 }
@@ -501,9 +566,12 @@ fn block(w: *WorkflowIo, wait: *Wait, cancelable: bool) Io.Cancelable!void {
     // blocks its own coroutine (and only that one), and its query or update fails afterwards.
     if (!wait.woken) _ = w.refuse("a wait that can't be refused (an uncancelable std.Io wait, Future.await, Group.cancel)");
     while (true) {
+        // First: during eviction no wake or cancel lets it go on while its children run.
+        w.holdForEviction(wait);
         if (cancelable) if (task) |t| {
             if (t.cancel_requested and t.cancel_protection == .unblocked) {
                 t.cancel_requested = false;
+                w.cancels_delivered += 1;
                 return error.Canceled;
             }
         };
@@ -518,6 +586,69 @@ fn block(w: *WorkflowIo, wait: *Wait, cancelable: bool) Io.Cancelable!void {
         if (current) |t| t.waiting_on = null;
         if (task) |t| t.blocked_in = null;
     }
+}
+
+/// During eviction, keeps the running coroutine from going on while coroutines it started are
+/// unfinished, so their pointers into its frames stay valid, and parks a group member whose
+/// Group's frame is gone, so it never touches that frame. Wakes meanwhile (its own wait's, a
+/// cancel's) only bring it back here. Does nothing outside eviction and outside a coroutine.
+///
+/// `wait` is the wait being blocked in, if any. A futex wake goes to a single waiter (a
+/// Mutex.unlock wakes one), so the invariant is: a coroutine that is held or parked is not on
+/// the futex list and keeps no futex wake it was given. Before either, `releaseFutexWait`
+/// takes its wait off the list and passes on a wake it got; otherwise the wake would stay
+/// with a coroutine that cannot act on it, maybe until a child queued behind it on the same
+/// primitive exits, which then never happens.
+fn holdForEviction(w: *WorkflowIo, wait: ?*Wait) void {
+    if (!w.evicting) return;
+    const t = w.currentTask() orelse return;
+    if (t.fiber.children > 0) {
+        if (wait) |wt| w.releaseFutexWait(wt);
+        w.settleOwedWake();
+        w.scheduler.joinChildren();
+    }
+    if (t.kind == .group and w.groupFrameGone(t)) {
+        if (wait) |wt| w.releaseFutexWait(wt);
+        w.settleOwedWake();
+        w.scheduler.park();
+    }
+}
+
+/// Takes a futex wait off the futex list before eviction holds or parks its coroutine, and
+/// owes a wake `futexWake` already gave it to the next waiter (`settleOwedWake` then pays it).
+/// A wait that was on the list counts as woken: if the hold ends, the futex wait returns as a
+/// spurious wake (or with error.Canceled when a cancel is pending), and the std.Io primitive
+/// checks its state and waits again, at the back of the list. Does nothing for other waits.
+fn releaseFutexWait(w: *WorkflowIo, wait: *Wait) void {
+    if (wait.futex_ptr != null) {
+        w.futexRemove(wait);
+        wait.woken = true;
+    }
+    if (wait.futex_woken) if (wait.futex_woken_ptr) |ptr| {
+        wait.futex_woken = false;
+        w.settleOwedWake();
+        w.owed_wake = ptr;
+    };
+}
+
+/// Whether the frame that held a group member's std.Io.Group is gone. The `sp` comparisons
+/// are valid because the owner is suspended whenever the member runs. A frame popped and then
+/// covered again by a deeper call of the same coroutine looks present.
+///
+/// A `.foreign` Group is looked up again now rather than judged at start: the coroutine that
+/// holds it may still be waiting in that frame (to cancel the Group in a defer). It is present
+/// only if `stackOwner` finds the very fiber recorded at start (same header, same `id`, so not
+/// a later fiber that reused the stack), still unfinished, with the Group above its `sp`.
+fn groupFrameGone(w: *const WorkflowIo, t: *const Task) bool {
+    return switch (t.group_home) {
+        .memory => false,
+        .foreign => |rec| {
+            const owner = w.scheduler.stackOwner(t.group_addr) orelse return true;
+            if (owner != rec.fiber or owner.id != rec.id) return true;
+            return owner.state == .done or t.group_addr < owner.sp;
+        },
+        .stack => |owner| owner.state == .done or t.group_addr < owner.sp,
+    };
 }
 
 fn newWait(w: *WorkflowIo, reason: Wait.Reason) Wait {
@@ -722,6 +853,13 @@ fn startGroupTask(
     const slot: **const fn (context: *const anyopaque) void = @ptrCast(@alignCast(task.result.ptr));
     slot.* = start;
     task.group = g;
+    task.group_addr = @intFromPtr(group);
+    task.group_home = home: {
+        const owner = w.scheduler.stackOwner(task.group_addr) orelse break :home .memory;
+        var it = w.scheduler.currentFiber();
+        while (it) |f| : (it = f.parent) if (f == owner) break :home .{ .stack = owner };
+        break :home .{ .foreign = .{ .fiber = owner, .id = owner.id } };
+    };
     // Append so cancellation order matches start order.
     var link = &g.head;
     while (link.*) |t| link = &t.group_next;
@@ -816,9 +954,11 @@ fn swapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) Io.Canc
 
 fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
     const w = self(userdata);
+    w.holdForEviction(null);
     const t = w.ownCancelTask() orelse return;
     if (t.cancel_requested and t.cancel_protection == .unblocked) {
         t.cancel_requested = false;
+        w.cancels_delivered += 1;
         return error.Canceled;
     }
 }
@@ -902,6 +1042,7 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
         if (wait.futex_ptr == ptr) {
             w.futexRemove(wait);
             wait.futex_woken = true;
+            wait.futex_woken_ptr = ptr;
             w.wakeWait(wait);
             remaining -= 1;
         }
@@ -1449,6 +1590,355 @@ test "cancelTask delivers cancellation to a top-level coroutine" {
     e.fake.runAll(&e.wio);
     try testing.expectEqual(@as(?anyerror, error.Canceled), result);
     try testing.expectEqual(@as(usize, 0), e.sched.live);
+}
+
+/// Starts an `io.async` sleeper and a group member that sleeps, then returns without
+/// awaiting or canceling either.
+fn abandonSleepers(i: Io, future_result: *?anyerror, member_result: *?anyerror) void {
+    _ = i.async(sleepForever, .{ i, future_result });
+    var g: Io.Group = .init;
+    g.async(i, sleepForever, .{ i, member_result });
+}
+
+test "cancelAll cancels futures and group members their starter left behind" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    // The Task block of the future nobody awaits, and the group's state, are freed with the
+    // memory, as a run's arena frees them.
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var future_result: ?anyerror = error.Unset;
+    var member_result: ?anyerror = error.Unset;
+    _ = try wio.spawn("wf", abandonSleepers, .{ wio.io(), &future_result, &member_result });
+    wio.run();
+    try testing.expectEqual(@as(usize, 2), sched.live);
+    wio.cancelAll();
+    wio.run();
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    try testing.expectEqual(@as(?anyerror, error.Canceled), future_result);
+    try testing.expectEqual(@as(?anyerror, error.Canceled), member_result);
+    try testing.expectEqual(@as(u32, 2), fake.canceled);
+    try testing.expectEqual(@as(u64, 2), wio.cancels_delivered);
+    sched.deinit();
+}
+
+const SelectExits = struct {
+    const Case = union(enum) { slept: Io.Cancelable!void };
+
+    fn case(i: Io, order: *Trace) Io.Cancelable!void {
+        defer order.add(2);
+        try i.sleep(.fromSeconds(3600), .awake);
+    }
+
+    /// Returns on the cancel without canceling the case, which then puts its result into
+    /// `select` on this coroutine's stack.
+    fn starter(i: Io, order: *Trace) void {
+        defer order.add(1);
+        var buf: [1]Case = undefined;
+        var select: Io.Select(Case) = .init(i, &buf);
+        select.async(.slept, case, .{ i, order });
+        _ = select.await() catch return;
+    }
+};
+
+test "with evicting, a canceled coroutine goes on only once the Select case it started exits" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var order: Trace = .{};
+    _ = try wio.spawn("wf", SelectExits.starter, .{ wio.io(), &order });
+    wio.run();
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    try testing.expectEqualSlices(u32, &.{ 2, 1 }, order.items());
+    sched.deinit();
+}
+
+const HelperCase = struct {
+    /// Adds a case to its starter's Select, then returns while the case runs.
+    fn helper(sel: *Io.Select(SelectExits.Case), i: Io, order: *Trace) void {
+        sel.async(.slept, SelectExits.case, .{ i, order });
+    }
+
+    /// Owns the Select, has a helper add its case, and returns on the cancel without
+    /// canceling the case.
+    fn root(i: Io, order: *Trace) void {
+        defer order.add(1);
+        var buf: [1]SelectExits.Case = undefined;
+        var select: Io.Select(SelectExits.Case) = .init(i, &buf);
+        var h = i.async(helper, .{ &select, i, order });
+        h.await(i);
+        _ = select.await() catch return;
+    }
+};
+
+test "with evicting, a coroutine goes on only once a case its finished helper added exits" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var order: Trace = .{};
+    _ = try wio.spawn("wf", HelperCase.root, .{ wio.io(), &order });
+    wio.run();
+    // The helper finished; its stack is kept for the case it started.
+    try testing.expectEqual(@as(usize, 2), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.retained);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    try testing.expectEqualSlices(u32, &.{ 2, 1 }, order.items());
+    sched.deinit();
+}
+
+/// Starts a group member that sleeps, with the Group on this coroutine's stack, and returns.
+fn leaveMemberOnStack(i: Io, member_result: *?anyerror) void {
+    var g: Io.Group = .init;
+    g.async(i, sleepForever, .{ i, member_result });
+}
+
+/// Starts a group member that sleeps, in a Group the caller keeps, and returns.
+fn leaveMemberOf(i: Io, g: *Io.Group, member_result: *?anyerror) void {
+    g.async(i, sleepForever, .{ i, member_result });
+}
+
+test "with evicting, a group member whose Group was on the stack of a coroutine that returned parks" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var member_result: ?anyerror = error.Unset;
+    _ = try wio.spawn("wf", leaveMemberOnStack, .{ wio.io(), &member_result });
+    wio.run();
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.retained);
+    const member: *Task = @ptrCast(@alignCast(sched.firstLive().?.user.?));
+    try testing.expect(member.group_home == .stack);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // It parked on resuming, before the sleep returned: no code of its ran.
+    try testing.expectEqual(@as(?anyerror, error.Unset), member_result);
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.parked);
+    try testing.expectEqual(@as(usize, 0), sched.retained);
+    try testing.expectEqual(@as(u64, 0), wio.cancels_delivered);
+    try testing.expectEqual(@as(usize, 1), sched.abandonParked());
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    sched.deinit();
+}
+
+test "with evicting, a group member whose Group is in the run's memory exits after its starter returned" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    const g = try memory.allocator().create(Io.Group);
+    g.* = .init;
+    var member_result: ?anyerror = error.Unset;
+    _ = try wio.spawn("wf", leaveMemberOf, .{ wio.io(), g, &member_result });
+    wio.run();
+    const member: *Task = @ptrCast(@alignCast(sched.firstLive().?.user.?));
+    try testing.expect(member.group_home == .memory);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    try testing.expectEqual(@as(?anyerror, error.Canceled), member_result);
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    try testing.expectEqual(@as(usize, 0), sched.abandonParked());
+    sched.deinit();
+}
+
+const ForeignGroup = struct {
+    group: ?*Io.Group = null,
+    release: Io.Event = .unset,
+    member_result: ?anyerror = error.Unset,
+
+    /// Keeps a Group on its stack for `adder` until `release` is set, then returns without
+    /// canceling it.
+    fn owner(i: Io, st: *ForeignGroup) void {
+        var g: Io.Group = .init;
+        st.group = &g;
+        st.release.waitUncancelable(i);
+        st.group = null;
+    }
+
+    /// Adds a member to the Group of another coroutine, as a handler would.
+    fn adder(i: Io, st: *ForeignGroup) void {
+        st.group.?.async(i, sleepForever, .{ i, &st.member_result });
+    }
+};
+
+fn foreignGroupRun(release_owner: bool) !void {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: ForeignGroup = .{};
+    _ = try wio.spawn("owner", ForeignGroup.owner, .{ wio.io(), &st });
+    wio.run();
+    _ = try wio.spawn("adder", ForeignGroup.adder, .{ wio.io(), &st });
+    wio.run();
+    var it = sched.firstLive();
+    const member: *Task = while (it) |f| : (it = f.live_next) {
+        const t: *Task = @ptrCast(@alignCast(f.user.?));
+        if (t.kind == .group) break t;
+    } else return error.NoMember;
+    try testing.expect(member.group_home == .foreign);
+    if (release_owner) {
+        // The owner returns: its stack, and the Group in it, are gone.
+        st.release.set(wio.io());
+        wio.run();
+    }
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    if (release_owner) {
+        // No code of the member ran after eviction started: it parked.
+        try testing.expectEqual(@as(?anyerror, error.Unset), st.member_result);
+        try testing.expectEqual(@as(usize, 1), sched.parked);
+        try testing.expectEqual(@as(usize, 1), sched.abandonParked());
+    } else {
+        // The owner still waits in the Group's frame, so the member ran its cancel to the end.
+        try testing.expectEqual(@as(?anyerror, error.Canceled), st.member_result);
+        try testing.expectEqual(@as(usize, 0), sched.parked);
+        st.release.set(wio.io());
+        wio.run();
+    }
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    sched.deinit();
+}
+
+test "with evicting, a member of another coroutine's Group exits while that coroutine waits in its frame" {
+    try foreignGroupRun(false);
+}
+
+test "with evicting, a member of another coroutine's Group parks once that coroutine returned" {
+    try foreignGroupRun(true);
+}
+
+const HeldWaker = struct {
+    m: Io.Mutex = .init,
+    root_locked: bool = false,
+    child_locked: bool = false,
+
+    /// Holds the Mutex until canceled, then unlocks it, handing its one wake to the first waiter.
+    fn holder(i: Io, st: *HeldWaker) void {
+        st.m.lockUncancelable(i);
+        defer st.m.unlock(i);
+        i.sleep(.fromSeconds(3600), .awake) catch {};
+    }
+
+    fn child(i: Io, st: *HeldWaker) void {
+        st.m.lockUncancelable(i);
+        defer st.m.unlock(i);
+        st.child_locked = true;
+    }
+
+    /// Starts a future that queues for the Mutex behind this coroutine's own uncancelable
+    /// lock (the shape of the relock in Condition.wait's defer), and never awaits it.
+    fn root(i: Io, st: *HeldWaker) void {
+        _ = i.async(child, .{ i, st });
+        st.m.lockUncancelable(i);
+        defer st.m.unlock(i);
+        st.root_locked = true;
+    }
+};
+
+test "with evicting, a starter held behind its child passes on the futex wake it was given" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: HeldWaker = .{};
+    _ = try wio.spawn("holder", HeldWaker.holder, .{ wio.io(), &st });
+    _ = try wio.spawn("root", HeldWaker.root, .{ wio.io(), &st });
+    wio.run();
+    // The root waits for the Mutex, its future behind it.
+    try testing.expectEqual(@as(usize, 3), sched.live);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // The holder's unlock woke the root, which is held until the future exits; the wake went
+    // on to the future, and the root then took the Mutex itself.
+    try testing.expect(st.child_locked);
+    try testing.expect(st.root_locked);
+    try testing.expectEqual(@as(usize, 0), sched.live);
+    sched.deinit();
+}
+
+const ParkedWaker = struct {
+    m: Io.Mutex = .init,
+    second_locked: bool = false,
+
+    /// Holds the Mutex until canceled, then unlocks it, handing its one wake to the first waiter.
+    fn holder(i: Io, st: *ParkedWaker) void {
+        st.m.lockUncancelable(i);
+        defer st.m.unlock(i);
+        i.sleep(.fromSeconds(3600), .awake) catch {};
+    }
+
+    fn lockOnce(i: Io, st: *ParkedWaker) void {
+        st.m.lockUncancelable(i);
+        st.m.unlock(i);
+    }
+
+    /// Starts a member that waits for the Mutex, with the Group on this stack, and returns.
+    fn root(i: Io, st: *ParkedWaker) void {
+        var g: Io.Group = .init;
+        g.async(i, lockOnce, .{ i, st });
+    }
+
+    fn second(i: Io, st: *ParkedWaker) void {
+        st.m.lockUncancelable(i);
+        defer st.m.unlock(i);
+        st.second_locked = true;
+    }
+};
+
+test "with evicting, a group member that parks passes on the futex wake it was given" {
+    var sched: Scheduler = .init(testing.allocator, .{ .stack_size = 256 * 1024 });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var fake: FakeHost = .{};
+    defer fake.deinit();
+    var wio: WorkflowIo = .init(memory.allocator(), &sched, fake.host(), 42);
+    var st: ParkedWaker = .{};
+    _ = try wio.spawn("holder", ParkedWaker.holder, .{ wio.io(), &st });
+    _ = try wio.spawn("root", ParkedWaker.root, .{ wio.io(), &st });
+    wio.run();
+    // Started after the member waits, so it queues for the Mutex behind it.
+    _ = try wio.spawn("second", ParkedWaker.second, .{ wio.io(), &st });
+    wio.run();
+    // The member waits for the Mutex ahead of `second`; its starter returned.
+    try testing.expectEqual(@as(usize, 3), sched.live);
+    wio.evicting = true;
+    wio.cancelAll();
+    wio.run();
+    // The holder's unlock woke the member, which parked; the wake went on to `second`.
+    try testing.expect(st.second_locked);
+    try testing.expectEqual(@as(usize, 1), sched.live);
+    try testing.expectEqual(@as(usize, 1), sched.parked);
+    try testing.expectEqual(@as(usize, 1), sched.abandonParked());
+    sched.deinit();
 }
 
 const SemaphoreState = struct {
