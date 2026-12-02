@@ -198,7 +198,13 @@ pub const Options = struct {
     /// (`failure_stack_traces`). Workflow code that runs longer (a loop that never waits, or
     /// a call that blocks outside the workflow's `std.Io`) fails that workflow task with an
     /// application failure of type `deadlock_failure_type`, whose message names the workflow
-    /// type and this limit, within about 1.25 times the limit. The worker logs one error with the workflow and run IDs,
+    /// type and this limit. The watchdog checks every quarter of the limit and fails the task
+    /// once checks spanning a whole limit have all found the code not returned, which is
+    /// within about 1.25 times the limit on a host that runs the worker's threads on time. A
+    /// stretch in which the host did not run the worker's threads (a paused virtual machine,
+    /// a throttled container, heavy load) counts as one check however long it lasted, so
+    /// detection then takes longer, and such a stall alone never fails a task. The worker
+    /// logs one error with the workflow and run IDs,
     /// and the run is evicted, so its next workflow task replays it from history. The
     /// workflow itself does not fail: the server retries the task. Only the first attempt's
     /// failure is reported to the server; code that gets stuck on later attempts sends no
@@ -1798,16 +1804,23 @@ pub const WorkflowRunner = struct {
         abandoned: bool = false,
         orphan: ?std.StringHashMapUnmanaged(CachedRun).KV = null,
 
-        /// Samples `switches` every quarter of the limit on the worker's real clock. A count
-        /// unchanged since it was first seen at least `limit` ago means the code hasn't
-        /// returned to the scheduler for at least that long. A sample that finds `sdk_work`
-        /// set starts the clock again, so that time isn't counted; SDK work begun and ended
-        /// between two samples is counted.
+        /// Samples `switches` every quarter of the limit. Gives up after consecutive samples,
+        /// a whole limit's worth, that each found the count unchanged and `sdk_work` clear.
+        /// A sample counts as one quarter however late it arrives: a host that kept the
+        /// watchdog from running kept workflow code from running too, so the time between
+        /// samples isn't read from a clock. A sample that finds `sdk_work` set or the count
+        /// changed starts the count again, so time in SDK work isn't counted; SDK work begun
+        /// and ended between two samples is counted.
         fn run(w: *Watch) void {
             const io = w.io;
-            const tick: Io.Clock.Duration = .{ .raw = .fromNanoseconds(@max(@divTrunc(w.limit.nanoseconds, 4), 1)), .clock = .awake };
+            const tick_ns: i96 = @max(@divTrunc(w.limit.nanoseconds, 4), 1);
+            const tick: Io.Clock.Duration = .{ .raw = .fromNanoseconds(tick_ns), .clock = .awake };
+            // Samples spanning a whole limit (4 for most limits). Compared as a count rather
+            // than as `quiet * tick_ns`, which could overflow near the largest `Io.Duration`.
+            const needed = @divCeil(w.limit.nanoseconds, tick_ns);
             var seen = w.switches.load(.acquire);
-            var since = Io.Clock.awake.now(io);
+            // Consecutive samples that found `seen` unchanged and `sdk_work` clear.
+            var quiet: i96 = 0;
             while (true) {
                 if (w.returned.waitTimeout(io, .{ .duration = tick })) |_| {
                     return;
@@ -1815,14 +1828,14 @@ pub const WorkflowRunner = struct {
                     error.Timeout => {},
                     error.Canceled => return,
                 }
-                const now = Io.Clock.awake.now(io);
                 const switches = w.switches.load(.acquire);
                 if (switches != seen or w.sdk_work.load(.acquire)) {
                     seen = switches;
-                    since = now;
+                    quiet = 0;
                     continue;
                 }
-                if (since.durationTo(now).nanoseconds < w.limit.nanoseconds) continue;
+                quiet += 1;
+                if (quiet < needed) continue;
                 // Returned between the timeout and now: it ran under the limit, or so close
                 // to it that answering normally is as right.
                 if (w.returned.isSet()) return;
@@ -8417,6 +8430,44 @@ const DeadlockTest = struct {
         }
     };
 
+    /// An Io whose timed futex waits stand in for a host that stops running the watchdog's
+    /// thread: the first sleeps `stall` before it waits, while `switches` stays as it is.
+    /// When `yields`, the second advances `switches`, as workflow code returning to the
+    /// scheduler once the host runs it again, and the third sets `returned`.
+    const StalledHost = struct {
+        var inner: Io = undefined;
+        var vtable: Io.VTable = undefined;
+        var waits: std.atomic.Value(u32) = .init(0);
+        var stall: Io.Duration = .zero;
+        var switches: *std.atomic.Value(u64) = undefined;
+        var returned: *Io.Event = undefined;
+        var yields: bool = false;
+
+        fn io(base: Io, options: struct { stall: Io.Duration, switches: *std.atomic.Value(u64), returned: *Io.Event, yields: bool }) Io {
+            inner = base;
+            waits.store(0, .release);
+            stall = options.stall;
+            switches = options.switches;
+            returned = options.returned;
+            yields = options.yields;
+            vtable = base.vtable.*;
+            vtable.futexWait = futexWait;
+            return .{ .userdata = base.userdata, .vtable = &vtable };
+        }
+
+        fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+            if (timeout != .none) switch (waits.fetchAdd(1, .acq_rel)) {
+                0 => try inner.sleep(stall, .awake),
+                1 => if (yields) {
+                    _ = switches.fetchAdd(1, .release);
+                },
+                2 => if (yields) returned.set(inner),
+                else => {},
+            };
+            return inner.vtable.futexWait(userdata, ptr, expected, timeout);
+        }
+    };
+
     /// Each step runs in a coroutine of its own that the workflow awaits, so the workflow
     /// returns to the scheduler between steps.
     fn steps(ctx: *workflow.Context, n: u32, step_ms: u32) ![]const u8 {
@@ -8448,15 +8499,37 @@ const DeadlockTest = struct {
         }
     };
 
-    /// Spins on the real clock for `spin_for` the first time any run executes, then returns.
+    /// The first time any run executes, spins until the watchdog's record that it abandoned
+    /// the run is in `abandon_sink`, or, while that is null, for `spin_for` on the real clock;
+    /// then returns. Ending on the record, not on the clock, is what lets a host stall pass:
+    /// the watchdog charges a late check as one quarter of the limit, so a stall can leave it
+    /// fewer than four checks within any fixed span of wall-clock time.
     var spun: std.atomic.Value(bool) = .init(false);
     var spin_for: Io.Duration = .fromMilliseconds(600);
+    /// Set before `spun` is cleared, so the run that swaps `spun` sees them.
+    var abandon_sink: ?*RecordingSink = null;
+    var abandon_record: []const u8 = "";
+    /// A hang guard, not a pace: spinning for the record gives up after this and sets
+    /// `gave_up`, which the test checks.
+    const abandon_guard: Io.Duration = .fromSeconds(60);
+    var gave_up: std.atomic.Value(bool) = .init(false);
 
     fn spinOnce(ctx: *workflow.Context) ![]const u8 {
         _ = ctx;
         if (!spun.swap(true, .acq_rel)) {
-            const until = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = spin_for, .clock = .awake });
-            while (until.durationFromNow(testing.io).raw.nanoseconds > 0) std.atomic.spinLoopHint();
+            if (abandon_sink) |sink| {
+                const guard = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = abandon_guard, .clock = .awake });
+                while (sink.countAt(.err, abandon_record, &.{}) == 0) {
+                    if (guard.durationFromNow(testing.io).raw.nanoseconds <= 0) {
+                        gave_up.store(true, .release);
+                        break;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+            } else {
+                const until = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = spin_for, .clock = .awake });
+                while (until.durationFromNow(testing.io).raw.nanoseconds > 0) std.atomic.spinLoopHint();
+            }
         }
         return "done";
     }
@@ -8626,6 +8699,46 @@ test "time with Scheduler.sdk_work set doesn't count toward the deadlock limit, 
     }
 }
 
+test "a deadlock watchdog sample that arrives a whole limit late counts as one sample: code that yields again is not abandoned, and stuck code still is" {
+    var workflows = try ParallelTest.registry(testing.allocator);
+    defer workflows.deinit(testing.allocator);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    defer runner.deinit();
+    const limit: Io.Duration = .fromMilliseconds(200);
+    var switches: std.atomic.Value(u64) = .init(0);
+    var sdk_work: std.atomic.Value(bool) = .init(false);
+
+    // The host keeps the watchdog off the CPU for the whole limit, then the code returns to
+    // the scheduler and finishes: it is not abandoned.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-1", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        watch.io = DeadlockTest.StalledHost.io(testing.io, .{ .stall = limit, .switches = &switches, .returned = &watch.returned, .yields = true });
+        const thread = try std.Thread.spawn(.{}, WorkflowRunner.Watch.run, .{&watch});
+        thread.join();
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+    }
+
+    // The same stall with code that never returns: detection is later, but it still comes.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-1", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        watch.io = DeadlockTest.StalledHost.io(testing.io, .{ .stall = limit, .switches = &switches, .returned = &watch.returned, .yields = false });
+        const thread = try std.Thread.spawn(.{}, WorkflowRunner.Watch.run, .{&watch});
+        try sent.received.wait(testing.io);
+        watch.returned.set(testing.io);
+        thread.join();
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expect(DeadlockTest.StalledHost.waits.load(.acquire) >= 4);
+    }
+}
+
 test "workflow code that returns to the scheduler between steps runs past the deadlock limit in total" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -8648,6 +8761,7 @@ test "workflow code that returns to the scheduler between steps runs past the de
     try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
     var buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
     const response = runner.respond(try ParallelTest.encode(a, act), a, testing.io, &buf, sent.sender());
+    try testing.expect(response == .completion);
     const completion = try ParallelTest.decodeCompletion(a, response.completion.bytes);
     const result = completion.status.?.successful.commands.items[0].variant.?.complete_workflow_execution.result.?;
     try testing.expectEqualStrings("\"stepped\"", result.data);
@@ -8678,6 +8792,7 @@ test "time payload codecs spend decoding an activation and encoding its completi
     try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
     var buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
     const response = runner.respond(try ParallelTest.encode(a, act), a, testing.io, &buf, sent.sender());
+    try testing.expect(response == .completion);
     const completion = try ParallelTest.decodeCompletion(a, response.completion.bytes);
     const result = completion.status.?.successful.commands.items[0].variant.?.complete_workflow_execution.result.?;
     try testing.expectEqualStrings("\"hi\"", result.data);
@@ -8716,6 +8831,12 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
         var w = try Worker.init(testing.allocator, testing.io, &client, queue, .{ .deadlock_detection_timeout = limit, .logger = sink.sink() });
         defer w.deinit();
         try w.registerWorkflow(DeadlockTest.SpinOnce);
+        // With detection on, the stuck code ends once the watchdog has abandoned its run;
+        // without, no watchdog runs and it spins for a fixed time.
+        DeadlockTest.abandon_sink = if (limit == null) null else &sink;
+        DeadlockTest.abandon_record = try DeadlockTest.expectedMessage(a, "DeadlockSpinOnce", "200ms");
+        DeadlockTest.gave_up.store(false, .release);
+        defer DeadlockTest.abandon_sink = null;
         DeadlockTest.spun.store(false, .release);
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         defer {
@@ -8727,6 +8848,7 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
         defer run.deinit();
         try testing.expectEqualStrings("done", try run.get(a));
         try testing.expect(DeadlockTest.spun.load(.acquire));
+        try testing.expect(!DeadlockTest.gave_up.load(.acquire));
         const failures = try DeadlockTest.taskFailures(a, &client, queue, run.run_id);
         if (limit == null) {
             try testing.expectEqual(0, failures.len);
