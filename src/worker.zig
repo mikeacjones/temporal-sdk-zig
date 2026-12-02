@@ -8499,15 +8499,37 @@ const DeadlockTest = struct {
         }
     };
 
-    /// Spins on the real clock for `spin_for` the first time any run executes, then returns.
+    /// The first time any run executes, spins until the watchdog's record that it abandoned
+    /// the run is in `abandon_sink`, or, while that is null, for `spin_for` on the real clock;
+    /// then returns. Ending on the record, not on the clock, is what lets a host stall pass:
+    /// the watchdog charges a late check as one quarter of the limit, so a stall can leave it
+    /// fewer than four checks within any fixed span of wall-clock time.
     var spun: std.atomic.Value(bool) = .init(false);
     var spin_for: Io.Duration = .fromMilliseconds(600);
+    /// Set before `spun` is cleared, so the run that swaps `spun` sees them.
+    var abandon_sink: ?*RecordingSink = null;
+    var abandon_record: []const u8 = "";
+    /// A hang guard, not a pace: spinning for the record gives up after this and sets
+    /// `gave_up`, which the test checks.
+    const abandon_guard: Io.Duration = .fromSeconds(60);
+    var gave_up: std.atomic.Value(bool) = .init(false);
 
     fn spinOnce(ctx: *workflow.Context) ![]const u8 {
         _ = ctx;
         if (!spun.swap(true, .acq_rel)) {
-            const until = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = spin_for, .clock = .awake });
-            while (until.durationFromNow(testing.io).raw.nanoseconds > 0) std.atomic.spinLoopHint();
+            if (abandon_sink) |sink| {
+                const guard = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = abandon_guard, .clock = .awake });
+                while (sink.countAt(.err, abandon_record, &.{}) == 0) {
+                    if (guard.durationFromNow(testing.io).raw.nanoseconds <= 0) {
+                        gave_up.store(true, .release);
+                        break;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+            } else {
+                const until = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = spin_for, .clock = .awake });
+                while (until.durationFromNow(testing.io).raw.nanoseconds > 0) std.atomic.spinLoopHint();
+            }
         }
         return "done";
     }
@@ -8809,6 +8831,12 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
         var w = try Worker.init(testing.allocator, testing.io, &client, queue, .{ .deadlock_detection_timeout = limit, .logger = sink.sink() });
         defer w.deinit();
         try w.registerWorkflow(DeadlockTest.SpinOnce);
+        // With detection on, the stuck code ends once the watchdog has abandoned its run;
+        // without, no watchdog runs and it spins for a fixed time.
+        DeadlockTest.abandon_sink = if (limit == null) null else &sink;
+        DeadlockTest.abandon_record = try DeadlockTest.expectedMessage(a, "DeadlockSpinOnce", "200ms");
+        DeadlockTest.gave_up.store(false, .release);
+        defer DeadlockTest.abandon_sink = null;
         DeadlockTest.spun.store(false, .release);
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         defer {
@@ -8820,6 +8848,7 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
         defer run.deinit();
         try testing.expectEqualStrings("done", try run.get(a));
         try testing.expect(DeadlockTest.spun.load(.acquire));
+        try testing.expect(!DeadlockTest.gave_up.load(.acquire));
         const failures = try DeadlockTest.taskFailures(a, &client, queue, run.run_id);
         if (limit == null) {
             try testing.expectEqual(0, failures.len);
