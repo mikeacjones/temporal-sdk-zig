@@ -45,13 +45,18 @@ const Instance = @import("workflow/Instance.zig");
 const Scheduler = @import("workflow/Scheduler.zig");
 const CancelBlockingAllocator = @import("CancelBlockingAllocator.zig");
 const io_tasks = @import("io_tasks.zig");
+const ActivityRunner = @import("worker/ActivityRunner.zig");
+const common = @import("worker/common.zig");
+const runId = common.runId;
+const bytesField = common.bytesField;
+const varintField = common.varintField;
+const registeredNames = common.registeredNames;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const act_pb = proto.coresdk.workflow_activation;
 const done_pb = proto.coresdk.workflow_completion;
 const task_pb = proto.coresdk.activity_task;
-const result_pb = proto.coresdk.activity_result;
 const builtin = @import("builtin");
 
 /// The smallest `Options.workflow_stack_size`: 64 KiB. `Worker.run` returns
@@ -400,10 +405,10 @@ pub const Worker = struct {
     core_ptrs: [3]?*bridge.c.TemporalCoreWorker = @splat(null),
     /// Set by `stop` only, and never cleared: a Worker the user stopped stays stopped.
     stop_requested: bool = false,
-    /// The activities of each running activity loop, so `stop` can tell them the worker is
+    /// The current run's activity runner, so `stop` can tell its activities the worker is
     /// stopping (`activity.Context.isWorkerStopping`). Guarded by `stop_mutex`.
-    activity_runs: [3]?*RunningActivities = @splat(null),
-    /// Set before `activity_runs` are notified, by `stop`, by a poll failure (`shutDownRun`) and
+    activity_runner: ?*ActivityRunner = null,
+    /// Set before `activity_runner` is told, by `stop`, by a poll failure (`shutDownRun`) and
     /// by a poll loop that couldn't start (`startFailed`); an activity starting later reads it,
     /// and so does `run` while its client makes its first connection. `run` resets it to
     /// `stop_requested` when it starts, so only a user's stop carries over to the next run.
@@ -794,17 +799,24 @@ pub const Worker = struct {
         }
         w.session_host = if (host) |*h| h else null;
         defer w.session_host = null;
+        // Every activity loop feeds it; it is freed after they have all returned.
+        var activities: ActivityRunner = .init(w.activityRunnerOptions());
+        defer activities.deinit();
         {
             w.stop_mutex.lockUncancelable(w.io);
             defer w.stop_mutex.unlock(w.io);
             for (cores, 0..) |c, i| w.core_ptrs[i] = c.core.ptr;
             if (w.stop_requested) for (cores) |c| c.core.initiateShutdown();
+            w.activity_runner = &activities;
+            // A stop, or a failure, before there was a runner to tell.
+            if (w.stopping.load(.acquire)) activities.notifyStop();
         }
         // On early returns, clear the pointers before the cores are freed (deferred above) so
-        // `stop` never uses a freed worker.
+        // `stop` never uses a freed worker, nor a freed runner.
         defer {
             w.stop_mutex.lockUncancelable(w.io);
             w.core_ptrs = @splat(null);
+            w.activity_runner = null;
             w.stop_mutex.unlock(w.io);
         }
         // Even after a stop, the loops must poll to observe shutdown before Core can finalize.
@@ -832,7 +844,7 @@ pub const Worker = struct {
         var activity_loops: [3]?Io.Future(void) = @splat(null);
         for (cores[first_activity_core..], activity_loops[first_activity_core..core_count]) |c, *loop| {
             if (start_failed == null) {
-                if (io_tasks.concurrent(w.io, activityLoop, .{ w, c.core, c.task_queue })) |f| {
+                if (io_tasks.concurrent(w.io, activityLoop, .{ w, &activities, c.core, c.task_queue })) |f| {
                     loop.* = f;
                     polling = true;
                     continue;
@@ -842,7 +854,7 @@ pub const Worker = struct {
                     start_failed = err;
                 }
             }
-            activityLoop(w, c.core, c.task_queue);
+            activityLoop(w, &activities, c.core, c.task_queue);
         }
         start_settled = true;
         if (w.settleStart(start_failed == null)) {
@@ -1247,14 +1259,31 @@ pub const Worker = struct {
     /// Tells every running activity, and those that start later, that the worker is
     /// stopping. Called with `stop_mutex` held.
     fn notifyActivitiesOfStop(w: *Worker) void {
-        // Before the runs are visited: `receiveActivityTask` reads it after adding a run, under
-        // the same mutex, so each run is notified by one side or the other.
+        // Before the runner is told: `run` reads it as it publishes the runner, under the same
+        // mutex, so the runner is told by one side or the other.
         w.stopping.store(true, .release);
-        for (w.activity_runs) |r| if (r) |running| {
-            running.mutex.lockUncancelable(w.io);
-            defer running.mutex.unlock(w.io);
-            var it = running.map.valueIterator();
-            while (it.next()) |activity_run| activity_run.*.ctx.notifyWorkerStop();
+        if (w.activity_runner) |r| r.notifyStop();
+    }
+
+    /// The activity runner's options for a run: the client's settings, read once per run, and
+    /// `session_host`'s session activities.
+    fn activityRunnerOptions(w: *Worker) ActivityRunner.Options {
+        return .{
+            .gpa = w.gpa,
+            .io = w.io,
+            .namespace = w.client.namespace,
+            .codecs = w.client.codecs,
+            .propagators = w.client.propagators,
+            .failure_converter = w.client.failure_converter,
+            .encode_failure_attributes = w.client.encode_failure_attributes,
+            .metrics = w.client.metrics(),
+            .interceptors = w.interceptors,
+            .failure_stack_traces = w.options.failure_stack_traces,
+            .logger = w.logSink(),
+            .activities = &w.activities,
+            .dynamic_activity = w.dynamic_activity,
+            .sessions = if (w.session_host) |h| .{ .ptr = h, .registered = SessionHost.lookup } else null,
+            .client = w.client,
         };
     }
 
@@ -2006,77 +2035,6 @@ pub const WorkflowRunner = struct {
     }
 };
 
-/// The run ID of a serialized WorkflowActivation (field 1), read without decoding or
-/// allocating; null if it is missing, empty, or the bytes are malformed.
-fn runId(bytes: []const u8) ?[]const u8 {
-    const id = bytesField(bytes, 1) orelse return null;
-    return if (id.len > 0) id else null;
-}
-
-/// The first length-delimited field `number` of serialized protobuf `bytes`, read without
-/// decoding or allocating. A field that is present but empty gives an empty slice; a missing
-/// field, or malformed bytes before it, gives null.
-fn bytesField(bytes: []const u8, number: u64) ?[]const u8 {
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const field = nextField(bytes, &i) orelse return null;
-        if (field.number == number) switch (field.value) {
-            .bytes => |b| return b,
-            else => {},
-        };
-    }
-    return null;
-}
-
-/// The first varint field `number` of serialized protobuf `bytes`, read as `bytesField` reads
-/// its field; null if it is missing or the bytes before it are malformed.
-fn varintField(bytes: []const u8, number: u64) ?u64 {
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const field = nextField(bytes, &i) orelse return null;
-        if (field.number == number) switch (field.value) {
-            .varint => |v| return v,
-            else => {},
-        };
-    }
-    return null;
-}
-
-/// The protobuf field at `i.*`, which is moved past it; null for malformed bytes.
-fn nextField(bytes: []const u8, i: *usize) ?struct { number: u64, value: union(enum) { varint: u64, bytes: []const u8, fixed } } {
-    const tag = readVarint(bytes, i) orelse return null;
-    const number = tag >> 3;
-    switch (tag & 7) {
-        0 => return .{ .number = number, .value = .{ .varint = readVarint(bytes, i) orelse return null } },
-        2 => {
-            const len = std.math.cast(usize, readVarint(bytes, i) orelse return null) orelse return null;
-            if (len > bytes.len - i.*) return null;
-            defer i.* += len;
-            return .{ .number = number, .value = .{ .bytes = bytes[i.*..][0..len] } };
-        },
-        1, 5 => |t| {
-            const size: usize = if (t == 1) 8 else 4;
-            if (size > bytes.len - i.*) return null;
-            i.* += size;
-            return .{ .number = number, .value = .fixed };
-        },
-        else => return null,
-    }
-}
-
-fn readVarint(bytes: []const u8, i: *usize) ?u64 {
-    var value: u64 = 0;
-    var shift: u7 = 0;
-    while (shift < 64) : (shift += 7) {
-        if (i.* >= bytes.len) return null;
-        const b = bytes[i.*];
-        i.* += 1;
-        value |= @as(u64, b & 0x7f) << @intCast(shift);
-        if (b & 0x80 == 0) return value;
-    }
-    return null;
-}
-
 /// Codes `msg` (`.encode` or `.decode`) with `run_context`, except the items of `list`, a list
 /// inside `msg`, that `contextOf` gives a context of their own or, when encoding, that
 /// `headerFieldsOf` names header fields to encode for: each of those is coded alone, with its
@@ -2173,42 +2131,18 @@ fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, messag
     return .{ .run_id = run_id, .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{ .message = message }) } } };
 }
 
-fn registeredNames(a: Allocator, map: anytype) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var it = map.keyIterator();
-    while (it.next()) |k| {
-        if (out.items.len > 0) try out.appendSlice(a, ", ");
-        try out.appendSlice(a, k.*);
-    }
-    return out.items;
-}
-
 // ---------------------------------------------------------------- activities
 
 /// A core worker that `run` polls for activities, and its task queue.
 const ActivityCore = struct { core: bridge.Worker, task_queue: []const u8 };
 
-fn activityLoop(w: *Worker, core: bridge.Worker, task_queue: []const u8) void {
-    var group: Io.Group = .init;
-    var running: RunningActivities = .{};
-    defer running.map.deinit(w.gpa);
-    const slot = slot: {
-        w.stop_mutex.lockUncancelable(w.io);
-        defer w.stop_mutex.unlock(w.io);
-        // One loop per core, and a `run` has at most as many cores as slots; only `run`
-        // called again while running fills them.
-        const i = std.mem.indexOfScalar(?*RunningActivities, &w.activity_runs, null) orelse {
-            w.logger().print(.warn, "worker for task queue {f}: more activity loops than expected (is run called twice at once?); activities on {f} won't see the worker stop", .{ log_mod.escaped(w.task_queue), log_mod.escaped(task_queue) });
-            break :slot null;
-        };
-        w.activity_runs[i] = &running;
-        break :slot i;
-    };
-    defer if (slot) |i| {
-        w.stop_mutex.lockUncancelable(w.io);
-        w.activity_runs[i] = null;
-        w.stop_mutex.unlock(w.io);
-    };
+/// Polls `core` for activity tasks and feeds them to `runner` through a queue of its own,
+/// whose attempts reach `core` and the client through a `CoreLink`. Returns once the core is
+/// shut down and every task it polled has been completed.
+fn activityLoop(w: *Worker, runner: *ActivityRunner, core: bridge.Worker, task_queue: []const u8) void {
+    var to_core: CoreLink = .{ .core = core, .client = w.client, .io = w.io };
+    var queue = runner.queue(task_queue, to_core.link());
+    defer queue.drain();
     var message: ?[]u8 = null;
     defer if (message) |m| w.gpa.free(m);
     var gpa_refused = false;
@@ -2217,527 +2151,45 @@ fn activityLoop(w: *Worker, core: bridge.Worker, task_queue: []const u8) void {
             w.pollFailed(.activity, task_queue, err, message);
             continue;
         } orelse break;
-        const run = receiveActivityTask(w, core, &running, polled, task_queue) orelse continue;
-        // Each activity gets its own thread: `async` would run it inline in this loop once the
-        // Io has as many busy threads as CPUs, running activities one at a time. The core's
-        // activity slots bound how many run at once. Never run on this thread: the cancel for
-        // an activity arrives in a later poll of this loop, as do other activities' tasks.
-        group.concurrent(w.io, superviseActivity, .{ w, core, &running, run }) catch
-            finishActivity(w, core, &running, run, noThreadForActivity(w.logger(), run));
+        queue.receive(polledTask(polled));
     }
-    group.await(w.io) catch {};
 }
 
-/// The activities a worker is running, by task token, so the poll loop can deliver Cancel
-/// tasks to them. The poll loop adds runs; each run's supervisor removes and frees its own.
-/// A run is only touched by the poll loop while holding `mutex` and finding it in `map`.
-const RunningActivities = struct {
-    mutex: Io.Mutex = .init,
-    /// Keys are the runs' task tokens, owned by the runs.
-    map: std.StringHashMapUnmanaged(*RunningActivity) = .empty,
-};
-
-/// One activity, from its Start task until its result is reported.
-const RunningActivity = struct {
-    /// w.gpa with cancels blocked around each call; backs arena.
-    task_gpa: CancelBlockingAllocator,
-    arena: std.heap.ArenaAllocator,
-    polled: bridge.Worker.Polled,
-    /// The task queue of the core that polled the activity; outlives the run.
-    task_queue: []const u8,
-    task_token: []const u8,
-    start: task_pb.Start,
-    ctx: activity.Context,
-    /// What the codecs see for this activity's payloads: its identity, set when the Start task
-    /// is received, and once its header is decoded, `ctx.propagated_`.
-    codec_context: converter.Context = .{},
-    /// For an activity whose Start carries the caller's propagated Nexus context, what the
-    /// codecs see for its result, failure and heartbeat details (`resultCodecContext`): the
-    /// namespace, that Nexus context, and once its header is decoded, `ctx.propagated_`.
-    /// Unused (`.nexus` null) otherwise. Written before the activity's task starts, as
-    /// `codec_context` is.
-    result_codec_context: converter.Context = .{},
-    /// Set when the activity returns or a cancel arrives; wakes the supervisor.
-    wake: Io.Event = .unset,
-
-    /// The codec context of the activity's result, failure and heartbeat details.
-    fn resultCodecContext(run: *const RunningActivity) *const converter.Context {
-        return if (run.result_codec_context.nexus != null) &run.result_codec_context else &run.codec_context;
-    }
-
-    fn destroy(run: *RunningActivity, gpa: Allocator) void {
-        run.arena.deinit();
-        run.polled.deinit();
-        gpa.destroy(run);
-    }
-};
-
-/// An activity task's token and kind, read from its bytes without decoding or allocating.
-/// Borrows `bytes`.
-const ActivityTaskHead = struct {
-    token: []const u8,
-    kind: union(enum) { start, cancel: task_pb.ActivityCancelReason },
-
-    /// Null without a token or a variant, or for malformed bytes.
-    fn read(bytes: []const u8) ?ActivityTaskHead {
-        const token = bytesField(bytes, 1) orelse return null;
-        if (token.len == 0) return null;
-        if (bytesField(bytes, 3) != null) return .{ .token = token, .kind = .start };
-        // A Cancel with reason NOT_FOUND (0) and no details is empty on the wire.
-        const cancel = bytesField(bytes, 4) orelse return null;
-        const reason = varintField(cancel, 1) orelse 0;
-        return .{ .token = token, .kind = .{ .cancel = @fromBackingInt(@as(i32, @bitCast(@as(u32, @truncate(reason))))) } };
-    }
-};
-
-/// Room for `encodeFailedActivityCompletion`: the first 4 KiB build the failure, the rest
-/// hold its encoding.
-const failed_activity_completion_len = 3 * 4096;
-
-/// A failed ActivityTaskCompletion for `token`, built and encoded in `buffer` without the
-/// heap, for a worker out of memory. Null when it doesn't fit (a token or message longer than
-/// about 7 KiB).
-fn encodeFailedActivityCompletion(buffer: *[failed_activity_completion_len]u8, token: []const u8, failure: failure_mod.Application) ?[]const u8 {
-    var fba: std.heap.FixedBufferAllocator = .init(buffer[0..4096]);
-    const fa = fba.allocator();
-    const f = failure_mod.application(fa, failure) catch return null;
-    const completion: proto.coresdk.self.ActivityTaskCompletion = .{ .task_token = token, .result = .{ .status = .{ .failed = .{ .failure = f } } } };
-    var writer: Io.Writer = .fixed(buffer[4096..]);
-    completion.encode(&writer, fa) catch return null;
-    return writer.buffered();
-}
-
-/// Completes the activity task `token` as failed with `failure`, without the heap: the core
-/// keeps a task's slot until it is completed, and the likeliest reason to need this is
-/// running out of memory. `token` must stay valid during the call.
-fn failActivityTask(w: *Worker, core: bridge.Worker, token: []const u8, failure: failure_mod.Application) void {
-    var buffer: [failed_activity_completion_len]u8 = undefined;
-    const completion = encodeFailedActivityCompletion(&buffer, token, failure) orelse
-        return w.logger().err("Activity task token is too long to fail without memory; its slot stays held until the worker stops", .{ .TaskTokenLength = token.len });
-    sendActivityCompletion(w, core, completion);
-}
-
-/// Hands an encoded ActivityTaskCompletion to the core. The bridge allocates the cell it waits
-/// in before the core sees the completion, so on `error.OutOfMemory` it is sent again with
-/// the cell on the stack (safe for the reason `WorkflowRunner.sendCompletion` gives).
-fn sendActivityCompletion(w: *Worker, core: bridge.Worker, completion: []const u8) void {
-    var message: ?[]u8 = null;
-    defer if (message) |m| w.gpa.free(m);
-    core.completeActivityTask(w.gpa, w.io, completion, &message) catch |err| switch (err) {
-        error.OutOfMemory => {
-            var cell: [256]u8 = undefined;
-            var fba: std.heap.FixedBufferAllocator = .init(&cell);
-            core.completeActivityTask(fba.allocator(), w.io, completion, null) catch |e|
-                w.logger().print(.err, "completing an activity task failed: {t}", .{e});
-        },
-        error.CompletionFailed => w.logger().print(.err, "completing an activity task failed: {f}", .{log_mod.escaped(message orelse @errorName(err))}),
-    };
-}
-
-/// Fails the activity task `token` as retryable after running out of memory, with
-/// `message_fmt` formatted on the stack (the plain text of `fallback` if it doesn't fit).
-fn failActivityOutOfMemory(w: *Worker, core: bridge.Worker, token: []const u8, comptime message_fmt: []const u8, args: anytype, fallback: []const u8) void {
-    var buf: [512]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, message_fmt, args) catch fallback;
-    failActivityTask(w, core, token, .{ .message = message, .type = @errorName(error.OutOfMemory) });
-}
-
-/// Delivers a Cancel task to the run it names, if this worker is running it. Allocates
-/// nothing, so a cancel reaches its activity however short of memory the worker is.
-fn deliverActivityCancel(w: *Worker, running: *RunningActivities, token: []const u8, reason: task_pb.ActivityCancelReason) void {
-    running.mutex.lockUncancelable(w.io);
-    defer running.mutex.unlock(w.io);
-    const r = cancelReason(reason);
-    // A run that already finished has nothing to cancel.
-    const target = running.map.get(token) orelse {
-        w.logger().print(.debug, "a cancel task ({t}) arrived for an activity this worker is not running; ignoring it", .{r});
-        return;
-    };
-    if (target.ctx.setCancelReason(r)) {
-        w.logger().print(.debug, "activity {f}: cancel task received ({t}); waking its supervisor", .{ log_mod.escaped(target.start.activity_id), r });
-        target.wake.set(w.io);
-    } else w.logger().print(.debug, "activity {f}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ log_mod.escaped(target.start.activity_id), r, target.ctx.cancelReason().? });
-}
-
-/// Takes a polled activity task. Returns a new run for a Start task, tracked in `running` so
-/// cancels reach it; delivers a Cancel task to its run and returns null. A Start task that
-/// can't be decoded or tracked is failed, so the core releases its slot, and never runs.
-fn receiveActivityTask(w: *Worker, core: bridge.Worker, running: *RunningActivities, polled: bridge.Worker.Polled, task_queue: []const u8) ?*RunningActivity {
-    // `head.token` borrows `polled`: every failure below that uses it comes before the free.
-    const head = ActivityTaskHead.read(polled.bytes()) orelse {
-        w.logger().err("An activity task with no task token; it can't be completed", .{ .TaskQueue = task_queue });
-        polled.deinit();
-        return null;
-    };
-    switch (head.kind) {
-        .cancel => |reason| {
-            deliverActivityCancel(w, running, head.token, reason);
-            polled.deinit();
-            return null;
-        },
-        .start => {},
-    }
-    const run = w.gpa.create(RunningActivity) catch {
-        w.logger().err("Out of memory receiving an activity task; failing it as retryable so the server retries it", .{ .TaskQueue = task_queue });
-        failActivityTask(w, core, head.token, .{ .message = "the worker ran out of memory receiving the activity task", .type = @errorName(error.OutOfMemory) });
-        polled.deinit();
-        return null;
-    };
-    run.* = .{
-        .task_gpa = .{ .io = w.io, .backing = w.gpa },
-        .arena = undefined,
-        .polled = polled,
-        .task_queue = task_queue,
-        .task_token = head.token,
-        .start = .{},
-        .ctx = .{ .arena = undefined, .io_ = w.io, .info_ = undefined, .logger_ = .{}, .client_ = w.client },
-    };
-    run.arena = .init(run.task_gpa.allocator());
-    var keep = false;
-    defer if (!keep) run.destroy(w.gpa);
-
-    var reader: Io.Reader = .fixed(polled.bytes());
-    const task = task_pb.ActivityTask.decode(&reader, run.arena.allocator()) catch |err| {
-        if (err == error.OutOfMemory) {
-            w.logger().err("Out of memory decoding an activity task; failing it as retryable so the server retries it", .{ .TaskQueue = task_queue });
-            failActivityTask(w, core, head.token, .{ .message = "the worker ran out of memory decoding the activity task", .type = @errorName(error.OutOfMemory) });
-        } else {
-            w.logger().err("Decoding an activity task failed; failing it as non-retryable", .{ .TaskQueue = task_queue, .Error = @errorName(err) });
-            var buf: [256]u8 = undefined;
-            const message = std.fmt.bufPrint(&buf, "the worker couldn't decode the activity task: {t}", .{err}) catch "the worker couldn't decode the activity task";
-            failActivityTask(w, core, head.token, .{ .message = message, .type = "ActivityTaskDecodeFailed", .non_retryable = true });
-        }
-        return null;
-    };
-    const start: ?task_pb.Start = if (task.variant) |v| switch (v) {
-        .start => |s| s,
-        .cancel => null,
-    } else null;
-    run.start = start orelse {
-        w.logger().err("An activity task read as a Start decoded as something else; failing it as non-retryable", .{ .TaskQueue = task_queue });
-        failActivityTask(w, core, head.token, .{ .message = "the worker couldn't decode the activity task: it holds no Start", .type = "ActivityTaskDecodeFailed", .non_retryable = true });
-        return null;
-    };
-    // Set before anything can report the attempt: a failure the worker reports without
-    // running the activity (no thread for it) is encoded in the activity's context too.
-    const execution = run.start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
-    run.codec_context = .{
-        .namespace = w.client.namespace,
-        .workflow_id = execution.workflow_id,
-        .workflow_type = run.start.workflow_type,
-        .activity_type = run.start.activity_type,
-        .activity_id = run.start.activity_id,
-    };
-    // A side effect's value is its workflow run's own: the workflow's worker codes it with the
-    // run's identity, which is all this worker can know of it (its command has no header).
-    if (run.start.is_local and std.mem.eql(u8, run.start.activity_type, Instance.side_effect_activity_type)) {
-        run.codec_context.activity_type = "";
-        run.codec_context.activity_id = "";
-    }
-    if (activityNexusContext(&run.start)) |n| run.result_codec_context = .{ .namespace = w.client.namespace, .nexus = n };
-    const tracked = tracked: {
-        running.mutex.lockUncancelable(w.io);
-        defer running.mutex.unlock(w.io);
-        running.map.put(w.gpa, run.task_token, run) catch break :tracked false;
-        if (w.stopping.load(.acquire)) run.ctx.notifyWorkerStop();
-        break :tracked true;
-    };
-    if (tracked) {
-        keep = true;
-        return run;
-    }
-    // Untracked, the run couldn't be interrupted by a cancel or the worker's shutdown, so it
-    // doesn't run at all.
-    w.logger().err("Out of memory tracking an activity for cancellation; failing it as retryable so the server retries it", .{ .ActivityID = run.start.activity_id });
-    failActivityOutOfMemory(w, core, head.token, "the worker ran out of memory tracking activity {s} for cancellation", .{run.start.activity_id}, "the worker ran out of memory tracking the activity for cancellation");
-    return null;
-}
-
-fn cancelReason(reason: task_pb.ActivityCancelReason) activity.CancelReason {
-    return switch (reason) {
-        .NOT_FOUND => .not_found,
-        .CANCELLED => .canceled,
-        .TIMED_OUT => .timed_out,
-        .WORKER_SHUTDOWN => .worker_shutdown,
-        .PAUSED => .paused,
-        .RESET => .reset,
-        _ => .canceled,
-    };
-}
-
-/// Runs an activity on a task of its own, waits for it to return or for a cancel, cancels the
-/// task through its `std.Io` on a cancel, and reports the result. Reporting happens here, not
-/// on the activity's task, so a cancel arriving late can't interrupt the report. Without a
-/// thread for the activity the attempt fails with a retryable failure: run here, the activity
-/// couldn't be canceled.
-fn superviseActivity(w: *Worker, core: bridge.Worker, running: *RunningActivities, run: *RunningActivity) void {
-    const outcome = blk: {
-        var task = io_tasks.concurrent(w.io, callActivity, .{ w, core, run }) catch break :blk noThreadForActivity(w.logger(), run);
-        run.wake.waitUncancelable(w.io);
-        const reason = run.ctx.cancelReason() orelse break :blk task.await(w.io);
-        w.logger().print(.debug, "activity {f}: canceling its task ({t})", .{ log_mod.escaped(run.start.activity_id), reason });
-        const outcome = task.cancel(w.io);
-        w.logger().print(.debug, "activity {f}: its task returned after the cancel", .{log_mod.escaped(run.start.activity_id)});
-        break :blk outcome;
-    };
-    finishActivity(w, core, running, run, outcome);
-}
-
-/// The `failure.Application.type` of an activity attempt the worker had no thread for, so a
-/// retry policy's non-retryable types can name it.
-const no_thread_failure_type = "NoThreadAvailable";
-
-/// The result of an activity attempt the worker's Io has no thread for: a retryable failure,
-/// so the activity's retry policy runs it again.
-fn noThreadForActivity(sdk_log: log_mod.Logger, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
-    sdk_log.print(.warn, "no thread available for activity {f}; failing the attempt so it is retried", .{log_mod.escaped(run.start.activity_id)});
-    const a = run.arena.allocator();
-    return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-        .message = try std.fmt.allocPrint(a, "the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
-        .type = no_thread_failure_type,
-    }) } } };
-}
-
-/// Reports an activity's result to the core, then forgets and frees the run. Every run
-/// `receiveActivityTask` returns ends here exactly once.
-fn finishActivity(w: *Worker, core: bridge.Worker, running: *RunningActivities, run: *RunningActivity, outcome: error{OutOfMemory}!result_pb.ActivityExecutionResult) void {
-    defer {
-        running.mutex.lockUncancelable(w.io);
-        _ = running.map.remove(run.task_token);
-        running.mutex.unlock(w.io);
-        run.destroy(w.gpa);
-    }
-    const a = run.arena.allocator();
-    // Out of memory anywhere below, the task is still completed, as a retryable failure from
-    // stack memory: the core holds its slot until it is. The defer above frees `run` after.
-    var result = outcome catch return reportOutOfMemory(w, core, run);
-    if (w.client.encode_failure_attributes) failure_mod.encodeAttributes(result_pb.ActivityExecutionResult, &result, a) catch
-        return reportOutOfMemory(w, core, run);
-    converter.encodeMessage(result_pb.ActivityExecutionResult, &result, w.client.codecs, a, w.io, run.resultCodecContext()) catch |err| {
-        if (err == error.OutOfMemory) return reportOutOfMemory(w, core, run);
-        // Report a failure without the payloads that couldn't be encoded.
-        result = .{ .status = .{ .failed = .{ .failure = failure_mod.application(a, .{
-            .message = std.fmt.allocPrint(a, "encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err }) catch
-                return reportOutOfMemory(w, core, run),
-            .type = "PayloadCodecFailed",
-        }) catch return reportOutOfMemory(w, core, run) } } };
-    };
-    var encoded: Io.Writer.Allocating = .init(a);
-    (proto.coresdk.self.ActivityTaskCompletion{ .task_token = run.task_token, .result = result }).encode(&encoded.writer, a) catch
-        return reportOutOfMemory(w, core, run);
-    sendActivityCompletion(w, core, encoded.written());
-}
-
-/// Fails `run`'s task as retryable after running out of memory reporting its result.
-fn reportOutOfMemory(w: *Worker, core: bridge.Worker, run: *const RunningActivity) void {
-    w.logger().err("Out of memory reporting an activity; failing it as retryable so the server retries it", .{ .ActivityID = run.start.activity_id });
-    failActivityOutOfMemory(w, core, run.task_token, "the worker ran out of memory reporting activity {s}", .{run.start.activity_id}, "the worker ran out of memory reporting the activity");
-}
-
-// `std.Io.Threaded` futures overrun their allocation for results aligned above 8; see `runNexusRequest`.
-comptime {
-    std.debug.assert(@alignOf(error{OutOfMemory}!result_pb.ActivityExecutionResult) <= @alignOf(usize));
-}
-
-fn callActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
-    defer run.wake.set(w.io);
-    // The worker cancels an activity's task once. SDK code here can wait without returning
-    // the error to the activity (in Debug even an allocation can: std's stack capture locks
-    // its debug info and drops a cancel), so it runs with cancels blocked, and only the
-    // activity's interceptors and function (`executeActivity`) see them.
-    const prev = w.io.swapCancelProtection(.blocked);
-    defer _ = w.io.swapCancelProtection(prev);
-    const a = run.arena.allocator();
-    return executeActivity(w, core, run) catch |err| .{
-        .status = .{ .failed = .{ .failure = try failure_mod.fromError(a, err) } },
-    };
-}
-
-/// Sends an activity's heartbeats to the core, which throttles them and reports them to the
-/// server.
-const Heartbeats = struct {
-    w: *Worker,
+/// The activity runner's link to a core worker and the client: completions and heartbeats go
+/// to the core, and the question whether a paused or reset attempt was canceled to the server.
+const CoreLink = struct {
     core: bridge.Worker,
-    task_token: []const u8,
-    codec_context: *const converter.Context,
-    /// The latest details, before the codecs: the attempt's last heartbeat's, or those it
-    /// started with. `last_arena` owns them once the attempt has heartbeated.
-    last: []const converter.Payload,
-    last_arena: std.heap.ArenaAllocator,
-    mutex: Io.Mutex = .init,
+    client: *client_mod.Client,
+    io: Io,
 
-    fn deinit(h: *Heartbeats) void {
-        h.last_arena.deinit();
+    fn link(l: *CoreLink) ActivityRunner.Link {
+        return .{ .ptr = l, .vtable = &.{ .complete = complete, .heartbeat = heartbeat, .cancelRequested = cancelRequested } };
     }
 
-    fn record(context: *anyopaque, details: []const proto.temporal.api.common.v1.Payload) void {
-        const h: *Heartbeats = @ptrCast(@alignCast(context));
-        h.remember(details);
-        var scratch: std.heap.ArenaAllocator = .init(h.w.gpa);
-        defer scratch.deinit();
-        const a = scratch.allocator();
-        var heartbeat: proto.coresdk.self.ActivityHeartbeat = .{ .task_token = h.task_token };
-        heartbeat.details.appendSlice(a, details) catch return;
-        // Runs with cancels blocked (`activity.Context.heartbeat`): a codec waiting here can't
-        // take the activity's cancel.
-        converter.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.w.client.codecs, a, h.w.io, h.codec_context) catch |err| {
-            h.w.logger().print(.warn, "recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
-            return;
-        };
-        var encoded: Io.Writer.Allocating = .init(a);
-        heartbeat.encode(&encoded.writer, a) catch return;
-        var message: ?[]u8 = null;
-        defer if (message) |m| h.w.gpa.free(m);
-        h.core.recordActivityHeartbeat(h.w.gpa, encoded.written(), &message) catch {
-            h.w.logger().print(.warn, "recording an activity heartbeat failed: {f}", .{log_mod.escaped(message orelse "unknown error")});
-        };
+    fn complete(ptr: *anyopaque, gpa: Allocator, completion: []const u8, rejection: ?*?[]u8) ActivityRunner.Link.CompleteError!void {
+        const l: *CoreLink = @ptrCast(@alignCast(ptr));
+        return l.core.completeActivityTask(gpa, l.io, completion, rejection);
     }
 
-    fn remember(h: *Heartbeats, details: []const converter.Payload) void {
-        h.mutex.lockUncancelable(h.w.io);
-        defer h.mutex.unlock(h.w.io);
-        // Copy before resetting: `details` may be the previous copy.
-        var next: std.heap.ArenaAllocator = .init(h.w.gpa);
-        const copy = next.allocator().alloc(converter.Payload, details.len) catch return next.deinit();
-        for (details, copy) |d, *c| c.* = d.dupe(next.allocator()) catch return next.deinit();
-        h.last_arena.deinit();
-        h.last_arena = next;
-        h.last = copy;
+    fn heartbeat(ptr: *anyopaque, gpa: Allocator, encoded: []const u8, failure: ?*?[]u8) error{HeartbeatFailed}!void {
+        const l: *CoreLink = @ptrCast(@alignCast(ptr));
+        return l.core.recordActivityHeartbeat(gpa, encoded, failure);
     }
 
-    /// Whether the server has a cancel request for the attempt, asked with a heartbeat that
-    /// repeats the latest details so the request doesn't clear them. False when the server
-    /// no longer knows the attempt or the call fails.
-    fn cancelRequested(h: *Heartbeats) bool {
-        h.mutex.lockUncancelable(h.w.io);
-        defer h.mutex.unlock(h.w.io);
-        var scratch: std.heap.ArenaAllocator = .init(h.w.gpa);
-        defer scratch.deinit();
-        const response = h.w.client.recordWorkerHeartbeat(scratch.allocator(), h.task_token, h.last, h.codec_context) catch |err| {
-            h.w.logger().print(.debug, "asking whether a paused or reset activity was canceled failed: {t}", .{err});
-            return false;
-        };
-        return response.cancel_requested;
+    fn cancelRequested(ptr: *anyopaque, arena: Allocator, task_token: []const u8, details: []const converter.Payload, context: *const converter.Context) interceptor.ClientError!bool {
+        const l: *CoreLink = @ptrCast(@alignCast(ptr));
+        return (try l.client.recordWorkerHeartbeat(arena, task_token, details, context)).cancel_requested;
     }
 };
 
-fn executeActivity(w: *Worker, core: bridge.Worker, run: *RunningActivity) !result_pb.ActivityExecutionResult {
-    const a = run.arena.allocator();
-    const start = &run.start;
-    const execution = start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
-    const ctx = &run.ctx;
-    ctx.propagated_ = .init(a);
-    decodeActivityStart(w, run) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.CodecFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
-            .type = "PayloadCodecFailed",
-        }) } } },
-    };
-    // The payload converter sees what the codecs see, propagated values included.
-    ctx.converter_context_ = run.codec_context;
-    ctx.result_converter_context_ = run.resultCodecContext().*;
-    const side_effect = start.is_local and std.mem.eql(u8, start.activity_type, Instance.side_effect_activity_type);
-    const session_entry = if (start.is_local) null else if (w.session_host) |h| h.registered(start.activity_type) else null;
-    const internal = side_effect or session_entry != null;
-    const entry = if (side_effect) side_effect_activity else session_entry orelse w.activities.get(start.activity_type) orelse w.dynamic_activity orelse {
-        const known = try registeredNames(a, w.activities);
-        return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "activity type \"{s}\" is not registered on this worker; registered: {s}", .{ start.activity_type, known }),
-            .type = "ActivityNotRegistered",
-        }) } } };
-    };
-    // The context already exists: a cancel may have set its reason.
-    ctx.arena = a;
-    ctx.info_ = activityInfo(start, run.task_queue, run.task_token);
-    ctx.info_.session_id = if (ctx.header_.value([]const u8, a, Instance.session_id_header)) |id| id orelse "" else |err| blk: {
-        w.logger().print(.warn, "activity {f}: its session ID header doesn't decode: {t}", .{ log_mod.escaped(start.activity_id), err });
-        break :blk "";
-    };
-    ctx.logger_ = try (log_mod.Logger{ .sink = w.logSink() }).with(a, .{
-        .ActivityID = start.activity_id,
-        .ActivityType = start.activity_type,
-        .Attempt = start.attempt,
-    });
-    // A standalone activity has no workflow: leave the workflow fields out rather than empty.
-    if (execution.workflow_id.len > 0) ctx.logger_ = try ctx.logger_.with(a, .{
-        .WorkflowType = start.workflow_type,
-        .WorkflowID = execution.workflow_id,
-        .RunID = execution.run_id,
-    });
-    // As for the logger, a standalone activity gets no workflow_type attribute.
-    const metric_attributes = [_]metrics_mod.Attribute{
-        .{ .key = "namespace", .value = .{ .string = w.client.namespace } },
-        .{ .key = "task_queue", .value = .{ .string = run.task_queue } },
-        .{ .key = "activity_type", .value = .{ .string = start.activity_type } },
-        .{ .key = "workflow_type", .value = .{ .string = start.workflow_type } },
-    };
-    ctx.metrics_ = try w.client.metrics().with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
-    defer ctx.metrics_.deinit();
-    var heartbeats: Heartbeats = .{ .w = w, .core = core, .task_token = run.task_token, .codec_context = run.resultCodecContext(), .last = start.heartbeat_details.items, .last_arena = .init(w.gpa) };
-    defer heartbeats.deinit();
-    ctx.heartbeat_details = start.heartbeat_details.items;
-    // The core keeps no heartbeat state for local activities and warns on each heartbeat.
-    if (!start.is_local) ctx.heartbeat_sink = .{ .gpa = w.gpa, .context = &heartbeats, .record = Heartbeats.record };
-    var inbound: std.ArrayList(interceptor.ActivityInbound) = .empty;
-    var outbound: std.ArrayList(interceptor.ActivityOutbound) = .empty;
-    // Side effects and sessions belong to the SDK: interceptors see their activities in the
-    // workflow.
-    if (!internal) for (w.interceptors) |wi| {
-        const attempt = try wi.interceptActivity(ctx);
-        if (attempt.inbound) |i| try inbound.append(a, i);
-        if (attempt.outbound) |o| try outbound.append(a, o);
-    };
-    ctx.outbound = outbound.items;
-    var call: ActivityCall = .{ .entry = entry, .ctx = ctx };
-    const next: interceptor.ActivityInbound.Next = .{ .chain = inbound.items, .root = .{ .ptr = &call, .vtable = &ActivityCall.vtable } };
-    // The activity's failure gets the frames its own error recorded, not earlier ones of the
-    // pooled thread it runs on.
-    const trace_scope: failure_mod.TraceScope = .begin(@errorReturnTrace());
-    defer trace_scope.end();
-    const payload = user: {
-        const sdk = w.io.swapCancelProtection(.unblocked);
-        defer _ = w.io.swapCancelProtection(sdk);
-        break :user next.execute(.{ .activity_type = start.activity_type, .args = .{ .payloads = start.input.items, .context = ctx.converterContext() }, .header = ctx.header_ });
-    } catch |err| {
-        if (err == error.CompleteAsync) {
-            if (!start.is_local) return .{ .status = .{ .will_complete_async = .{} } };
-            return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-                .message = try std.fmt.allocPrint(a, "local activity \"{s}\" returned completeAsync, but only activities scheduled with executeActivity can complete asynchronously", .{start.activity_type}),
-                .type = "LocalActivityCompleteAsync",
-                .non_retryable = true,
-            }) } } };
-        }
-        // The server refuses a canceled completion it didn't ask for: a paused or reset
-        // attempt ends as a retryable failure, retried once the activity is unpaused. A
-        // cancel requested since the pause reached the attempt still wins, but only a
-        // heartbeat would tell the core of it, so ask the server.
-        if (err == error.Canceled) if (ctx.cancelReason()) |reason| if ((reason == .paused or reason == .reset) and !heartbeats.cancelRequested()) {
-            ctx.logger_.debug("Activity attempt ended", .{ .Reason = @tagName(reason) });
-            return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-                .message = try std.fmt.allocPrint(a, "activity attempt ended because the activity was {s}", .{if (reason == .paused) "paused" else "reset"}),
-                .type = if (reason == .paused) "ActivityPause" else "ActivityReset",
-            }) } } };
-        };
-        if (err == error.Canceled) if (ctx.cancelReason()) |reason| return .{ .status = .{ .cancelled = .{ .failure = .{
-            .message = try std.fmt.allocPrint(a, "activity canceled: {t}", .{if (reason == .paused or reason == .reset) .canceled else reason}),
-            .source = failure_mod.source,
-            .failure_info = .{ .canceled_failure_info = .{} },
-        } } } };
-        // Copied before anything else can return an error and add to the trace.
-        const trace = if (w.options.failure_stack_traces) try failure_mod.captureTrace(a, @errorReturnTrace()) else &.{};
-        var f = if (ctx.pending_failure) |p| try failure_mod.application(a, p) else try failure_mod.fromError(a, err);
-        // Once the worker's read of the debug info has ended (`warmDebugInfo`), this only looks
-        // the addresses up; before, it waits for the rest of that read.
-        f.stack_trace = try failure_mod.addressesText(a, trace);
-        if (failure_mod.applicationCategory(f) == .benign)
-            ctx.logger_.debug("Activity failed", .{ .Error = f.message })
-        else
-            ctx.logger_.warn("Activity failed", .{ .Error = f.message });
-        if (w.client.failure_converter) |c| f = try c.toFailure(a, ctx.resultConverterContext(), err, f);
-        return .{ .status = .{ .failed = .{ .failure = f } } };
-    };
-    return .{ .status = .{ .completed = .{ .result = payload } } };
+/// A polled activity task as the runner takes it: the core's byte array, freed once.
+fn polledTask(polled: bridge.Worker.Polled) ActivityRunner.Task {
+    return .{ .bytes = polled.bytes(), .owner = .{ @intFromPtr(polled.array), @intFromPtr(polled.runtime) }, .release = releasePolled };
+}
+
+fn releasePolled(owner: [2]usize) void {
+    const polled: bridge.Worker.Polled = .{ .array = @ptrFromInt(owner[0]), .runtime = @ptrFromInt(owner[1]) };
+    polled.deinit();
 }
 
 /// Set once `warmDebugInfo` has read the executable's debug info, the first time in the
@@ -2773,105 +2225,6 @@ noinline fn warmDebugInfo() void {
     const addresses = [_]usize{ @intFromPtr(&warmDebugInfo) + 1, @intFromPtr(std.heap.page_allocator.vtable.alloc) + 1 };
     _ = failure_mod.addressesText(scratch.allocator(), &addresses) catch {};
 }
-
-/// An activity's info from its Start task; borrows `start`'s memory.
-fn activityInfo(start: *const task_pb.Start, task_queue: []const u8, task_token: []const u8) activity.Info {
-    const execution = start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
-    return .{
-        .activity_id = start.activity_id,
-        .activity_type = start.activity_type,
-        .task_queue = task_queue,
-        .workflow_id = execution.workflow_id,
-        .workflow_run_id = execution.run_id,
-        .workflow_type = start.workflow_type,
-        .workflow_namespace = start.workflow_namespace,
-        .attempt = start.attempt,
-        .is_local = start.is_local,
-        .task_token = task_token,
-        .scheduled_time = proto_time.timestampFromProto(start.scheduled_time),
-        .current_attempt_scheduled_time = proto_time.timestampFromProto(start.current_attempt_scheduled_time),
-        .started_time = proto_time.timestampFromProto(start.started_time),
-        .schedule_to_close_timeout = proto_time.positiveDurationFromProto(start.schedule_to_close_timeout),
-        .start_to_close_timeout = proto_time.positiveDurationFromProto(start.start_to_close_timeout),
-        .heartbeat_timeout = proto_time.positiveDurationFromProto(start.heartbeat_timeout),
-        .retry_policy = if (start.retry_policy) |p| .{
-            .initial_interval = proto_time.positiveDurationFromProto(p.initial_interval),
-            .backoff_coefficient = p.backoff_coefficient,
-            .maximum_interval = proto_time.positiveDurationFromProto(p.maximum_interval),
-            .maximum_attempts = p.maximum_attempts,
-            .non_retryable_error_types = p.non_retryable_error_types.items,
-        } else null,
-        .priority = if (start.priority) |p| .{
-            .priority_key = p.priority_key,
-            .fairness_key = p.fairness_key,
-            .fairness_weight = p.fairness_weight,
-        } else .{},
-        .nexus_context = activityNexusContext(start),
-    };
-}
-
-/// The caller's Nexus context the server propagated to an activity a Nexus handler started,
-/// or null. A local activity never carries one. Borrows `start`'s memory.
-fn activityNexusContext(start: *const task_pb.Start) ?converter.NexusContext {
-    if (start.is_local) return null;
-    const n = start.propagated_nexus_serialization_context orelse return null;
-    return .{ .endpoint = n.endpoint, .service = n.service, .operation = n.operation };
-}
-
-/// Decodes the activity's header, extracts its propagated values into `run.ctx`, and decodes
-/// the rest of its Start task with them in `run.codec_context`, except the previous attempt's
-/// heartbeat details, decoded apart with `run.resultCodecContext()`, as they were encoded.
-fn decodeActivityStart(w: *Worker, run: *RunningActivity) converter.CodecError!void {
-    const a = run.arena.allocator();
-    const start = &run.start;
-    const codecs = w.client.codecs;
-    try converter.decodeMessage(@TypeOf(start.header_fields), &start.header_fields, codecs, a, w.io, &run.codec_context);
-    run.ctx.header_ = try .fromEntries(a, start.header_fields.items);
-    try propagation.extractAll(w.client.propagators, a, run.ctx.header_, &run.ctx.propagated_, "an activity task");
-    run.codec_context.values = &run.ctx.propagated_;
-    run.result_codec_context.values = &run.ctx.propagated_;
-    const header_fields = start.header_fields;
-    start.header_fields = .empty;
-    defer start.header_fields = header_fields;
-    if (run.result_codec_context.nexus != null) {
-        try converter.decodeMessage(@TypeOf(start.heartbeat_details), &start.heartbeat_details, codecs, a, w.io, &run.result_codec_context);
-        const heartbeat_details = start.heartbeat_details;
-        start.heartbeat_details = .empty;
-        defer start.heartbeat_details = heartbeat_details;
-        return converter.decodeMessage(task_pb.Start, start, codecs, a, w.io, &run.codec_context);
-    }
-    try converter.decodeMessage(task_pb.Start, start, codecs, a, w.io, &run.codec_context);
-}
-
-/// The end of an activity's inbound interceptor chain: the registered activity itself.
-const ActivityCall = struct {
-    entry: activity.Registered,
-    ctx: *activity.Context,
-
-    const vtable: interceptor.ActivityInbound.VTable = .{ .execute = execute };
-
-    fn execute(ptr: *anyopaque, input: interceptor.ExecuteActivityInput, _: interceptor.ActivityInbound.Next) anyerror!converter.Payload {
-        const call: *ActivityCall = @ptrCast(@alignCast(ptr));
-        return call.entry.invoke(call.entry.receiver, call.ctx, input.args.payloads);
-    }
-};
-
-/// Every worker's implementation of `Instance.side_effect_activity_type`: returns the value the
-/// workflow computed, so the core records it in history. A replayed side effect is scheduled
-/// with no input; it reaches here only if history has no recorded value.
-const side_effect_activity: activity.Registered = .{
-    .name = Instance.side_effect_activity_type,
-    .invoke = struct {
-        fn echo(_: ?*anyopaque, ctx: *activity.Context, payloads: []const converter.Payload) anyerror!converter.Payload {
-            if (payloads.len == 1) return payloads[0];
-            return ctx.fail(.{
-                .message = "the side effect has no recorded value: the workflow replayed it, but history holds no result for it",
-                .type = "SideEffectNotRecorded",
-                .non_retryable = true,
-            });
-        }
-    }.echo,
-};
 
 // ---------------------------------------------------------------- Nexus
 
@@ -3447,6 +2800,12 @@ const SessionHost = struct {
         return null;
     }
 
+    /// `registered`, as the activity runner looks session activities up.
+    fn lookup(ptr: *anyopaque, activity_type: []const u8) ?activity.Registered {
+        const h: *SessionHost = @ptrCast(@alignCast(ptr));
+        return h.registered(activity_type);
+    }
+
     /// Holds a slot for the session until it completes or is canceled: tells the workflow the
     /// host's queue, then heartbeats until then.
     fn create(h: *SessionHost, ctx: *activity.Context, input: Instance.SessionCreateInput) !void {
@@ -3650,6 +3009,15 @@ const SignalWatcher = struct {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const test_support = @import("worker/test_support.zig");
+const RecordingSink = test_support.RecordingSink;
+const RefusingConcurrency = test_support.RefusingConcurrency;
+const ActivityTaskHead = ActivityRunner.ActivityTaskHead;
+const failed_activity_completion_len = ActivityRunner.failed_activity_completion_len;
+const encodeFailedActivityCompletion = ActivityRunner.encodeFailedActivityCompletion;
+const activityInfo = ActivityRunner.activityInfo;
+const callActivity = ActivityRunner.callActivity;
+const no_thread_failure_type = ActivityRunner.no_thread_failure_type;
 
 /// A client left undefined but for `logger`, which a worker's diagnostics read, for tests
 /// whose worker never uses its client otherwise.
@@ -4724,42 +4092,7 @@ const OutOfMemoryTest = struct {
         return p.polled orelse error.TestUnexpectedResult;
     }
 
-    /// A `FailingAllocator` that also counts the allocations it refused. The sweep can't tell
-    /// which allocation fails from its index alone: how many allocations a task takes varies
-    /// from one iteration to the next (the running map keeps the capacity an earlier task gave
-    /// it, and the server's IDs, timestamps and token move arena chunk boundaries). Once the
-    /// failure is induced every later allocation fails too, so one refusal means the induced
-    /// failure was the last allocation the task tried.
-    const CountingFailures = struct {
-        failing: std.testing.FailingAllocator,
-        refused: std.atomic.Value(usize) = .init(0),
-
-        fn allocator(c: *CountingFailures) std.mem.Allocator {
-            return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-        }
-
-        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const c: *CountingFailures = @ptrCast(@alignCast(ctx));
-            const ptr = c.failing.allocator().rawAlloc(len, alignment, ra);
-            if (ptr == null) _ = c.refused.fetchAdd(1, .monotonic);
-            return ptr;
-        }
-
-        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-            const c: *CountingFailures = @ptrCast(@alignCast(ctx));
-            return c.failing.allocator().rawResize(memory, alignment, new_len, ra);
-        }
-
-        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-            const c: *CountingFailures = @ptrCast(@alignCast(ctx));
-            return c.failing.allocator().rawRemap(memory, alignment, new_len, ra);
-        }
-
-        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-            const c: *CountingFailures = @ptrCast(@alignCast(ctx));
-            c.failing.allocator().rawFree(memory, alignment, ra);
-        }
-    };
+    const CountingFailures = test_support.CountingFailures;
 
     /// Completes a task the test holds, as a failure, and frees it.
     fn complete(core: bridge.Worker, polled: bridge.Worker.Polled) void {
@@ -4800,8 +4133,10 @@ test "an activity task that runs out of memory anywhere before its completion is
     var w = try Worker.init(testing.allocator, testing.io, &client, OutOfMemoryTest.task_queue, .{ .logger = sink.sink() });
     defer w.deinit();
     try w.registerActivity(OutOfMemoryTest.Fill);
-    var running: RunningActivities = .{};
-    defer running.map.deinit(testing.allocator);
+    var runner: ActivityRunner = .init(w.activityRunnerOptions());
+    defer runner.deinit();
+    var to_core: CoreLink = .{ .core = core, .client = &client, .io = testing.io };
+    var queue = runner.queue(OutOfMemoryTest.task_queue, to_core.link());
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4816,11 +4151,12 @@ test "an activity task that runs out of memory anywhere before its completion is
         defer handle.deinit();
         const polled = try OutOfMemoryTest.poll(core, &shut_down);
         var counting: OutOfMemoryTest.CountingFailures = .{ .failing = .init(testing.allocator, .{ .fail_index = fail_index }) };
-        w.gpa = counting.allocator();
-        defer w.gpa = testing.allocator;
-        if (receiveActivityTask(&w, core, &running, polled, OutOfMemoryTest.task_queue)) |run| superviseActivity(&w, core, &running, run);
-        w.gpa = testing.allocator;
-        try testing.expectEqual(0, running.map.count());
+        runner.options.gpa = counting.allocator();
+        defer runner.options.gpa = testing.allocator;
+        queue.receive(polledTask(polled));
+        queue.drain();
+        runner.options.gpa = testing.allocator;
+        try testing.expectEqual(0, runner.running.map.count());
         const result = handle.get(a);
         if (!counting.failing.has_induced_failure) {
             try testing.expectEqual(OutOfMemoryTest.result_len, (try result).len);
@@ -4928,57 +4264,6 @@ const ScarceConcurrency = struct {
     }
 };
 
-/// An Io whose `concurrent` and `groupConcurrent` succeed until the test sets the matching
-/// flag, then fail, standing in for a machine that runs out of threads while the worker's
-/// poll loops run.
-const RefusingConcurrency = struct {
-    var inner: Io = undefined;
-    var vtable: Io.VTable = undefined;
-    var refuse_concurrent: std.atomic.Value(bool) = .init(false);
-    var refuse_group: std.atomic.Value(bool) = .init(false);
-    var refused: std.atomic.Value(usize) = .init(0);
-
-    fn io(base: Io) Io {
-        inner = base;
-        refuse_concurrent.store(false, .release);
-        refuse_group.store(false, .release);
-        refused.store(0, .release);
-        vtable = base.vtable.*;
-        vtable.concurrent = concurrent;
-        vtable.groupConcurrent = groupConcurrent;
-        return .{ .userdata = base.userdata, .vtable = &vtable };
-    }
-
-    fn concurrent(
-        userdata: ?*anyopaque,
-        result_len: usize,
-        result_alignment: std.mem.Alignment,
-        context: []const u8,
-        context_alignment: std.mem.Alignment,
-        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-    ) Io.ConcurrentError!*Io.AnyFuture {
-        if (refuse_concurrent.load(.acquire)) {
-            _ = refused.fetchAdd(1, .acq_rel);
-            return error.ConcurrencyUnavailable;
-        }
-        return inner.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
-    }
-
-    fn groupConcurrent(
-        userdata: ?*anyopaque,
-        group: *Io.Group,
-        context: []const u8,
-        context_alignment: std.mem.Alignment,
-        start: *const fn (context: *const anyopaque) void,
-    ) Io.ConcurrentError!void {
-        if (refuse_group.load(.acquire)) {
-            _ = refused.fetchAdd(1, .acq_rel);
-            return error.ConcurrencyUnavailable;
-        }
-        return inner.vtable.groupConcurrent(userdata, group, context, context_alignment, start);
-    }
-};
-
 const NoThreadTest = struct {
     /// How many times `record` ran.
     var calls: std.atomic.Value(u32) = .init(0);
@@ -5078,87 +4363,6 @@ test "an activity the worker has no thread for fails its attempt as retryable, f
     }
 
     // Nothing left behind holds up shutdown.
-    stopped = true;
-    w.stop();
-    try running.await(testing.io);
-}
-
-/// Records the context the codecs encode the no-thread failure's attributes with. The worker
-/// encodes from several threads, so it records once, under an atomic flag.
-const NoThreadContextCodec = struct {
-    var claimed: std.atomic.Value(bool) = .init(false);
-    var seen: std.atomic.Value(bool) = .init(false);
-    var buf: [256]u8 = undefined;
-    var recorded: []const u8 = "";
-
-    fn codec() converter.PayloadCodec {
-        return .{ .ptr = &buf, .vtable = &.{ .encode = plain, .decode = plain, .encodeWithContext = encode } };
-    }
-
-    fn plain(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return arena.dupe(converter.Payload, payloads);
-    }
-
-    fn encode(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "no thread") != null and claimed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-            recorded = std.fmt.bufPrint(&buf, "{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_type, context.activity_id }) catch "too long";
-            seen.store(true, .release);
-        };
-        return arena.dupe(converter.Payload, payloads);
-    }
-};
-
-// The no-thread failure is an activity's failure, so a context-aware codec (one picking its
-// encryption key per workflow, say) must see the activity's identity when it encodes it, as it
-// does for every other failure of the activity.
-test "the codecs encode an activity's no-thread failure in the activity's context" {
-    testing.log_level = .err;
-    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
-    defer rt.deinit();
-    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {};
-    NoThreadContextCodec.claimed.store(false, .release);
-    NoThreadContextCodec.seen.store(false, .release);
-    const codecs = [_]converter.PayloadCodec{NoThreadContextCodec.codec()};
-    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target, .codecs = &codecs, .encode_failure_attributes = true });
-    defer client.close();
-
-    var w = try Worker.init(testing.allocator, RefusingConcurrency.io(testing.io), &client, "no-thread-context", .{});
-    defer w.deinit();
-    try w.registerWorkflow(HelloTest.Hello);
-    try w.registerActivity(HelloTest.Greet);
-    try w.registerWorkflow(NoThreadTest.Once);
-    try w.registerActivity(NoThreadTest.Record);
-    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
-    var stopped = false;
-    defer if (!stopped) {
-        RefusingConcurrency.refuse_concurrent.store(false, .release);
-        w.stop();
-        running.await(testing.io) catch {};
-    };
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var warm = try client.executeWorkflow(HelloTest.Hello, .{ .id = "no-thread-context-warm-up", .task_queue = "no-thread-context" }, .{"Temporal"});
-    defer warm.deinit();
-    try testing.expectEqualStrings("Hello Temporal!", try warm.get(a));
-
-    RefusingConcurrency.refuse_concurrent.store(true, .release);
-    var run = try client.executeWorkflow(NoThreadTest.Once, .{ .id = "no-thread-context", .task_queue = "no-thread-context", .execution_timeout = .fromSeconds(60) }, .{});
-    defer run.deinit();
-    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(30));
-    while (!NoThreadContextCodec.seen.load(.acquire)) {
-        if (deadline.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds > 0) return error.TestNoRefusedAttempt;
-        try testing.io.sleep(.fromMilliseconds(100), .awake);
-    }
-    RefusingConcurrency.refuse_concurrent.store(false, .release);
-    _ = try run.get(a);
-    const expected = try std.fmt.allocPrint(a, "{s}/{s}/RecordAttempt/", .{ client.namespace, run.id });
-    try testing.expectStringStartsWith(NoThreadContextCodec.recorded, expected);
-    try testing.expect(NoThreadContextCodec.recorded.len > expected.len);
-
     stopped = true;
     w.stop();
     try running.await(testing.io);
@@ -5501,134 +4705,12 @@ const CancelTest = struct {
     }
     const RunFinish = workflow.Def("RunFinish", runFinish);
 
-    /// Set when `BeatThroughCodec`'s heartbeat has reached `HoldingCodec`.
-    var in_codec: Io.Event = .unset;
-    /// The thread `BeatThroughCodec` runs on, whose encodes `HoldingCodec` holds; 0 for none.
-    var holding_thread: std.atomic.Value(std.Thread.Id) = .init(0);
-    /// `BeatThroughCodec`'s context, written before `holding_thread`.
-    var beat_ctx: ?*activity.Context = null;
-
-    /// Passes payloads through. On `holding_thread` it waits on its `io` until the activity
-    /// is canceled and a while after, so the worker's cancel lands while it waits.
-    const HoldingCodec = struct {
-        var unused: u8 = 0;
-
-        fn codec() converter.PayloadCodec {
-            return .{ .ptr = &unused, .vtable = &.{ .encode = encode, .decode = decode } };
-        }
-
-        fn encode(_: *anyopaque, arena: Allocator, io: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-            if (holding_thread.load(.acquire) == std.Thread.getCurrentId()) {
-                in_codec.set(io);
-                while (beat_ctx.?.cancelReason() == null and !abandon.load(.acquire)) try io.sleep(.fromMilliseconds(5), .awake);
-                try io.sleep(.fromMilliseconds(500), .awake);
-                holding_thread.store(0, .release);
-            }
-            return arena.dupe(converter.Payload, payloads);
-        }
-
-        fn decode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-            return arena.dupe(converter.Payload, payloads);
-        }
-    };
-
-    /// Like `beat`, with heartbeat details for `HoldingCodec` to encode.
-    fn beatThroughCodec(ctx: *activity.Context) ![]const u8 {
-        beat_ctx = ctx;
-        holding_thread.store(std.Thread.getCurrentId(), .release);
-        while (!abandon.load(.acquire)) {
-            ctx.heartbeat(@as(u32, 1));
-            ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
-                seen_reason = ctx.cancelReason();
-                observed.set(ctx.io());
-                return err;
-            };
-        }
-        return error.TestAbandoned;
-    }
-    const BeatThroughCodec = activity.Def("BeatThroughCodec", beatThroughCodec);
-
-    fn runBeatThroughCodec(ctx: *workflow.Context) ![]const u8 {
-        return ctx.executeActivity(BeatThroughCodec, .{ .start_to_close_timeout = .fromSeconds(60) }, .{}).get();
-    }
-    const RunBeatThroughCodec = workflow.Def("RunBeatThroughCodec", runBeatThroughCodec);
-
-    /// Set by the test once the activity's cancel is pending and std's debug info lock is
-    /// held; `BeatWhenTold` heartbeats then.
-    var go: Io.Event = .unset;
-
-    /// Waits for `go` without taking a cancel, so the worker's cancel stays pending on its
-    /// task, then heartbeats like `beat`.
-    fn beatWhenTold(ctx: *activity.Context) ![]const u8 {
-        beat_ctx = ctx;
-        started.set(ctx.io());
-        go.waitUncancelable(ctx.io());
-        while (!abandon.load(.acquire)) {
-            ctx.heartbeat(@as(u32, 1));
-            ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
-                seen_reason = ctx.cancelReason();
-                observed.set(ctx.io());
-                return err;
-            };
-        }
-        return error.TestAbandoned;
-    }
-    const BeatWhenTold = activity.Def("BeatWhenTold", beatWhenTold);
-
-    fn runBeatWhenTold(ctx: *workflow.Context) ![]const u8 {
-        return ctx.executeActivity(BeatWhenTold, .{ .start_to_close_timeout = .fromSeconds(60) }, .{}).get();
-    }
-    const RunBeatWhenTold = workflow.Def("RunBeatWhenTold", runBeatWhenTold);
-
-    /// Like `beatWhenTold`, but allocates from `ctx.allocator()` once told, before it sleeps.
-    fn allocWhenTold(ctx: *activity.Context) ![]const u8 {
-        beat_ctx = ctx;
-        started.set(ctx.io());
-        go.waitUncancelable(ctx.io());
-        const block = try ctx.allocator().alloc(u8, 1 << 20);
-        @memset(block, 0);
-        while (!abandon.load(.acquire)) {
-            ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
-                seen_reason = ctx.cancelReason();
-                observed.set(ctx.io());
-                return err;
-            };
-        }
-        return error.TestAbandoned;
-    }
-    const AllocWhenTold = activity.Def("AllocWhenTold", allocWhenTold);
-
-    fn runAllocWhenTold(ctx: *workflow.Context) ![]const u8 {
-        return ctx.executeActivity(AllocWhenTold, .{ .start_to_close_timeout = .fromSeconds(60) }, .{}).get();
-    }
-    const RunAllocWhenTold = workflow.Def("RunAllocWhenTold", runAllocWhenTold);
-
-    /// Sets `go` while holding std's debug info lock, and holds it until a thread waits for
-    /// it and a while after, so the fixture's next allocation waits with its cancel pending.
-    /// Nothing here may allocate: with the lock held that would wait for this thread.
-    fn goWithDebugInfoLockHeld(si: anytype) !void {
-        si.mutex.lockUncancelable(testing.io);
-        defer si.mutex.unlock(testing.io);
-        go.set(testing.io);
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = wait_limit, .clock = .awake });
-        while (si.mutex.state.load(.monotonic) != .contended) {
-            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) break;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        // Long enough for the supervisor's cancel of the task to land while the lock is held.
-        try testing.io.sleep(.fromMilliseconds(200), .awake);
-    }
-
     fn reset() void {
-        go = .unset;
         started = .unset;
         observed = .unset;
         release = .unset;
         seen_reason = null;
         abandon.store(false, .release);
-        in_codec = .unset;
-        holding_thread.store(0, .release);
-        beat_ctx = null;
     }
 
     fn countEvents(env: *Env, run: anytype, event_type: EventType) !usize {
@@ -5641,14 +4723,10 @@ const CancelTest = struct {
     }
 
     fn start() !*Env {
-        return startWithOptions(.{});
-    }
-
-    fn startWithOptions(options: Env.Options) !*Env {
         reset();
         testing.log_level = .debug;
         errdefer testing.log_level = .warn;
-        const env = try Env.startWithOptions(testing.allocator, testing.io, options);
+        const env = try Env.start(testing.allocator, testing.io);
         errdefer env.deinit();
         try env.registerWorkflow(CancelBeat);
         try env.registerWorkflow(RunBeat);
@@ -5656,12 +4734,6 @@ const CancelTest = struct {
         try env.registerActivity(WaitStarted);
         try env.registerWorkflow(RunFinish);
         try env.registerActivity(Finish);
-        try env.registerWorkflow(RunBeatThroughCodec);
-        try env.registerActivity(BeatThroughCodec);
-        try env.registerWorkflow(RunBeatWhenTold);
-        try env.registerActivity(BeatWhenTold);
-        try env.registerWorkflow(RunAllocWhenTold);
-        try env.registerActivity(AllocWhenTold);
         return env;
     }
 
@@ -5676,18 +4748,6 @@ const CancelTest = struct {
         };
     }
 
-    /// Waits up to `wait_limit` for `beat_ctx`'s activity to have a cancel reason.
-    fn waitForCancelReason(comptime what: []const u8) error{ Timeout, Canceled }!void {
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = wait_limit, .clock = .awake });
-        while (beat_ctx.?.cancelReason() == null) {
-            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) {
-                std.log.err("CancelTest: timed out after {d} s waiting for " ++ what, .{wait_limit.toSeconds()});
-                return error.Timeout;
-            }
-            try testing.io.sleep(.fromMilliseconds(5), .awake);
-        }
-    }
-
     /// Awaits the worker's run and returns its error.
     fn awaitWorker(env: *Env) !void {
         defer env.running = null;
@@ -5700,7 +4760,6 @@ const CancelTest = struct {
         // Every event a fixture waits on, so they all return whatever the test did.
         abandon.store(true, .release);
         release.set(testing.io);
-        go.set(testing.io);
         started.set(testing.io);
         env.deinit();
         testing.log_level = .warn;
@@ -5788,58 +4847,6 @@ test "a graceful shutdown period lets a running activity finish" {
     try testing.expectEqual(@as(?activity.CancelReason, null), CancelTest.seen_reason);
     try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_COMPLETED));
     try testing.expect(elapsed.nanoseconds < period.nanoseconds);
-}
-
-test "a cancel that arrives while a heartbeat's codec waits still reaches the activity" {
-    const codecs = [_]converter.PayloadCodec{CancelTest.HoldingCodec.codec()};
-    const env = try CancelTest.startWithOptions(.{ .codecs = &codecs });
-    defer CancelTest.stop(env);
-
-    var run = try env.startWorkflow(CancelTest.RunBeatThroughCodec, CancelTest.run_options, .{});
-    defer run.deinit();
-    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
-    try CancelTest.waitFor(&CancelTest.in_codec, "BeatThroughCodec's heartbeat to reach the codec");
-    // Worker stop is the cancel source: it needs no heartbeat to reach the worker.
-    env.worker.stop();
-    try CancelTest.waitFor(&CancelTest.observed, "BeatThroughCodec to see error.Canceled after its heartbeat's codec returned");
-    try CancelTest.awaitWorker(env);
-    try testing.expectEqual(@as(?activity.CancelReason, .worker_shutdown), CancelTest.seen_reason);
-}
-
-// In a Debug build `testing.allocator` captures a stack trace on every allocation, and on macOS
-// std's unwinder takes the debug info lock with a wait that can be canceled and drops the
-// error. A heartbeat that allocates while another thread holds that lock must not take the
-// activity's one cancel.
-test "a cancel pending while a heartbeat waits for std's debug info lock still reaches the activity" {
-    const SelfInfo = std.debug.SelfInfo;
-    if (comptime builtin.mode != .debug or !std.debug.sys_can_stack_trace or SelfInfo == void or !@hasField(SelfInfo, "mutex"))
-        return error.SkipZigTest;
-    const env = try CancelTest.start();
-    defer CancelTest.stop(env);
-
-    var run = try env.startWorkflow(CancelTest.RunBeatWhenTold, CancelTest.run_options, .{});
-    defer run.deinit();
-    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
-    try CancelTest.waitFor(&CancelTest.started, "BeatWhenTold to start");
-    const si = try std.debug.getSelfDebugInfo();
-    env.worker.stop();
-    try CancelTest.waitForCancelReason("BeatWhenTold's worker-stop cancel to reach its run");
-    {
-        // Nothing here may allocate: with the lock held that would wait for this thread.
-        si.mutex.lockUncancelable(testing.io);
-        defer si.mutex.unlock(testing.io);
-        CancelTest.go.set(testing.io);
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = CancelTest.wait_limit, .clock = .awake });
-        while (si.mutex.state.load(.monotonic) != .contended) {
-            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) break;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        // Long enough for the supervisor's cancel of the task to land while the lock is held.
-        try testing.io.sleep(.fromMilliseconds(200), .awake);
-    }
-    try CancelTest.waitFor(&CancelTest.observed, "BeatWhenTold to see error.Canceled after its heartbeat waited for the debug info lock");
-    try CancelTest.awaitWorker(env);
-    try testing.expectEqual(@as(?activity.CancelReason, .worker_shutdown), CancelTest.seen_reason);
 }
 
 // Bead temporal-sdk-zig-d51.1.34: an activity's failure resolves its stack trace before the
@@ -6138,143 +5145,6 @@ test "a worker whose Io has no concurrency to spare polls and runs its tasks whi
     try running.await(testing.io);
 }
 
-/// Holds an activity attempt in `interceptActivity`, before the SDK decodes the activity's
-/// arguments, so the worker's cancel is pending while that decoding allocates.
-const PreambleCancelTest = struct {
-    const Hold = struct {
-        pub fn interceptActivity(_: *Hold, ctx: *activity.Context) error{OutOfMemory}!interceptor.Activity {
-            if (!std.mem.eql(u8, ctx.info().activity_type, "BeatWithInput")) return .{};
-            CancelTest.beat_ctx = ctx;
-            CancelTest.started.set(ctx.io());
-            CancelTest.go.waitUncancelable(ctx.io());
-            return .{};
-        }
-    };
-
-    /// Like `CancelTest.beat`, with an input large enough that decoding it grows the
-    /// activity's arena.
-    fn beatWithInput(ctx: *activity.Context, input: []const u64) ![]const u8 {
-        std.debug.assert(input.len == input_len);
-        while (!CancelTest.abandon.load(.acquire)) {
-            ctx.heartbeat({});
-            ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
-                CancelTest.seen_reason = ctx.cancelReason();
-                CancelTest.observed.set(ctx.io());
-                return err;
-            };
-        }
-        return error.TestAbandoned;
-    }
-    const BeatWithInput = activity.Def("BeatWithInput", beatWithInput);
-
-    const input_len = 100_000;
-
-    fn runBeatWithInput(ctx: *workflow.Context) ![]const u8 {
-        const input = try ctx.allocator().alloc(u64, input_len);
-        @memset(input, 0);
-        return ctx.executeActivity(BeatWithInput, .{ .start_to_close_timeout = .fromSeconds(60) }, .{input}).get();
-    }
-    const RunBeatWithInput = workflow.Def("RunBeatWithInput", runBeatWithInput);
-};
-
-// The SDK decodes an activity's arguments on the activity's task, after its interceptors and
-// before its function. In a Debug build on macOS, `testing.allocator` captures a stack trace on
-// each allocation and waits for std's debug info lock with a wait that can be canceled and
-// drops the error. A cancel pending then must still reach the activity's function.
-test "a cancel pending while the SDK decodes an activity's arguments and std's debug info lock is held still reaches the activity" {
-    const SelfInfo = std.debug.SelfInfo;
-    if (comptime builtin.mode != .debug or !std.debug.sys_can_stack_trace or SelfInfo == void or !@hasField(SelfInfo, "mutex"))
-        return error.SkipZigTest;
-    const env = try CancelTest.start();
-    defer CancelTest.stop(env);
-    var hold: PreambleCancelTest.Hold = .{};
-    const interceptors = [_]interceptor.Worker{interceptor.Worker.from(PreambleCancelTest.Hold, &hold)};
-    env.worker.options.interceptors = &interceptors;
-    try env.registerWorkflow(PreambleCancelTest.RunBeatWithInput);
-    try env.registerActivity(PreambleCancelTest.BeatWithInput);
-
-    var run = try env.startWorkflow(PreambleCancelTest.RunBeatWithInput, CancelTest.run_options, .{});
-    defer run.deinit();
-    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
-    try CancelTest.waitFor(&CancelTest.started, "BeatWithInput's interceptor to run");
-    const si = try std.debug.getSelfDebugInfo();
-    env.worker.stop();
-    try CancelTest.waitForCancelReason("BeatWithInput's worker-stop cancel to reach its run");
-    {
-        // Nothing here may allocate: with the lock held that would wait for this thread.
-        si.mutex.lockUncancelable(testing.io);
-        defer si.mutex.unlock(testing.io);
-        CancelTest.go.set(testing.io);
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = CancelTest.wait_limit, .clock = .awake });
-        while (si.mutex.state.load(.monotonic) != .contended) {
-            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) break;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        try testing.io.sleep(.fromMilliseconds(200), .awake);
-    }
-    try CancelTest.waitFor(&CancelTest.observed, "BeatWithInput to see error.Canceled after its arguments were decoded");
-    try CancelTest.awaitWorker(env);
-    try testing.expectEqual(@as(?activity.CancelReason, .worker_shutdown), CancelTest.seen_reason);
-}
-
-// The debug-info-lock tests hold `BeatWhenTold` (or `BeatWithInput`'s interceptor) on
-// `CancelTest.go` until the cancel has reached the run. When that wait fails, as it does when
-// the cancel is lost, the test returns before setting `go`, and `CancelTest.stop` must still
-// end the fixture so the test fails with its message instead of waiting without bound.
-test "CancelTest.stop ends a fixture still held on go, as when a test fails before setting it" {
-    const env = try CancelTest.start();
-    var stop_task: ?Io.Future(void) = null;
-    var stopped: Io.Event = .unset;
-    // On a hang, release the fixture so the test fails rather than waits for good.
-    defer if (stop_task) |*t| {
-        CancelTest.go.set(testing.io);
-        t.await(testing.io);
-    } else CancelTest.stop(env);
-
-    {
-        var run = try env.startWorkflow(CancelTest.RunBeatWhenTold, CancelTest.run_options, .{});
-        defer run.deinit();
-        try CancelTest.waitFor(&CancelTest.started, "BeatWhenTold to start");
-    }
-    // What a test of the group does when a wait fails before `go.set`: its deferred stop.
-    const S = struct {
-        fn stopAndSignal(e: *CancelTest.Env, done: *Io.Event) void {
-            CancelTest.stop(e);
-            done.set(testing.io);
-        }
-    };
-    stop_task = try testing.io.concurrent(S.stopAndSignal, .{ env, &stopped });
-    stopped.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }) catch |err| switch (err) {
-        error.Timeout => {
-            std.log.err("CancelTest.stop did not end within 20 s: BeatWhenTold is still waiting on CancelTest.go", .{});
-            return error.TestUnexpectedResult;
-        },
-        error.Canceled => |e| return e,
-    };
-}
-
-// As above, for memory the activity itself allocates from `ctx.allocator()`, the arena the SDK
-// gives it (and a dynamic activity decodes its arguments into).
-test "a cancel pending while an activity allocates from its context and std's debug info lock is held still reaches the activity" {
-    const SelfInfo = std.debug.SelfInfo;
-    if (comptime builtin.mode != .debug or !std.debug.sys_can_stack_trace or SelfInfo == void or !@hasField(SelfInfo, "mutex"))
-        return error.SkipZigTest;
-    const env = try CancelTest.start();
-    defer CancelTest.stop(env);
-
-    var run = try env.startWorkflow(CancelTest.RunAllocWhenTold, CancelTest.run_options, .{});
-    defer run.deinit();
-    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
-    try CancelTest.waitFor(&CancelTest.started, "AllocWhenTold to start");
-    const si = try std.debug.getSelfDebugInfo();
-    env.worker.stop();
-    try CancelTest.waitForCancelReason("AllocWhenTold's worker-stop cancel to reach its run");
-    try CancelTest.goWithDebugInfoLockHeld(si);
-    try CancelTest.waitFor(&CancelTest.observed, "AllocWhenTold to see error.Canceled after allocating from ctx.allocator()");
-    try CancelTest.awaitWorker(env);
-    try testing.expectEqual(@as(?activity.CancelReason, .worker_shutdown), CancelTest.seen_reason);
-}
-
 /// An activity that reports the timeouts, retry policy, priority and deadline in its info.
 const InfoTest = struct {
     const Env = @import("testing.zig").WorkflowEnvironment;
@@ -6345,8 +5215,8 @@ test "an activity's info reports the timeouts, retry policy and priority it was 
     );
 }
 
-/// Activities that wait for the worker to stop, run as a regular activity, a local activity
-/// and an activity in a session.
+/// An activity that waits for the worker to stop, end to end. The runner's tests cover it as
+/// a local activity and in a session.
 const WorkerStopTest = struct {
     const Env = @import("testing.zig").WorkflowEnvironment;
 
@@ -6373,28 +5243,16 @@ const WorkerStopTest = struct {
     }
     const Regular = workflow.Def("WaitStopRegular", regular);
 
-    fn local(ctx: *workflow.Context) ![]const u8 {
-        return ctx.executeLocalActivity(WaitStop, .{ .start_to_close_timeout = .fromSeconds(60) }, .{}).get();
-    }
-    const Local = workflow.Def("WaitStopLocal", local);
-
-    fn inSession(ctx: *workflow.Context) ![]const u8 {
-        const s = try ctx.createSession(.{ .creation_timeout = .fromSeconds(30), .execution_timeout = .fromSeconds(120) });
-        return ctx.executeActivity(WaitStop, .{ .start_to_close_timeout = .fromSeconds(60), .session = s }, .{}).get();
-    }
-    const InSession = workflow.Def("WaitStopInSession", inSession);
-
     /// Starts `Workflow` on a worker with `period` to shut down gracefully, stops the worker
     /// once the activity waits, and expects the activity to have returned before the period
     /// passed, without a cancel. Returns the environment and the run for more checks.
-    fn stopWhileWaiting(comptime Workflow: type, period: Io.Duration, sessions: bool) !struct { *Env, client_mod.WorkflowRun([]const u8) } {
+    fn stopWhileWaiting(comptime Workflow: type, period: Io.Duration) !struct { *Env, client_mod.WorkflowRun([]const u8) } {
         started = .unset;
         returned = .unset;
         stopping_before = true;
         const env = try Env.start(testing.allocator, testing.io);
         errdefer env.deinit();
         env.worker.options.graceful_shutdown_period = period;
-        if (sessions) env.worker.options.sessions = .{};
         try env.registerWorkflow(Workflow);
         try env.registerActivity(WaitStop);
 
@@ -6415,24 +5273,11 @@ const WorkerStopTest = struct {
 
 test "an activity waiting in waitForWorkerStop returns when the worker stops and completes" {
     const period: Io.Duration = .fromSeconds(30);
-    const env, var run = try WorkerStopTest.stopWhileWaiting(WorkerStopTest.Regular, period, false);
+    const env, var run = try WorkerStopTest.stopWhileWaiting(WorkerStopTest.Regular, period);
     defer env.deinit();
     defer run.deinit();
     try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_COMPLETED));
     try testing.expectEqual(0, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
-}
-
-test "a local activity waiting in waitForWorkerStop returns when the worker stops" {
-    const env, var run = try WorkerStopTest.stopWhileWaiting(WorkerStopTest.Local, .fromSeconds(30), false);
-    defer env.deinit();
-    defer run.deinit();
-}
-
-test "an activity in a session waiting in waitForWorkerStop returns when the worker stops" {
-    // The session itself is held until the graceful period ends, so keep it short.
-    const env, var run = try WorkerStopTest.stopWhileWaiting(WorkerStopTest.InSession, .fromSeconds(5), true);
-    defer env.deinit();
-    defer run.deinit();
 }
 
 test "waitUntilRunning returns once run polls, or fails if run returned first" {
@@ -6855,95 +5700,6 @@ test "a stop signal is logged once to each distinct sink of the workers it stops
     try testing.expectEqual(1, own.count(.info, message));
 }
 
-/// A thread-safe sink that keeps SDK records and counts forwarded core records (those with a
-/// `target` field) without keeping them.
-const RecordingSink = struct {
-    mutex: Io.Mutex = .init,
-    arena: std.heap.ArenaAllocator = .init(testing.allocator),
-    records: std.ArrayList(Record) = .empty,
-    core_records: usize = 0,
-    /// Broadcast for each record kept.
-    changed: Io.Condition = .init,
-
-    const Record = struct { level: log_mod.Level, message: []const u8, fields: []const log_mod.Field };
-
-    fn sink(r: *RecordingSink) log_mod.Sink {
-        return .{ .ptr = r, .vtable = &.{ .log = record } };
-    }
-
-    fn deinit(r: *RecordingSink) void {
-        r.arena.deinit();
-    }
-
-    fn record(ptr: ?*anyopaque, level: log_mod.Level, message: []const u8, fields: []const log_mod.Field) void {
-        const r: *RecordingSink = @ptrCast(@alignCast(ptr.?));
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        for (fields) |f| if (std.mem.eql(u8, f.key, "target")) {
-            r.core_records += 1;
-            r.changed.broadcast(testing.io);
-            return;
-        };
-        const a = r.arena.allocator();
-        const copy = a.alloc(log_mod.Field, fields.len) catch return;
-        for (fields, copy) |f, *c| c.* = .{ .key = a.dupe(u8, f.key) catch return, .value = a.dupe(u8, f.value) catch return };
-        r.records.append(a, .{ .level = level, .message = a.dupe(u8, message) catch return, .fields = copy }) catch return;
-        r.changed.broadcast(testing.io);
-    }
-
-    /// How many records have `message` and, for each pair in `want`, a field with that value.
-    fn count(r: *RecordingSink, message: []const u8, want: []const log_mod.Field) usize {
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        return r.countLocked(message, want, null);
-    }
-
-    /// Like `count`, only counting records at `level`.
-    fn countAt(r: *RecordingSink, level: log_mod.Level, message: []const u8, want: []const log_mod.Field) usize {
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        return r.countLocked(message, want, level);
-    }
-
-    /// Waits up to `timeout` for a record that `count` would count.
-    fn waitFor(r: *RecordingSink, message: []const u8, want: []const log_mod.Field, timeout: Io.Duration) !void {
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = timeout, .clock = .awake });
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        while (r.countLocked(message, want, null) == 0) try r.changed.waitTimeout(testing.io, &r.mutex, .{ .deadline = deadline });
-    }
-
-    fn countLocked(r: *RecordingSink, message: []const u8, want: []const log_mod.Field, level: ?log_mod.Level) usize {
-        var n: usize = 0;
-        records: for (r.records.items) |rec| {
-            if (!std.mem.eql(u8, rec.message, message)) continue;
-            if (level) |l| if (rec.level != l) continue;
-            for (want) |w| {
-                const found = for (rec.fields) |f| {
-                    if (std.mem.eql(u8, f.key, w.key)) break std.mem.eql(u8, f.value, w.value);
-                } else false;
-                if (!found) continue :records;
-            }
-            n += 1;
-        }
-        return n;
-    }
-
-    fn coreRecords(r: *RecordingSink) usize {
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        return r.core_records;
-    }
-
-    /// Waits up to `timeout` for more than `seen` core records.
-    fn waitForCoreRecordsPast(r: *RecordingSink, seen: usize, timeout: Io.Duration) !void {
-        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = timeout, .clock = .awake });
-        r.mutex.lockUncancelable(testing.io);
-        defer r.mutex.unlock(testing.io);
-        while (r.core_records <= seen) try r.changed.waitTimeout(testing.io, &r.mutex, .{ .deadline = deadline });
-    }
-};
-
 // With no workflow cache, every activation replays the run from the start, so the workflow's
 // first log call runs again (replaying) once the activity's result arrives.
 test "workflow and activity logs reach the worker's sink with their context fields, and replays log only when asked" {
@@ -7037,60 +5793,6 @@ test "a worker without its own sink uses its client's" {
     _ = try run.get(arena.allocator());
     try testing.expectEqual(1, sink.count("HelloWorld workflow started", &.{.{ .key = "WorkflowID", .value = "client-logs-wf" }}));
     try testing.expectEqual(1, sink.count("Activity", &.{.{ .key = "WorkflowID", .value = "client-logs-wf" }}));
-}
-
-const StandaloneLogTest = struct {
-    fn refuse(ctx: *activity.Context) !void {
-        ctx.logger().info("Refusing", .{});
-        return ctx.fail(.{ .message = "not today", .non_retryable = true });
-    }
-    const Refuse = activity.Def("Refuse", refuse);
-};
-
-test "a standalone activity's logs carry its activity fields and no empty workflow fields" {
-    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
-    defer rt.deinit();
-    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{ .extra_args = &@import("testing.zig").DevServer.standalone_activity_args }, null);
-    defer server.shutdown(testing.io, null) catch {};
-    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
-    defer client.close();
-    var sink: RecordingSink = .{};
-    defer sink.deinit();
-    var w = try Worker.init(testing.allocator, testing.io, &client, "standalone-logs", .{ .logger = sink.sink() });
-    defer w.deinit();
-    try w.registerActivity(StandaloneLogTest.Refuse);
-    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
-    defer {
-        w.stop();
-        running.await(testing.io) catch {};
-    }
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var handle = try client.executeActivity(StandaloneLogTest.Refuse, .{ .id = "standalone-logs-act", .task_queue = "standalone-logs", .start_to_close_timeout = .fromSeconds(10) }, .{});
-    defer handle.deinit();
-    try testing.expectError(error.ActivityFailed, handle.get(arena.allocator()));
-    const fields = [_]log_mod.Field{
-        .{ .key = "ActivityID", .value = "standalone-logs-act" },
-        .{ .key = "ActivityType", .value = "Refuse" },
-        .{ .key = "Attempt", .value = "1" },
-    };
-    try sink.waitFor("Activity failed", &fields, .fromSeconds(10));
-    try testing.expectEqual(1, sink.count("Refusing", &fields));
-    sink.mutex.lockUncancelable(testing.io);
-    defer sink.mutex.unlock(testing.io);
-    var checked: usize = 0;
-    for (sink.records.items) |rec| {
-        if (!std.mem.eql(u8, rec.message, "Activity failed") and !std.mem.eql(u8, rec.message, "Refusing")) continue;
-        checked += 1;
-        for (rec.fields) |f| for ([_][]const u8{ "WorkflowType", "WorkflowID", "RunID" }) |absent| {
-            if (std.mem.eql(u8, f.key, absent)) {
-                std.log.err("record \"{s}\" has the field {s}=\"{s}\"", .{ rec.message, f.key, f.value });
-                return error.TestUnexpectedResult;
-            }
-        };
-    }
-    try testing.expectEqual(2, checked);
 }
 
 /// Passes payloads through and records, for each call, the propagated tenant and the
@@ -8141,38 +6843,6 @@ test "a failed activity completion is built and encoded without the heap" {
     try testing.expect(encodeFailedActivityCompletion(&buffer, &long, .{ .message = "m" }) == null);
 }
 
-test "a cancel task reaches its running activity without allocating" {
-    var client = undefinedClient();
-    var w = try Worker.init(testing.allocator, testing.io, &client, "cancels", .{});
-    defer w.deinit();
-    var running: RunningActivities = .{};
-    defer running.map.deinit(testing.allocator);
-    var run: RunningActivity = .{
-        .task_gpa = .{ .io = testing.io, .backing = testing.allocator },
-        .arena = .init(testing.allocator),
-        .polled = undefined,
-        .task_queue = "cancels",
-        .task_token = "token-1",
-        .start = .{ .activity_id = "act-1" },
-        .ctx = .{ .arena = undefined, .io_ = testing.io, .info_ = undefined, .logger_ = .{} },
-    };
-    defer run.arena.deinit();
-    try running.map.put(testing.allocator, run.task_token, &run);
-
-    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
-    w.gpa = failing.allocator();
-    defer w.gpa = testing.allocator;
-    deliverActivityCancel(&w, &running, "token-1", .CANCELLED);
-    try testing.expectEqual(activity.CancelReason.canceled, run.ctx.cancelReason().?);
-    try testing.expect(run.wake.isSet());
-    // A later cancel keeps the first reason; one for an activity not running is ignored.
-    deliverActivityCancel(&w, &running, "token-1", .TIMED_OUT);
-    deliverActivityCancel(&w, &running, "token-2", .TIMED_OUT);
-    try testing.expectEqual(activity.CancelReason.canceled, run.ctx.cancelReason().?);
-    try testing.expectEqual(0, failing.allocations);
-    try testing.expect(!failing.has_induced_failure);
-}
-
 test "a Nexus task that ran out of memory decoding fails retryably, a malformed one as a bad request" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -9185,4 +7855,63 @@ test "ActivityEnvironment returns 16-aligned activity results without overrunnin
     try testing.expectEqual(@as(i96, -1), (try env.executeActivity(Fixtures.None, .{}, arena.allocator())).toNanoseconds());
     try testing.expectEqual(@as(i96, -2), (try env.executeActivity(Fixtures.One, .{2}, arena.allocator())).toNanoseconds());
     try testing.expectEqual(@as(u32, 0), checking.overruns.load(.monotonic));
+}
+
+/// An Io that, at the first `concurrent` call made once the run's activity runner is
+/// published, records whether the runner already counts the worker as stopping.
+const PublishedRunnerTest = struct {
+    var inner: Io = undefined;
+    var vtable: Io.VTable = undefined;
+    var worker: ?*Worker = null;
+    /// 0 until recorded, then 1 (not stopping) or 2 (stopping).
+    var seen: std.atomic.Value(u8) = .init(0);
+
+    fn io(base: Io) Io {
+        inner = base;
+        seen.store(0, .release);
+        vtable = base.vtable.*;
+        vtable.concurrent = concurrent;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn concurrent(
+        userdata: ?*anyopaque,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+    ) Io.ConcurrentError!*Io.AnyFuture {
+        if (worker) |w| if (seen.load(.acquire) == 0) {
+            w.stop_mutex.lockUncancelable(inner);
+            defer w.stop_mutex.unlock(inner);
+            if (w.activity_runner) |r| {
+                r.running.mutex.lockUncancelable(inner);
+                defer r.running.mutex.unlock(inner);
+                seen.store(if (r.running.stopping) 2 else 1, .release);
+            }
+        };
+        return inner.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+    }
+};
+
+test "a stop that came before the run's activity runner existed reaches the runner when it is published" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var w = try Worker.init(testing.allocator, PublishedRunnerTest.io(testing.io), &client, "stop-before-runner", .{});
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try w.registerActivity(HelloTest.Greet);
+    PublishedRunnerTest.worker = &w;
+    defer PublishedRunnerTest.worker = null;
+    // Stopped before `run`: the run builds its runner already stopping, and polls only to
+    // shut its cores down.
+    w.stop();
+    try w.run();
+    try testing.expectEqual(2, PublishedRunnerTest.seen.load(.acquire));
 }
