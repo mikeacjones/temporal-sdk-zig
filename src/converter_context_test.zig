@@ -6,6 +6,8 @@ const std = @import("std");
 const activity = @import("activity.zig");
 const workflow = @import("workflow.zig");
 const converter = @import("converter.zig");
+const client_mod = @import("client.zig");
+const failure_mod = @import("failure.zig");
 const testing_mod = @import("testing.zig");
 const WorkflowEnvironment = testing_mod.WorkflowEnvironment;
 const Allocator = std.mem.Allocator;
@@ -511,4 +513,246 @@ test "codecs see a child's own context for the result of a child whose cancellat
         if (std.mem.eql(u8, what, "enc")) enc = true else dec = true;
     }
     try testing.expect(enc and dec);
+}
+
+/// A codec that signs each payload encoded under an activity's context with
+/// "namespace|workflow_id|workflow_type|activity_type|activity_id" and refuses to decode a
+/// signed payload under a context with another signature, recording both in `mismatch`.
+/// Payloads encoded under any other context pass through unsigned.
+const SigningCodec = struct {
+    const key = "by-id-signature";
+
+    /// The first refusal: what the payload was signed with and what the decoder had.
+    const mismatch = struct {
+        var mutex: std.atomic.Mutex = .unlocked;
+        var seen: bool = false;
+        var signed: [256]u8 = undefined;
+        var signed_len: usize = 0;
+        var decoding: [256]u8 = undefined;
+        var decoding_len: usize = 0;
+        /// Set on a refusal, and by the test when its run is over, to wake `Watch`.
+        var wake: std.Io.Event = .unset;
+
+        fn lock() void {
+            while (!mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn reset() void {
+            lock();
+            defer mutex.unlock();
+            seen = false;
+            wake.reset();
+        }
+
+        fn record(io: std.Io, signed_with: []const u8, decoding_with: []const u8) void {
+            {
+                lock();
+                defer mutex.unlock();
+                if (seen) return;
+                seen = true;
+                signed_len = @min(signed_with.len, signed.len);
+                @memcpy(signed[0..signed_len], signed_with[0..signed_len]);
+                decoding_len = @min(decoding_with.len, decoding.len);
+                @memcpy(decoding[0..decoding_len], decoding_with[0..decoding_len]);
+            }
+            wake.set(io);
+        }
+
+        fn happened() bool {
+            lock();
+            defer mutex.unlock();
+            return seen;
+        }
+
+        /// Fails naming both signatures when the codec refused a payload.
+        fn expectNone() !void {
+            lock();
+            defer mutex.unlock();
+            if (!seen) return;
+            std.debug.print("payload signed \"{s}\" was decoded under \"{s}\"\n", .{ signed[0..signed_len], decoding[0..decoding_len] });
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    fn codec() converter.PayloadCodec {
+        return .{ .ptr = undefined, .vtable = &.{ .encode = encode, .decode = decode, .encodeWithContext = encodeWithContext, .decodeWithContext = decodeWithContext } };
+    }
+
+    /// The signature of `c`, or null for a context that names no activity.
+    fn signature(arena: Allocator, c: *const converter.Context) error{OutOfMemory}!?[]const u8 {
+        if (c.activity_type.len == 0 and c.activity_id.len == 0) return null;
+        return try std.fmt.allocPrint(arena, "{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return encodeWithContext(ptr, arena, io, &.{}, payloads);
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return decodeWithContext(ptr, arena, io, &.{}, payloads);
+    }
+
+    fn encodeWithContext(_: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.dupe(converter.Payload, payloads);
+        const signed = try signature(arena, context) orelse return out;
+        for (out) |*p| {
+            var metadata = try p.metadata.clone(arena);
+            try metadata.append(arena, .{ .key = key, .value = signed });
+            p.metadata = metadata;
+        }
+        return out;
+    }
+
+    fn decodeWithContext(_: *anyopaque, arena: Allocator, io: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.dupe(converter.Payload, payloads);
+        for (out) |*p| {
+            var metadata: std.ArrayList(converter.Payload.MetadataEntry) = .empty;
+            for (p.metadata.items) |m| {
+                if (!std.mem.eql(u8, m.key, key)) {
+                    try metadata.append(arena, m);
+                    continue;
+                }
+                const decoding = try signature(arena, context) orelse "";
+                if (!std.mem.eql(u8, m.value, decoding)) {
+                    mismatch.record(io, m.value, decoding);
+                    return error.CodecFailed;
+                }
+            }
+            p.metadata = metadata;
+        }
+        return out;
+    }
+};
+
+const ByIdFixtures = struct {
+    /// What the first attempt of `wait` saw of itself, for the test to name the activity by.
+    const published = struct {
+        var started: std.Io.Event = .unset;
+        var started_workflow_id_buf: [64]u8 = undefined;
+        var started_workflow_id: []const u8 = "";
+        var run_id_buf: [64]u8 = undefined;
+        var run_id: []const u8 = "";
+        var workflow_type_buf: [64]u8 = undefined;
+        var workflow_type: []const u8 = "";
+        var activity_type_buf: [64]u8 = undefined;
+        var activity_type: []const u8 = "";
+        var activity_id_buf: [64]u8 = undefined;
+        var activity_id: []const u8 = "";
+
+        fn reset() void {
+            started.reset();
+        }
+
+        fn keep(buf: []u8, value: []const u8) error{ValueTooLong}![]const u8 {
+            if (value.len > buf.len) return error.ValueTooLong;
+            @memcpy(buf[0..value.len], value);
+            return buf[0..value.len];
+        }
+    };
+
+    /// Hands its identity to the test and leaves the activity for the client to complete. A
+    /// retry returns the details the client heartbeated, as this worker decodes them.
+    fn wait(ctx: *activity.Context) ![]const u8 {
+        const info = ctx.info();
+        if (info.attempt > 1) return ctx.heartbeatDetails([]const u8);
+        published.started_workflow_id = try published.keep(&published.started_workflow_id_buf, info.workflow_id);
+        published.run_id = try published.keep(&published.run_id_buf, info.workflow_run_id);
+        published.workflow_type = try published.keep(&published.workflow_type_buf, info.workflow_type);
+        published.activity_type = try published.keep(&published.activity_type_buf, info.activity_type);
+        published.activity_id = try published.keep(&published.activity_id_buf, info.activity_id);
+        published.started.set(ctx.io());
+        return ctx.completeAsync();
+    }
+    const Wait = activity.Def("SignedWait", wait);
+
+    /// Returns the activity's result for "complete" and "heartbeat" (whose activity may run
+    /// twice), and the first detail of its failure for "fail".
+    fn flow(ctx: *workflow.Context, mode: []const u8) ![]const u8 {
+        const retries: workflow.RetryPolicy = if (std.mem.eql(u8, mode, "heartbeat"))
+            .{ .initial_interval = .fromMilliseconds(100), .maximum_attempts = 2 }
+        else
+            .{ .maximum_attempts = 1 };
+        const future = ctx.executeActivity(Wait, .{ .start_to_close_timeout = .fromSeconds(60), .retry_policy = retries }, .{});
+        return future.get() catch |err| switch (err) {
+            error.ActivityFailed => {
+                if (!std.mem.eql(u8, mode, "fail")) return err;
+                const info = failure_mod.rootCause(future.failure().?).failure_info orelse return error.NoFailureInfo;
+                const details = info.application_failure_info.details orelse return error.NoFailureDetails;
+                return converter.fromPayload([]const u8, ctx.allocator(), details.payloads.items[0]);
+            },
+            else => err,
+        };
+    }
+    const Flow = workflow.Def("SignedFlow", flow);
+
+    /// Terminates the run when the codec refuses a payload, so that waiting for its result
+    /// ends; returns without doing anything when woken because the run is over.
+    fn watch(client: *client_mod.Client, io: std.Io, run_workflow_id: []const u8, run_id: []const u8) void {
+        SigningCodec.mismatch.wake.wait(io) catch return;
+        if (SigningCodec.mismatch.happened()) client.terminateWorkflow(run_workflow_id, run_id, "codec refused a payload") catch {};
+    }
+};
+
+/// Starts `ByIdFixtures.Flow` in `mode`, gives the activity's ID with its types to `finish`
+/// once the activity has started, and returns the run's result. Fails naming both
+/// signatures when the codec refuses a payload.
+fn runById(env: *WorkflowEnvironment, a: Allocator, mode: []const u8, finish: *const fn (*client_mod.Client, client_mod.ActivityId) anyerror!void) ![]const u8 {
+    SigningCodec.mismatch.reset();
+    ByIdFixtures.published.reset();
+    const id = try std.fmt.allocPrint(a, "converter-by-id-{s}", .{mode});
+    var run = try env.startWorkflow(ByIdFixtures.Flow, .{ .id = id, .task_queue = "" }, .{mode});
+    defer run.deinit();
+    var watcher = try testing.io.concurrent(ByIdFixtures.watch, .{ &env.client, testing.io, run.id, run.run_id });
+    defer {
+        SigningCodec.mismatch.wake.set(testing.io);
+        watcher.await(testing.io);
+    }
+    try ByIdFixtures.published.started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
+    const p = ByIdFixtures.published;
+    try testing.expectEqualStrings(id, p.started_workflow_id);
+    try finish(&env.client, .{
+        .workflow_id = p.started_workflow_id,
+        .run_id = p.run_id,
+        .activity_id = p.activity_id,
+        .workflow_type = p.workflow_type,
+        .activity_type = p.activity_type,
+    });
+    const result = run.get(a) catch |err| {
+        try SigningCodec.mismatch.expectNone();
+        return err;
+    };
+    try SigningCodec.mismatch.expectNone();
+    return result;
+}
+
+test "a codec that refuses another context accepts a by-ID completion, failure and heartbeat given the activity's types" {
+    const codecs = [_]converter.PayloadCodec{SigningCodec.codec()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .codecs = &codecs });
+    defer env.deinit();
+    try env.registerWorkflow(ByIdFixtures.Flow);
+    try env.registerActivity(ByIdFixtures.Wait);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Finish = struct {
+        fn complete(client: *client_mod.Client, id: client_mod.ActivityId) anyerror!void {
+            try client.completeActivityById(id, @as([]const u8, "completed by ID"));
+        }
+
+        fn fail(client: *client_mod.Client, id: client_mod.ActivityId) anyerror!void {
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const detail = try converter.toPayload(scratch.allocator(), @as([]const u8, "failed by ID"));
+            try client.failActivityById(id, .{ .message = "refused", .non_retryable = true, .details = &.{detail} });
+        }
+
+        fn heartbeat(client: *client_mod.Client, id: client_mod.ActivityId) anyerror!void {
+            _ = try client.recordActivityHeartbeatById(id, @as([]const u8, "heartbeated by ID"));
+            try client.failActivityById(id, .{ .message = "try again" });
+        }
+    };
+    try testing.expectEqualStrings("completed by ID", try runById(env, a, "complete", Finish.complete));
+    try testing.expectEqualStrings("failed by ID", try runById(env, a, "fail", Finish.fail));
+    try testing.expectEqualStrings("heartbeated by ID", try runById(env, a, "heartbeat", Finish.heartbeat));
 }

@@ -10,9 +10,6 @@ const Activity = activity.Def("Activity", runActivity);
 
 const activity_result = "completed-out-of-band";
 const heartbeat_data = "beat";
-/// Bead of the SDK gap that breaks this feature: the client's by-ID activity calls give codecs
-/// no workflow or activity type, while the workflow's worker decodes the result with both.
-const gap = "temporal-sdk-zig-d51.4.31";
 
 pub const feature = harness.define(.{
     .workflows = .{Workflow},
@@ -111,7 +108,13 @@ fn execute(ctx: *harness.Context) !void {
         try ctx.io.sleep(poll_interval, .boot);
     } else return ctx.fail("activity of workflow {s} did not publish its identity within 30s", .{run.id});
 
-    const id: temporal.client.ActivityId = .{ .workflow_id = pending.workflow_id, .run_id = pending.run_id, .activity_id = pending.activity_id };
+    const id: temporal.client.ActivityId = .{
+        .workflow_id = pending.workflow_id,
+        .run_id = pending.run_id,
+        .activity_id = pending.activity_id,
+        .workflow_type = pending.workflow_type,
+        .activity_type = pending.activity_type,
+    };
     _ = try ctx.client.recordActivityHeartbeatById(id, heartbeat_data);
     try ctx.client.completeActivityById(id, activity_result);
 
@@ -122,12 +125,12 @@ fn execute(ctx: *harness.Context) !void {
     const expected = try sercontext.activitySignature(ctx.arena, ctx.namespace, pending.workflow_id, pending.workflow_type, pending.activity_type, pending.activity_id);
     const signature = sercontext.firstSignature(completed.result);
     if (signature == null or !std.mem.eql(u8, expected, signature.?)) return ctx.fail(
-        "ActivityTaskCompleted result: expected context signature \"{s}\", got \"{s}\" (SDK gap: {s})",
-        .{ expected, signature orelse "(none)", gap },
+        "ActivityTaskCompleted result: expected context signature \"{s}\", got \"{s}\"",
+        .{ expected, signature orelse "(none)" },
     );
 
     const result = run.get(ctx.arena) catch |err| {
-        try sercontext.checkMismatch(ctx, "workflow result", gap);
+        try sercontext.checkMismatch(ctx, "workflow result", null);
         if (run.failure()) |failure| return ctx.fail("workflow failed: {s}", .{failure.message});
         return err;
     };
