@@ -1,1 +1,0 @@
-`Worker.run` no longer waits for the process's first read of the executable's debug info before it polls. On a loaded machine that read took seconds, and a Nexus operation or activity started as the worker started could time out before the worker took its task.
