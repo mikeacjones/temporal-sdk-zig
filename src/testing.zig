@@ -1399,8 +1399,9 @@ pub const ActivityEnvironment = struct {
         ctx.converter_context_.values = &ctx.propagated_;
         // As a worker does for an activity a Nexus handler started.
         if (info.nexus_context) |n| ctx.result_converter_context_ = .{ .values = &ctx.propagated_, .namespace = info.workflow_namespace, .nexus = n };
-        // As `decodeActivityStart` in worker.zig does: a field that doesn't decode is logged
-        // and skipped, and only running out of memory fails the call, before the activity runs.
+        // As `decodeActivityStart` in worker/ActivityRunner.zig does: a field that doesn't
+        // decode is logged and skipped, and only running out of memory fails the call, before
+        // the activity runs.
         ctx.header_ = env.header;
         ctx.propagated_ = .init(arena);
         try propagation.extractAll(env.propagators, arena, env.header, &ctx.propagated_, "an ActivityEnvironment activity");

@@ -700,6 +700,11 @@ pub const ExternalState = struct {
     cancel_requested: bool = false,
     /// Set for a request canceling this child under `wait_cancellation_requested`.
     child: ?*ChildState = null,
+    /// For a signal: the converter context the worker's codecs encode its command with, naming
+    /// the target: the namespace, the target's workflow ID, the workflow type when the signal's
+    /// arguments were converted for that same workflow with one (a child's signal), and the
+    /// run's propagated values. Unset for a cancellation request. Strings are arena memory.
+    context: converter.Context = .{},
 
     pub const Kind = enum { signal, cancel };
 
@@ -2683,6 +2688,15 @@ pub fn childCodecContext(inst: *const Instance, seq: u32) ?*const converter.Cont
     return &state.context;
 }
 
+/// The converter context of the signal to another workflow with sequence number `seq`, which
+/// the worker's codecs get for its command; null when no signal has that seq (the seq is a
+/// cancellation request's) or the core has already resolved it. Points into the run's arena.
+pub fn signalExternalCodecContext(inst: *const Instance, seq: u32) ?*const converter.Context {
+    const state = inst.externals.get(seq) orelse return null;
+    if (state.kind != .signal) return null;
+    return &state.context;
+}
+
 /// The converter context of an activity's arguments, which are encoded before the activity
 /// is scheduled: the run's, with the activity type and `activity_id`, or the ID the next
 /// activity gets when that is empty (an interceptor that schedules another activity first,
@@ -3899,8 +3913,10 @@ pub const SignalTarget = union(enum) {
 };
 
 /// Emits SignalExternalWorkflowExecution sending `signal_name` with `args` and `header` (arena
-/// memory) to `target`. The name and IDs are copied into the arena.
-fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8) ScheduleError!*ExternalState {
+/// memory) to `target`. The name and IDs are copied into the arena. `converted_with` is the
+/// context the arguments were converted with, borrowed for the call: the command's codec
+/// context keeps its workflow type when it names the same target.
+fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8, converted_with: *const converter.Context) ScheduleError!*ExternalState {
     const workflow_id = switch (target) {
         .execution => |e| e.workflow_id,
         .child => |id| id,
@@ -3913,6 +3929,17 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
     const names = try inst.copyCodecFields(codec_fields);
     try inst.reserveCodecFields(names);
     const state = try inst.newExternal(.signal, workflow_id);
+    // The receiving worker decodes the signal with its run's identity: the target's. A signal
+    // to the run's own workflow ID, with or without a run ID, is decoded by this same run, so
+    // it gets the run's own type; any other signal by workflow ID gets none.
+    state.context = inst.converter_context;
+    state.context.workflow_id = state.workflow_id;
+    state.context.workflow_type = if (std.mem.eql(u8, inst.converter_context.workflow_id, state.workflow_id))
+        try inst.intern(inst.converter_context.workflow_type)
+    else if (converted_with.workflow_type.len > 0 and std.mem.eql(u8, converted_with.workflow_id, state.workflow_id))
+        try inst.intern(converted_with.workflow_type)
+    else
+        "";
     try inst.emit(.{ .variant = .{ .signal_external_workflow_execution = .{
         .seq = state.seq,
         .signal_name = try a.dupe(u8, signal_name),
@@ -4252,7 +4279,7 @@ fn rootSignalWithStartWorkflow(ptr: *anyopaque, input: interceptor.SignalWithSta
 fn rootSignalExternalWorkflow(ptr: *anyopaque, input: interceptor.SignalExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.SignalExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
     const target: SignalTarget = if (input.child) .{ .child = input.workflow_id } else .{ .execution = .{ .workflow_id = input.workflow_id, .run_id = input.run_id } };
-    return .{ .ctx = &inst.ctx, .state = inst.sendSignalExternal(target, input.signal_name, input.args.payloads, input.header.header(), input.header.codec_fields.items) };
+    return .{ .ctx = &inst.ctx, .state = inst.sendSignalExternal(target, input.signal_name, input.args.payloads, input.header.header(), input.header.codec_fields.items, input.args.context) };
 }
 
 fn rootCancelExternalWorkflow(ptr: *anyopaque, input: interceptor.CancelExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.CancelExternalFuture {
@@ -12256,6 +12283,45 @@ test "signal external: a child's signal waits for its start and targets it by wo
     try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a)).len);
     const done = try inst.activate(&try childResolved(a, 1, .{ .completed = .{} }), a);
     try testing.expectEqualStrings("\"delivered\"", completedWith(done));
+}
+
+test "signal external: the codec context of a signal names its target, and of a cancellation request is null" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    {
+        // By workflow ID: the run's namespace, the target's ID, no type.
+        const inst = try create(testing.allocator, ExternalWf.Signal.registered, .{ .namespace = "ns" });
+        defer inst.destroy();
+        _ = try inst.activate(&try initActivation(a, "SignalOther", .{ @as([]const u8, "target"), @as([]const u8, "") }), a);
+        const context = inst.signalExternalCodecContext(1).?;
+        try testing.expectEqualStrings("ns", context.namespace);
+        try testing.expectEqualStrings("target", context.workflow_id);
+        try testing.expectEqualStrings("", context.workflow_type);
+        try testing.expect(context.values == &inst.propagated);
+        try testing.expect(inst.signalExternalCodecContext(2) == null);
+        _ = try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a);
+        try testing.expect(inst.signalExternalCodecContext(1) == null);
+    }
+    {
+        // Through a child's handle: the child's ID and type.
+        const inst = try create(testing.allocator, ExternalWf.SignalChild.registered, .{ .namespace = "ns" });
+        defer inst.destroy();
+        _ = try inst.activate(&try initActivation(a, "SignalChild", .{}), a);
+        _ = try inst.activate(&try childStarted(a, 1, "kid-run"), a);
+        const context = inst.signalExternalCodecContext(1).?;
+        try testing.expectEqualStrings("ns", context.namespace);
+        try testing.expectEqualStrings("kid-1", context.workflow_id);
+        try testing.expectEqualStrings("Kid", context.workflow_type);
+    }
+    {
+        // A cancellation request shares the seq counter but has no codec context.
+        const inst = try create(testing.allocator, ExternalWf.Cancel.registered, .{ .namespace = "ns" });
+        defer inst.destroy();
+        const cmds = commandsOf(try inst.activate(&try initActivation(a, "CancelOther", .{@as([]const u8, "target")}), a));
+        try testing.expectEqual(@as(u32, 1), cmds[0].variant.?.request_cancel_external_workflow_execution.seq);
+        try testing.expect(inst.signalExternalCodecContext(1) == null);
+    }
 }
 
 test "signal external: eviction ends a wait for a delivery" {
