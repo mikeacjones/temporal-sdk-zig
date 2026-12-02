@@ -1,0 +1,1 @@
+`Worker.deinit` no longer waits for the process's first read of the executable's debug info, which a worker with `failure_stack_traces` starts beside its pollers. That read can take many seconds on a loaded machine, so a worker process stopped soon after it started (for example by SIGTERM in `runUntilSignal`) logged "Stopped Worker" and then didn't exit until the read ended.
