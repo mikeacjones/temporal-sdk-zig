@@ -52,8 +52,10 @@ pub const Context = struct {
     /// failure in the resolutions; on the child's own worker, its run like any other.
     /// A signal sent to another workflow carries the target's workflow ID, and for a signal
     /// through a child's handle the child's type, so the receiving worker decodes it with the
-    /// identity it was encoded with. A signal sent by workflow ID alone has an empty type,
-    /// which the sender can't know, so a codec keyed on the type can't decode it.
+    /// identity it was encoded with. A signal a workflow sends to its own workflow ID carries
+    /// the run's own type, since the same run decodes it. Any other signal sent by workflow ID
+    /// alone has an empty type, which the sender can't know, so a codec keyed on the type
+    /// can't decode it.
     /// A child that continues as new under another workflow type encodes its last result with
     /// the new type, while its parent decodes it with the type it started.
     workflow_id: []const u8 = "",

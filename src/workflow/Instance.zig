@@ -3929,10 +3929,14 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
     const names = try inst.copyCodecFields(codec_fields);
     try inst.reserveCodecFields(names);
     const state = try inst.newExternal(.signal, workflow_id);
-    // The receiving worker decodes the signal with its run's identity: the target's.
+    // The receiving worker decodes the signal with its run's identity: the target's. A signal
+    // to the run's own workflow ID, with or without a run ID, is decoded by this same run, so
+    // it gets the run's own type; any other signal by workflow ID gets none.
     state.context = inst.converter_context;
     state.context.workflow_id = state.workflow_id;
-    state.context.workflow_type = if (converted_with.workflow_type.len > 0 and std.mem.eql(u8, converted_with.workflow_id, state.workflow_id))
+    state.context.workflow_type = if (std.mem.eql(u8, inst.converter_context.workflow_id, state.workflow_id))
+        try inst.intern(inst.converter_context.workflow_type)
+    else if (converted_with.workflow_type.len > 0 and std.mem.eql(u8, converted_with.workflow_id, state.workflow_id))
         try inst.intern(converted_with.workflow_type)
     else
         "";

@@ -2144,8 +2144,9 @@ fn jobCodecContext(inst: *const Instance, job: *const act_pb.WorkflowActivationJ
 
 /// The codec context of a command that schedules an activity, local activity or Nexus
 /// operation or starts a child workflow: that call's, as its payload hooks got it. For a
-/// signal to another workflow, the target's: its workflow ID, as the receiving worker
-/// decodes the signal. For the run's closing command and an update's response, the
+/// signal to another workflow, the target's: its workflow ID, and the type when the sender
+/// knows it (a child's, or the run's own for a signal to its own workflow ID), as the
+/// receiving worker decodes the signal. For the run's closing command and an update's response, the
 /// propagated Nexus context they are converted with, when there is one. Null for every
 /// other command.
 fn commandCodecContext(inst: *const Instance, cmd: *const proto.coresdk.workflow_commands.WorkflowCommand) ?*const converter.Context {
@@ -7482,7 +7483,55 @@ const SignalCodecTest = struct {
         try child.get();
     }
     const ToChild = workflow.Def("SignalKid", toChild);
+
+    /// Signals its own workflow ID twice: once for its latest run, once naming its run.
+    fn toSelf(ctx: *workflow.Context) !void {
+        const latest = ctx.signalExternalWorkflow(Approve, "wf-3", "", .{"ann"});
+        const this_run = ctx.signalExternalWorkflow(Approve, "wf-3", "run-3", .{"bob"});
+        try latest.get();
+        try this_run.get();
+    }
+    const ToSelf = workflow.Def("SignalSelf", toSelf);
 };
+
+test "the workflow runner encodes a workflow's signal to its own workflow ID with its own type" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recorder: ContextRecordingCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{recorder.codec()};
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, SignalCodecTest.ToSelf.workflow_name, SignalCodecTest.ToSelf.registered);
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .codecs = &codecs,
+    };
+    defer runner.deinit();
+    var bytes: Io.Writer.Allocating = .init(a);
+
+    const init: act_pb.InitializeWorkflow = .{ .workflow_type = "SignalSelf", .workflow_id = "wf-3", .randomness_seed = 7, .attempt = 1 };
+    var act: act_pb.WorkflowActivation = .{ .run_id = "run-3", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+    try act.encode(&bytes.writer, a);
+    const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+    const commands = completion.status.?.successful.commands.items;
+    try testing.expectEqual(2, commands.len);
+    for (commands) |c| try testing.expectEqualStrings("wf-3", c.variant.?.signal_external_workflow_execution.target.?.workflow_execution.workflow_id);
+    try testing.expectEqualStrings("run-3", commands[1].variant.?.signal_external_workflow_execution.target.?.workflow_execution.run_id);
+    // The same run decodes the signal with its own context, type included, so both commands
+    // are encoded with it, whether or not they name the run.
+    var with_type: usize = 0;
+    for (recorder.calls.items) |c| {
+        if (std.mem.eql(u8, c, "encode tenant=- ns/SignalSelf/wf-3")) with_type += 1;
+    }
+    try testing.expectEqual(2, with_type);
+    try expectNoCall(&recorder, "encode tenant=- ns//wf-3");
+}
 
 test "the workflow runner encodes a signal to another workflow with the target's context" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
