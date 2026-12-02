@@ -1,0 +1,1 @@
+A worker in a Debug build no longer waits for the executable's debug info to be read before it polls. Under load that read took seconds, and a Nexus operation started as its worker started could time out before the worker took the request; only an activity that fails during the read now waits for it, for its stack trace.
