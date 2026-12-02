@@ -60,13 +60,15 @@ pub const Context = struct {
     /// the new type, while its parent decodes it with the type it started.
     workflow_id: []const u8 = "",
     /// The type of the workflow, when the call names it (a start, a workflow's activations,
-    /// an activity's task, a child's payloads as for `workflow_id`).
+    /// an activity's task, a child's payloads as for `workflow_id`). A client's `...ById`
+    /// activity call carries the type `client.ActivityId.workflow_type` names.
     workflow_type: []const u8 = "",
     /// For an activity's or local activity's payloads, the activity type; empty otherwise.
     /// Set on both sides: on the workflow's worker, for its arguments in the schedule
     /// command and its result and failure in the resolution; on the activity's worker, for
     /// its input, result, failure and heartbeats; and for a client call that names an
-    /// activity. Both sides see the type and ID the activity was scheduled with. A side
+    /// activity. Both sides see the type and ID the activity was scheduled with. A client's
+    /// `...ById` activity call carries the type `client.ActivityId.activity_type` names. A side
     /// effect (`workflow.Context.sideEffect`) is not an activity's payload: it carries its
     /// run's identity, without propagated values, on both sides.
     activity_type: []const u8 = "",

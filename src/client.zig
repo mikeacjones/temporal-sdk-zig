@@ -2154,7 +2154,7 @@ pub const Client = struct {
             .task_token = task_token,
             .result = try resultPayloads(a, &c.completionContext(null, options.nexus_context), result),
             .identity = c.identity,
-        }, a, options.nexus_context);
+        }, a, .{ .nexus = options.nexus_context });
     }
 
     /// `completeActivity` for the activity `id`.
@@ -2169,7 +2169,7 @@ pub const Client = struct {
             .activity_id = id.activity_id,
             .result = try resultPayloads(a, &c.completionContext(id, id.nexus_context), result),
             .identity = c.identity,
-        }, a, id.nexus_context);
+        }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
     }
 
     /// Fails an activity that returned `ctx.completeAsync()` with the failure `f`. The
@@ -2190,7 +2190,7 @@ pub const Client = struct {
             .task_token = task_token,
             .failure = try c.sentFailure(a, &c.completionContext(null, options.nexus_context), try failure_mod.application(a, f)),
             .identity = c.identity,
-        }, a, options.nexus_context);
+        }, a, .{ .nexus = options.nexus_context });
     }
 
     /// `failActivity` for the activity `id`.
@@ -2205,7 +2205,7 @@ pub const Client = struct {
             .activity_id = id.activity_id,
             .failure = try c.sentFailure(a, &c.completionContext(id, id.nexus_context), try failure_mod.application(a, f)),
             .identity = c.identity,
-        }, a, id.nexus_context);
+        }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
     }
 
     /// Reports that an activity that returned `ctx.completeAsync()` was canceled, with
@@ -2226,7 +2226,7 @@ pub const Client = struct {
             .task_token = task_token,
             .details = try detailPayloads(a, &c.completionContext(null, options.nexus_context), details),
             .identity = c.identity,
-        }, a, options.nexus_context);
+        }, a, .{ .nexus = options.nexus_context });
     }
 
     /// `reportActivityCancellation` for the activity `id`.
@@ -2241,7 +2241,7 @@ pub const Client = struct {
             .activity_id = id.activity_id,
             .details = try detailPayloads(a, &c.completionContext(id, id.nexus_context), details),
             .identity = c.identity,
-        }, a, id.nexus_context);
+        }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
     }
 
     /// Heartbeats an activity that returned `ctx.completeAsync()`, with progress `details`
@@ -2264,7 +2264,7 @@ pub const Client = struct {
             .task_token = task_token,
             .details = try detailPayloads(a, &c.completionContext(null, options.nexus_context), details),
             .identity = c.identity,
-        }, a, options.nexus_context);
+        }, a, .{ .nexus = options.nexus_context });
         return response.cancel_requested;
     }
 
@@ -2280,7 +2280,7 @@ pub const Client = struct {
             .activity_id = id.activity_id,
             .details = try detailPayloads(a, &c.completionContext(id, id.nexus_context), details),
             .identity = c.identity,
-        }, a, id.nexus_context);
+        }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
         return response.cancel_requested;
     }
 
@@ -2292,8 +2292,8 @@ pub const Client = struct {
         return if (id) |i| c.activityIdContext(i) else .{ .namespace = c.namespace };
     }
 
-    fn activityRpc(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, nexus: ?converter.NexusContext) ActivityCompletionError!Response {
-        return c.rpcCallCoded(Response, method, request, arena, null, null, null, &.{}, .decode, .{ .nexus = nexus }) catch |err| switch (err) {
+    fn activityRpc(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, coding: CallCoding) ActivityCompletionError!Response {
+        return c.rpcCallCoded(Response, method, request, arena, null, null, null, &.{}, .decode, coding) catch |err| switch (err) {
             error.AlreadyExists => error.InvalidResponse,
             else => |e| e,
         };
@@ -2327,9 +2327,10 @@ pub const Client = struct {
         return .{ .values = values orelse &.empty, .namespace = c.namespace, .workflow_id = workflow_id };
     }
 
-    /// The converter context of a call naming an activity by its ID. Borrows `id`.
+    /// The converter context of a call naming an activity by its ID, with the workflow and
+    /// activity types `id` gives. Borrows `id`.
     fn activityIdContext(c: *const Client, id: ActivityId) converter.Context {
-        return .{ .namespace = c.namespace, .workflow_id = id.workflow_id, .activity_id = id.activity_id };
+        return .{ .namespace = c.namespace, .workflow_id = id.workflow_id, .workflow_type = id.workflow_type, .activity_type = id.activity_type, .activity_id = id.activity_id };
     }
 
     /// A converter context like `context`, allocated in `arena` with its strings copied, for
@@ -3363,7 +3364,11 @@ pub const Client = struct {
     /// as the server sent them.
     fn send(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*?RpcStatus, values: ?*const propagation.Values, header_fields: []const []const u8, response_codecs: ResponseCodecs, coding: CallCoding) RpcError!Response {
         var codec_context: converter.Context = .{ .values = values orelse &propagation.Values.empty, .namespace = c.namespace, .nexus = coding.nexus };
-        if (coding.nexus == null) requestIdentity(@TypeOf(request), &request, &codec_context);
+        if (coding.nexus == null) {
+            requestIdentity(@TypeOf(request), &request, &codec_context);
+            if (coding.workflow_type.len > 0) codec_context.workflow_type = coding.workflow_type;
+            if (coding.activity_type.len > 0) codec_context.activity_type = coding.activity_type;
+        }
         return c.sendInContext(Response, method, request, arena, status, &codec_context, header_fields, response_codecs, coding.history);
     }
 
@@ -3456,6 +3461,10 @@ pub const Client = struct {
         /// For a GetWorkflowExecutionHistory call, the contexts collected from the pages of
         /// the same history read before this one.
         history: ?*HistoryContexts = null,
+        /// The workflow type and activity type of a `...ById` activity call, whose request
+        /// has no field for them. Empty leaves what the request's fields give.
+        workflow_type: []const u8 = "",
+        activity_type: []const u8 = "",
     };
 
     /// Decodes a history page. Each event is decoded with the context its payloads were
@@ -4160,6 +4169,19 @@ pub const ActivityId = struct {
     workflow_id: []const u8,
     run_id: []const u8 = "",
     activity_id: []const u8,
+    /// The type of the workflow that scheduled the activity (`activity.Info.workflow_type`),
+    /// for the converter context only: it isn't sent to the server and doesn't select the
+    /// activity. Copy it from `ctx.info()` in the activity along with the IDs. Left empty,
+    /// the payload converter, the failure converter and the codecs see a context with an
+    /// empty workflow type, and one that depends on the context then can't match the
+    /// worker's. Borrowed for the call; ignored when `nexus_context` is set.
+    workflow_type: []const u8 = "",
+    /// The activity's type (`activity.Info.activity_type`), for the converter context only,
+    /// as `workflow_type` is: copy it from `ctx.info()` in the activity along with the IDs.
+    /// Left empty, the context has an empty activity type, and a codec or converter that
+    /// depends on the context then can't match the worker's. Borrowed for the call; ignored
+    /// when `nexus_context` is set.
+    activity_type: []const u8 = "",
     /// Experimental: as `ActivityCompletionOptions.nexus_context`, for the `...ById` calls.
     nexus_context: ?converter.NexusContext = null,
 };
@@ -9096,6 +9118,92 @@ test "the activity failure calls send the failure through the converter with the
     try testing.expectEqualStrings("ns/wf/act", Seen.last[0..Seen.len]);
     try testing.expectError(error.RpcFailed, c.failActivity("token", .{ .message = "no" }));
     try testing.expectEqualStrings("ns//", Seen.last[0..Seen.len]);
+}
+
+/// Records, for every payload the codecs encode, the context's identity with the workflow
+/// and activity types and its Nexus endpoint, and the payload's data.
+const TypedContextCodec = struct {
+    arena: Allocator,
+    calls: std.ArrayList([]const u8) = .empty,
+
+    fn codec(r: *TypedContextCodec) converter.PayloadCodec {
+        return .{ .ptr = r, .vtable = &.{ .encode = CompletionContextCodec.plain, .decode = CompletionContextCodec.plain, .encodeWithContext = encode } };
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const r: *TypedContextCodec = @ptrCast(@alignCast(ptr));
+        for (payloads) |p| try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ try describeContext(r.arena, context), p.data }));
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn describeContext(a: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
+        const n = context.nexus orelse return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id });
+        return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}/{s} nexus={s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id, n.endpoint, n.service, n.operation });
+    }
+};
+
+/// A value whose payload names the context, with its types, that its hook was called with.
+const TypedTagged = struct {
+    pub fn toPayloadWithContext(_: TypedTagged, a: Allocator, context: *const converter.Context) error{OutOfMemory}!converter.Payload {
+        return converter.toPayload(a, try TypedContextCodec.describeContext(a, context));
+    }
+
+    pub fn fromPayloadWithContext(_: Allocator, _: *const converter.Context, _: converter.Payload) converter.DecodeError!TypedTagged {
+        return .{};
+    }
+};
+
+test "the by-ID activity calls give the converters and the codecs the workflow and activity types the ID names, unless a Nexus context is set" {
+    // The failed connections are logged as warnings.
+    testing.log_level = .err;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const SeenFailure = struct {
+        var last: [96]u8 = undefined;
+        var len: usize = 0;
+        fn toFailure(_: *anyopaque, fa: Allocator, context: *const converter.Context, _: ?anyerror, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            const text = try TypedContextCodec.describeContext(fa, context);
+            @memcpy(last[0..text.len], text);
+            len = text.len;
+            return f;
+        }
+        fn fromFailure(_: *anyopaque, _: Allocator, _: *const converter.Context, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            return f;
+        }
+    };
+    var recording: TypedContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{recording.codec()};
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .namespace = "ns",
+        .codecs = &codecs,
+        .failure_converter = .{ .ptr = undefined, .vtable = &.{ .toFailure = SeenFailure.toFailure, .fromFailure = SeenFailure.fromFailure } },
+    });
+    defer c.close();
+    const tagged: TypedTagged = .{};
+    const cases = [_]struct { id: ActivityId, want: []const u8 }{
+        .{ .id = .{ .workflow_id = "wf", .activity_id = "act", .workflow_type = "Flow", .activity_type = "Act" }, .want = "ns/wf/Flow/Act/act" },
+        .{ .id = .{ .workflow_id = "wf", .activity_id = "act", .workflow_type = "Flow", .activity_type = "Act", .nexus_context = .{ .endpoint = "ep", .service = "svc", .operation = "op" } }, .want = "ns//// nexus=ep/svc/op" },
+    };
+    for (cases) |case| {
+        recording.calls.clearRetainingCapacity();
+        // Each payload is the value converter's context; the codec's context precedes it.
+        const call = try std.fmt.allocPrint(a, "{s} \"{s}\"", .{ case.want, case.want });
+        try testing.expectError(error.RpcFailed, c.completeActivityById(case.id, tagged));
+        try testing.expectError(error.RpcFailed, c.reportActivityCancellationById(case.id, tagged));
+        try testing.expect(c.recordActivityHeartbeatById(case.id, tagged) == error.RpcFailed);
+        try testing.expectEqual(@as(usize, 3), recording.calls.items.len);
+        for (recording.calls.items) |seen| try testing.expectEqualStrings(call, seen);
+
+        recording.calls.clearRetainingCapacity();
+        const detail = try converter.toPayload(a, "detail");
+        try testing.expectError(error.RpcFailed, c.failActivityById(case.id, .{ .message = "no", .details = &.{detail} }));
+        try testing.expectEqualStrings(case.want, SeenFailure.last[0..SeenFailure.len]);
+        try testing.expectEqual(@as(usize, 1), recording.calls.items.len);
+        try testing.expect(std.mem.startsWith(u8, recording.calls.items[0], try std.fmt.allocPrint(a, "{s} ", .{case.want})));
+    }
 }
 
 test "dupeContext copies the Nexus context's names" {
