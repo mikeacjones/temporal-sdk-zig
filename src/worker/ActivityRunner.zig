@@ -1,0 +1,844 @@
+//! Runs a worker's activity tasks, from the bytes a poll returned to the completion the
+//! worker reports: it tells a Start task from a Cancel, decodes the Start, tracks each activity
+//! attempt by its task token so a Cancel or the worker's stop reaches it, runs the attempt on
+//! a task of its own under a supervisor, and encodes and sends its result.
+//!
+//! `worker.Worker.run` builds one runner per run and feeds it from its activity poll loops,
+//! each through a `Queue` of its own. Everything the runner asks of the outside goes through
+//! a queue's `Link`: the completion, the heartbeat, and whether a paused or reset attempt was
+//! also canceled. The worker's link forwards them to the core worker and the client.
+//!
+//! Internal: not reachable from `@import("temporal")`.
+const ActivityRunner = @This();
+
+const std = @import("std");
+const proto = @import("../proto.zig");
+const proto_time = @import("../proto_time.zig");
+const converter = @import("../converter.zig");
+const failure_mod = @import("../failure.zig");
+const log_mod = @import("../log.zig");
+const activity = @import("../activity.zig");
+const client_mod = @import("../client.zig");
+const propagation = @import("../propagation.zig");
+const interceptor = @import("../interceptor.zig");
+const metrics_mod = @import("../metrics.zig");
+const Instance = @import("../workflow/Instance.zig");
+const CancelBlockingAllocator = @import("../CancelBlockingAllocator.zig");
+const io_tasks = @import("../io_tasks.zig");
+const common = @import("common.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const task_pb = proto.coresdk.activity_task;
+const result_pb = proto.coresdk.activity_result;
+const bytesField = common.bytesField;
+const varintField = common.varintField;
+const registeredNames = common.registeredNames;
+
+options: Options,
+/// The attempts of every queue, and whether the worker is stopping.
+running: RunningActivities = .{},
+
+/// What the runner runs attempts with. Borrowed until `deinit`.
+pub const Options = struct {
+    /// Attempts and their memory come from it. Thread-safe.
+    gpa: Allocator,
+    /// Every attempt's `ctx.io()`. Per attempt the runner asks it for two tasks: the
+    /// supervisor with `Io.Group.concurrent` on the queue's group, then, from the
+    /// supervisor, the attempt's own task with `Io.concurrent`.
+    io: Io,
+    namespace: []const u8,
+    codecs: []const converter.PayloadCodec = &.{},
+    propagators: []const propagation.ContextPropagator = &.{},
+    failure_converter: ?converter.FailureConverter = null,
+    encode_failure_attributes: bool = false,
+    /// Each attempt's `ctx.metrics()` records through it, with the attempt's attributes.
+    metrics: metrics_mod.Handler = .noop,
+    interceptors: []const interceptor.Worker = &.{},
+    failure_stack_traces: bool = true,
+    /// The runner's own records and each attempt's `ctx.logger()` go to it.
+    logger: log_mod.Sink = .std_log,
+    activities: *const std.StringHashMapUnmanaged(activity.Registered),
+    /// Runs activity types with no entry in `activities`, if set.
+    dynamic_activity: ?activity.Registered = null,
+    /// The session activities of the worker's session host, looked up before `activities`.
+    sessions: ?SessionLookup = null,
+    /// What `ctx.client()` returns in an attempt. The runner never calls it.
+    client: ?*client_mod.Client = null,
+};
+
+/// Finds a session activity by its type. Thread-safe.
+pub const SessionLookup = struct {
+    ptr: *anyopaque,
+    registered: *const fn (ptr: *anyopaque, activity_type: []const u8) ?activity.Registered,
+};
+
+/// A polled, serialized coresdk.activity_task.ActivityTask and what owns its bytes.
+pub const Task = struct {
+    bytes: []const u8,
+    /// Two words, so a core byte array (array, runtime) or a heap slice (pointer, length) is
+    /// handed over without an allocation.
+    owner: [2]usize,
+    /// Called exactly once per task received, from any thread, after the runner's last read
+    /// of `bytes`. A Start's bytes are kept until its completion is sent: the completion's
+    /// task token borrows them.
+    release: *const fn (owner: [2]usize) void,
+
+    fn deinit(t: Task) void {
+        t.release(t.owner);
+    }
+};
+
+/// What a queue's attempts ask of the outside. Thread-safe. Each call mirrors the core or
+/// client call it stands for; the runner retries and logs as it would for those.
+pub const Link = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const CompleteError = error{ OutOfMemory, CompletionFailed };
+
+    pub const VTable = struct {
+        /// Hands over a serialized coresdk.ActivityTaskCompletion, read only during the call.
+        /// The cell the call waits in comes from `gpa`. `error.OutOfMemory` means nothing was
+        /// handed over: the runner calls once more with a 256-byte cell on its stack and no
+        /// `rejection`. On `error.CompletionFailed`, `rejection` (if given) receives the
+        /// reason, allocated from `gpa`.
+        complete: *const fn (ptr: *anyopaque, gpa: Allocator, completion: []const u8, rejection: ?*?[]u8) CompleteError!void,
+        /// Records a serialized coresdk.ActivityHeartbeat, its details already encoded.
+        /// Called on the attempt's task with cancels blocked, never for a local activity. On
+        /// failure, `failure` (if given) receives the reason, allocated from `gpa`.
+        heartbeat: *const fn (ptr: *anyopaque, gpa: Allocator, encoded: []const u8, failure: ?*?[]u8) error{HeartbeatFailed}!void,
+        /// Whether the server has a cancel request for the attempt `task_token`, asked with a
+        /// heartbeat of `details`, the attempt's latest details before the codecs (repeated
+        /// so asking doesn't clear them), which the codecs encode under `context`. Memory
+        /// comes from `arena`. Asked at most once per attempt, when a paused or reset attempt
+        /// ends canceled.
+        cancelRequested: *const fn (ptr: *anyopaque, arena: Allocator, task_token: []const u8, details: []const converter.Payload, context: *const converter.Context) interceptor.ClientError!bool,
+    };
+
+    fn complete(l: Link, gpa: Allocator, completion: []const u8, rejection: ?*?[]u8) CompleteError!void {
+        return l.vtable.complete(l.ptr, gpa, completion, rejection);
+    }
+
+    fn heartbeat(l: Link, gpa: Allocator, encoded: []const u8, failure: ?*?[]u8) error{HeartbeatFailed}!void {
+        return l.vtable.heartbeat(l.ptr, gpa, encoded, failure);
+    }
+
+    fn cancelRequested(l: Link, arena: Allocator, task_token: []const u8, details: []const converter.Payload, context: *const converter.Context) interceptor.ClientError!bool {
+        return l.vtable.cancelRequested(l.ptr, arena, task_token, details, context);
+    }
+};
+
+/// A runner with no attempts. Allocates nothing.
+pub fn init(options: Options) ActivityRunner {
+    return .{ .options = options };
+}
+
+/// Frees the runner. Call once the last `drain` of every queue has returned.
+pub fn deinit(r: *ActivityRunner) void {
+    r.running.map.deinit(r.options.gpa);
+}
+
+/// A queue for the tasks polled from `task_queue`, whose attempts reach the outside through
+/// `link`. `task_queue` and what `link` points to must outlive the queue's last `drain`.
+pub fn queue(r: *ActivityRunner, task_queue: []const u8, link: Link) Queue {
+    return .{ .runner = r, .task_queue = task_queue, .link = link };
+}
+
+/// Tells every attempt the runner tracks, and every attempt it starts later, that the worker
+/// is stopping (`activity.Context.isWorkerStopping`). Safe from any thread, allocates nothing;
+/// calling it again does nothing more, and it can't be undone. It cancels nothing: cancels
+/// come as Cancel tasks.
+///
+/// When it returns, every tracked attempt sees `isWorkerStopping()` (S3).
+pub fn notifyStop(r: *ActivityRunner) void {
+    r.running.mutex.lockUncancelable(r.options.io);
+    defer r.running.mutex.unlock(r.options.io);
+    // `receiveActivityTask` reads it after adding a run, under the same mutex, so each run is
+    // notified by one side or the other.
+    r.running.stopping = true;
+    var it = r.running.map.valueIterator();
+    while (it.next()) |activity_run| activity_run.*.ctx.notifyWorkerStop();
+}
+
+/// One poll loop's side of the runner. One thread at a time may call a queue's `receive` and
+/// `drain`; different queues may be used at once. Don't copy or move it after its first
+/// `receive`: its attempts point to it.
+///
+/// What a queue guarantees:
+/// - S1: when `receive` returns for a Start, the attempt is tracked: a later Cancel for its
+///   token, or `notifyStop`, reaches it; a `notifyStop` before it was already applied.
+/// - S2: when `receive` returns for a Cancel, the attempt's cancel reason is set (the first
+///   reason wins) and nothing was allocated; the attempt's supervisor cancels its task on
+///   the supervisor's own thread.
+/// - S4: `Link.complete` for a task token is called only after the attempt's task has ended,
+///   or when it never started; no link call for that token follows it.
+/// - S5: when `drain` returns, every task received on the queue has been completed and
+///   released.
+/// - S6: a supervisor the Io has no thread for gives a retryable `no_thread_failure_type`
+///   completion before `receive` returns; an attempt task it has no thread for gives it from
+///   the supervisor. Neither runs interceptors or the activity.
+/// - S7: the attempt's task runs with cancels blocked, except inside the inbound interceptor
+///   chain and the activity function.
+pub const Queue = struct {
+    runner: *ActivityRunner,
+    task_queue: []const u8,
+    link: Link,
+    /// The supervisors of this queue's attempts. Private to the queue: `Io.Group`'s `await`
+    /// and `cancel` aren't thread-safe.
+    group: Io.Group = .init,
+
+    /// Takes one polled task, a Start or a Cancel, and owns it from here (see `Task.release`).
+    /// A Start's attempt runs under a supervisor of its own; a Start that can't be decoded or
+    /// tracked is failed and never runs. A Cancel is delivered to its attempt.
+    pub fn receive(q: *Queue, task: Task) void {
+        const r = q.runner;
+        const run = receiveActivityTask(q, task) orelse return;
+        // Each activity gets its own thread: `async` would run it inline in this loop once the
+        // Io has as many busy threads as CPUs, running activities one at a time. The core's
+        // activity slots bound how many run at once. Never run on this thread: the cancel for
+        // an activity arrives in a later poll of this loop, as do other activities' tasks.
+        q.group.concurrent(r.options.io, superviseActivity, .{ q, run }) catch
+            finishActivity(q, run, noThreadForActivity(r.logger(), run));
+    }
+
+    /// Returns once every task received on this queue has been completed and released.
+    pub fn drain(q: *Queue) void {
+        q.group.await(q.runner.options.io) catch {};
+    }
+};
+
+/// A logger with no context fields on the runner's sink, for its own records.
+fn logger(r: *const ActivityRunner) log_mod.Logger {
+    return .{ .sink = r.options.logger };
+}
+
+/// The activities a worker is running, by task token, so a queue can deliver Cancel tasks to
+/// them, and whether the worker is stopping. `receive` adds runs; each run's supervisor removes
+/// and frees its own. A run is only touched by `receive` and `notifyStop` while holding `mutex`
+/// and finding it in `map`.
+const RunningActivities = struct {
+    mutex: Io.Mutex = .init,
+    /// Keys are the runs' task tokens, owned by the runs.
+    map: std.StringHashMapUnmanaged(*RunningActivity) = .empty,
+    /// Set by `notifyStop`; a run added later is told at once.
+    stopping: bool = false,
+};
+
+/// One activity, from its Start task until its result is reported.
+const RunningActivity = struct {
+    /// The runner's gpa with cancels blocked around each call; backs arena.
+    task_gpa: CancelBlockingAllocator,
+    arena: std.heap.ArenaAllocator,
+    polled: Task,
+    /// The task queue of the core that polled the activity; outlives the run.
+    task_queue: []const u8,
+    task_token: []const u8,
+    start: task_pb.Start,
+    ctx: activity.Context,
+    /// What the codecs see for this activity's payloads: its identity, set when the Start task
+    /// is received, and once its header is decoded, `ctx.propagated_`.
+    codec_context: converter.Context = .{},
+    /// For an activity whose Start carries the caller's propagated Nexus context, what the
+    /// codecs see for its result, failure and heartbeat details (`resultCodecContext`): the
+    /// namespace, that Nexus context, and once its header is decoded, `ctx.propagated_`.
+    /// Unused (`.nexus` null) otherwise. Written before the activity's task starts, as
+    /// `codec_context` is.
+    result_codec_context: converter.Context = .{},
+    /// Set when the activity returns or a cancel arrives; wakes the supervisor.
+    wake: Io.Event = .unset,
+
+    /// The codec context of the activity's result, failure and heartbeat details.
+    fn resultCodecContext(run: *const RunningActivity) *const converter.Context {
+        return if (run.result_codec_context.nexus != null) &run.result_codec_context else &run.codec_context;
+    }
+
+    fn destroy(run: *RunningActivity, gpa: Allocator) void {
+        run.arena.deinit();
+        run.polled.deinit();
+        gpa.destroy(run);
+    }
+};
+
+// The declarations from here to `no_thread_failure_type` are pub for worker.zig's tests.
+
+/// An activity task's token and kind, read from its bytes without decoding or allocating.
+/// Borrows `bytes`.
+pub const ActivityTaskHead = struct {
+    token: []const u8,
+    kind: union(enum) { start, cancel: task_pb.ActivityCancelReason },
+
+    /// Null without a token or a variant, or for malformed bytes.
+    pub fn read(bytes: []const u8) ?ActivityTaskHead {
+        const token = bytesField(bytes, 1) orelse return null;
+        if (token.len == 0) return null;
+        if (bytesField(bytes, 3) != null) return .{ .token = token, .kind = .start };
+        // A Cancel with reason NOT_FOUND (0) and no details is empty on the wire.
+        const cancel = bytesField(bytes, 4) orelse return null;
+        const reason = varintField(cancel, 1) orelse 0;
+        return .{ .token = token, .kind = .{ .cancel = @fromBackingInt(@as(i32, @bitCast(@as(u32, @truncate(reason))))) } };
+    }
+};
+
+/// Room for `encodeFailedActivityCompletion`: the first 4 KiB build the failure, the rest
+/// hold its encoding.
+pub const failed_activity_completion_len = 3 * 4096;
+
+/// A failed ActivityTaskCompletion for `token`, built and encoded in `buffer` without the
+/// heap, for a worker out of memory. Null when it doesn't fit (a token or message longer than
+/// about 7 KiB).
+pub fn encodeFailedActivityCompletion(buffer: *[failed_activity_completion_len]u8, token: []const u8, failure: failure_mod.Application) ?[]const u8 {
+    var fba: std.heap.FixedBufferAllocator = .init(buffer[0..4096]);
+    const fa = fba.allocator();
+    const f = failure_mod.application(fa, failure) catch return null;
+    const completion: proto.coresdk.self.ActivityTaskCompletion = .{ .task_token = token, .result = .{ .status = .{ .failed = .{ .failure = f } } } };
+    var writer: Io.Writer = .fixed(buffer[4096..]);
+    completion.encode(&writer, fa) catch return null;
+    return writer.buffered();
+}
+
+/// Completes the activity task `token` as failed with `failure`, without the heap: the core
+/// keeps a task's slot until it is completed, and the likeliest reason to need this is
+/// running out of memory. `token` must stay valid during the call.
+fn failActivityTask(q: *Queue, token: []const u8, failure: failure_mod.Application) void {
+    var buffer: [failed_activity_completion_len]u8 = undefined;
+    const completion = encodeFailedActivityCompletion(&buffer, token, failure) orelse
+        return q.runner.logger().err("Activity task token is too long to fail without memory; its slot stays held until the worker stops", .{ .TaskTokenLength = token.len });
+    sendActivityCompletion(q, completion);
+}
+
+/// Hands an encoded ActivityTaskCompletion to the link. The link (the bridge, for the core)
+/// allocates the cell it waits in before the core sees the completion, so on
+/// `error.OutOfMemory` it is sent again with the cell on the stack (safe for the reason
+/// `WorkflowRunner.sendCompletion` in worker.zig gives).
+fn sendActivityCompletion(q: *Queue, completion: []const u8) void {
+    const r = q.runner;
+    var message: ?[]u8 = null;
+    defer if (message) |m| r.options.gpa.free(m);
+    q.link.complete(r.options.gpa, completion, &message) catch |err| switch (err) {
+        error.OutOfMemory => {
+            var cell: [256]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&cell);
+            q.link.complete(fba.allocator(), completion, null) catch |e|
+                r.logger().print(.err, "completing an activity task failed: {t}", .{e});
+        },
+        error.CompletionFailed => r.logger().print(.err, "completing an activity task failed: {f}", .{log_mod.escaped(message orelse @errorName(err))}),
+    };
+}
+
+/// Fails the activity task `token` as retryable after running out of memory, with
+/// `message_fmt` formatted on the stack (the plain text of `fallback` if it doesn't fit).
+fn failActivityOutOfMemory(q: *Queue, token: []const u8, comptime message_fmt: []const u8, args: anytype, fallback: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, message_fmt, args) catch fallback;
+    failActivityTask(q, token, .{ .message = message, .type = @errorName(error.OutOfMemory) });
+}
+
+/// Delivers a Cancel task to the run it names, if this worker is running it. Allocates
+/// nothing, so a cancel reaches its activity however short of memory the worker is.
+fn deliverActivityCancel(r: *ActivityRunner, token: []const u8, reason: task_pb.ActivityCancelReason) void {
+    const running = &r.running;
+    running.mutex.lockUncancelable(r.options.io);
+    defer running.mutex.unlock(r.options.io);
+    const c = cancelReason(reason);
+    // A run that already finished has nothing to cancel.
+    const target = running.map.get(token) orelse {
+        r.logger().print(.debug, "a cancel task ({t}) arrived for an activity this worker is not running; ignoring it", .{c});
+        return;
+    };
+    if (target.ctx.setCancelReason(c)) {
+        r.logger().print(.debug, "activity {f}: cancel task received ({t}); waking its supervisor", .{ log_mod.escaped(target.start.activity_id), c });
+        target.wake.set(r.options.io);
+    } else r.logger().print(.debug, "activity {f}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ log_mod.escaped(target.start.activity_id), c, target.ctx.cancelReason().? });
+}
+
+/// Takes a polled activity task. Returns a new run for a Start task, tracked in `running` so
+/// cancels reach it; delivers a Cancel task to its run and returns null. A Start task that
+/// can't be decoded or tracked is failed, so the core releases its slot, and never runs.
+fn receiveActivityTask(q: *Queue, polled: Task) ?*RunningActivity {
+    const r = q.runner;
+    const running = &r.running;
+    const task_queue = q.task_queue;
+    // `head.token` borrows `polled`: every failure below that uses it comes before the free.
+    const head = ActivityTaskHead.read(polled.bytes) orelse {
+        r.logger().err("An activity task with no task token; it can't be completed", .{ .TaskQueue = task_queue });
+        polled.deinit();
+        return null;
+    };
+    switch (head.kind) {
+        .cancel => |reason| {
+            deliverActivityCancel(r, head.token, reason);
+            polled.deinit();
+            return null;
+        },
+        .start => {},
+    }
+    const run = r.options.gpa.create(RunningActivity) catch {
+        r.logger().err("Out of memory receiving an activity task; failing it as retryable so the server retries it", .{ .TaskQueue = task_queue });
+        failActivityTask(q, head.token, .{ .message = "the worker ran out of memory receiving the activity task", .type = @errorName(error.OutOfMemory) });
+        polled.deinit();
+        return null;
+    };
+    run.* = .{
+        .task_gpa = .{ .io = r.options.io, .backing = r.options.gpa },
+        .arena = undefined,
+        .polled = polled,
+        .task_queue = task_queue,
+        .task_token = head.token,
+        .start = .{},
+        .ctx = .{ .arena = undefined, .io_ = r.options.io, .info_ = undefined, .logger_ = .{}, .client_ = r.options.client },
+    };
+    run.arena = .init(run.task_gpa.allocator());
+    var keep = false;
+    defer if (!keep) run.destroy(r.options.gpa);
+
+    var reader: Io.Reader = .fixed(polled.bytes);
+    const task = task_pb.ActivityTask.decode(&reader, run.arena.allocator()) catch |err| {
+        if (err == error.OutOfMemory) {
+            r.logger().err("Out of memory decoding an activity task; failing it as retryable so the server retries it", .{ .TaskQueue = task_queue });
+            failActivityTask(q, head.token, .{ .message = "the worker ran out of memory decoding the activity task", .type = @errorName(error.OutOfMemory) });
+        } else {
+            r.logger().err("Decoding an activity task failed; failing it as non-retryable", .{ .TaskQueue = task_queue, .Error = @errorName(err) });
+            var buf: [256]u8 = undefined;
+            const message = std.fmt.bufPrint(&buf, "the worker couldn't decode the activity task: {t}", .{err}) catch "the worker couldn't decode the activity task";
+            failActivityTask(q, head.token, .{ .message = message, .type = "ActivityTaskDecodeFailed", .non_retryable = true });
+        }
+        return null;
+    };
+    const start: ?task_pb.Start = if (task.variant) |v| switch (v) {
+        .start => |s| s,
+        .cancel => null,
+    } else null;
+    run.start = start orelse {
+        r.logger().err("An activity task read as a Start decoded as something else; failing it as non-retryable", .{ .TaskQueue = task_queue });
+        failActivityTask(q, head.token, .{ .message = "the worker couldn't decode the activity task: it holds no Start", .type = "ActivityTaskDecodeFailed", .non_retryable = true });
+        return null;
+    };
+    // Set before anything can report the attempt: a failure the worker reports without
+    // running the activity (no thread for it) is encoded in the activity's context too.
+    const execution = run.start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
+    run.codec_context = .{
+        .namespace = r.options.namespace,
+        .workflow_id = execution.workflow_id,
+        .workflow_type = run.start.workflow_type,
+        .activity_type = run.start.activity_type,
+        .activity_id = run.start.activity_id,
+    };
+    // A side effect's value is its workflow run's own: the workflow's worker codes it with the
+    // run's identity, which is all this worker can know of it (its command has no header).
+    if (run.start.is_local and std.mem.eql(u8, run.start.activity_type, Instance.side_effect_activity_type)) {
+        run.codec_context.activity_type = "";
+        run.codec_context.activity_id = "";
+    }
+    if (activityNexusContext(&run.start)) |n| run.result_codec_context = .{ .namespace = r.options.namespace, .nexus = n };
+    const tracked = tracked: {
+        running.mutex.lockUncancelable(r.options.io);
+        defer running.mutex.unlock(r.options.io);
+        running.map.put(r.options.gpa, run.task_token, run) catch break :tracked false;
+        if (running.stopping) run.ctx.notifyWorkerStop();
+        break :tracked true;
+    };
+    if (tracked) {
+        keep = true;
+        return run;
+    }
+    // Untracked, the run couldn't be interrupted by a cancel or the worker's shutdown, so it
+    // doesn't run at all.
+    r.logger().err("Out of memory tracking an activity for cancellation; failing it as retryable so the server retries it", .{ .ActivityID = run.start.activity_id });
+    failActivityOutOfMemory(q, head.token, "the worker ran out of memory tracking activity {s} for cancellation", .{run.start.activity_id}, "the worker ran out of memory tracking the activity for cancellation");
+    return null;
+}
+
+fn cancelReason(reason: task_pb.ActivityCancelReason) activity.CancelReason {
+    return switch (reason) {
+        .NOT_FOUND => .not_found,
+        .CANCELLED => .canceled,
+        .TIMED_OUT => .timed_out,
+        .WORKER_SHUTDOWN => .worker_shutdown,
+        .PAUSED => .paused,
+        .RESET => .reset,
+        _ => .canceled,
+    };
+}
+
+/// Runs an activity on a task of its own, waits for it to return or for a cancel, cancels the
+/// task through its `std.Io` on a cancel, and reports the result. Reporting happens here, not
+/// on the activity's task, so a cancel arriving late can't interrupt the report. Without a
+/// thread for the activity the attempt fails with a retryable failure: run here, the activity
+/// couldn't be canceled.
+fn superviseActivity(q: *Queue, run: *RunningActivity) void {
+    const r = q.runner;
+    const outcome = blk: {
+        var task = io_tasks.concurrent(r.options.io, callActivity, .{ q, run }) catch break :blk noThreadForActivity(r.logger(), run);
+        run.wake.waitUncancelable(r.options.io);
+        const reason = run.ctx.cancelReason() orelse break :blk task.await(r.options.io);
+        r.logger().print(.debug, "activity {f}: canceling its task ({t})", .{ log_mod.escaped(run.start.activity_id), reason });
+        const outcome = task.cancel(r.options.io);
+        r.logger().print(.debug, "activity {f}: its task returned after the cancel", .{log_mod.escaped(run.start.activity_id)});
+        break :blk outcome;
+    };
+    finishActivity(q, run, outcome);
+}
+
+/// The `failure.Application.type` of an activity attempt the worker had no thread for, so a
+/// retry policy's non-retryable types can name it.
+pub const no_thread_failure_type = "NoThreadAvailable";
+
+/// The result of an activity attempt the worker's Io has no thread for: a retryable failure,
+/// so the activity's retry policy runs it again.
+fn noThreadForActivity(sdk_log: log_mod.Logger, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
+    sdk_log.print(.warn, "no thread available for activity {f}; failing the attempt so it is retried", .{log_mod.escaped(run.start.activity_id)});
+    const a = run.arena.allocator();
+    return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+        .message = try std.fmt.allocPrint(a, "the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
+        .type = no_thread_failure_type,
+    }) } } };
+}
+
+/// Reports an activity's result to the link, then forgets and frees the run. Every run
+/// `receiveActivityTask` returns ends here exactly once.
+fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!result_pb.ActivityExecutionResult) void {
+    const r = q.runner;
+    const running = &r.running;
+    defer {
+        running.mutex.lockUncancelable(r.options.io);
+        _ = running.map.remove(run.task_token);
+        running.mutex.unlock(r.options.io);
+        run.destroy(r.options.gpa);
+    }
+    const a = run.arena.allocator();
+    // Out of memory anywhere below, the task is still completed, as a retryable failure from
+    // stack memory: the core holds its slot until it is. The defer above frees `run` after.
+    var result = outcome catch return reportOutOfMemory(q, run);
+    if (r.options.encode_failure_attributes) failure_mod.encodeAttributes(result_pb.ActivityExecutionResult, &result, a) catch
+        return reportOutOfMemory(q, run);
+    converter.encodeMessage(result_pb.ActivityExecutionResult, &result, r.options.codecs, a, r.options.io, run.resultCodecContext()) catch |err| {
+        if (err == error.OutOfMemory) return reportOutOfMemory(q, run);
+        // Report a failure without the payloads that couldn't be encoded.
+        result = .{ .status = .{ .failed = .{ .failure = failure_mod.application(a, .{
+            .message = std.fmt.allocPrint(a, "encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err }) catch
+                return reportOutOfMemory(q, run),
+            .type = "PayloadCodecFailed",
+        }) catch return reportOutOfMemory(q, run) } } };
+    };
+    var encoded: Io.Writer.Allocating = .init(a);
+    (proto.coresdk.self.ActivityTaskCompletion{ .task_token = run.task_token, .result = result }).encode(&encoded.writer, a) catch
+        return reportOutOfMemory(q, run);
+    sendActivityCompletion(q, encoded.written());
+}
+
+/// Fails `run`'s task as retryable after running out of memory reporting its result.
+fn reportOutOfMemory(q: *Queue, run: *const RunningActivity) void {
+    q.runner.logger().err("Out of memory reporting an activity; failing it as retryable so the server retries it", .{ .ActivityID = run.start.activity_id });
+    failActivityOutOfMemory(q, run.task_token, "the worker ran out of memory reporting activity {s}", .{run.start.activity_id}, "the worker ran out of memory reporting the activity");
+}
+
+// `std.Io.Threaded` futures overrun their allocation for results aligned above 8; see
+// `runNexusRequest` in worker.zig.
+comptime {
+    std.debug.assert(@alignOf(error{OutOfMemory}!result_pb.ActivityExecutionResult) <= @alignOf(usize));
+}
+
+/// Pub for worker.zig's test of its return type.
+pub fn callActivity(q: *Queue, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
+    const io = q.runner.options.io;
+    defer run.wake.set(io);
+    // The worker cancels an activity's task once. SDK code here can wait without returning
+    // the error to the activity (in Debug even an allocation can: std's stack capture locks
+    // its debug info and drops a cancel), so it runs with cancels blocked, and only the
+    // activity's interceptors and function (`executeActivity`) see them.
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+    const a = run.arena.allocator();
+    return executeActivity(q, run) catch |err| .{
+        .status = .{ .failed = .{ .failure = try failure_mod.fromError(a, err) } },
+    };
+}
+
+/// Sends an activity's heartbeats to the link, which for the core throttles them and reports
+/// them to the server.
+const Heartbeats = struct {
+    r: *ActivityRunner,
+    link: Link,
+    task_token: []const u8,
+    codec_context: *const converter.Context,
+    /// The latest details, before the codecs: the attempt's last heartbeat's, or those it
+    /// started with. `last_arena` owns them once the attempt has heartbeated.
+    last: []const converter.Payload,
+    last_arena: std.heap.ArenaAllocator,
+    mutex: Io.Mutex = .init,
+
+    fn deinit(h: *Heartbeats) void {
+        h.last_arena.deinit();
+    }
+
+    fn record(context: *anyopaque, details: []const proto.temporal.api.common.v1.Payload) void {
+        const h: *Heartbeats = @ptrCast(@alignCast(context));
+        h.remember(details);
+        var scratch: std.heap.ArenaAllocator = .init(h.r.options.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var heartbeat: proto.coresdk.self.ActivityHeartbeat = .{ .task_token = h.task_token };
+        heartbeat.details.appendSlice(a, details) catch return;
+        // Runs with cancels blocked (`activity.Context.heartbeat`): a codec waiting here can't
+        // take the activity's cancel.
+        converter.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.options.codecs, a, h.r.options.io, h.codec_context) catch |err| {
+            h.r.logger().print(.warn, "recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
+            return;
+        };
+        var encoded: Io.Writer.Allocating = .init(a);
+        heartbeat.encode(&encoded.writer, a) catch return;
+        var message: ?[]u8 = null;
+        defer if (message) |m| h.r.options.gpa.free(m);
+        h.link.heartbeat(h.r.options.gpa, encoded.written(), &message) catch {
+            h.r.logger().print(.warn, "recording an activity heartbeat failed: {f}", .{log_mod.escaped(message orelse "unknown error")});
+        };
+    }
+
+    fn remember(h: *Heartbeats, details: []const converter.Payload) void {
+        h.mutex.lockUncancelable(h.r.options.io);
+        defer h.mutex.unlock(h.r.options.io);
+        // Copy before resetting: `details` may be the previous copy.
+        var next: std.heap.ArenaAllocator = .init(h.r.options.gpa);
+        const copy = next.allocator().alloc(converter.Payload, details.len) catch return next.deinit();
+        for (details, copy) |d, *c| c.* = d.dupe(next.allocator()) catch return next.deinit();
+        h.last_arena.deinit();
+        h.last_arena = next;
+        h.last = copy;
+    }
+
+    /// Whether the server has a cancel request for the attempt, asked with a heartbeat that
+    /// repeats the latest details so the request doesn't clear them. False when the server
+    /// no longer knows the attempt or the call fails.
+    fn cancelRequested(h: *Heartbeats) bool {
+        h.mutex.lockUncancelable(h.r.options.io);
+        defer h.mutex.unlock(h.r.options.io);
+        var scratch: std.heap.ArenaAllocator = .init(h.r.options.gpa);
+        defer scratch.deinit();
+        return h.link.cancelRequested(scratch.allocator(), h.task_token, h.last, h.codec_context) catch |err| {
+            h.r.logger().print(.debug, "asking whether a paused or reset activity was canceled failed: {t}", .{err});
+            return false;
+        };
+    }
+};
+
+fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutionResult {
+    const r = q.runner;
+    const a = run.arena.allocator();
+    const start = &run.start;
+    const execution = start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
+    const ctx = &run.ctx;
+    ctx.propagated_ = .init(a);
+    decodeActivityStart(r, run) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled, error.CodecFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+            .message = try std.fmt.allocPrint(a, "decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
+            .type = "PayloadCodecFailed",
+        }) } } },
+    };
+    // The payload converter sees what the codecs see, propagated values included.
+    ctx.converter_context_ = run.codec_context;
+    ctx.result_converter_context_ = run.resultCodecContext().*;
+    const side_effect = start.is_local and std.mem.eql(u8, start.activity_type, Instance.side_effect_activity_type);
+    const session_entry = if (start.is_local) null else if (r.options.sessions) |s| s.registered(s.ptr, start.activity_type) else null;
+    const internal = side_effect or session_entry != null;
+    const entry = if (side_effect) side_effect_activity else session_entry orelse r.options.activities.get(start.activity_type) orelse r.options.dynamic_activity orelse {
+        const known = try registeredNames(a, r.options.activities.*);
+        return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+            .message = try std.fmt.allocPrint(a, "activity type \"{s}\" is not registered on this worker; registered: {s}", .{ start.activity_type, known }),
+            .type = "ActivityNotRegistered",
+        }) } } };
+    };
+    // The context already exists: a cancel may have set its reason.
+    ctx.arena = a;
+    ctx.info_ = activityInfo(start, run.task_queue, run.task_token);
+    ctx.info_.session_id = if (ctx.header_.value([]const u8, a, Instance.session_id_header)) |id| id orelse "" else |err| blk: {
+        r.logger().print(.warn, "activity {f}: its session ID header doesn't decode: {t}", .{ log_mod.escaped(start.activity_id), err });
+        break :blk "";
+    };
+    ctx.logger_ = try (log_mod.Logger{ .sink = r.options.logger }).with(a, .{
+        .ActivityID = start.activity_id,
+        .ActivityType = start.activity_type,
+        .Attempt = start.attempt,
+    });
+    // A standalone activity has no workflow: leave the workflow fields out rather than empty.
+    if (execution.workflow_id.len > 0) ctx.logger_ = try ctx.logger_.with(a, .{
+        .WorkflowType = start.workflow_type,
+        .WorkflowID = execution.workflow_id,
+        .RunID = execution.run_id,
+    });
+    // As for the logger, a standalone activity gets no workflow_type attribute.
+    const metric_attributes = [_]metrics_mod.Attribute{
+        .{ .key = "namespace", .value = .{ .string = r.options.namespace } },
+        .{ .key = "task_queue", .value = .{ .string = run.task_queue } },
+        .{ .key = "activity_type", .value = .{ .string = start.activity_type } },
+        .{ .key = "workflow_type", .value = .{ .string = start.workflow_type } },
+    };
+    ctx.metrics_ = try r.options.metrics.with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
+    defer ctx.metrics_.deinit();
+    var heartbeats: Heartbeats = .{ .r = r, .link = q.link, .task_token = run.task_token, .codec_context = run.resultCodecContext(), .last = start.heartbeat_details.items, .last_arena = .init(r.options.gpa) };
+    defer heartbeats.deinit();
+    ctx.heartbeat_details = start.heartbeat_details.items;
+    // The core keeps no heartbeat state for local activities and warns on each heartbeat.
+    if (!start.is_local) ctx.heartbeat_sink = .{ .gpa = r.options.gpa, .context = &heartbeats, .record = Heartbeats.record };
+    var inbound: std.ArrayList(interceptor.ActivityInbound) = .empty;
+    var outbound: std.ArrayList(interceptor.ActivityOutbound) = .empty;
+    // Side effects and sessions belong to the SDK: interceptors see their activities in the
+    // workflow.
+    if (!internal) for (r.options.interceptors) |wi| {
+        const attempt = try wi.interceptActivity(ctx);
+        if (attempt.inbound) |i| try inbound.append(a, i);
+        if (attempt.outbound) |o| try outbound.append(a, o);
+    };
+    ctx.outbound = outbound.items;
+    var call: ActivityCall = .{ .entry = entry, .ctx = ctx };
+    const next: interceptor.ActivityInbound.Next = .{ .chain = inbound.items, .root = .{ .ptr = &call, .vtable = &ActivityCall.vtable } };
+    // The activity's failure gets the frames its own error recorded, not earlier ones of the
+    // pooled thread it runs on.
+    const trace_scope: failure_mod.TraceScope = .begin(@errorReturnTrace());
+    defer trace_scope.end();
+    const payload = user: {
+        const sdk = r.options.io.swapCancelProtection(.unblocked);
+        defer _ = r.options.io.swapCancelProtection(sdk);
+        break :user next.execute(.{ .activity_type = start.activity_type, .args = .{ .payloads = start.input.items, .context = ctx.converterContext() }, .header = ctx.header_ });
+    } catch |err| {
+        if (err == error.CompleteAsync) {
+            if (!start.is_local) return .{ .status = .{ .will_complete_async = .{} } };
+            return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+                .message = try std.fmt.allocPrint(a, "local activity \"{s}\" returned completeAsync, but only activities scheduled with executeActivity can complete asynchronously", .{start.activity_type}),
+                .type = "LocalActivityCompleteAsync",
+                .non_retryable = true,
+            }) } } };
+        }
+        // The server refuses a canceled completion it didn't ask for: a paused or reset
+        // attempt ends as a retryable failure, retried once the activity is unpaused. A
+        // cancel requested since the pause reached the attempt still wins, but only a
+        // heartbeat would tell the core of it, so ask the server.
+        if (err == error.Canceled) if (ctx.cancelReason()) |reason| if ((reason == .paused or reason == .reset) and !heartbeats.cancelRequested()) {
+            ctx.logger_.debug("Activity attempt ended", .{ .Reason = @tagName(reason) });
+            return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+                .message = try std.fmt.allocPrint(a, "activity attempt ended because the activity was {s}", .{if (reason == .paused) "paused" else "reset"}),
+                .type = if (reason == .paused) "ActivityPause" else "ActivityReset",
+            }) } } };
+        };
+        if (err == error.Canceled) if (ctx.cancelReason()) |reason| return .{ .status = .{ .cancelled = .{ .failure = .{
+            .message = try std.fmt.allocPrint(a, "activity canceled: {t}", .{if (reason == .paused or reason == .reset) .canceled else reason}),
+            .source = failure_mod.source,
+            .failure_info = .{ .canceled_failure_info = .{} },
+        } } } };
+        // Copied before anything else can return an error and add to the trace.
+        const trace = if (r.options.failure_stack_traces) try failure_mod.captureTrace(a, @errorReturnTrace()) else &.{};
+        var f = if (ctx.pending_failure) |p| try failure_mod.application(a, p) else try failure_mod.fromError(a, err);
+        // Once the worker's read of the debug info has ended (`warmDebugInfo` in worker.zig),
+        // this only looks the addresses up; before, it waits for the rest of that read.
+        f.stack_trace = try failure_mod.addressesText(a, trace);
+        if (failure_mod.applicationCategory(f) == .benign)
+            ctx.logger_.debug("Activity failed", .{ .Error = f.message })
+        else
+            ctx.logger_.warn("Activity failed", .{ .Error = f.message });
+        if (r.options.failure_converter) |c| f = try c.toFailure(a, ctx.resultConverterContext(), err, f);
+        return .{ .status = .{ .failed = .{ .failure = f } } };
+    };
+    return .{ .status = .{ .completed = .{ .result = payload } } };
+}
+
+/// An activity's info from its Start task; borrows `start`'s memory. Pub for worker.zig's
+/// tests.
+pub fn activityInfo(start: *const task_pb.Start, task_queue: []const u8, task_token: []const u8) activity.Info {
+    const execution = start.workflow_execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
+    return .{
+        .activity_id = start.activity_id,
+        .activity_type = start.activity_type,
+        .task_queue = task_queue,
+        .workflow_id = execution.workflow_id,
+        .workflow_run_id = execution.run_id,
+        .workflow_type = start.workflow_type,
+        .workflow_namespace = start.workflow_namespace,
+        .attempt = start.attempt,
+        .is_local = start.is_local,
+        .task_token = task_token,
+        .scheduled_time = proto_time.timestampFromProto(start.scheduled_time),
+        .current_attempt_scheduled_time = proto_time.timestampFromProto(start.current_attempt_scheduled_time),
+        .started_time = proto_time.timestampFromProto(start.started_time),
+        .schedule_to_close_timeout = proto_time.positiveDurationFromProto(start.schedule_to_close_timeout),
+        .start_to_close_timeout = proto_time.positiveDurationFromProto(start.start_to_close_timeout),
+        .heartbeat_timeout = proto_time.positiveDurationFromProto(start.heartbeat_timeout),
+        .retry_policy = if (start.retry_policy) |p| .{
+            .initial_interval = proto_time.positiveDurationFromProto(p.initial_interval),
+            .backoff_coefficient = p.backoff_coefficient,
+            .maximum_interval = proto_time.positiveDurationFromProto(p.maximum_interval),
+            .maximum_attempts = p.maximum_attempts,
+            .non_retryable_error_types = p.non_retryable_error_types.items,
+        } else null,
+        .priority = if (start.priority) |p| .{
+            .priority_key = p.priority_key,
+            .fairness_key = p.fairness_key,
+            .fairness_weight = p.fairness_weight,
+        } else .{},
+        .nexus_context = activityNexusContext(start),
+    };
+}
+
+/// The caller's Nexus context the server propagated to an activity a Nexus handler started,
+/// or null. A local activity never carries one. Borrows `start`'s memory.
+fn activityNexusContext(start: *const task_pb.Start) ?converter.NexusContext {
+    if (start.is_local) return null;
+    const n = start.propagated_nexus_serialization_context orelse return null;
+    return .{ .endpoint = n.endpoint, .service = n.service, .operation = n.operation };
+}
+
+/// Decodes the activity's header, extracts its propagated values into `run.ctx`, and decodes
+/// the rest of its Start task with them in `run.codec_context`, except the previous attempt's
+/// heartbeat details, decoded apart with `run.resultCodecContext()`, as they were encoded.
+fn decodeActivityStart(r: *ActivityRunner, run: *RunningActivity) converter.CodecError!void {
+    const a = run.arena.allocator();
+    const start = &run.start;
+    const codecs = r.options.codecs;
+    const io = r.options.io;
+    try converter.decodeMessage(@TypeOf(start.header_fields), &start.header_fields, codecs, a, io, &run.codec_context);
+    run.ctx.header_ = try .fromEntries(a, start.header_fields.items);
+    try propagation.extractAll(r.options.propagators, a, run.ctx.header_, &run.ctx.propagated_, "an activity task");
+    run.codec_context.values = &run.ctx.propagated_;
+    run.result_codec_context.values = &run.ctx.propagated_;
+    const header_fields = start.header_fields;
+    start.header_fields = .empty;
+    defer start.header_fields = header_fields;
+    if (run.result_codec_context.nexus != null) {
+        try converter.decodeMessage(@TypeOf(start.heartbeat_details), &start.heartbeat_details, codecs, a, io, &run.result_codec_context);
+        const heartbeat_details = start.heartbeat_details;
+        start.heartbeat_details = .empty;
+        defer start.heartbeat_details = heartbeat_details;
+        return converter.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
+    }
+    try converter.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
+}
+
+/// The end of an activity's inbound interceptor chain: the registered activity itself.
+const ActivityCall = struct {
+    entry: activity.Registered,
+    ctx: *activity.Context,
+
+    const vtable: interceptor.ActivityInbound.VTable = .{ .execute = execute };
+
+    fn execute(ptr: *anyopaque, input: interceptor.ExecuteActivityInput, _: interceptor.ActivityInbound.Next) anyerror!converter.Payload {
+        const call: *ActivityCall = @ptrCast(@alignCast(ptr));
+        return call.entry.invoke(call.entry.receiver, call.ctx, input.args.payloads);
+    }
+};
+
+/// Every worker's implementation of `Instance.side_effect_activity_type`: returns the value the
+/// workflow computed, so the core records it in history. A replayed side effect is scheduled
+/// with no input; it reaches here only if history has no recorded value.
+const side_effect_activity: activity.Registered = .{
+    .name = Instance.side_effect_activity_type,
+    .invoke = struct {
+        fn echo(_: ?*anyopaque, ctx: *activity.Context, payloads: []const converter.Payload) anyerror!converter.Payload {
+            if (payloads.len == 1) return payloads[0];
+            return ctx.fail(.{
+                .message = "the side effect has no recorded value: the workflow replayed it, but history holds no result for it",
+                .type = "SideEffectNotRecorded",
+                .non_retryable = true,
+            });
+        }
+    }.echo,
+};
