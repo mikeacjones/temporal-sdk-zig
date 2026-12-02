@@ -92,9 +92,11 @@
 //! A Nexus operation's schedule command (input and summary) and its resolutions get the
 //! operation's context, with `nexus` set and no workflow fields, as the handler's worker
 //! decodes and encodes them; the operation a signal-with-start schedules keeps the run's.
-//! Signals to other workflows, children included, keep the run's context for codecs. A side
-//! effect's value is the run's own although an internal local activity records it: codecs
-//! code it with the run's identity, without propagated values, on both workers.
+//! A signal to another workflow (arguments and header fields marked for the codecs) gets the
+//! target's workflow ID, with the child's type for a signal through a child's handle and
+//! the run's own type for a signal to its own workflow ID, as the receiving worker decodes
+//! it. A side effect's value is the run's own although an internal local activity records
+//! it: codecs code it with the run's identity, without propagated values, on both workers.
 //!
 //! These have no context, and a context hook receives the empty one: user code calling
 //! `toPayload`, `fromPayload`, `toPayloads`, `fromPayloads`, `toFields` or `fieldValue`; an
