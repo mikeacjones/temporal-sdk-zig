@@ -5058,11 +5058,13 @@ const FirstReadTest = struct {
 test "a worker polls for Nexus requests, workflows and activities while the process's first read of its debug info is still running" {
     const Env = @import("testing.zig").WorkflowEnvironment;
     const DevServer = @import("testing.zig").DevServer;
+    // A reader an earlier test started ends before the hold is installed, so it neither
+    // blocks on this test's release nor is counted as this test's read.
+    DebugInfoRead.wait();
     FirstReadTest.reset();
     test_worker_start_hold = FirstReadTest.hold;
     defer test_worker_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    DebugInfoRead.wait();
     debug_info_warm.store(false, .release);
     defer DebugInfoRead.wait();
     defer FirstReadTest.release.set(testing.io);
@@ -5155,11 +5157,13 @@ const LimitedConcurrency = struct {
 // tasks needed every one: a worker that ran before with exactly enough concurrency then failed
 // to start or left a task unstarted, depending on how long the read took.
 test "a worker whose Io has no concurrency to spare polls and runs its tasks while the process's first read of its debug info is still running" {
+    // A reader an earlier test started ends before the hold is installed, so it neither
+    // blocks on this test's release nor is counted as this test's read.
+    DebugInfoRead.wait();
     FirstReadTest.reset();
     test_worker_start_hold = FirstReadTest.hold;
     defer test_worker_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    DebugInfoRead.wait();
     debug_info_warm.store(false, .release);
     defer DebugInfoRead.wait();
     defer FirstReadTest.release.set(testing.io);
@@ -5218,11 +5222,13 @@ const DeinitDuringReadTest = struct {
 // helloworldmtls worker that had logged "Stopped Worker" waited there past the runner's 20 s
 // grace, its main thread in `Worker.deinit`'s `Thread.join`.
 test "Worker.deinit returns while the process's first read of its debug info is still running" {
+    // A reader an earlier test started ends before the hold is installed, so it neither
+    // blocks on this test's release nor is counted as this test's read.
+    DebugInfoRead.wait();
     FirstReadTest.reset();
     test_worker_start_hold = FirstReadTest.hold;
     defer test_worker_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    DebugInfoRead.wait();
     debug_info_warm.store(false, .release);
     defer DebugInfoRead.wait();
     // Never connects: the worker is stopped before it runs, so `run` returns before connecting.
