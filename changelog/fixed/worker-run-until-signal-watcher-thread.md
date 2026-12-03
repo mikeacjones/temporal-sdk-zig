@@ -1,0 +1,1 @@
+`worker.Worker.runUntilSignal` now stops its workers when the system delivers the SIGINT or SIGTERM to the SDK's own signal-watching thread. Before, that thread ended without stopping any worker, and the process then ignored that signal and every later one.
