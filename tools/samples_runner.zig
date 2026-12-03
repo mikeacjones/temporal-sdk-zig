@@ -1446,27 +1446,92 @@ fn showLog(io: Io, arena: Allocator, work: Io.Dir, work_path: []const u8, what: 
     std.log.err("{s} log ({s}/{s}):\n{s}", .{ what, work_path, name, tail });
 }
 
-/// Logs the threads' stacks of a process that is stuck, with the platform's debugger, so a hang
-/// in CI can be diagnosed from its log. Best effort: does nothing if no debugger is installed.
+/// Logs the thread stacks of a process that is stuck, so a hang in CI can be diagnosed from its
+/// log: on macOS the call graph `sample` reports, on Linux gdb's "thread apply all bt" output.
+/// After the stacks it logs the first 4096 bytes of what the tool wrote to stderr, if anything,
+/// so a warning or error beside partial stacks stays visible. Best effort: logs only why when
+/// no debugger could be run (see `stacksText`).
 fn dumpStacks(gpa: Allocator, io: Io, pid: std.posix.pid_t) void {
+    const output = stackToolOutput(gpa, io, pid) orelse return;
+    defer output.deinit(gpa);
+    std.log.err("stacks of the stuck worker (pid {d}):\n{s}", .{ pid, output.stacks });
+    if (stderrHead(output.stderr)) |head| std.log.err("{s} wrote to stderr for pid {d}:\n{s}", .{ output.tool, pid, head });
+}
+
+/// The first 4096 bytes of a stack tool's stderr, or null when it wrote nothing there.
+fn stderrHead(stderr: []const u8) ?[]const u8 {
+    if (stderr.len == 0) return null;
+    return stderr[0..@min(stderr.len, 4096)];
+}
+
+/// The longest stack text `stacksText` returns: a Debug worker has about 30 threads, each with
+/// deep frames.
+const max_stacks_len = 256 * 1024;
+
+/// The thread stacks of process `pid` as text, allocated with `gpa` (caller frees), or null
+/// when the platform has no debugger wired up or the debugger could not be run (the reason
+/// is logged with std.log.err). macOS: the call graph `sample` reports. Linux: gdb's
+/// "thread apply all bt" output.
+fn stacksText(gpa: Allocator, io: Io, pid: std.posix.pid_t) ?[]u8 {
+    const output = stackToolOutput(gpa, io, pid) orelse return null;
+    gpa.free(output.stderr);
+    return output.stacks;
+}
+
+/// What a stack tool printed: `stacks` as `stacksText` returns it, and its whole stderr. Both
+/// are allocated with the allocator given to `stackToolOutput`.
+const StackToolOutput = struct {
+    /// argv[0] of the tool, static.
+    tool: []const u8,
+    stacks: []u8,
+    stderr: []u8,
+
+    fn deinit(o: StackToolOutput, gpa: Allocator) void {
+        gpa.free(o.stacks);
+        gpa.free(o.stderr);
+    }
+};
+
+/// Runs the platform's stack tool on `pid`. Null in the cases `stacksText` gives null, after
+/// logging why; when the tool printed no stacks, the reason logged is its stderr.
+fn stackToolOutput(gpa: Allocator, io: Io, pid: std.posix.pid_t) ?StackToolOutput {
     var pid_buf: [16]u8 = undefined;
-    const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return;
+    const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return null;
     const argv: []const []const u8 = switch (@import("builtin").os.tag) {
         // ptrace is usually limited to descendants, and gdb is not the worker's parent.
         .linux => &.{ "sudo", "-n", "gdb", "-p", pid_text, "-batch", "-ex", "thread apply all bt" },
-        .macos => &.{ "sample", pid_text, "1" },
-        else => return,
+        // Without -file, sample writes its report to a file in /tmp and prints only progress.
+        .macos => &.{ "sample", pid_text, "1", "-file", "/dev/stdout" },
+        else => return null,
     };
     const result = std.process.run(gpa, io, .{
         .argv = argv,
+        .stdout_limit = .limited(8 * 1024 * 1024),
         .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
     }) catch |err| {
-        std.log.err("could not dump the stuck worker's stacks with {s}: {t}", .{ argv[0], err });
-        return;
+        std.log.err("could not get the stacks of pid {d} with {s}: {t}", .{ pid, argv[0], err });
+        return null;
     };
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    std.log.err("stacks of the stuck worker (pid {d}):\n{s}\n{s}", .{ pid, result.stdout[0..@min(result.stdout.len, 64 * 1024)], result.stderr[0..@min(result.stderr.len, 4096)] });
+    const stdout = result.stdout;
+    if (stdout.len == 0) {
+        defer gpa.free(result.stderr);
+        gpa.free(stdout);
+        std.log.err("{s} printed no stacks for pid {d}:\n{s}", .{ argv[0], pid, stderrHead(result.stderr) orelse "" });
+        return null;
+    }
+    // The list of loaded images after the call graph is long and holds no stacks.
+    const keep = if (std.mem.indexOf(u8, stdout, "\nBinary Images:")) |i| i + 1 else stdout.len;
+    const len = @min(keep, max_stacks_len);
+    const stacks = stacks: {
+        if (len == stdout.len) break :stacks stdout;
+        if (gpa.resize(stdout, len)) break :stacks stdout[0..len];
+        defer gpa.free(stdout);
+        break :stacks gpa.dupe(u8, stdout[0..len]) catch {
+            gpa.free(result.stderr);
+            return null;
+        };
+    };
+    return .{ .tool = argv[0], .stacks = stacks, .stderr = result.stderr };
 }
 
 const server_image = "temporalio/server:1.32.2";
@@ -2268,4 +2333,36 @@ test "a program run in another working directory runs there" {
     defer testing.allocator.free(result.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term.?);
     try testing.expectEqualStrings("here\n", result.stdout);
+}
+
+test "stacksText shows the call graph of a running process on macOS" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const stacks = stacksText(testing.allocator, io, child.id.?) orelse return error.NoStacks;
+    defer testing.allocator.free(stacks);
+    try testing.expect(std.mem.indexOf(u8, stacks, "Call graph:") != null);
+    try testing.expect(std.mem.indexOf(u8, stacks, "Thread_") != null);
+    try testing.expect(std.mem.indexOf(u8, stacks, "Binary Images:") == null);
+}
+
+test "stackToolOutput keeps the tool's stderr beside the stacks on macOS" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer child.kill(io);
+    const output = stackToolOutput(testing.allocator, io, child.id.?) orelse return error.NoStacks;
+    defer output.deinit(testing.allocator);
+    try testing.expectEqualStrings("sample", output.tool);
+    try testing.expect(std.mem.indexOf(u8, output.stacks, "Call graph:") != null);
+    // sample writes its progress lines to stderr, which dumpStacks logs after the stacks.
+    try testing.expect(stderrHead(output.stderr) != null);
+}
+
+test "stderrHead gives nothing for an empty stderr and at most 4096 bytes otherwise" {
+    try testing.expect(stderrHead("") == null);
+    try testing.expectEqualStrings("warning: partial\n", stderrHead("warning: partial\n").?);
+    const long: [5000]u8 = @splat('x');
+    try testing.expectEqual(4096, stderrHead(&long).?.len);
 }
