@@ -233,9 +233,11 @@ pub const Options = struct {
     /// workflows and activities), and only one whose debug info the worker can read;
     /// otherwise the stack trace is empty. A failure passed on unchanged (a future's failure,
     /// `ctx.failWith`) keeps its own. The first worker of a process reads the executable's
-    /// debug info before it starts polling, so its start takes that read's time (in a large
-    /// Debug build, seconds) and a failed activity's completion doesn't. `stop` doesn't wait
-    /// for the read; `Worker.deinit` does.
+    /// debug info on a thread beside its poll loops (in a large Debug build, seconds), and
+    /// neither `run`, `stop` nor `deinit` waits for it. An activity (local activities
+    /// included) that fails before any read has ended is reported at once with an empty
+    /// `stack_trace`; for traces from the first failure, call
+    /// `failure.addressesText(arena, &.{@returnAddress()})` before running the worker.
     failure_stack_traces: bool = true,
     /// Errors that fail the workflow task instead of the workflow when a workflow function,
     /// signal handler, or update handler returns them, for every workflow of this worker. A
@@ -718,7 +720,8 @@ pub const Worker = struct {
         // stack trace needs it (`warmDebugInfo`). On a thread of its own, not a task of the
         // worker's Io: the read uses std's debug Io, and as a task it would hold one of the
         // `concurrent` slots of an Io the user limited while the poll loops and the first
-        // tasks need them all. Without a thread, the first failed activity reads it.
+        // tasks need them all. Without a thread, failed activities don't read it: their
+        // traces stay empty until a later `run` starts the read or a workflow's failure reads it.
         if (w.readsDebugInfo()) DebugInfoRead.start();
         var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
@@ -2217,7 +2220,7 @@ const DebugInfoRead = struct {
     }
 
     /// Starts the read unless it is running or has ended. When the thread can't be spawned,
-    /// a later worker tries again, and until then the first failed activity reads it.
+    /// a later worker tries again; until a read ends, failed activities carry no stack trace.
     fn start() void {
         if (debug_info_warm.load(.acquire)) return;
         lock();
@@ -2261,8 +2264,8 @@ const DebugInfoRead = struct {
 /// read that takes seconds under load.
 var test_worker_start_hold: ?*const fn () void = null;
 
-/// Reads the executable's debug info for stack traces (`failure.addressesText`), so a failed
-/// activity doesn't. The first read loads and parses the debug info, and its time grows with
+/// Reads the executable's debug info for stack traces (`failure.addressesText`), so failed
+/// activities get them. The first read loads and parses the debug info, and its time grows with
 /// the executable and the machine's load: bead temporal-sdk-zig-d51.1.34 measured 0.6 s alone
 /// and 2.1 s within the unit tests on an Apple-silicon Mac in Debug, all of it on the failed
 /// activity's thread before its completion, and on an x86_64 macOS runner the activity's
@@ -2271,7 +2274,8 @@ var test_worker_start_hold: ?*const fn () void = null;
 /// waiting for it: when `run` waited, bead temporal-sdk-zig-ww7 measured workers under
 /// `zig build samples-test` waiting 2.2 s on average and up to 9.4 s before their first poll,
 /// past the request deadline of a Nexus operation started beside them. An activity that
-/// fails during the read waits, on the reader's lock, only for the rest of it.
+/// fails before the read has ended doesn't wait for it, and goes without a stack trace
+/// (`failure.addressesTextIfLoaded`): waiting outlasted a 2 s heartbeat timeout.
 /// `DebugInfoRead` starts it and owns its thread.
 noinline fn warmDebugInfo() void {
     defer debug_info_warm.store(true, .release);

@@ -729,9 +729,10 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         // Copied before anything else can return an error and add to the trace.
         const trace = if (r.options.failure_stack_traces) try failure_mod.captureTrace(a, @errorReturnTrace()) else &.{};
         var f = if (ctx.pending_failure) |p| try failure_mod.application(a, p) else try failure_mod.fromError(a, err);
-        // Once the worker's read of the debug info has ended (`warmDebugInfo` in worker.zig),
-        // this only looks the addresses up; before, it waits for the rest of that read.
-        f.stack_trace = try failure_mod.addressesText(a, trace);
+        // Before a read of the debug info has ended (`warmDebugInfo` in worker.zig), the
+        // failure goes out without a stack trace rather than waiting: the wait outlasted a 2 s
+        // heartbeat timeout, and the server retried an activity whose failure was non-retryable.
+        f.stack_trace = try failure_mod.addressesTextIfLoaded(a, trace);
         if (failure_mod.applicationCategory(f) == .benign)
             ctx.logger_.debug("Activity failed", .{ .Error = f.message })
         else

@@ -201,9 +201,29 @@ pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{
 /// the unit tests on an Apple-silicon Mac, with every allocation of the process waiting
 /// behind it, and on an x86_64 macOS runner it outlasted the activity's 10 s StartToClose
 /// timeout. With an instance of its own the SDK neither waits for nor holds std's mutex, and
-/// the worker starts loading it as it starts (`worker.zig`'s `warmDebugInfo`). It is
-/// never freed, like std's.
+/// the worker starts loading it as it starts (`worker.zig`'s `warmDebugInfo`), on a thread
+/// beside its poll loops. A failed activity's trace doesn't wait for that read
+/// (`addressesTextIfLoaded`). It is never freed, like std's.
 var sdk_debug_info: if (std.debug.SelfInfo == void) void else std.debug.SelfInfo = if (std.debug.SelfInfo == void) {} else .init;
+
+/// Set once a call of `addressesText` has finished its lookups through `sdk_debug_info`.
+var debug_info_loaded: std.atomic.Value(bool) = .init(false);
+
+// Test hook, read only when builtin.is_test. Tests that set it reset it.
+/// When set, `addressesTextIfLoaded` answers as if no read had ended.
+var test_debug_info_unloaded: bool = false;
+
+/// `addressesText`, unless no read of the executable's debug info has ended in this process
+/// yet: then "" at once, without reading it or waiting for a read in progress. For code that
+/// must not be delayed by the process's first read, which takes seconds under load: a failed
+/// activity's completion.
+pub fn addressesTextIfLoaded(arena: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return "";
+    if (addresses.len == 0) return "";
+    if (@import("builtin").is_test and test_debug_info_unloaded) return "";
+    if (!debug_info_loaded.load(.acquire)) return "";
+    return addressesText(arena, addresses);
+}
 
 /// `traceText` for return addresses copied out of an error return trace.
 pub fn addressesText(arena: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
@@ -237,6 +257,8 @@ pub fn addressesText(arena: Allocator, addresses: []const usize) error{OutOfMemo
             out.writer.print("{s}:{d}:{d}: in {s}\n", .{ loc.file_name, loc.line, loc.column, sym.name orelse "???" }) catch return error.OutOfMemory;
         }
     }
+    // Also after lookups that failed: the reader caches that failure, so later ones are quick.
+    debug_info_loaded.store(true, .release);
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1120,33 +1142,40 @@ const DebugInfoLock = struct {
 
 /// An activity that fails while the executable's debug info is still being read for the first
 /// time: `SlowFirstRead`'s test holds the SDK's debug info reader the way a slow first load
-/// does, from before the worker starts, until the worker has connected and created its core.
-/// The worker polls without waiting for the read, so the activity may fail while the reader
-/// is held; its stack trace then waits for the read.
+/// does, from before the worker starts until the workflow has seen the activity's failure.
+/// The failure must not wait for the read: under load that wait outlasted a 2 s heartbeat
+/// timeout, the server timed the attempt out and retried an activity whose failure was
+/// non-retryable.
 const SlowFirstRead = struct {
     const activity_mod = @import("activity.zig");
     const workflow_mod = @import("workflow.zig");
-    const worker_mod = @import("worker.zig");
 
-    /// The most the test holds the reader: only a ceiling, for when the worker never gets as
-    /// far as creating its core.
-    const hold_limit: std.Io.Duration = .fromSeconds(6);
-    /// How often `hold` looks whether the worker created its core.
-    const poll_interval: std.Io.Duration = .fromMilliseconds(5);
+    /// The most the test holds the reader, below `Order`'s 60 s StartToClose timeout: an
+    /// activity that waits for the reader fails the test with `timed_out` set rather than
+    /// with an activity timeout.
+    const hold_limit: std.Io.Duration = .fromSeconds(20);
 
     var held: std.Io.Event = .unset;
     var seen: std.Io.Event = .unset;
+    /// Whether `hold` let go of the reader because `hold_limit` passed, not because the
+    /// workflow saw the failure.
+    var timed_out = false;
 
-    noinline fn declined() error{Declined}!void {
-        return error.Declined;
+    /// Fails on every attempt (attempts count from 1). Takes the attempt so that its code
+    /// isn't that of `pendingCancelLeaf`: in ReleaseSafe a leaf that only returns an error
+    /// compiles to the same instructions as any other, and the linker keeps one of them, so
+    /// the other test's trace would name this function.
+    noinline fn declined(attempt: u32) error{Declined}!void {
+        if (attempt > 0) return error.Declined;
     }
 
-    fn charge(_: *activity_mod.Context) !void {
-        try declined();
+    fn charge(ctx: *activity_mod.Context) !void {
+        try declined(ctx.info().attempt);
     }
     const Charge = activity_mod.Def("SlowFirstReadCharge", charge);
 
-    /// Returns the stack trace of the activity's failure.
+    /// Returns the stack trace of the activity's failure. No heartbeat timeout and one
+    /// attempt, so the test itself races no short timer.
     fn order(ctx: *workflow_mod.Context) ![]const u8 {
         const charged = ctx.executeActivity(Charge, .{ .start_to_close_timeout = .fromSeconds(60), .retry_policy = .{ .maximum_attempts = 1 } }, .{});
         charged.get() catch |err| switch (err) {
@@ -1160,37 +1189,30 @@ const SlowFirstRead = struct {
     }
     const Order = workflow_mod.Def("SlowFirstReadOrder", order);
 
-    /// Whether `w` has connected and created its core.
-    fn coreCreated(w: *worker_mod.Worker, io: std.Io) bool {
-        w.stop_mutex.lockUncancelable(io);
-        defer w.stop_mutex.unlock(io);
-        return w.core_ptrs[0] != null;
-    }
-
-    /// Holds the SDK's reader until `w` has created its core. It does not wait for the
-    /// activity's failure, which waits for the reader when it comes first. Released early
-    /// when `seen` is set (the test's error paths set it), and never held past `hold_limit`.
-    /// Allocates nothing while it holds the lock.
-    fn hold(w: *worker_mod.Worker) void {
+    /// Holds the SDK's reader until `seen` is set (by the workflow, or by the test's error
+    /// paths) or `hold_limit` passes, and records which in `timed_out`. Allocates and logs
+    /// nothing while it holds the lock.
+    fn hold() void {
         const io = std.Options.debug_io;
         const mutex = DebugInfoLock.mutex();
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         held.set(io);
-        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = hold_limit, .clock = .awake });
-        while (true) {
-            if (coreCreated(w, io)) return;
-            if (seen.waitTimeout(io, .{ .duration = .{ .raw = poll_interval, .clock = .awake } })) |_| return else |_| {}
-            if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return;
-        }
+        seen.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            timed_out = true;
+        };
     }
 };
 
-test "an activity that fails while the executable's debug info is still loading still carries its stack trace" {
-    if (comptime !DebugInfoLock.holdable) return error.SkipZigTest;
+test "an activity that fails while the executable's debug info is still loading completes without waiting for it, and later failures carry their stack traces" {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
     if (@errorReturnTrace() == null) return error.SkipZigTest;
     SlowFirstRead.held = .unset;
     SlowFirstRead.seen = .unset;
+    SlowFirstRead.timed_out = false;
+    // An earlier test or worker may have ended a read already: answer as if none had.
+    test_debug_info_unloaded = true;
+    defer test_debug_info_unloaded = false;
     const env = try @import("testing.zig").WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(SlowFirstRead.Order);
@@ -1198,11 +1220,29 @@ test "an activity that fails while the executable's debug info is still loading 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    var holder = try testing.io.concurrent(SlowFirstRead.hold, .{&env.worker});
-    defer holder.await(testing.io);
-    defer SlowFirstRead.seen.set(testing.io);
-    try SlowFirstRead.held.wait(testing.io);
+    // Where the reader's lock can be held, the read is also "in progress": a failure that
+    // waited for it would block until `hold_limit`.
+    var holder: ?std.Io.Future(void) = if (comptime DebugInfoLock.holdable) try testing.io.concurrent(SlowFirstRead.hold, .{}) else null;
+    defer if (holder) |*h| {
+        SlowFirstRead.seen.set(testing.io);
+        h.await(testing.io);
+    };
+    if (holder != null) try SlowFirstRead.held.wait(testing.io);
     // The worker starts here, while the debug info is still "loading".
+    const first = try env.executeWorkflow(SlowFirstRead.Order, .{}, arena.allocator(), null);
+    if (holder) |*h| {
+        h.await(testing.io);
+        holder = null;
+        if (SlowFirstRead.timed_out) {
+            std.debug.print("the activity's failure waited for the debug info read\n", .{});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqualStrings("", first);
+
+    test_debug_info_unloaded = false;
+    // Ends a read, as the worker's own read does once it finishes.
+    _ = try addressesText(arena.allocator(), &.{@returnAddress()});
     const trace = try env.executeWorkflow(SlowFirstRead.Order, .{}, arena.allocator(), null);
     if (std.mem.indexOf(u8, trace, "failure.zig:") == null or std.mem.indexOf(u8, trace, "declined") == null) {
         std.debug.print("the activity's failure arrived without its stack trace:\n{s}\n", .{trace});
