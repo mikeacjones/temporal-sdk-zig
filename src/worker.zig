@@ -3032,11 +3032,19 @@ const SignalWatcher = struct {
         if (fd >= 0) _ = std.c.write(fd, "s", 1);
     }
 
+    /// Ends on 'q' from `unregister`, on end of file, or on a failed read. The handler may
+    /// run on this thread and interrupt its read (EINTR), which is then retried.
     fn watch(read_fd: std.c.fd_t) void {
         var byte: [1]u8 = undefined;
         while (true) {
             const n = std.c.read(read_fd, &byte, 1);
-            if (n <= 0 or byte[0] == 'q') return;
+            if (n < 0) {
+                // The handler runs on whichever thread the kernel picks. On this one it
+                // interrupts the read (EINTR) after writing its byte: read again to get it.
+                if (std.c.errno(n) == .INTR) continue;
+                return;
+            }
+            if (n == 0 or byte[0] == 'q') return;
             mutex.lockUncancelable(io);
             defer mutex.unlock(io);
             logStopSignal();
@@ -5715,6 +5723,37 @@ test "one SIGTERM stops every worker running until a signal, then the previous h
     std.posix.sigaction(.TERM, null, &current);
     try testing.expect(current.handler.handler != SignalWatcher.onSignal);
     try testing.expectEqual(@as(?std.Thread, null), SignalWatcher.thread);
+}
+
+test "a SIGTERM delivered to the signal watcher's own thread while it reads still stops the worker" {
+    var client = undefinedClient();
+    var w = try Worker.init(testing.allocator, testing.io, &client, "signal-watcher-thread", .{});
+    defer w.deinit();
+    var node: SignalWatcher.Node = .{ .worker = &w };
+    try SignalWatcher.register(&node);
+    defer SignalWatcher.unregister(&node);
+
+    const handle: std.c.pthread_t = handle: {
+        SignalWatcher.mutex.lockUncancelable(testing.io);
+        defer SignalWatcher.mutex.unlock(testing.io);
+        break :handle SignalWatcher.thread.?.getHandle();
+    };
+    // Lets the just-spawned watcher thread block in `read`. A signal that lands before the
+    // read reaches it through the pipe without interrupting it, and wouldn't exercise the
+    // retry.
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(@as(c_int, 0), std.c.pthread_kill(handle, .TERM));
+
+    const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+    const stopped = while (true) {
+        w.stop_mutex.lockUncancelable(testing.io);
+        const requested = w.stop_requested;
+        w.stop_mutex.unlock(testing.io);
+        if (requested) break true;
+        if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) break false;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    };
+    try testing.expect(stopped);
 }
 
 /// The one record of `recorder` with `message` at info level; fails when there is none or
