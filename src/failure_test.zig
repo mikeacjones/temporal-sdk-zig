@@ -337,6 +337,9 @@ test "encode_failure_attributes hides failure messages behind the codecs, and a 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // A failed activity's trace is empty until a read of the debug info has ended
+    // (`failure.addressesTextIfLoaded`): end one here rather than race the worker's own.
+    _ = try failure_mod.addressesText(a, &.{@returnAddress()});
 
     var run = try env.startWorkflow(Encoded.Order, .{ .task_queue = "" }, .{});
     defer run.deinit();
@@ -566,6 +569,9 @@ test "an activity's stack trace holds only its own error's frames, not those of 
     try env.registerActivity(Traces.Pick);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
+    // A failed activity's trace is empty until a read of the debug info has ended
+    // (`failure.addressesTextIfLoaded`): end one here rather than race the worker's own.
+    _ = try failure_mod.addressesText(arena.allocator(), &.{@returnAddress()});
     const trace = try env.executeWorkflow(Traces.Ship, .{}, arena.allocator(), null);
     try expectTrace(trace);
     if (std.mem.indexOf(u8, trace, "in earlierLeaf") != null or std.mem.indexOf(u8, trace, "in earlierTask") != null) {
