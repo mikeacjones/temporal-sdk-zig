@@ -11,6 +11,15 @@
 //! file descriptor 2 taken then, so a test that points fd 2 elsewhere (at a temporary file or
 //! /dev/null) while it starts a dev server still gets its report seen.
 //!
+//! The report always names the test that is running. Only the thread that runs the tests
+//! writes `generation`, `test_index` and `test_start_ns`, in `begin` and `end`; `generation` is
+//! odd during a write, and `running` accepts a value only when `generation` was even and
+//! unchanged across its reads, so a name and a start time always come from one `begin`.
+//! mainServer in main.zig passes the same index to `begin` and to `builtin.test_functions`,
+//! and mainTerminal its loop index. `end` stores `no_test`, so nothing is reported between
+//! tests. A thread a test leaves running never calls `begin`: it can only add rows to a later
+//! test's report, whose row 1 is always the thread that runs the tests.
+//!
 //! Stacks are read by freezing one thread at a time: SIGURG is sent to it, its handler copies
 //! the interrupted registers into a global slot and spins until the watchdog lets it go.
 //!
