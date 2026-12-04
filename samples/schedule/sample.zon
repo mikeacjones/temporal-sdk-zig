@@ -1,7 +1,12 @@
 // How samples-test validates this sample: start the worker, run the starter, and check that
 // the starter's output contains each `expect` line before `timeout_seconds`. The schedule
 // runs every second for 10 actions, then the starter deletes it. In samples-cross the Go
-// starter's schedule runs every 5 seconds, so its 10 actions take about 55 seconds.
+// starter is not run: it unpauses the schedule right after the update that pauses it, and the
+// server's scheduler applies an unpause and an update that reach it in one workflow task in
+// the wrong order, so the schedule sometimes stays paused and the starter waits forever
+// (https://github.com/temporalio/temporal/issues/13538).
+// Once the server the dev server ships has the fix, restore this entry:
+//     .go_starter = .{ .run = .{ .expect = .{ "Manually triggering schedule ScheduleID schedule_", "Unpausing schedule ScheduleID schedule_", "Schedule has remaining actions ScheduleID schedule_", "Deleting schedule ScheduleID schedule_" } } },
 .{
     .expect = .{
         "Manually triggering schedule ScheduleID=schedule_",
@@ -12,6 +17,6 @@
     .timeout_seconds = 90,
     .tests = .{"workflow_test.zig"},
     .cross = .{
-        .go_starter = .{ .run = .{ .expect = .{ "Manually triggering schedule ScheduleID schedule_", "Unpausing schedule ScheduleID schedule_", "Schedule has remaining actions ScheduleID schedule_", "Deleting schedule ScheduleID schedule_" } } },
+        .go_starter = .{ .unpaired = "The Go starter unpauses the schedule right after the update that pauses it, and the server's scheduler applies the unpause first when both reach it in one workflow task, so the schedule stays paused; the Zig starter waits until the schedule reports the update before it unpauses. https://github.com/temporalio/temporal/issues/13538" },
     },
 }

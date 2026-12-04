@@ -31,6 +31,21 @@
 //! other half it returns while a handler may still be blocked on a primitive in its frame,
 //! which eviction must then leave parked (bead temporal-sdk-zig-r2m, fixed in #589).
 //!
+//! Such a `confined` program stays valid because only handlers touch the shared set, and
+//! nothing but a cancel ends their touch: no op sets a shared Event or signals the shared
+//! Condition, the shared Queue is only got from or only put into, and each wait on the set
+//! propagates error.Canceled. Each handler leads with such a wait, alone or in one of the
+//! shapes of FramePrimitive and AwaitedFramePrimitive in Instance.zig (bead
+//! temporal-sdk-zig-cfy): inside the only hold of a shared Mutex, in the child of a future it
+//! awaits and never cancels, or, for a put-only Queue, as puts that fill it and block on the
+//! next. A handler that leads with the future runs on while the child waits, so its own ops
+//! use only `own`: a shared wait of its own could start after the root returned. When the
+//! root returns it overwrites the set (`Prims.spoil`) as a returned frame may be overwritten,
+//! so that a handler that runs on from that frame on eviction fails the same way on every
+//! platform, and a coroutine left waiting for a parked one is seen by `strict`. The SDK code
+//! that runs on the root's stack after it returns overwrites the set again, so no handler may
+//! first touch it after then.
+//!
 //! One workflow, `EvictionProgram`, interprets the program, driven through `Instance`'s pub
 //! API: the driver answers the timers and activities the run starts in an order drawn from
 //! the seed, sends up to `max_signals` signals to the program's handlers (alone or beside an
@@ -120,7 +135,22 @@ const End = enum { await, cancel };
 /// the root and handler coroutines touch (`shared`).
 const Target = enum { own, shared };
 const SharedStorage = enum { arena, root_stack };
-const Feature = enum { signal_handler, shared_arena, shared_root_stack, group_stack, group_heap, select_stack, select_heap, select_split };
+const Feature = enum {
+    signal_handler,
+    shared_arena,
+    shared_root_stack,
+    group_stack,
+    group_heap,
+    select_stack,
+    select_heap,
+    select_split,
+    /// A confined handler holds a shared Mutex across its leading wait.
+    confined_mutex,
+    /// A confined handler starts a future whose child does the leading wait, and awaits it.
+    confined_future,
+    /// A confined handler puts into the shared Queue until it is full and blocks on the next put.
+    confined_full_queue,
+};
 
 const Program = struct {
     root: *const Coroutine,
@@ -218,6 +248,10 @@ fn generate(arena: Allocator, seed: u64) error{OutOfMemory}!Program {
     const join = g.shared == .arena or g.rand.boolean();
     g.confined = !join;
     const queue_capacity: u2 = if (g.rand.boolean()) 1 else 2;
+    g.queue_capacity = queue_capacity;
+    // Behind `g.confined`, so every other seed's program is what it was before these draws.
+    g.confined_put = g.confined and g.rand.uintLessThan(u32, 3) == 0;
+    g.unprotected = g.confined and g.rand.boolean();
     // SplitSelect's shape (10i rounds 3 and 4) needs a run to line up a handler's add, the
     // root's own case and a cancel; leading with it makes some default seeds get there.
     const lead = g.handlers > 0 and g.shared == .arena and g.rand.uintLessThan(u32, 4) == 0;
@@ -231,7 +265,9 @@ fn generate(arena: Allocator, seed: u64) error{OutOfMemory}!Program {
         g.coroutines = 1;
         g.limit = max_handler_coroutines;
         const group = g.published.contains(.group_stack) or g.published.contains(.group_heap);
-        const waits = [_]OpKind{ .event_wait, .condition_wait, .queue_get };
+        const all_waits = [_]OpKind{ .event_wait, .condition_wait, .queue_get };
+        // A put-only shared Queue has no get to wait in.
+        const waits = if (g.confined_put) all_waits[0..2] else all_waits[0..];
         g.lead_op = if (lead)
             .select_add
         else if (g.confined)
@@ -240,6 +276,12 @@ fn generate(arena: Allocator, seed: u64) error{OutOfMemory}!Program {
             .group_add
         else
             null;
+        g.lead_awaits = false;
+        if (g.confined) g.lead_shape = switch (g.rand.uintLessThan(u32, 6)) {
+            0, 1 => .mutex,
+            2, 3 => .future,
+            else => if (g.confined_put) .full_queue else .wait,
+        };
         h.* = try g.coroutine(.{ .depth = max_depth - 1, .owner = .handler });
         g.coroutines = coroutines;
         g.limit = limit;
@@ -252,6 +294,7 @@ fn generate(arena: Allocator, seed: u64) error{OutOfMemory}!Program {
     });
     for ([_]Feature{ .group_stack, .group_heap }) |f| if (g.adds_group and g.published.contains(f)) features.insert(f);
     for ([_]Feature{ .select_stack, .select_heap, .select_split }) |f| if (g.adds_select and g.published.contains(f)) features.insert(f);
+    features.setUnion(g.confined_shapes);
     return .{
         .root = root,
         .handlers = handlers,
@@ -292,11 +335,35 @@ const Gen = struct {
     leading: bool = false,
     /// The op the handler body being generated starts with: `select_add` for `lead_select`, a
     /// wait on the shared set when `confined` (bead temporal-sdk-zig-r2m's shape once the root
-    /// returns), or sometimes `group_add` when the root publishes a Group (HandlerAddsMembers'
-    /// shape).
+    /// returns; `lead_shape` may wrap it), or sometimes `group_add` when the root publishes a
+    /// Group (HandlerAddsMembers' shape).
     lead_op: ?OpKind = null,
     /// While generating a `confined` handler's leading wait.
     lead_shared: bool = false,
+    /// How a `confined` handler body being generated reaches its leading wait.
+    lead_shape: LeadShape = .wait,
+    /// A `confined` program only puts into the shared Queue, and never gets from it.
+    confined_put: bool = false,
+    /// A `confined` program draws no cancel-protected cleanup, so the strict check applies.
+    unprotected: bool = false,
+    queue_capacity: u2 = 1,
+    /// The `confined_*` features the handlers use.
+    confined_shapes: std.EnumSet(Feature) = .empty,
+    /// The handler body being generated led with the `future` shape: its other ops use `own`.
+    lead_awaits: bool = false,
+
+    /// The shapes of FramePrimitive and AwaitedFramePrimitive in Instance.zig, each ended only
+    /// by a cancel once the root has returned.
+    const LeadShape = enum {
+        /// The plain leading wait.
+        wait,
+        /// The wait inside a held shared Mutex.
+        mutex,
+        /// The wait in a future's child, which the handler awaits.
+        future,
+        /// `queue_capacity + 1` shared puts in a row (`opList`), in place of the wait.
+        full_queue,
+    };
 
     const Weights = []const struct { OpKind, u32 };
     const weights: Weights = &.{
@@ -359,6 +426,11 @@ const Gen = struct {
                 .cleanup => inner.blocking = true,
                 else => {},
             }
+            // `confinedLead`'s full_queue shape: the first run fills the Queue and blocks on
+            // the last put, later runs block on their first.
+            if (g.confined and o == .queue_put and o.queue_put.target == .shared) {
+                for (0..g.queue_capacity) |_| try list.append(g.arena, o);
+            }
             if (leftWithItsCaseTaken(o)) {
                 // The waits a cancel makes the root leave that Select from, once it has taken
                 // its own case: then only a case a handler added can still write into the
@@ -393,6 +465,7 @@ const Gen = struct {
         }
         if (scope.owner == .handler) if (g.lead_op) |kind| {
             g.lead_op = null;
+            if (g.confined) if (try g.confinedLead(kind, scope)) |o| return o;
             g.lead_shared = g.confined;
             defer g.lead_shared = false;
             if (try g.build(kind, scope)) |o| {
@@ -411,6 +484,46 @@ const Gen = struct {
         const result = try g.build(kind, scope) orelse Op{ .sleep = g.sleep() };
         g.kinds.insert(std.meta.activeTag(result));
         return result;
+    }
+
+    /// The shared wait of `kind`, which only a cancel ends.
+    fn leadWait(g: *Gen, kind: OpKind, scope: Scope) error{OutOfMemory}!Op {
+        g.lead_shared = true;
+        defer g.lead_shared = false;
+        // A wait always builds.
+        const o = (try g.build(kind, scope)).?;
+        g.kinds.insert(kind);
+        return o;
+    }
+
+    /// A `confined` handler's first op for `lead_shape`, around the shared wait of `kind`, or
+    /// null for the plain wait.
+    fn confinedLead(g: *Gen, kind: OpKind, scope: Scope) error{OutOfMemory}!?Op {
+        const o: Op = switch (g.lead_shape) {
+            .wait => return null,
+            // The only holder of a shared Mutex, so it unlocks only on a cancel.
+            .mutex => .{ .mutex = .{ .target = .shared, .index = g.index(), .body = try g.arena.dupe(Op, &.{try g.leadWait(kind, scope)}) } },
+            // Awaited and never canceled by its starter, so outside eviction no cancel reaches
+            // the child's wait, and its parking leaves the handler blocked in the await.
+            .future => future: {
+                const s = g.start();
+                if (!g.reserve(1)) return null;
+                g.lead_awaits = true;
+                const child = try g.arena.create(Coroutine);
+                child.* = .{ .ops = try g.arena.dupe(Op, &.{try g.leadWait(kind, .{ .depth = scope.depth + 1, .owner = .helper })}) };
+                break :future .{ .future = .{ .start = s, .child = child, .end = .await, .cleanup = .normal_path } };
+            },
+            .full_queue => .{ .queue_put = .{ .target = .shared, .on_cancel = .propagate } },
+        };
+        g.confined_shapes.insert(switch (g.lead_shape) {
+            .wait => unreachable,
+            .mutex => .confined_mutex,
+            .future => .confined_future,
+            .full_queue => .confined_full_queue,
+        });
+        g.kinds.insert(std.meta.activeTag(o));
+        g.shares = true;
+        return o;
     }
 
     fn onCancel(g: *Gen) OnCancel {
@@ -441,17 +554,18 @@ const Gen = struct {
     /// outlive the handler join, as a future left unawaited on error.Canceled does.
     fn target(g: *Gen, scope: Scope) Target {
         if (scope.owner == .helper or g.rand.boolean()) return .own;
-        // Without the join, the shared set is only waited on: see `waitOn`.
+        // Without the join, the shared set is only waited on, or held and put into by a
+        // handler's leading op: see `waitOn` and `confinedLead`.
         if (g.confined) return .own;
         if (scope.owner == .handler) g.shares = true;
         return .shared;
     }
 
     /// The set and the cancel handling of a wait. Without the join (`confined`), only a
-    /// handler waits on the shared set, nothing ever ends that wait but a cancel, and the
-    /// cancel ends the handler: so once the root has returned, a handler touches its frame
-    /// only inside a wait that eviction must leave parked (bead temporal-sdk-zig-r2m), never
-    /// in code that runs on.
+    /// handler (or its `confinedLead` future's child) waits on the shared set, nothing ever
+    /// ends that wait but a cancel, and the cancel ends the handler: so once the root has
+    /// returned, a handler touches its frame only inside a wait that eviction must leave
+    /// parked (bead temporal-sdk-zig-r2m), never in code that runs on.
     fn waitOn(g: *Gen, scope: Scope) struct { Target, OnCancel } {
         const on_cancel = g.onCancel();
         if (g.lead_shared) {
@@ -459,7 +573,9 @@ const Gen = struct {
             return .{ .shared, .propagate };
         }
         if (scope.owner == .helper or g.rand.boolean()) return .{ .own, on_cancel };
-        if (g.confined and scope.owner == .root) return .{ .own, on_cancel };
+        // A handler past a `confinedLead` future runs on while the child waits, so a shared
+        // wait of its own could start after the root returned and read the overwritten frame.
+        if (g.confined and (scope.owner == .root or g.lead_awaits)) return .{ .own, on_cancel };
         if (scope.owner == .handler) g.shares = true;
         return .{ .shared, if (g.confined) .propagate else on_cancel };
     }
@@ -525,6 +641,8 @@ const Gen = struct {
             .queue_put => return .{ .queue_put = .{ .target = g.target(scope), .on_cancel = g.onCancel() } },
             .queue_get => {
                 const t, const on_cancel = g.waitOn(scope);
+                // A put-only shared Queue: a get could end a blocked put.
+                if (g.confined_put and t == .shared) return .{ .queue_get = .{ .target = .own, .on_cancel = on_cancel } };
                 return .{ .queue_get = .{ .target = t, .on_cancel = on_cancel } };
             },
             .group_add, .select_add => {
@@ -543,7 +661,7 @@ const Gen = struct {
                 return .{ .select_add = co };
             },
             .cleanup => {
-                const c: CleanupOp = switch (g.rand.uintLessThan(u32, 4)) {
+                const c: CleanupOp = switch (if (g.unprotected) 3 else g.rand.uintLessThan(u32, 4)) {
                     // Not the mutex this coroutine holds: that would wait on itself.
                     0 => .{ .lock_uncancelable = if (held) |h| .{ .target = h.target, .index = ~h.index } else .{ .target = g.target(scope), .index = g.index() } },
                     1 => .{ .protected_event_wait = .{ .target = g.target(scope), .index = g.index() } },
@@ -735,6 +853,16 @@ const Interp = struct {
             };
             p.queue = .init(p.queue_buffer[0..capacity]);
         }
+
+        /// What returning leaves in a frame, made deterministic: the user mutexes unlocked,
+        /// the events unset, no Condition waiter, and the two mutexes std.Io relocks
+        /// uncancelably locked. Wakes no one, so a waiter stays blocked and a handler that
+        /// touches the set later blocks.
+        fn spoil(p: *Prims, capacity: usize) void {
+            p.init(capacity);
+            _ = p.cond_mutex.tryLock();
+            _ = p.queue.type_erased.mutex.tryLock();
+        }
     };
 
     const PublishedSelect = struct { sel: *Sel, room: u32, storage: Feature };
@@ -801,11 +929,17 @@ const Interp = struct {
                 env.shared = &stack_prims;
             },
         }
+        // Without the join, a frame's contents after it returns are not the program's to rely
+        // on; overwriting them makes an SDK that runs a waiter on from this frame fail the
+        // same way on every platform. Declared before any handler is registered, so it runs on
+        // every return path.
+        defer if (current.shared == .root_stack and !current.join) stack_prims.spoil(current.queue_capacity);
         // With the join, the root never returns while a handler can still touch the shared
         // set on its stack: on every path, error.Canceled included, it waits here for the
         // handlers to end. Declared before any handler is registered. Without it, a handler
-        // may stay blocked on a primitive in this returned frame: bead temporal-sdk-zig-r2m,
-        // closed as fixed by #589 (eviction parks such a waiter rather than resuming it).
+        // may stay blocked on a primitive in this returned frame (bead temporal-sdk-zig-r2m,
+        // closed as fixed by #589): eviction must park such a waiter, and the coroutines
+        // waiting for it (bead temporal-sdk-zig-cfy's shapes), rather than resume them.
         defer if (current.shared == .root_stack and current.join) env.joinHandlers();
         inline for (signals, 0..) |Signal, i| {
             if (i < current.handlers.len) {
@@ -1238,6 +1372,9 @@ const Seen = struct {
     zero_stuck: u32 = 0,
     nonzero_stuck: u32 = 0,
     handler_runs: u32 = 0,
+    /// Cases of programs without a cancel-protected wait where teardown parked a coroutine
+    /// waiting for one parked on a gone frame (`WorkflowIo.parkStuck`).
+    stuck_unprotected: u32 = 0,
     /// The storage of each published Group and Select a handler really added to.
     added: std.EnumSet(Feature) = .empty,
 };
@@ -1266,6 +1403,9 @@ fn runCase(program: *const Program, k: ?u32) !u32 {
 
     const stuck = inst.teardown();
     const live = inst.sched.live;
+    if (comptime @hasField(WorkflowIo, "stuck_parks")) {
+        if (inst.wio.stuck_parks > 0 and !program.protected) seen.stuck_unprotected += 1;
+    }
     // destroy leaves the stacks of coroutines that did not exit mapped; unmap them after it,
     // so the mappings don't pile up across cases. Nothing points into them once destroy has
     // freed the run, and they are never resumed.
@@ -1383,6 +1523,9 @@ test "generated coroutine programs survive eviction at every activation" {
     try testing.expect(seen.handler_runs > 0);
     const added: std.EnumSet(Feature) = .initMany(&.{ .group_stack, .group_heap, .select_stack, .select_heap, .select_split });
     try testing.expectEqual(added, seen.added.intersectWith(added));
+    // A coroutine awaiting a confined_future's parked child was parked too, where only the
+    // strict check would see it left alive.
+    if (comptime strict and @hasField(WorkflowIo, "stuck_parks")) try testing.expect(seen.stuck_unprotected > 0);
 }
 
 test "the generator is deterministic and its default seeds cover every op" {
@@ -1575,4 +1718,26 @@ test "the default seeds include a run where a handler waits on a primitive in th
     // skip the handler join (`Program.join`); without such a run, the default seeds never
     // reach r2m's shape and a regression of its fix passes.
     try testing.expect(found);
+}
+
+// Non-default seeds whose confined handler leads with a `future` and then, while the child
+// waits, runs on (`Interp.future` runs the rest of the list before its await) into a wait of
+// its own on the shared set. That wait reads the root's frame after the root returned and
+// after the SDK code that ran on that stack once `Interp.run` returned had overwritten what
+// `Prims.spoil` wrote: with the SDK unchanged, `Event.wait` panics with "switch on corrupt
+// value" (seed 15837 in Debug and ReleaseSafe, the others in ReleaseSafe, aarch64-macos).
+// A generator change that reshuffles confined programs can move such a seed into the
+// default range, where it would read as an SDK bug.
+test "a confined handler that waits on the shared set after its future lead survives eviction" {
+    installHandlers();
+    defer restoreHandlers();
+    seen = .{};
+    for ([_]u64{ 15837, 2921, 11708, 13737, 14122 }) |seed| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const program = try generate(arena.allocator(), seed);
+        const n = try runCase(&program, null);
+        var k: u32 = 0;
+        while (k <= n) : (k += 1) _ = try runCase(&program, k);
+    }
 }
