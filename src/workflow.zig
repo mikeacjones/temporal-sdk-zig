@@ -412,12 +412,14 @@ pub const Priority = struct {
     fairness_weight: f32 = 0,
 };
 
-/// Which build an activity runs on when its task queue uses build-ID-based versioning rules.
-/// `compatible` runs it on a worker compatible with the workflow's build, and `default` on the
-/// task queue's current default build. `unspecified` means `compatible` when the activity runs
-/// on the workflow's task queue and `default` otherwise. It has no effect on task queues that
-/// use worker deployments or no versioning; history records the choice as the scheduled
-/// event's `use_workflow_build_id`.
+/// Which build an activity, a child workflow, or the run after continue-as-new goes to when
+/// its task queue uses build-ID-based versioning rules: the legacy versioning control, which
+/// worker deployments replace. `compatible` sends it to a build compatible with this
+/// workflow's, and `default` to the task queue's current default build. `unspecified` means
+/// `compatible` when the target task queue is this workflow's own and `default` otherwise. It
+/// has no effect on task queues that use worker deployments or no versioning. For an activity,
+/// history records the choice as the scheduled event's `use_workflow_build_id`; for a child
+/// workflow or continue-as-new, as the event's `inherit_build_id`.
 pub const VersioningIntent = enum { unspecified, compatible, default };
 
 /// What canceling an activity's future does: `try_cancel` requests the cancellation and
@@ -656,6 +658,9 @@ pub const ChildWorkflowOptions = struct {
     /// in `Info.priority`. The server checks the values: one it rejects fails the workflow
     /// task.
     priority: ?Priority = null,
+    /// Only matters on task queues with build-ID-based versioning rules, the legacy versioning
+    /// that worker deployments replace; see `VersioningIntent`.
+    versioning_intent: VersioningIntent = .unspecified,
     /// Experimental: runs the child with a versioning behavior other than its definition's,
     /// independent of the parent's version: pinned to a deployment version, auto-upgrading, or
     /// routed once to a version (see `deployment.VersioningOverride`). Null sends none. Needs
@@ -763,6 +768,10 @@ pub const ContinueAsNewOptions = struct {
     search_attributes: ?[]const search_attributes.Update = null,
     /// Null keeps this run's retry policy.
     retry_policy: ?RetryPolicy = null,
+    /// Only matters on task queues with build-ID-based versioning rules, the legacy versioning
+    /// that worker deployments replace: which build the new run goes to; see
+    /// `VersioningIntent`.
+    versioning_intent: VersioningIntent = .unspecified,
     /// Experimental: null lets the server decide as before: a pinned run continues on its own
     /// version, an auto-upgrade run moves only after the new run's first workflow task. A pinned
     /// versioning override on the run is inherited by the new run and wins over this field.
@@ -814,6 +823,32 @@ pub const Context = struct {
     /// The calling coroutine's name; see `setCoroutineName`. Valid while the run is cached.
     pub fn coroutineName(ctx: *const Context) []const u8 {
         return ctx.instance.wio.currentName();
+    }
+
+    /// Sets the run's current details: free text (Markdown is shown formatted) that Temporal's
+    /// UI and CLI show for a running workflow, such as progress, read through the
+    /// `__temporal_workflow_metadata` query (`WorkflowMetadataQuery`). It replaces the value
+    /// set before; empty clears it. `details` is copied, so it need not outlive the call and
+    /// may be the slice `currentDetails` returned.
+    ///
+    /// It is run state, not a command: nothing is written to history, and a run rebuilt from
+    /// history has the value again only because its workflow code runs again and sets it
+    /// again. Call it from workflow code: the workflow function, a signal or update handler,
+    /// or a coroutine they start. In a query handler or an update validator it does nothing,
+    /// and the query fails or the update is rejected with a message naming
+    /// `setCurrentDetails`, as for every other call that changes the run there. The query
+    /// answer carries a value that isn't valid UTF-8 with U+FFFD for each bad byte.
+    /// `error.OutOfMemory` leaves the previous value in place; setting empty can't fail.
+    pub fn setCurrentDetails(ctx: *Context, details: []const u8) error{OutOfMemory}!void {
+        return ctx.instance.setCurrentDetails(details);
+    }
+
+    /// The current details as last set with `setCurrentDetails`, byte for byte; empty until
+    /// then. Callable anywhere, query handlers included. The slice is valid until the next
+    /// `setCurrentDetails` on the run or until the run leaves the worker's cache; copy it
+    /// (`ctx.allocator().dupe`) to keep it.
+    pub fn currentDetails(ctx: *const Context) []const u8 {
+        return ctx.instance.current_details;
     }
 
     pub fn info(ctx: *const Context) *const Info {
@@ -3210,8 +3245,8 @@ pub const EnhancedStackTraceQuery = QueryDef(Instance.enhanced_stack_trace_query
 /// every workflow it runs without any registration: the workflow type and every query,
 /// signal and update name registered in the run, each with the description it was registered
 /// with, sorted by name. The queries include the three the worker answers itself. Dynamic
-/// handlers aren't listed, and `current_details` is empty. Registering a handler for it is a
-/// compile error.
+/// handlers aren't listed. `current_details` is what the workflow last set with
+/// `Context.setCurrentDetails`. Registering a handler for it is a compile error.
 ///
 ///     const metadata = try client.queryWorkflow(temporal.workflow.WorkflowMetadataQuery, arena, id, "", .{});
 ///     for (metadata.definition.?.query_definitions.items) |q| std.debug.print("{s}: {s}\n", .{ q.name, q.description });
