@@ -1119,24 +1119,21 @@ test "addressesText symbolizes a trace on a thread with a cancel pending, and de
     try testing.expect(std.mem.indexOf(u8, canceled_text, "pendingCancelLeaf") != null);
 }
 
+const debug_info_lock = @import("debug_info_lock.zig");
+
 /// The lock of the SDK's debug info reader (`sdk_debug_info`), for the tests that hold it the
 /// way a slow first read does: SlowFirstRead, StoppedWhileReading, WaitingForRead,
-/// StoppedActivityWorker. Under this project's test runner `std.debug.SelfInfo` is the hang
-/// report's forwarding wrapper (tools/test_runner/hang_report.zig), and std's reader, with the
-/// lock, is its `target`; under Zig's own runner (`zig build tsan`) it is std's reader itself.
+/// StoppedActivityWorker. Whether std's reader is reached through the hang report's forwarding
+/// wrapper (this project's test runner) or directly (Zig's own runner, `zig build tsan`) is
+/// resolved in debug_info_lock.zig.
 const DebugInfoLock = struct {
-    /// std's reader for this target: the wrapper's `target` when the wrapper is installed.
-    const Reader = if (@hasField(std.debug.SelfInfo, "target")) @FieldType(std.debug.SelfInfo, "target") else std.debug.SelfInfo;
-
-    /// Whether a test can hold the reader's lock here: Debug, stack tracing available, a
-    /// SelfInfo for this target, and a reader with a mutex (the ELF reader has a read-write
-    /// lock instead, so this is false on Linux).
-    const holdable = @import("builtin").mode == .debug and std.debug.sys_can_stack_trace and
-        std.debug.SelfInfo != void and @hasField(Reader, "mutex");
+    /// Whether a test can hold the reader's lock here (see `debug_info_lock.holdable`): false on
+    /// Linux, whose reader has a read-write lock instead, and outside Debug.
+    const holdable = debug_info_lock.holdable;
 
     /// The reader's lock. Only call it where `holdable` is true.
     fn mutex() *std.Io.Mutex {
-        return if (@hasField(std.debug.SelfInfo, "target")) &sdk_debug_info.target.mutex else &sdk_debug_info.mutex;
+        return debug_info_lock.mutex(&sdk_debug_info);
     }
 };
 
