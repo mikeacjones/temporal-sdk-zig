@@ -52,6 +52,8 @@ const Server = struct {
     /// into it and listed in `requests`, in order.
     record: ?Allocator = null,
     requests: std.ArrayList([]const u8) = .empty,
+    /// Guards `calls`, `requests` and the state of the `record` allocator: `handle` runs on
+    /// the core's threads.
     mutex: std.Io.Mutex = .init,
     calls: usize = 0,
     override: bridge.Connection.GrpcOverride = .{ .handle = handle },
@@ -80,6 +82,14 @@ const Server = struct {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         return s.calls;
+    }
+
+    /// The bytes of the request of call `index` (GetSystemInfo aside), or null before that
+    /// call. Written once under `mutex` and never changed, so valid until `record` is freed.
+    fn request(s: *Server, index: usize) ?[]const u8 {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        return if (index < s.requests.items.len) s.requests.items[index] else null;
     }
 };
 
@@ -525,8 +535,9 @@ test "reconnect of a connected client gives up within rpc_timeout and keeps its 
     const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .rpc_timeout = .fromMilliseconds(100) });
     defer c.close();
-    // Before `close`: resets the connection the abandoned attempt made, which then ends.
-    defer silent.deinit(testing.io);
+    // Before `close`, on an early return. Otherwise the test closes it itself below.
+    var listening = true;
+    defer if (listening) silent.deinit(testing.io);
     var server: Server = .{ .answers = &.{} };
     try connectToServer(&c, &server);
     const before = c.shared.connection.?.ptr;
@@ -537,6 +548,14 @@ test "reconnect of a connected client gives up within rpc_timeout and keeps its 
     try testing.expectEqual(before, c.shared.connection.?.ptr);
     try testing.expectEqual(@as(usize, 1), c.shared.abandoned_reconnects.items.len);
     try testing.expectEqual(@as(u32, 0), c.shared.reconnecting);
+
+    // Closing the listener resets the connection the abandoned attempt made, which then
+    // ends. The test waits for that end, so `close` frees the runtime and joins its threads
+    // instead of leaving them to the core, as it does for an attempt still in flight.
+    listening = false;
+    silent.deinit(testing.io);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+    try c.shared.abandoned_reconnects.items[0].wait(deadline, null);
 }
 
 // ---------------------------------------------------------------- reset and execution options
@@ -571,12 +590,15 @@ const Recorded = struct {
 
     fn deinit(r: *Recorded) void {
         r.client.close();
+        // The arena's state is the server's, written under its mutex.
+        r.server.mutex.lockUncancelable(testing.io);
+        defer r.server.mutex.unlock(testing.io);
         r.record_arena.deinit();
     }
 
     fn request(r: *Recorded, comptime Request: type, arena: Allocator, index: usize) !Request {
-        try testing.expect(index < r.server.requests.items.len);
-        return decodeRequest(Request, arena, r.server.requests.items[index]);
+        const recorded = r.server.request(index) orelse return error.TestUnexpectedResult;
+        return decodeRequest(Request, arena, recorded);
     }
 };
 
@@ -1464,7 +1486,7 @@ test "executeNexusOperation sends the operation, its options, its input as one p
     try testing.expectEqualStrings("run-1", handle.run_id);
     try testing.expect(handle.started);
 
-    const request = try decodeRequest(wfs.StartNexusOperationExecutionRequest, arena, server.requests.items[0]);
+    const request = try decodeRequest(wfs.StartNexusOperationExecutionRequest, arena, server.request(0).?);
     try testing.expectEqualStrings("default", request.namespace);
     try testing.expectEqualStrings(c.identity, request.identity);
     try testing.expectEqual(36, request.request_id.len);

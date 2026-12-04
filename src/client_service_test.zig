@@ -26,6 +26,8 @@ const closed_port = "127.0.0.1:1";
 const Server = struct {
     status_code: u32 = 5,
     message: []const u8 = "answered by the test",
+    /// Guards `status_code`, `message`, `calls` and `values` once the connection exists:
+    /// `handle` runs on the core's threads.
     mutex: std.Io.Mutex = .init,
     calls: usize = 0,
     /// The headers of the last call, copied; null when it didn't send them.
@@ -38,14 +40,18 @@ const Server = struct {
         for (s.values) |v| if (v) |b| testing.allocator.free(b);
     }
 
+    /// The answer to a call, copied under `mutex`.
+    const Reply = struct { status_code: u32, message: []const u8 };
+
     fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
         const s: *Server = @ptrCast(@alignCast(ctx.?));
         if (std.mem.eql(u8, req.rpc(), "GetSystemInfo")) return req.respond(testing.allocator, .{});
-        s.record(req) catch return req.respond(testing.allocator, .{ .status_code = 13, .message = "recording the call failed" });
-        req.respond(testing.allocator, .{ .status_code = s.status_code, .message = s.message });
+        const reply = s.record(req) catch return req.respond(testing.allocator, .{ .status_code = 13, .message = "recording the call failed" });
+        req.respond(testing.allocator, .{ .status_code = reply.status_code, .message = reply.message });
     }
 
-    fn record(s: *Server, req: GrpcRequest) error{OutOfMemory}!void {
+    /// Records the call and returns the answer to it, both under `mutex`.
+    fn record(s: *Server, req: GrpcRequest) error{OutOfMemory}!Reply {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         s.calls += 1;
@@ -54,6 +60,15 @@ const Server = struct {
             v.* = null;
             if (req.header(name)) |found| v.* = try testing.allocator.dupe(u8, found);
         }
+        return .{ .status_code = s.status_code, .message = s.message };
+    }
+
+    /// Sets the answer to the next calls. The only way a test changes it once connected.
+    fn setAnswer(s: *Server, status_code: u32, message: []const u8) void {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        s.status_code = status_code;
+        s.message = message;
     }
 
     fn callCount(s: *Server) usize {
@@ -62,7 +77,10 @@ const Server = struct {
         return s.calls;
     }
 
+    /// A header of the last call, valid until the next call.
     fn value(s: *Server, comptime name: []const u8) ?[]const u8 {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
         inline for (names, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) return s.values[i];
         @compileError("not recorded: " ++ name);
     }
@@ -252,8 +270,7 @@ test "every gRPC status returns its error, and the failure carries the status" {
         .{ .code = 16, .err = error.Unauthenticated },
     };
     for (cases) |case| {
-        server.status_code = case.code;
-        server.message = case.message;
+        server.setAnswer(case.code, case.message);
         var failure: ?client_mod.RpcFailure = null;
         try testing.expectError(case.err, c.callService(.workflow, "GetClusterInfo", arena, .{}, &failure));
         try testing.expectEqual(@as(client_mod.RpcCode, @fromBackingInt(@intCast(case.code))), failure.?.code.?);
@@ -263,7 +280,7 @@ test "every gRPC status returns its error, and the failure carries the status" {
     }
 
     // Success leaves `failure` null, clearing what an earlier call left there.
-    server.status_code = 0;
+    server.setAnswer(0, "answered by the test");
     var failure: ?client_mod.RpcFailure = .{ .code = .internal, .message = "", .details = "" };
     _ = try c.callService(.workflow, "GetClusterInfo", arena, .{}, &failure);
     try testing.expect(failure == null);
