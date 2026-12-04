@@ -1,0 +1,2 @@
+`workflow.Context.setCurrentDetails` and `currentDetails` set and read a running workflow's current details, the text Temporal's UI and CLI show for it; the `__temporal_workflow_metadata` query (`workflow.WorkflowMetadataQuery`) now answers them in `current_details`.
+`workflow.ChildWorkflowOptions` and `workflow.ContinueAsNewOptions` have a `versioning_intent` field, the legacy build-ID versioning control that `workflow.ActivityOptions` already had, which picks the build a child workflow or the next run goes to.

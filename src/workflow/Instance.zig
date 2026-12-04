@@ -187,6 +187,9 @@ previous_run_failure: ?*const Failure = null,
 /// by name so its order doesn't depend on the wire order of the start memo's map. Each upsert
 /// replaces the slice, so a slice handed out earlier keeps its contents. Arena memory.
 memo: []const converter.Field = &.{},
+/// The run's current details, as last set with `setCurrentDetails`. Owned by `gpa`, not the
+/// arena: each set replaces the allocation, so updating it in a loop doesn't grow the run.
+current_details: []u8 = &.{},
 /// The search attributes as the workflow sees them: the start values with this run's upserts
 /// applied, sorted by name. Each upsert replaces the view's slice, so a view handed out
 /// earlier keeps its contents. Arena memory.
@@ -846,6 +849,8 @@ pub fn destroy(inst: *Instance) void {
         inst.sched.deinitLeakingLive();
     }
     inst.metrics.deinit();
+    // After `teardown`: an unwinding coroutine may still set it in a `defer`.
+    gpa.free(inst.current_details);
     inst.arena_state.deinit();
     gpa.destroy(inst);
 }
@@ -1610,9 +1615,9 @@ const workflow_metadata_description = "The workflow's type and its query, signal
 /// answers itself (a handler registered for `__stack_trace` given with its own description),
 /// every signal handler in `signal_handlers` (signal channels included), and every update
 /// handler in `update_handlers`, each list sorted by name in byte order. Dynamic handlers
-/// aren't listed. `current_details` is empty. Read-only; memory comes from `out`. Names and
-/// descriptions that aren't valid UTF-8 have U+FFFD for each bad byte, as protobuf strings
-/// must be valid UTF-8.
+/// aren't listed. `current_details` is the value last set with `setCurrentDetails`.
+/// Read-only; memory comes from `out`. Names, descriptions and the current details that
+/// aren't valid UTF-8 have U+FFFD for each bad byte, as protobuf strings must be valid UTF-8.
 fn workflowMetadata(inst: *const Instance, out: Allocator) error{OutOfMemory}!proto.temporal.api.sdk.v1.WorkflowMetadata {
     const Definition = proto.temporal.api.sdk.v1.WorkflowInteractionDefinition;
     var queries: std.ArrayList(Definition) = try .initCapacity(out, inst.queries.count() + 3);
@@ -1629,12 +1634,27 @@ fn workflowMetadata(inst: *const Instance, out: Allocator) error{OutOfMemory}!pr
     var updates: std.ArrayList(Definition) = try .initCapacity(out, inst.update_handlers.count());
     for (inst.update_handlers.keys(), inst.update_handlers.values()) |name, h| updates.appendAssumeCapacity(try definition(out, name, h.description));
     for ([_][]Definition{ queries.items, signals.items, updates.items }) |list| std.mem.sortUnstable(Definition, list, {}, definitionLessThan);
-    return .{ .definition = .{
-        .type = try call_sites.validUtf8(out, inst.info.workflow_type),
-        .query_definitions = queries,
-        .signal_definitions = signals,
-        .update_definitions = updates,
-    } };
+    return .{
+        .definition = .{
+            .type = try call_sites.validUtf8(out, inst.info.workflow_type),
+            .query_definitions = queries,
+            .signal_definitions = signals,
+            .update_definitions = updates,
+        },
+        .current_details = try call_sites.validUtf8(out, inst.current_details),
+    };
+}
+
+/// Replaces the run's current details with a copy of `details` (which may alias the current
+/// value); empty clears them. Run state, not a command: nothing is emitted. Refused in a
+/// read-only section, since a value set there would be missing on a run rebuilt from history.
+/// On `error.OutOfMemory` the previous value stays.
+pub fn setCurrentDetails(inst: *Instance, details: []const u8) error{OutOfMemory}!void {
+    if (inst.wio.refuse("setCurrentDetails")) return;
+    // Copy before freeing: a failed copy leaves the old value, and `details` may alias it.
+    const copy: []u8 = if (details.len == 0) &.{} else try inst.gpa.dupe(u8, details);
+    inst.gpa.free(inst.current_details);
+    inst.current_details = copy;
 }
 
 fn definition(out: Allocator, name: []const u8, description: []const u8) error{OutOfMemory}!proto.temporal.api.sdk.v1.WorkflowInteractionDefinition {
@@ -2530,6 +2550,7 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
         .workflow_task_timeout = proto_time.durationToProto(options.task_timeout),
     };
     if (options.retry_policy) |rp| cmd.retry_policy = try protoRetryPolicy(a, rp);
+    cmd.versioning_intent = protoVersioningIntent(options.versioning_intent);
     if (options.initial_versioning_behavior) |b| cmd.initial_versioning_behavior = switch (b) {
         .auto_upgrade => .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE,
         .ramping_version => .CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_USE_RAMPING_VERSION,
@@ -3147,11 +3168,7 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
         .fairness_key = p.fairness_key,
         .fairness_weight = p.fairness_weight,
     };
-    cmd.versioning_intent = switch (options.versioning_intent) {
-        .unspecified => .UNSPECIFIED,
-        .compatible => .COMPATIBLE,
-        .default => .DEFAULT,
-    };
+    cmd.versioning_intent = protoVersioningIntent(options.versioning_intent);
     const names = try inst.copyCodecFields(codec_fields);
     try inst.reserveCodecFields(names);
     try inst.emit(.{
@@ -3251,6 +3268,16 @@ fn protoCancellationType(t: ActivityState.CancellationType) cmd_pb.ActivityCance
         .try_cancel => .TRY_CANCEL,
         .wait_cancellation_completed => .WAIT_CANCELLATION_COMPLETED,
         .abandon => .ABANDON,
+    };
+}
+
+/// For the activity, start-child and continue-as-new commands; `.unspecified` is the proto's
+/// zero value, so a command that doesn't set it is unchanged.
+fn protoVersioningIntent(intent: workflow.VersioningIntent) proto.coresdk.common.VersioningIntent {
+    return switch (intent) {
+        .unspecified => .UNSPECIFIED,
+        .compatible => .COMPATIBLE,
+        .default => .DEFAULT,
     };
 }
 
@@ -3472,6 +3499,7 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
         .fairness_key = p.fairness_key,
         .fairness_weight = p.fairness_weight,
     };
+    cmd.versioning_intent = protoVersioningIntent(options.versioning_intent);
     try cmd.memo.ensureTotalCapacity(a, options.memo.len);
     for (options.memo) |f| cmd.memo.appendAssumeCapacity(.{ .key = f.name, .value = f.value });
     if (options.search_attributes.len > 0) cmd.search_attributes = sa.toProto(a, options.search_attributes, .start) catch |err| switch (err) {
@@ -10325,6 +10353,139 @@ test "update: setCoroutineName is refused in a validator run in a coroutine, and
     try testing.expectEqualStrings("\"workflow\"", completedWith(try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a)));
 }
 
+const CurrentDetailsWf = struct {
+    const Q = workflow.QueryDef("q", fn ([]const u8) []const u8);
+    const Set = workflow.SignalDef("set", fn ([]const u8) void);
+    const Again = workflow.SignalDef("again", fn () void);
+    const Bump = workflow.UpdateDef("bump", fn ([]const u8) void);
+    const State = struct {
+        ctx: *workflow.Context,
+        fn q(s: *State, what: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, what, "set")) try s.ctx.setCurrentDetails("set by a query");
+            return s.ctx.currentDetails();
+        }
+        fn set(s: *State, details: []const u8) !void {
+            try s.ctx.setCurrentDetails(details);
+        }
+        /// Sets the details to the slice `currentDetails` returned, which the set replaces.
+        fn again(s: *State) !void {
+            try s.ctx.setCurrentDetails(s.ctx.currentDetails());
+        }
+        fn bump(s: *State, details: []const u8) !void {
+            try s.ctx.setCurrentDetails(details);
+        }
+        fn validateBump(s: *State, _: []const u8) !void {
+            try s.ctx.setCurrentDetails("set by a validator");
+        }
+    };
+    /// Returns the details it saw before setting any, then sleeps after setting them.
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setQueryHandler(Q, s, State.q);
+        try ctx.setSignalHandler(Set, s, State.set);
+        try ctx.setSignalHandler(Again, s, State.again);
+        try ctx.setUpdateHandlerWithValidator(Bump, s, State.bump, State.validateBump);
+        const before = try ctx.allocator().dupe(u8, ctx.currentDetails());
+        try ctx.setCurrentDetails("starting");
+        try ctx.io().sleep(.fromSeconds(100), .awake);
+        return before;
+    }
+};
+const CurrentDetailsWfDef = workflow.Def("CurrentDetails", CurrentDetailsWf.run);
+
+/// The `current_details` of `inst`'s answer to `__temporal_workflow_metadata`.
+fn metadataDetails(a: Allocator, inst: *Instance) ![]const u8 {
+    const c = try inst.activate(&try queryActivation(a, &.{.{ "m", workflow_metadata_query, &.{} }}), a);
+    const metadata = try converter.fromPayload(proto.temporal.api.sdk.v1.WorkflowMetadata, a, answer(c, 0).variant.?.succeeded.response.?);
+    return metadata.current_details;
+}
+
+test "current details: set and replaced by workflow code, emitting nothing, and answered by the metadata query" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, CurrentDetailsWfDef.registered, .{});
+    defer inst.destroy();
+    try testing.expectEqualStrings("", inst.ctx.currentDetails());
+    const first = commandsOf(try inst.activate(&try initActivation(a, "CurrentDetails", .{}), a));
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqual(@as(u32, 1), first[0].variant.?.start_timer.seq);
+    try testing.expectEqualStrings("starting", inst.ctx.currentDetails());
+    try testing.expectEqualStrings("starting", try metadataDetails(a, inst));
+
+    // A signal handler that only sets the details sends nothing.
+    try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "set", .{"step 2 of 3"})), a)).len);
+    try testing.expectEqualStrings("step 2 of 3", inst.ctx.currentDetails());
+    try testing.expectEqualStrings("step 2 of 3", try metadataDetails(a, inst));
+
+    // Setting the slice `currentDetails` returned keeps the value.
+    try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "again", .{})), a)).len);
+    try testing.expectEqualStrings("step 2 of 3", inst.ctx.currentDetails());
+
+    // An update handler replaces them.
+    const updated = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "bump", .{"done"}, false)), a));
+    try testing.expectEqualStrings("u1:accepted u1:completed()", try updateResponses(a, updated));
+    try testing.expectEqualStrings("done", try metadataDetails(a, inst));
+
+    // Empty clears them.
+    try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "set", .{""})), a)).len);
+    try testing.expectEqualStrings("", inst.ctx.currentDetails());
+    try testing.expectEqualStrings("", try metadataDetails(a, inst));
+
+    // The workflow function saw none before its first set.
+    try testing.expectEqualStrings("\"\"", completedWith(try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a)));
+}
+
+test "current details: a query handler or an update validator that sets them is refused, and the value stays" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, CurrentDetailsWfDef.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "CurrentDetails", .{}), a);
+
+    const c = try inst.activate(&try queryActivation(a, &.{ .{ "q1", "q", (try converter.toPayloads(a, .{"set"})).items }, .{ "q2", "q", (try converter.toPayloads(a, .{"get"})).items } }), a);
+    try testing.expectEqual(@as(usize, 2), commandsOf(c).len);
+    try expectReadOnlyViolation(answer(c, 0).variant.?.failed, "query handler", "q", "setCurrentDetails");
+    // A query handler may read them.
+    try testing.expectEqualStrings("\"starting\"", answer(c, 1).variant.?.succeeded.response.?.data);
+    try testing.expectEqualStrings("starting", inst.ctx.currentDetails());
+
+    const rejected = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "bump", .{"never"}, true)), a));
+    try testing.expectEqual(@as(usize, 1), rejected.len);
+    try expectReadOnlyViolation((try updateResponse(rejected[0], "u1")).rejected, "update validator", "bump", "setCurrentDetails");
+    try testing.expectEqualStrings("starting", inst.ctx.currentDetails());
+}
+
+test "current details: the metadata query repairs invalid UTF-8, and currentDetails returns the bytes as set" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, CurrentDetailsWfDef.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "CurrentDetails", .{}), a);
+    _ = try inst.activate(&try oneJob(a, try signalJob(a, "set", .{"ok\xffok"})), a);
+    try testing.expectEqualStrings("ok\xffok", inst.ctx.currentDetails());
+    try testing.expectEqualStrings("ok\u{FFFD}ok", try metadataDetails(a, inst));
+}
+
+test "current details: a set that runs out of memory keeps the previous value" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(failing.allocator(), CurrentDetailsWfDef.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "CurrentDetails", .{}), a);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, inst.ctx.setCurrentDetails("lost"));
+    try testing.expectEqualStrings("starting", inst.ctx.currentDetails());
+    // Clearing allocates nothing.
+    try inst.ctx.setCurrentDetails("");
+    try testing.expectEqualStrings("", inst.ctx.currentDetails());
+}
+
 test "query: a dynamic handler answers queries with no handler of their own, with the name and encoded arguments" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
@@ -11139,6 +11300,17 @@ const ChildWf = struct {
     }
     const Described = workflow.Def("DescribedChild", described);
 
+    /// Starts `Kid` with the versioning intent its argument names (0: left unset).
+    fn intended(ctx: *workflow.Context, choice: u32) ![]const u8 {
+        const options: workflow.ChildWorkflowOptions = switch (choice) {
+            1 => .{ .id = "kid-1", .versioning_intent = .compatible },
+            2 => .{ .id = "kid-1", .versioning_intent = .default },
+            else => .{ .id = "kid-1" },
+        };
+        return ctx.executeChildWorkflow(Kid, options, .{"kid"}).get();
+    }
+    const Intended = workflow.Def("IntendedChild", intended);
+
     /// Starts `Kid` and waits only for its start, then sleeps: no coroutine waits on the
     /// child's future when the workflow is canceled.
     fn unawaited(ctx: *workflow.Context) !void {
@@ -11341,6 +11513,25 @@ test "child workflow: the start command carries the versioning override, copied,
         else
             .auto_upgrade;
         try testing.expectEqualDeep(@as(?deployment.VersioningOverride, want), deployment.VersioningOverride.fromProto(o));
+    }
+}
+
+test "child workflow: the start command carries the versioning intent, and unspecified when unset" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Intent = proto.coresdk.common.VersioningIntent;
+    const cases = [_]struct { choice: u32, want: Intent }{
+        .{ .choice = 0, .want = .UNSPECIFIED },
+        .{ .choice = 1, .want = .COMPATIBLE },
+        .{ .choice = 2, .want = .DEFAULT },
+    };
+    for (cases) |case| {
+        const inst = try create(testing.allocator, ChildWf.Intended.registered, .{});
+        defer inst.destroy();
+        const first = commandsOf(try inst.activate(&try initActivation(a, "IntendedChild", .{case.choice}), a));
+        try testing.expectEqual(@as(usize, 1), first.len);
+        try testing.expectEqual(case.want, first[0].variant.?.start_child_workflow_execution.versioning_intent);
     }
 }
 
@@ -12699,6 +12890,16 @@ const Continue = struct {
     const WithOptions = workflow.Def("WithOptions", withOptions);
     const Defaults = workflow.Def("Defaults", defaults);
     const InitialBehavior = workflow.Def("InitialBehavior", initialBehavior);
+    /// Continues as new with the versioning intent its argument names (0: left unset).
+    fn intent(ctx: *workflow.Context, choice: u32) !u32 {
+        const options: workflow.ContinueAsNewOptions = switch (choice) {
+            1 => .{ .versioning_intent = .compatible },
+            2 => .{ .versioning_intent = .default },
+            else => .{},
+        };
+        return ctx.continueAsNew(Intent, options, .{choice});
+    }
+    const Intent = workflow.Def("Intent", intent);
     const EmptyMemo = workflow.Def("EmptyMemo", emptyMemo);
     const ClearedMemo = workflow.Def("ClearedMemo", clearedMemo);
     const Bare = workflow.Def("Bare", bare);
@@ -12745,6 +12946,25 @@ test "continue-as-new: initial_versioning_behavior maps to the command's enum, a
         const cmds = commandsOf(try inst.activate(&try initActivation(a, "InitialBehavior", .{case.choice}), a));
         try testing.expectEqual(@as(usize, 1), cmds.len);
         try testing.expectEqual(case.want, cmds[0].variant.?.continue_as_new_workflow_execution.initial_versioning_behavior);
+    }
+}
+
+test "continue-as-new: versioning_intent reaches the command, and unspecified when unset" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Intent = proto.coresdk.common.VersioningIntent;
+    const cases = [_]struct { choice: u32, want: Intent }{
+        .{ .choice = 0, .want = .UNSPECIFIED },
+        .{ .choice = 1, .want = .COMPATIBLE },
+        .{ .choice = 2, .want = .DEFAULT },
+    };
+    for (cases) |case| {
+        const inst = try create(testing.allocator, Continue.Intent.registered, .{ .task_queue = "tq" });
+        defer inst.destroy();
+        const cmds = commandsOf(try inst.activate(&try initActivation(a, "Intent", .{case.choice}), a));
+        try testing.expectEqual(@as(usize, 1), cmds.len);
+        try testing.expectEqual(case.want, cmds[0].variant.?.continue_as_new_workflow_execution.versioning_intent);
     }
 }
 

@@ -6,24 +6,18 @@
 //! run on 2.0; a last signal ends it. Each run answers query "runningOn" with its worker's
 //! build ID.
 //!
-//! `workflow.ContinueAsNewOptions` has no versioning intent, so the second continue cannot
-//! ask for the default version: the new run stays on 1.0 and the feature fails, naming
-//! `gap_bead`.
-//!
 //! The 2.0 worker cannot start beside the 1.0 one today: sdk-core refuses a second worker on
 //! the same client, namespace and task queue unless their Worker Deployment build IDs differ,
 //! and a legacy build ID is not one, so `harness.SideWorker.start` fails with
 //! error.WorkerInitFailed. A worker on a client of its own would not be refused, but the
-//! harness has no server address to connect one to. That gap is `side_worker_bead`, and the
-//! failure message names both beads.
+//! harness has no server address to connect one to. That gap is `side_worker_bead`, which
+//! the failure message names.
 const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const Io = std.Io;
 const workflow = temporal.workflow;
 
-/// The SDK gap behind the second continue's check: no versioning intent on continue-as-new.
-const gap_bead = "temporal-sdk-zig-d51.7.14";
 /// The SDK gap that stops the 2.0 side worker: sdk-core refuses a second worker with another
 /// legacy build ID on the same client and task queue.
 const side_worker_bead = "temporal-sdk-zig-ck4";
@@ -69,10 +63,9 @@ fn runWorkflow(ctx: *workflow.Context, version: []const u8) !void {
     try ctx.setSignalHandler(Unblocker, state, State.unblock);
     try ctx.await(state, State.decided);
     if (state.decision.? == end) return;
-    // The suite continues with VersioningIntentCompatible for continue_same and
-    // VersioningIntentDefault for continue_default; ContinueAsNewOptions has no field for
-    // either (gap_bead), so both get the core's default, compatible on the same queue.
-    return ctx.continueAsNewByName("Workflow", .{}, .{});
+    return ctx.continueAsNewByName("Workflow", .{
+        .versioning_intent = if (state.decision.? == continue_default) .default else .compatible,
+    }, .{});
 }
 
 fn runWorkflow1(ctx: *workflow.Context) !void {
@@ -90,7 +83,7 @@ fn execute(ctx: *harness.Context) !void {
     }) catch |err| switch (err) {
         // sdk-core's refusal is the worker's init failing; any other failure is reported as is.
         error.FeatureFailed => if (std.mem.indexOf(u8, ctx.failure_message_.?, "error.WorkerInitFailed") != null)
-            return ctx.fail("{s}: sdk-core refuses a second worker with another legacy build ID on the same client and task queue (gap: " ++ side_worker_bead ++ "); the feature also needs a versioning intent on continue-as-new options (gap: " ++ gap_bead ++ ")", .{ctx.failure_message_.?})
+            return ctx.fail("{s}: sdk-core refuses a second worker with another legacy build ID on the same client and task queue (gap: " ++ side_worker_bead ++ ")", .{ctx.failure_message_.?})
         else
             return error.FeatureFailed,
         error.Canceled => return error.Canceled,
@@ -109,10 +102,7 @@ fn execute(ctx: *harness.Context) !void {
     try ctx.client.signalWorkflow(Unblocker, run.id, run.run_id, .{continue_same});
     try waitForVersion(ctx, run.id, "", "1.0", "the run continued on the same version");
     try ctx.client.signalWorkflow(Unblocker, run.id, "", .{continue_default});
-    waitForVersion(ctx, run.id, "", "2.0", "the run continued on the default version") catch |err| switch (err) {
-        error.FeatureFailed => return ctx.fail("{s}: a workflow cannot continue as new on the default version, as workflow.ContinueAsNewOptions has no versioning intent (gap: " ++ gap_bead ++ ")", .{ctx.failure_message_.?}),
-        else => return err,
-    };
+    try waitForVersion(ctx, run.id, "", "2.0", "the run continued on the default version");
     try ctx.client.signalWorkflow(Unblocker, run.id, "", .{end});
     run.get(ctx.arena) catch |err| {
         const message = if (run.failure()) |failure| failure.message else "no failure details";

@@ -812,6 +812,38 @@ test "__enhanced_stack_trace and __temporal_workflow_metadata change nothing, an
     try testing.expectEqual(@as(usize, 2), (try queryAnswer(workflow.EnhancedStackTraceQuery, first, a)).stacks.len);
 }
 
+/// Sets its current details twice, then sleeps.
+const DetailedWf = workflow.Def("Detailed", struct {
+    fn run(ctx: *workflow.Context) !void {
+        try ctx.setCurrentDetails("loading");
+        try ctx.setCurrentDetails("Step **2** of 3");
+        try ctx.sleep(.fromSeconds(60), .{});
+    }
+}.run);
+
+test "__temporal_workflow_metadata answers the current details last set, and a replay of the same history answers the same" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var answers: [2][]const u8 = undefined;
+    for (&answers, [_]bool{ false, true }) |*json, replaying| {
+        const inst = try Instance.create(testing.allocator, DetailedWf.registered, .{});
+        defer inst.destroy();
+        var init = try initActivation(a, "Detailed");
+        init.is_replaying = replaying;
+        const started = commandsOf(try inst.activate(&init, a));
+        // Only the timer: setting the details sends nothing.
+        try testing.expectEqual(@as(usize, 1), started.len);
+        _ = started[0].variant.?.start_timer;
+        const allocated = inst.allocated;
+        const metadata = try queryAnswer(workflow.WorkflowMetadataQuery, inst, a);
+        try testing.expectEqual(allocated, inst.allocated);
+        try testing.expectEqualStrings("Step **2** of 3", metadata.current_details);
+        json.* = try std.json.Stringify.valueAlloc(a, metadata, .{});
+    }
+    try testing.expectEqualStrings(answers[0], answers[1]);
+}
+
 /// Checks that `defs` holds exactly `want` (name and description pairs), in that order.
 fn expectDefinitions(defs: std.ArrayList(proto.temporal.api.sdk.v1.WorkflowInteractionDefinition), want: []const [2][]const u8) !void {
     errdefer for (defs.items) |d| std.debug.print("  {s}: {s}\n", .{ d.name, d.description });
