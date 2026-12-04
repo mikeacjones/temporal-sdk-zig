@@ -1,6 +1,7 @@
 //! Creates a schedule with no spec, triggers it once by hand, updates it to run every second
-//! (and at 5pm on Fridays) starting paused with 10 actions left, unpauses it, waits until it
-//! has taken those 10 actions and their workflows have finished, and deletes it.
+//! (and at 5pm on Fridays) starting paused with 10 actions left, waits until the schedule
+//! shows that update, unpauses it, waits until it has taken those 10 actions and their
+//! workflows have finished, and deletes it.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -66,6 +67,10 @@ fn runSchedule(gpa: std.mem.Allocator, io: std.Io, handle: *temporal.client.Sche
         std.log.err("Unable to update schedule: {t}", .{err});
         return err;
     };
+    awaitPaused(gpa, io, handle) catch |err| {
+        std.log.err("Unable to await the schedule's update: {t}", .{err});
+        return err;
+    };
 
     std.log.info("Unpausing schedule ScheduleID={s}", .{handle.id});
     handle.unpause("") catch |err| {
@@ -95,6 +100,27 @@ fn runSchedule(gpa: std.mem.Allocator, io: std.Io, handle: *temporal.client.Sche
         try io.sleep(.fromSeconds(1), .awake);
     }
     std.log.info("Schedule completed its actions ScheduleID={s}", .{handle.id});
+}
+
+/// Waits until the schedule reports the update `periodic` made (it is paused). The server
+/// applies an update and an unpause that reach its scheduler together in the wrong order,
+/// so the unpause must not be sent before the update shows.
+/// https://github.com/temporalio/temporal/issues/13538
+fn awaitPaused(gpa: std.mem.Allocator, io: std.Io, handle: *temporal.client.ScheduleHandle) !void {
+    var describe_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer describe_arena.deinit();
+    var polls: usize = 0;
+    while (true) {
+        _ = describe_arena.reset(.retain_capacity);
+        const d = try handle.describe(describe_arena.allocator());
+        polls += 1;
+        if (d.schedule.state.paused) return;
+        if (polls == 100) {
+            std.log.err("Schedule {s} does not show its update after {d} polls", .{ handle.id, polls });
+            return error.ScheduleNotPaused;
+        }
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
 }
 
 /// Runs the schedule every second and at 5pm on Fridays, starting paused (to show

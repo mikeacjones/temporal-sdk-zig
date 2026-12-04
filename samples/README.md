@@ -11,7 +11,7 @@ A sample's `.cross` says how each direction runs: `.go_starter` (the samples-go 
 
 ## Samples that do not pair
 
-A direction does not pair when the two programs differ: a workflow, activity, signal, query or update name, a payload shape, a task queue or workflow ID, the way the programs are split, or a flag the Go program lacks. The Zig samples keep names and shapes of their own, so many directions are listed here.
+A direction does not pair when the two programs differ: a workflow, activity, signal, query or update name, a payload shape, a task queue or workflow ID, the way the programs are split, or a flag the Go program lacks. The Zig samples keep names and shapes of their own, so many directions are listed here. A direction is also listed when the Go program fails because of a defect outside this project; its reason then links the upstream issue, and the direction runs again once that is fixed.
 
 | Sample | samples-go sample | Direction | Reason |
 |--------|-------------------|-----------|--------|
@@ -49,6 +49,7 @@ A direction does not pair when the two programs differ: a workflow, activity, si
 | [retryactivity](retryactivity) | retryactivity | both | The Go programs use workflow type `RetryWorkflow` and activity `BatchProcessingActivity`; the Zig port uses `RetryActivity` and `ProcessBatch`. |
 | [safe_message_handler](safe_message_handler) | safe_message_handler | both | The Go update `AssignNodesToJobs` takes `ClusterManagerAssignNodesToJobInput` with untagged fields `TotalNumNodes` and `JobName` and returns `NodesAssigned` as a map; the Zig port uses `total_num_nodes` and `job_name` and returns `nodes_assigned` as a list. |
 | [saga](saga) | saga | both | The Go programs pass `TransferDetails` with untagged fields `Amount`, `FromAccount`, `ToAccount` and `ReferenceID`; the Zig port's fields are `amount`, `from_account`, `to_account` and `reference_id`. |
+| [schedule](schedule) | schedule | Go starter with Zig worker | The Go starter unpauses the schedule right after the update that pauses it, and the server's scheduler applies the unpause first when both reach it in one workflow task, so the schedule stays paused; the Zig starter waits until the schedule reports the update before it unpauses. [temporalio/temporal#13538](https://github.com/temporalio/temporal/issues/13538) |
 | [searchattributes](searchattributes) | searchattributes | Go starter with Zig worker | The Go starter only starts workflow `SearchAttributesWorkflow` and exits without waiting for its result; the Zig starter waits for the result and checks it. |
 | [shoppingcart](shoppingcart) | shoppingcart | Go starter with Zig worker | samples-go has no shoppingcart starter: its `ui` program is an interactive web server; the Zig starter drives the cart itself. |
 | [shoppingcart](shoppingcart) | shoppingcart | Zig starter with Go worker | The Go update returns `CartState` with the untagged field `Items`; the Zig starter decodes `items`. |
