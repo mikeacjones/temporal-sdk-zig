@@ -21,7 +21,11 @@
 # starts <burners> CPU burners (perl loops that alternate random busy and idle bursts) and runs
 # that same binary <runs>
 # times, <parallel> at a time, each under scripts/run-with-hang-dump.sh with a limit of
-# <limit> seconds. It sorts every run into one of:
+# <limit> seconds, and stops the burners it started, by PID, on every exit. Before it starts any
+# burner it asks the binary for its test names (the test runner's query_test_metadata message), and
+# stops if none contains the filter: a filter that matches no test still builds a binary, which
+# runs only the unnamed tests and passes, and would count as a pass every time. It sorts every run
+# into one of:
 #   pass         the binary exited 0
 #   lost-signal  awaitRouting timed out and logPropagation shows the lost-signal pattern: the
 #                deployment workflow still running and no pending activity in it or in any
@@ -39,8 +43,8 @@
 #   -o outdir    where to keep failing runs' output (default: a new directory under $TMPDIR)
 #   -f filter    the test filter (default: the rollout test)
 #   options after -- go to the zig build command, for example -- -Doptimize=ReleaseSafe
-# Exits 0 when every run passed, 1 when any did not, and 2 on bad arguments or when the build
-# printed no test binary to run. It stops the burners it started, by PID, on every exit.
+# Exits 0 when every run passed, 1 when any did not, and 2 on bad arguments, when the build
+# printed no test binary to run, or when the filter matched no test in it.
 set -uo pipefail
 
 runs=500
@@ -51,7 +55,8 @@ outdir=
 filter="worker deployment: a pinned run stays on its version across a rollout, an auto-upgrade run moves"
 
 usage() {
-  sed -n '/^# Usage:/,/^# It stops/p' "$0" | sed 's/^# \{0,1\}//' >&2
+  # The usage block runs from "# Usage:" to the last line of the header comment.
+  awk '/^# Usage:/ { p = 1 } p && !/^#/ { exit } p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 number() { case $2 in '' | *[!0-9]*) echo "repro-rollout-routing: $1 must be a number, got '$2'" >&2; exit 2 ;; esac; }
@@ -88,6 +93,47 @@ if [ -z "$bin" ] || [ ! -x "$bin" ]; then
   exit 2
 fi
 case $bin in /*) ;; *) bin=$root/${bin#./} ;; esac
+
+# The test names the binary holds, one per line, from the runner's own protocol (std.zig.Client
+# and std.zig.Server): a query_test_metadata message (tag 4), the test_metadata reply (tag 3),
+# then exit (tag 0). Every message is a little-endian u32 tag and u32 body length, then the body.
+list_tests() {
+  perl -e '
+    use strict; use IPC::Open2;
+    $SIG{PIPE} = "IGNORE";
+    my $pid = open2(my $out, my $in, $ARGV[0], "--listen=-") or exit 1;
+    # The reply needs no test to run; a binary that sends none in 60 s is killed.
+    $SIG{ALRM} = sub { kill "KILL", $pid; waitpid($pid, 0); exit 1 };
+    alarm 60;
+    binmode $out; binmode $in;
+    sub take { my ($n) = @_; my $b = ""; while (length($b) < $n) { my $r = read($out, $b, $n - length($b), length($b)); return undef unless $r; } $b }
+    syswrite($in, pack("VV", 4, 0));
+    my $found = 0;
+    while (defined(my $h = take(8))) {
+      my ($tag, $len) = unpack("VV", $h);
+      my $body = $len ? take($len) : "";
+      last unless defined $body;
+      next unless $tag == 3;
+      my ($strings_len, $tests_len) = unpack("VV", $body);
+      my @names = unpack("V$tests_len", substr($body, 8, 4 * $tests_len));
+      my $strings = substr($body, 8 + 8 * $tests_len, $strings_len);
+      print substr($strings, $_, index($strings, "\0", $_) - $_), "\n" for @names;
+      $found = 1;
+      last;
+    }
+    syswrite($in, pack("VV", 0, 0)); close $in; waitpid($pid, 0);
+    exit($found ? 0 : 1);
+  ' "$1"
+}
+if ! list_tests "$bin" >"$outdir/tests.txt"; then
+  echo "repro-rollout-routing: $bin did not list its tests; see $outdir/build.txt" >&2
+  exit 2
+fi
+if ! grep -qF -- "$filter" "$outdir/tests.txt"; then
+  echo "repro-rollout-routing: the filter \"$filter\" matched no test; the binary holds only:" >&2
+  sed 's/^/  /' "$outdir/tests.txt" >&2
+  exit 2
+fi
 echo "repro-rollout-routing: the build's own run exited $build_status; looping $bin"
 
 pids=
