@@ -237,6 +237,9 @@ test "failures built from errors a workflow, an update handler and an activity r
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // A failure's trace is empty until a read of the debug info has ended
+    // (`failure.addressesTextIfLoaded`): end one here rather than race the worker's own.
+    _ = try failure_mod.addressesText(a, &.{@returnAddress()});
 
     var failure: ?Failure = null;
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(Traces.Pack, .{}, a, &failure));

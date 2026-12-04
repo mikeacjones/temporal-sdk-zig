@@ -1469,8 +1469,9 @@ pub const workflow_metadata_query = "__temporal_workflow_metadata";
 /// `Scheduler.sdk_work` marks the time as SDK work, which the worker's deadlock detection
 /// doesn't count: the first read of debug info in a process can outlast
 /// `worker.Options.deadlock_detection_timeout`, and isn't workflow code. The stack trace text
-/// of a failed workflow or update is built under the same mark (`failureTraceText`), so a
-/// failure's stack trace doesn't count either. When workflow code asks for the answer from
+/// of a failed workflow, signal handler or update is built under the same mark
+/// (`failureTraceText`), but only once a read has ended: it doesn't wait for the first read,
+/// and the mark covers the lookups that follow it. When workflow code asks for the answer from
 /// its own coroutine (an interceptor calling `WorkflowInbound.Next.handleQuery`), the flag
 /// stays clear and the time counts as its own.
 fn stackTrace(inst: *Instance, out: Allocator) error{OutOfMemory}![]const u8 {
@@ -2111,17 +2112,20 @@ fn fillUpdateTraces(inst: *Instance, out: Allocator) error{OutOfMemory}!void {
     }
 }
 
-/// The text of a failure's stack trace (`failure.addressesText`), built as SDK work: as for
-/// the stack trace query (`writeStackTrace`), the first read of debug info in a process can
-/// outlast `worker.Options.deadlock_detection_timeout` and isn't workflow code, so
-/// `Scheduler.sdk_work` marks the time and the worker's deadlock detection doesn't count it.
-/// Called from inside a coroutine, the time stays the workflow code's and the flag clear, as
-/// it must while a fiber runs. Memory comes from `out`.
+/// The text of a failure's stack trace (`failure.addressesTextIfLoaded`): "" until a read of
+/// the executable's debug info has ended in the process, without waiting for the first read.
+/// That read takes seconds under load; a workflow task completion that waited for it could
+/// outlast the workflow task timeout, and the task's next attempt would run the workflow code
+/// again, not as replay. Once a read has ended, a lookup can still parse a compile unit's line
+/// table for the first time, so the text is built as SDK work, as for the stack trace query
+/// (`writeStackTrace`): `Scheduler.sdk_work` marks the time and the worker's deadlock
+/// detection doesn't count it. Called from inside a coroutine, the time stays the workflow
+/// code's and the flag clear, as it must while a fiber runs. Memory comes from `out`.
 fn failureTraceText(inst: *Instance, out: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
     const sdk_work = inst.sched.currentFiber() == null;
     if (sdk_work) inst.sched.sdk_work.store(true, .release);
     defer if (sdk_work) inst.sched.sdk_work.store(false, .release);
-    return failure_mod.addressesText(out, addresses);
+    return failure_mod.addressesTextIfLoaded(out, addresses);
 }
 
 /// The values a handler of a message with `header` sees in `Context.propagated`: the run's,
