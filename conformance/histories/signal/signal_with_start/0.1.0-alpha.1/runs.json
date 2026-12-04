@@ -1,0 +1,14 @@
+{
+  "namespace": "default",
+  "task_queue": "conformance-signal/signal_with_start",
+  "runs": [
+    {
+      "file": "1-Workflow.json",
+      "workflow_id": "conformance-signal/signal_with_start-existing"
+    },
+    {
+      "file": "2-Workflow.json",
+      "workflow_id": "conformance-signal/signal_with_start-new"
+    }
+  ]
+}

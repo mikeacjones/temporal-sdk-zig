@@ -2645,6 +2645,29 @@ const SignalFixtures = struct {
         return receive(ctx, false);
     }
     const ReceiveApprovalsChanged = workflow.Def("ReceiveApprovals", receiveApprovalsWithoutActivity);
+
+    const Napper = struct {
+        ctx: *workflow.Context,
+        names: std.ArrayList([]const u8) = .empty,
+
+        /// Sleeps 1 s first, so the handler's timer is in history.
+        fn approve(s: *Napper, approver: []const u8) !void {
+            try s.ctx.io().sleep(.fromSeconds(1), .awake);
+            try s.names.append(s.ctx.allocator(), approver);
+        }
+    };
+    /// Registers its handler at once, so a signal sent with the start is buffered at
+    /// registration; then greets "zed" with an activity and waits for the handlers to finish.
+    fn bufferedApproval(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(Napper);
+        s.* = .{ .ctx = ctx };
+        try ctx.setSignalHandler(Approve, s, Napper.approve);
+        const greeting = try ctx.executeActivity(Fixtures.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"zed"}).get();
+        try ctx.await(ctx, workflow.Context.allHandlersFinished);
+        try s.names.append(ctx.allocator(), greeting);
+        return std.mem.join(ctx.allocator(), " ", s.names.items);
+    }
+    const BufferedApproval = workflow.Def("BufferedApproval", bufferedApproval);
 };
 
 const UpdateFixtures = struct {
@@ -4384,6 +4407,26 @@ test "WorkflowReplayer replays a signal channel's receives and catches a receive
     defer changed.deinit();
     try changed.registerWorkflow(SignalFixtures.ReceiveApprovalsChanged);
     try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(signal_channel_history));
+}
+
+/// Dev-server runs of `SignalFixtures.BufferedApproval` signal-started with "ann", recorded
+/// from a `WorkflowEnvironment` dev server with `Client.fetchHistory` and encoded as
+/// ProtoJSON. The first was recorded before buffered handlers ran at registration: its
+/// handler's timer follows the activity, and its first task records no SDK flag. The second
+/// was recorded after: its first task records SDK flag 1 and the timer comes first.
+const buffered_signal_before_flag_history = @embedFile("testdata/buffered_signal_before_flag_history.json");
+const buffered_signal_flag_history = @embedFile("testdata/buffered_signal_flag_history.json");
+
+test "WorkflowReplayer replays a buffered signal's handler in the order its history recorded" {
+    var before: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer before.deinit();
+    try before.registerWorkflow(SignalFixtures.BufferedApproval);
+    try before.replayHistoryJson(buffered_signal_before_flag_history);
+
+    var after: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer after.deinit();
+    try after.registerWorkflow(SignalFixtures.BufferedApproval);
+    try after.replayHistoryJson(buffered_signal_flag_history);
 }
 
 /// A dev-server run of `UpdateFixtures.HandleUpdates` sent, with `temporal workflow update

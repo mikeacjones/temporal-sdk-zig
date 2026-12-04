@@ -3,7 +3,8 @@
 //! Each coroutine runs on its own stack (a fiber). The thread
 //! that calls `run` acts as the scheduler: it resumes ready fibers one at a time in FIFO order
 //! until none are ready, then returns. A fiber runs until it finishes, calls `block` (waits
-//! for `wake`), or calls `yield` (goes to the back of the ready queue). Nothing here touches
+//! for `wake`), calls `yield` (goes to the back of the ready queue), or calls `runFirst`
+//! (lets fibers it spawned run before it). Nothing here touches
 //! threads, clocks, or randomness, so the same sequence of spawns and wakes always produces
 //! the same interleaving. That is the property workflow replay depends on.
 //!
@@ -517,6 +518,33 @@ pub fn yield(s: *Scheduler) void {
     s.switchToMain(f);
 }
 
+/// Lets the ready fiber `from`, and every fiber behind it in the ready queue, run before the
+/// calling fiber, which runs right after them and before the fibers that were ahead of `from`.
+pub fn runFirst(s: *Scheduler, from: *Fiber) void {
+    const f = s.current orelse unreachable; // runFirst called outside a fiber
+    assert(from.state == .ready);
+    assert(f.queue_next == null);
+    // The queue A ++ [from..tail] becomes [from..tail] ++ [f] ++ A.
+    var before: ?*Fiber = null;
+    var it = s.ready_head;
+    while (it) |q| : (it = q.queue_next) {
+        if (q == from) break;
+        before = q;
+    } else unreachable; // `from` is not in the ready queue
+    const tail = s.ready_tail.?;
+    f.state = .ready;
+    if (before) |last_of_a| {
+        f.queue_next = s.ready_head;
+        last_of_a.queue_next = null;
+        s.ready_tail = last_of_a;
+    } else {
+        s.ready_tail = f;
+    }
+    tail.queue_next = f;
+    s.ready_head = from;
+    s.switchToMain(f);
+}
+
 /// Makes a blocked fiber ready. It runs during the current or next call to `run`.
 pub fn wake(s: *Scheduler, f: *Fiber) void {
     assert(f.state == .blocked);
@@ -943,6 +971,83 @@ test "fibers spawned from a fiber run after it, in spawn order" {
     _ = try s.spawn("parent", parent, .{ &s, &log });
     s.run();
     try testing.expectEqualSlices(u32, &.{ 1, 4, 2, 3 }, log.items());
+}
+
+/// A fiber that spawns a `body` fiber per id in `ids` and lets them run first.
+fn Registrar(comptime body: fn (*Scheduler, *Log, u32) void) type {
+    return struct {
+        fn run(s: *Scheduler, log: *Log, ids: []const u32) void {
+            log.add(10);
+            var first: ?*Fiber = null;
+            for (ids) |id| {
+                const f = s.spawn("handler", body, .{ s, log, id }) catch unreachable;
+                if (first == null) first = f;
+            }
+            s.runFirst(first.?);
+            log.add(11);
+        }
+    };
+}
+
+fn handler(_: *Scheduler, log: *Log, id: u32) void {
+    log.add(id);
+}
+
+test "runFirst runs the fibers from the one given before the caller, and the caller before those ahead" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    _ = try s.spawn("registrar", Registrar(handler).run, .{ &s, &log, &[_]u32{ 1, 2 } });
+    _ = try s.spawn("earlier", child, .{ &log, 3 });
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 10, 1, 2, 11, 3 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+    try testing.expectEqual(@as(?*Fiber, null), s.ready_head);
+    try testing.expectEqual(@as(?*Fiber, null), s.ready_tail);
+}
+
+var blocking_gate: ?*Fiber = null;
+
+fn blockingHandler(s: *Scheduler, log: *Log, id: u32) void {
+    log.add(id);
+    blocking_gate = s.currentFiber();
+    s.block();
+    log.add(id + 100);
+}
+
+test "runFirst returns to the caller when a fiber it let run first blocks" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    blocking_gate = null;
+    _ = try s.spawn("registrar", Registrar(blockingHandler).run, .{ &s, &log, &[_]u32{1} });
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 10, 1, 11 }, log.items());
+    s.wake(blocking_gate.?);
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 10, 1, 11, 101 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+/// Registers handler 3 and lets it run first before it goes on.
+fn nestingHandler(s: *Scheduler, log: *Log, id: u32) void {
+    log.add(id);
+    if (id == 1) {
+        const f = s.spawn("inner", handler, .{ s, log, 3 }) catch unreachable;
+        s.runFirst(f);
+        log.add(id + 100);
+    }
+}
+
+test "runFirst nests: a fiber run first may let its own children run before it" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    _ = try s.spawn("registrar", Registrar(nestingHandler).run, .{ &s, &log, &[_]u32{ 1, 2 } });
+    _ = try s.spawn("earlier", child, .{ &log, 4 });
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 10, 1, 3, 101, 2, 11, 4 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
 }
 
 fn recordStack(out: *usize) void {

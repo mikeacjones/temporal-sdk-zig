@@ -274,6 +274,15 @@ pub fn wakeFirst(w: *WorkflowIo, wait: *Wait) void {
     if (wait.fiber.state == .blocked) w.scheduler.wakeFirst(wait.fiber);
 }
 
+/// Runs `from` and the coroutines started after it until each finishes or blocks, then
+/// resumes the caller. Not a cancellation point. Does nothing outside a coroutine or
+/// while `evicting`.
+pub fn runFirst(w: *WorkflowIo, from: *Task) void {
+    if (w.evicting or w.scheduler.currentFiber() == null) return;
+    w.settleOwedWake();
+    w.scheduler.runFirst(from.fiber);
+}
+
 /// The running coroutine's name: the one `spawn` gave it, "async" or "group" for coroutines
 /// started through the `std.Io` interface, or the last one `setCurrentName` set. Empty
 /// outside a coroutine.

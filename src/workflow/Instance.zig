@@ -102,6 +102,8 @@ now_ns: i96 = 0,
 /// the activation it was made in is still valid (see `ActivityState.activity_type`).
 activations: u64 = 0,
 replaying: bool = false,
+/// The flags history recorded up to the current task, plus those this run used.
+sdk_flags: std.EnumSet(SdkFlag) = .empty,
 /// True while the run replays history or is being evicted (`teardown`): the logger workflow
 /// code gets (`workflowLogger`) is silent then. `replaying` alone gates the SDK's own records
 /// (`logger`), the metrics, and `Context.isReplaying`.
@@ -469,6 +471,36 @@ const UpdateTrace = struct { protocol_instance_id: []const u8, addresses: []cons
 
 /// The context an emitted `update_response` is coded with, when not the run's.
 const UpdateResponseContext = struct { protocol_instance_id: []const u8, context: *const converter.Context };
+
+/// A behaviour of the workflow runtime that changes the commands a run emits, recorded in
+/// history (WorkflowTaskCompleted sdk_metadata.lang_used_flags) by the task that first
+/// used it. IDs are never reused or renumbered; add new ones at the end.
+pub const SdkFlag = enum(u32) {
+    /// Handlers of signals buffered when `setSignalHandler`, `setDynamicSignalHandler` or
+    /// `createSignalChannel` registers their handler run until they first block before the
+    /// registering coroutine goes on. A struct workflow's held handler runs are not covered:
+    /// `releaseHandlers` still starts them to run once `run` first blocks.
+    buffered_handlers_run_first = 1,
+};
+
+/// Whether `flag`'s behaviour applies now: recorded for this task, or the task is not a
+/// replay (then the flag is taken into use and reported with the completion).
+fn hasSdkFlag(inst: *Instance, flag: SdkFlag) bool {
+    if (inst.sdk_flags.contains(flag)) return true;
+    if (inst.replaying) return false;
+    inst.sdk_flags.insert(flag);
+    return true;
+}
+
+/// Runs the handler coroutines started since `inst.handlers.items.len` was `first`
+/// before the caller, when the flag applies.
+fn runStartedHandlersFirst(inst: *Instance, first: usize) void {
+    if (inst.handlers.items.len <= first or inst.evicting or inst.sched.currentFiber() == null) return;
+    // Consulted only here, so a task that never runs handlers first doesn't record the flag.
+    if (!inst.hasSdkFlag(.buffered_handlers_run_first)) return;
+    // Read before any handler runs: a finished handler removes itself from `handlers`.
+    inst.wio.runFirst(inst.handlers.items[first].task);
+}
 
 /// A running signal or update handler coroutine. Arena memory.
 const HandlerRun = struct {
@@ -1059,6 +1091,16 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
     inst.task_failure = null;
     inst.task_failure_type = "UnsupportedJob";
     inst.accepted_update = false;
+    // Core gives the flags recorded up to this task, also after an eviction, so the set is
+    // rebuilt from history and only grows.
+    for (act.available_internal_flags.items) |id| {
+        const flag = std.enums.fromInt(SdkFlag, id) orelse {
+            inst.task_failure = try std.fmt.allocPrint(out, "workflow activation uses SDK flag {d}, which this SDK version doesn't know: the run's history was written by a newer SDK version; upgrade the SDK", .{id});
+            inst.task_failure_type = "UnknownSdkFlag";
+            continue;
+        };
+        inst.sdk_flags.insert(flag);
+    }
     // Query answers go to `out`, not the run's arena, so answering doesn't grow the run.
     var answers: std.ArrayList(cmd_pb.WorkflowCommand) = .empty;
 
@@ -1148,6 +1190,10 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
         if (inst.send_versioning_behavior) success.versioning_behavior = @fromBackingInt(@backingInt(inst.versioning_behavior));
         try success.commands.appendSlice(out, inst.commands.items);
         try success.commands.appendSlice(out, answers.items);
+        // The whole set, not what this task added: core drops the ones already recorded.
+        // Members are declared in ID order, so this is ascending.
+        var flags = inst.sdk_flags.iterator();
+        while (flags.next()) |flag| try success.used_internal_flags.append(out, @backingInt(flag));
         completion.status = .{ .successful = success };
     }
     return completion;
@@ -1618,6 +1664,9 @@ fn writeCoroutineRole(inst: *const Instance, w: *std.Io.Writer, f: *const Schedu
 
 /// Registers `handler` for signals called `name`, replacing any handler registered under it,
 /// then starts a handler coroutine for each buffered signal of that name, in arrival order.
+/// Called from a coroutine, those handlers run until each returns or first blocks before
+/// this returns (`runStartedHandlersFirst`; on replay of a task recorded without
+/// `SdkFlag.buffered_handlers_run_first`, they run once the caller blocks).
 /// `name` and the handler's context must outlive the run. `context_addr` is checked as in
 /// `setQueryHandler`: a handler coroutine can run after the registering coroutine returned.
 pub fn setSignalHandler(inst: *Instance, name: []const u8, handler: SignalHandler, context_addr: ?usize) error{ OutOfMemory, SignalContextOnStack }!void {
@@ -1628,6 +1677,9 @@ pub fn setSignalHandler(inst: *Instance, name: []const u8, handler: SignalHandle
         return error.SignalContextOnStack;
     };
     try inst.signal_handlers.put(inst.arena(), name, handler);
+    // Nothing between the first start and `runStartedHandlersFirst` may switch coroutines:
+    // the handlers must be the tail of the ready queue.
+    const first = inst.handlers.items.len;
     var i: usize = 0;
     while (i < inst.buffered_signals.items.len) {
         const signal = inst.buffered_signals.items[i];
@@ -1638,12 +1690,13 @@ pub fn setSignalHandler(inst: *Instance, name: []const u8, handler: SignalHandle
         _ = inst.buffered_signals.orderedRemove(i);
         try inst.startSignalHandler(handler, signal);
     }
+    inst.runStartedHandlersFirst(first);
 }
 
 /// Registers `handler` for signals with no handler registered for their name, replacing any
-/// earlier one, then starts a handler coroutine for each buffered signal, in arrival order.
-/// The handler's context must outlive the run; `context_addr` is checked as in
-/// `setSignalHandler`.
+/// earlier one, then starts a handler coroutine for each buffered signal, in arrival order,
+/// which run first as in `setSignalHandler`. The handler's context must outlive the run;
+/// `context_addr` is checked as in `setSignalHandler`.
 pub fn setDynamicSignalHandler(inst: *Instance, handler: SignalHandler, context_addr: ?usize) error{ OutOfMemory, SignalContextOnStack }!void {
     if (inst.wio.refuse("setDynamicSignalHandler")) return;
     if (context_addr) |addr| if (inst.sched.onLiveStack(addr)) {
@@ -1654,13 +1707,16 @@ pub fn setDynamicSignalHandler(inst: *Instance, handler: SignalHandler, context_
     // Starting a handler only spawns its coroutine, so nothing is buffered meanwhile.
     const buffered = inst.buffered_signals.items;
     inst.buffered_signals = .empty;
+    const first = inst.handlers.items.len;
     for (buffered) |signal| try inst.startSignalHandler(handler, signal);
+    inst.runStartedHandlersFirst(first);
 }
 
 /// Creates a signal channel and registers it as the handler for signals called `name` (which
 /// must outlive the run), as `setSignalHandler` would. Each signal of that name runs the
 /// inbound interceptors and `decode` in a handler coroutine of its own, which appends the
-/// decoded arguments to the channel; buffered signals of that name start theirs here.
+/// decoded arguments to the channel; buffered signals of that name start theirs here and,
+/// as in `setSignalHandler`, have appended theirs when this returns.
 /// `ch` is arena memory the caller allocated.
 pub fn createSignalChannel(inst: *Instance, name: []const u8, ch: *SignalChannel, decode: SignalDecode) error{OutOfMemory}!void {
     ch.* = .{ .inst = inst, .name = name };
@@ -5088,6 +5144,173 @@ test "signals before their handler is registered are buffered until it is" {
     try testing.expectEqual(@as(usize, 1), inst.buffered_signals.items.len);
 }
 
+// A signal buffered when its handler is registered: each workflow adds its argument to the
+// handler's sum without blocking, so its result shows whether the handler ran first.
+const BufferedSignals = struct {
+    const Add = workflow.SignalDef("add", fn (n: i64) void);
+
+    const Sum = struct {
+        ctx: *workflow.Context,
+        value: i64 = 0,
+
+        fn create(ctx: *workflow.Context) !*Sum {
+            const s = try ctx.allocator().create(Sum);
+            s.* = .{ .ctx = ctx };
+            return s;
+        }
+        fn add(s: *Sum, n: i64) void {
+            s.value += n;
+        }
+        fn addDynamic(s: *Sum, _: []const u8, args: converter.EncodedValues) !void {
+            s.add(try args.get(i64, s.ctx.allocator(), 0));
+        }
+        fn positive(s: *Sum) bool {
+            return s.value > 0;
+        }
+    };
+
+    /// Registers `add`, adds its argument and awaits a positive sum, which already holds.
+    fn named(ctx: *workflow.Context, start: i64) !i64 {
+        const s = try Sum.create(ctx);
+        try ctx.setSignalHandler(Add, s, Sum.add);
+        s.add(start);
+        try ctx.await(s, Sum.positive);
+        return s.value;
+    }
+    fn byName(ctx: *workflow.Context, start: i64) !i64 {
+        const s = try Sum.create(ctx);
+        try ctx.setSignalHandlerByName("add", struct { i64 }, s, Sum.add);
+        s.add(start);
+        try ctx.await(s, Sum.positive);
+        return s.value;
+    }
+    fn dynamic(ctx: *workflow.Context, start: i64) !i64 {
+        const s = try Sum.create(ctx);
+        try ctx.setDynamicSignalHandler(s, Sum.addDynamic);
+        s.add(start);
+        try ctx.await(s, Sum.positive);
+        return s.value;
+    }
+    /// Takes the buffered signal from a just-opened channel without blocking.
+    fn channel(ctx: *workflow.Context, start: i64) !i64 {
+        const ch = try ctx.signalChannel(Add);
+        var value = start;
+        if (ch.tryReceive()) |n| value += n;
+        return value;
+    }
+    /// Returns right after registering, without an await.
+    fn plain(ctx: *workflow.Context, start: i64) !i64 {
+        const s = try Sum.create(ctx);
+        try ctx.setSignalHandler(Add, s, Sum.add);
+        return s.value + start;
+    }
+
+    const Napper = struct {
+        ctx: *workflow.Context,
+        fn nap(s: *Napper, _: i64) !void {
+            try s.ctx.io().sleep(.fromSeconds(1), .awake);
+        }
+    };
+    /// Registers `add`, whose handler sleeps, then runs an activity: the order of the timer
+    /// and the activity shows whether the handler ran first.
+    fn napThenGreet(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(Napper);
+        s.* = .{ .ctx = ctx };
+        try ctx.setSignalHandler(Add, s, Napper.nap);
+        return ctx.executeActivity(Greet, Signals.opts, .{"x"}).get();
+    }
+};
+const BufferedNamedWf = workflow.Def("BufferedNamed", BufferedSignals.named);
+const BufferedByNameWf = workflow.Def("BufferedByName", BufferedSignals.byName);
+const BufferedDynamicWf = workflow.Def("BufferedDynamic", BufferedSignals.dynamic);
+const BufferedChannelWf = workflow.Def("BufferedChannel", BufferedSignals.channel);
+const BufferedPlainWf = workflow.Def("BufferedPlain", BufferedSignals.plain);
+const NapThenGreetWf = workflow.Def("NapThenGreet", BufferedSignals.napThenGreet);
+
+/// Starts `Wf` with 1 and the signal add(42) in one activation, and returns its result.
+fn startWithAdd(comptime Wf: type, a: Allocator) ![]const u8 {
+    const inst = try create(testing.allocator, Wf.registered, .{});
+    defer inst.destroy();
+    var start = try initActivation(a, Wf.workflow_name, .{@as(i64, 1)});
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "add", .{@as(i64, 42)}) });
+    return a.dupe(u8, completedWith(try inst.activate(&start, a)));
+}
+
+test "a signal buffered when its handler is registered runs before the workflow can complete" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedNamedWf, a));
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedByNameWf, a));
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedDynamicWf, a));
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedChannelWf, a));
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedPlainWf, a));
+}
+
+/// Activates NapThenGreet's first task, with add(7) sent with the start when `signaled`, as
+/// a replay when `replaying`, and with the SDK flags `flags` recorded for it.
+fn napThenGreet(a: Allocator, inst: *Instance, signaled: bool, replaying: bool, flags: []const u32) !done_pb.WorkflowActivationCompletion {
+    var start = try initActivation(a, "NapThenGreet", .{});
+    if (signaled) try start.jobs.append(a, .{ .variant = try signalJob(a, "add", .{@as(i64, 7)}) });
+    start.is_replaying = replaying;
+    try start.available_internal_flags.appendSlice(a, flags);
+    return inst.activate(&start, a);
+}
+
+fn expectCommandKinds(c: done_pb.WorkflowActivationCompletion, kinds: []const std.meta.Tag(cmd_pb.WorkflowCommand.variant_union)) !void {
+    const cmds = commandsOf(c);
+    try testing.expectEqual(kinds.len, cmds.len);
+    for (kinds, cmds) |kind, cmd| try testing.expectEqual(kind, std.meta.activeTag(cmd.variant.?));
+}
+
+test "running buffered handlers first is recorded as SDK flag 1, and replay without it keeps the old order" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    {
+        // History recorded before the flag: the handler's timer follows the activity.
+        const inst = try create(testing.allocator, NapThenGreetWf.registered, .{});
+        defer inst.destroy();
+        const c = try napThenGreet(a, inst, true, true, &.{});
+        try expectCommandKinds(c, &.{ .schedule_activity, .start_timer });
+        try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+    }
+    {
+        // History recorded with the flag.
+        const inst = try create(testing.allocator, NapThenGreetWf.registered, .{});
+        defer inst.destroy();
+        try expectCommandKinds(try napThenGreet(a, inst, true, true, &.{1}), &.{ .start_timer, .schedule_activity });
+    }
+    {
+        // A new task takes the flag into use and reports it.
+        const inst = try create(testing.allocator, NapThenGreetWf.registered, .{});
+        defer inst.destroy();
+        const c = try napThenGreet(a, inst, true, false, &.{});
+        try expectCommandKinds(c, &.{ .start_timer, .schedule_activity });
+        try testing.expectEqualSlices(u32, &.{1}, c.status.?.successful.used_internal_flags.items);
+    }
+    {
+        // Nothing buffered at registration: nothing ran first, so nothing is recorded.
+        const inst = try create(testing.allocator, NapThenGreetWf.registered, .{});
+        defer inst.destroy();
+        const c = try napThenGreet(a, inst, false, false, &.{});
+        try expectCommandKinds(c, &.{.schedule_activity});
+        try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+    }
+}
+
+test "an SDK flag this version doesn't know fails the workflow task" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, NapThenGreetWf.registered, .{});
+    defer inst.destroy();
+    const c = try napThenGreet(a, inst, true, true, &.{ 1, 99 });
+    const f = c.status.?.failed.failure.?;
+    try testing.expectEqualStrings("UnknownSdkFlag", failure_mod.applicationType(f).?);
+    try testing.expectEqualStrings("workflow activation uses SDK flag 99, which this SDK version doesn't know: the run's history was written by a newer SDK version; upgrade the SDK", f.message);
+}
+
 test "a handler may block, and allHandlersFinished waits for it" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
@@ -5764,7 +5987,7 @@ test "a receive in a Select awaited for both results gets its signal after the t
     try testing.expectEqualStrings("\"ann\"", completedWith(c));
 }
 
-test "signals on their way to a just-opened channel are listed as unhandled" {
+test "signals buffered before a channel opens are in it when it opens, and listed as unhandled until taken" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -5774,8 +5997,8 @@ test "signals on their way to a just-opened channel are listed as unhandled" {
     var start = try initActivation(a, "OpenNoYield", .{});
     try start.jobs.append(a, .{ .variant = try signalJob(a, "approve", .{@as([]const u8, "ann")}) });
     _ = try inst.activate(&start, a);
-    // len and tryReceive see the signal once the caller blocks, as documented.
-    try testing.expectEqualStrings("\"approve|0|false\"", completedWith(try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a)));
+    // The buffered signal's handler ran when the channel opened: len and tryReceive see it.
+    try testing.expectEqualStrings("\"approve|1|true\"", completedWith(try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a)));
 }
 
 test "unhandled signal names list buffered and unread channel signals once each, in first-arrival order, and the finish warning counts both" {
