@@ -3082,6 +3082,7 @@ const SignalWatcher = struct {
 
 const testing = std.testing;
 const test_support = @import("worker/test_support.zig");
+const debug_info_lock = @import("debug_info_lock.zig");
 const RecordingSink = test_support.RecordingSink;
 const RefusingConcurrency = test_support.RefusingConcurrency;
 const ActivityTaskHead = ActivityRunner.ActivityTaskHead;
@@ -4927,9 +4928,7 @@ test "a graceful shutdown period lets a running activity finish" {
 // activity then waited on whatever held the lock, past its StartToClose timeout on a slow
 // runner.
 test "a failed activity's completion doesn't wait for std's debug info lock, and its stack trace still resolves" {
-    const SelfInfo = std.debug.SelfInfo;
-    if (comptime builtin.mode != .debug or !std.debug.sys_can_stack_trace or SelfInfo == void or !@hasField(SelfInfo, "mutex"))
-        return error.SkipZigTest;
+    if (comptime !debug_info_lock.holdable) return error.SkipZigTest;
     // An activity that fails while the test holds std's debug info lock, on a worker whose
     // allocations and threads never take that lock: `testing.allocator` captures a stack trace
     // on each allocation, and on macOS that takes the lock, so neither it nor `testing.io`
@@ -4993,11 +4992,11 @@ test "a failed activity's completion doesn't wait for std's debug info lock, and
             // time measured is the activity's and not the first read's.
             _ = try failure_mod.addressesText(arena.allocator(), &.{@returnAddress()});
 
-            const si = try std.debug.getSelfDebugInfo();
+            const std_lock = debug_info_lock.stdMutex();
             const elapsed = hold: {
                 // Nothing here may allocate or log.
-                si.mutex.lockUncancelable(io);
-                defer si.mutex.unlock(io);
+                std_lock.lockUncancelable(io);
+                defer std_lock.unlock(io);
                 const begin = Io.Clock.awake.now(io);
                 go.set(io);
                 seen.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {};

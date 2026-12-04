@@ -797,7 +797,7 @@ fn writeRow(w: *Io.Writer, t: *const Thread, i: usize, total: usize, with_symbol
 /// runner installs it as `root.debug.SelfInfo` (main.zig). std's own lock is reachable as
 /// `std.debug.getSelfDebugInfo().target`, which the fixtures moved_on.zig and
 /// symbol_lock_late.zig in tools/checks/fixtures/hang_report take directly to stall the
-/// report's symbol lookup.
+/// report's symbol lookup. The SDK's tests reach std's lock through src/debug_info_lock.zig.
 pub const SelfInfo = if (TargetSelfInfo == void) void else struct {
     target: TargetSelfInfo,
 

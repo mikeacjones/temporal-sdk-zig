@@ -55,6 +55,7 @@ test {
     _ = @import("client_test.zig");
     _ = @import("nexus_test.zig");
     _ = @import("failure_test.zig");
+    _ = @import("debug_info_lock.zig");
     _ = @import("converter_context_test.zig");
     _ = @import("failure_converter_test.zig");
     _ = @import("workflow_api_test.zig");
