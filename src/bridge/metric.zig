@@ -12,6 +12,8 @@ const std = @import("std");
 const c = @import("core_c");
 const bytes = @import("bytes.zig");
 const Runtime = @import("Runtime.zig");
+const handToCore = @import("tsan.zig").handToCore;
+const takeFromCore = @import("tsan.zig").takeFromCore;
 const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
 
@@ -184,6 +186,14 @@ fn coreAttribute(a: Attribute) c.TemporalCoreMetricAttribute {
 /// The most custom meters alive in one process at a time.
 pub const max_custom_meters = 32;
 
+// The meter, and each metric and attribute set wrapper the callbacks below make, are handed
+// to the core, which calls back with them on other threads of its own: `metric_record_*`
+// with a metric and a set `attributes_new` returned on another thread, `attributes_free`,
+// `metric_free` and `meter_free`. The core is not instrumented, so Thread Sanitizer sees no
+// ordering between the writes that fill a wrapper and those callbacks' reads, and reports a
+// race that isn't there. `handToCore` after the last write and `takeFromCore` (through
+// `customMetric` and `customAttributes`) before the first read give it that ordering.
+
 /// The core's custom meter callbacks, forwarding to a `VTable`. Create one with `create` and
 /// pass it as `Runtime.Metrics.Exporter.custom`: the runtime then owns it and frees it with
 /// its `meter_free` callback once the runtime and everything made from its meter are gone,
@@ -249,6 +259,7 @@ pub const CustomMeter = struct {
             .attributes_free = attributesFree,
             .meter_free = meterFree,
         };
+        handToCore(m);
         return &m.core;
     }
 
@@ -272,6 +283,7 @@ pub const CustomMeter = struct {
             return null;
         };
         metric.* = .{ .meter = m, .kind = kind, .user = user };
+        handToCore(metric);
         return metric;
     }
 
@@ -285,12 +297,13 @@ pub const CustomMeter = struct {
         @memcpy(list[0..tags.len], tags);
         for (list[tags.len..], 0..) |*a, i| a.* = zigAttribute(raw[i]) orelse return null;
         const set = m.gpa.create(CustomAttributes) catch return null;
-        const base: ?*anyopaque = if (append_from) |p| @as(*const CustomAttributes, @ptrCast(@alignCast(p))).user else null;
+        const base: ?*anyopaque = if (customAttributes(append_from)) |from| from.user else null;
         const user = m.vtable.newAttributes(m.ptr, base, list) catch {
             m.gpa.destroy(set);
             return null;
         };
         set.* = .{ .meter = m, .user = user };
+        handToCore(set);
         return set;
     }
 
@@ -352,13 +365,23 @@ fn zigAttribute(raw: c.TemporalCoreCustomMetricAttribute) ?Attribute {
     return .{ .key = bytes.slice(raw.key), .value = value };
 }
 
+/// A metric wrapper the core passes back, taken from the core (see `handToCore`).
 fn customMetric(metric: ?*const anyopaque) ?*const CustomMetric {
-    return @ptrCast(@alignCast(metric orelse return null));
+    const p = metric orelse return null;
+    takeFromCore(p);
+    return @ptrCast(@alignCast(p));
+}
+
+/// An attribute set wrapper the core passes back, taken from the core (see `handToCore`).
+/// The only place such a pointer is cast.
+fn customAttributes(attributes: ?*const anyopaque) ?*const CustomAttributes {
+    const p = attributes orelse return null;
+    takeFromCore(p);
+    return @ptrCast(@alignCast(p));
 }
 
 fn userAttributes(attributes: ?*const anyopaque) ?*anyopaque {
-    const set: *const CustomAttributes = @ptrCast(@alignCast(attributes orelse return null));
-    return set.user;
+    return (customAttributes(attributes) orelse return null).user;
 }
 
 fn metricFree(metric: ?*const anyopaque) callconv(.c) void {
@@ -387,7 +410,7 @@ fn recordDuration(metric: ?*const anyopaque, value_ms: u64, attributes: ?*const 
 }
 
 fn attributesFree(attributes: ?*const anyopaque) callconv(.c) void {
-    const set: *const CustomAttributes = @ptrCast(@alignCast(attributes orelse return));
+    const set = customAttributes(attributes) orelse return;
     const m = set.meter;
     m.vtable.freeAttributes(m.ptr, set.user);
     m.gpa.destroy(set);
@@ -396,6 +419,7 @@ fn attributesFree(attributes: ?*const anyopaque) callconv(.c) void {
 fn meterFree(meter: [*c]const c.TemporalCoreCustomMetricMeter) callconv(.c) void {
     const core: *const c.TemporalCoreCustomMetricMeter = meter orelse return;
     const m: *CustomMeter = @constCast(@fieldParentPtr("core", core));
+    takeFromCore(m);
     // The core calls `metric_new` and `attributes_new` only while it holds the meter, so the
     // slot is free to reuse once this runs.
     custom_slots[m.slot].store(null, .release);
