@@ -8,9 +8,6 @@ const workflow = temporal.workflow;
 
 const Workflow = workflow.Def("Workflow", runWorkflow);
 const Add = workflow.SignalDef("add", fn (i64) void);
-/// The SDK gap behind the new-workflow check's failure: a signal buffered when its handler is
-/// registered runs only once the workflow function blocks.
-const gap_bead = "temporal-sdk-zig-d51.7.49";
 
 pub const feature = harness.define(.{
     .workflows = .{Workflow},
@@ -52,7 +49,7 @@ fn signalProcessedBeforeHandler(ctx: *harness.Context) !void {
     var run = try ctx.client.signalWithStartWorkflow(Workflow, options, .{1}, Add, .{42});
     defer run.deinit();
     const result = try run.get(ctx.arena);
-    try ctx.expect(result == 43, "signal-with-start of a new workflow: expected result 43, got {d}: the workflow completed before processing the signal sent with its start (" ++ gap_bead ++ ")", .{result});
+    try ctx.expect(result == 43, "signal-with-start of a new workflow: expected result 43, got {d}: the workflow completed before processing the signal sent with its start", .{result});
 
     const recorded = try ctx.fetchHistory(run.id, run.run_id);
     try ctx.expectEventsInOrder(recorded, &.{

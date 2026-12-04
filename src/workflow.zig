@@ -1644,8 +1644,12 @@ pub const Context = struct {
     /// Each signal runs the handler in a new workflow coroutine, so the handler may block and
     /// may use the workflow context. Handlers start in the order their signals arrived.
     /// Signals that arrived before this call are buffered, and each starts its handler
-    /// coroutine here, in arrival order; they run once the caller blocks. A signal whose
-    /// arguments don't decode as the handler's parameters is dropped with a warning.
+    /// coroutine here, in arrival order. Called from workflow code, those handlers have each
+    /// run until they returned or first blocked before this returns, so code after the call
+    /// sees their effects; no other ready coroutine runs in between. When replaying a
+    /// history recorded before handlers ran at registration, they run once the caller
+    /// blocks, as they did then. A signal whose arguments don't decode as the handler's
+    /// parameters is dropped with a warning.
     ///
     /// An error from the handler fails the workflow as if the workflow function had returned
     /// it (`error.Canceled` cancels it), unless the workflow has already finished.
@@ -1716,7 +1720,7 @@ pub const Context = struct {
     /// the dynamic handler for the signals that arrive afterwards.
     ///
     /// Signals buffered before this call, of any name, start the handler here in arrival
-    /// order. A handler registered for a signal's name later still takes that name's later
+    /// order, and run before this returns as in `setSignalHandler`. A handler registered for a signal's name later still takes that name's later
     /// signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
     /// that doesn't decode is the handler's error to handle or return.
     ///
@@ -1754,8 +1758,10 @@ pub const Context = struct {
 
     /// The channel of the signals named by `Signal` (a `SignalDef`), for workflow code that
     /// receives them where it needs them instead of in a handler (see `SignalChannel`).
-    /// Signals of that name buffered before this call reach the channel in arrival order,
-    /// once the calling coroutine blocks; later ones as they arrive.
+    /// Signals of that name buffered before this call are in the channel, in arrival order,
+    /// when this returns, so `len` and `tryReceive` see them; later ones arrive as they are
+    /// delivered. (When replaying a history recorded before that was so, they reach it
+    /// once the calling coroutine blocks.)
     ///
     /// The channel takes the place of the signal's handler, the same way registering a
     /// handler replaces the one before it; `setSignalHandler` or `removeSignalHandler` for
