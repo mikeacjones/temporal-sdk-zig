@@ -103,8 +103,9 @@ const Cross = struct {
 
 const Direction = union(enum) {
     run: GoProgram,
-    /// Why this direction cannot pair: one sentence naming what the Go program uses and
-    /// what the Zig port uses instead.
+    /// Why this direction is not run: one sentence naming what the Go program does and
+    /// what the Zig port does instead. Where the Go program fails because of a defect
+    /// outside this project, the sentence ends with the upstream issue's URL.
     unpaired: []const u8,
 };
 
