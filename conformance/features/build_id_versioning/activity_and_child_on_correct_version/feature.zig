@@ -5,24 +5,18 @@
 //! unblocked the workflow runs an activity and a child with default options (both must run
 //! on 1.0), then an activity and a child asking for the default version (both on 2.0).
 //!
-//! `workflow.ChildWorkflowOptions` has no `versioning_intent` (only `ActivityOptions` has
-//! one), so the last child cannot ask for the default version: it runs on 1.0 and the
-//! feature fails, naming `gap_bead`.
-//!
 //! The 2.0 worker cannot start beside the 1.0 one today: sdk-core refuses a second worker on
 //! the same client, namespace and task queue unless their Worker Deployment build IDs differ,
 //! and a legacy build ID is not one, so `harness.SideWorker.start` fails with
 //! error.WorkerInitFailed. A worker on a client of its own would not be refused, but the
-//! harness has no server address to connect one to. That gap is `side_worker_bead`, and the
-//! failure message names both beads.
+//! harness has no server address to connect one to. That gap is `side_worker_bead`, which
+//! the failure message names.
 const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const activity = temporal.activity;
 const workflow = temporal.workflow;
 
-/// The SDK gap behind the last child's check: no versioning intent on child workflow options.
-const gap_bead = "temporal-sdk-zig-d51.7.14";
 /// The SDK gap that stops the 2.0 side worker: sdk-core refuses a second worker with another
 /// legacy build ID on the same client and task queue.
 const side_worker_bead = "temporal-sdk-zig-ck4";
@@ -71,9 +65,10 @@ fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
         .schedule_to_close_timeout = .fromSeconds(5),
         .versioning_intent = .default,
     }, .{}).get();
-    // The suite sets VersioningIntentDefault here; ChildWorkflowOptions has no field for it
-    // (gap_bead), so the child gets the core's default, compatible on the same queue.
-    const by_default_child = try ctx.executeChildWorkflow(RanByWf, .{ .execution_timeout = .fromSeconds(5) }, .{}).get();
+    const by_default_child = try ctx.executeChildWorkflow(RanByWf, .{
+        .execution_timeout = .fromSeconds(5),
+        .versioning_intent = .default,
+    }, .{}).get();
     return std.fmt.allocPrint(ctx.allocator(), "activity {d}, child {d}, default-version activity {d}, default-version child {d}", .{
         by_activity, by_child, by_default_activity, by_default_child,
     });
@@ -103,7 +98,7 @@ fn execute(ctx: *harness.Context) !void {
     }) catch |err| switch (err) {
         // sdk-core's refusal is the worker's init failing; any other failure is reported as is.
         error.FeatureFailed => if (std.mem.indexOf(u8, ctx.failure_message_.?, "error.WorkerInitFailed") != null)
-            return ctx.fail("{s}: sdk-core refuses a second worker with another legacy build ID on the same client and task queue (gap: " ++ side_worker_bead ++ "); the feature also needs a versioning intent on child workflow options (gap: " ++ gap_bead ++ ")", .{ctx.failure_message_.?})
+            return ctx.fail("{s}: sdk-core refuses a second worker with another legacy build ID on the same client and task queue (gap: " ++ side_worker_bead ++ ")", .{ctx.failure_message_.?})
         else
             return error.FeatureFailed,
         error.Canceled => return error.Canceled,
@@ -124,8 +119,5 @@ fn execute(ctx: *harness.Context) !void {
         return ctx.fail("workflow returned error.{t}: {s}", .{ err, message });
     };
     if (std.mem.eql(u8, result, expected_result)) return;
-    const gap_only = "activity 1, child 1, default-version activity 2, default-version child 1";
-    if (std.mem.eql(u8, result, gap_only))
-        return ctx.fail("expected \"{s}\", got \"{s}\": a child workflow cannot ask for the default version, as workflow.ChildWorkflowOptions has no versioning_intent (gap: " ++ gap_bead ++ ")", .{ expected_result, result });
     return ctx.fail("expected \"{s}\", got \"{s}\"", .{ expected_result, result });
 }

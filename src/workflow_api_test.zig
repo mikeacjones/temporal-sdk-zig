@@ -723,6 +723,62 @@ test "workflow: the worker answers __enhanced_stack_trace and __temporal_workflo
     }
 }
 
+/// Sets its current details when it starts, lets `current_details_set` replace them, and
+/// waits until `release` is signaled.
+const CurrentDetailsWorkflow = struct {
+    const Read = workflow.UpdateDef("current_details_read", fn () []const u8);
+    const Set = workflow.UpdateDef("current_details_set", fn ([]const u8) void);
+
+    fn read(ctx: *workflow.Context) ![]const u8 {
+        return ctx.allocator().dupe(u8, ctx.currentDetails());
+    }
+    fn set(ctx: *workflow.Context, details: []const u8) !void {
+        try ctx.setCurrentDetails(details);
+    }
+    fn release(released: *bool) void {
+        released.* = true;
+    }
+    fn isReleased(released: *bool) bool {
+        return released.*;
+    }
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const released = try ctx.allocator().create(bool);
+        released.* = false;
+        try ctx.setSignalHandler(ReleaseBlocked, released, release);
+        try ctx.setUpdateHandler(Read, ctx, read);
+        try ctx.setUpdateHandler(Set, ctx, set);
+        try ctx.setCurrentDetails("Waiting for **approval**");
+        try ctx.await(released, isReleased);
+        return "released";
+    }
+    const Def = workflow.Def("current_details", run);
+};
+
+test "workflow: __temporal_workflow_metadata answers the current details as last set, and the history replays" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(CurrentDetailsWorkflow.Def);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var run = try env.startWorkflow(CurrentDetailsWorkflow.Def, .{}, .{});
+    defer run.deinit();
+
+    // An update's result comes only after the first workflow task ran the workflow function.
+    try testing.expectEqualStrings("Waiting for **approval**", try env.updateWorkflow(CurrentDetailsWorkflow.Read, a, run.id, .{}, null));
+    try testing.expectEqualStrings("Waiting for **approval**", (try env.queryWorkflow(workflow.WorkflowMetadataQuery, a, run.id, .{})).current_details);
+
+    try env.updateWorkflow(CurrentDetailsWorkflow.Set, a, run.id, .{"Approved; shipping"}, null);
+    try testing.expectEqualStrings("Approved; shipping", (try env.queryWorkflow(workflow.WorkflowMetadataQuery, a, run.id, .{})).current_details);
+
+    try env.signalWorkflow(ReleaseBlocked, run.id, .{});
+    try testing.expectEqualStrings("released", try env.getResult(CurrentDetailsWorkflow.Def, &run, a, null));
+    var replayer: testing_ns.WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer replayer.deinit();
+    try replayer.registerWorkflow(CurrentDetailsWorkflow.Def);
+    try replayer.replayHistory(try env.client.fetchHistory(a, run.id, run.run_id));
+}
+
 /// Two coroutines wait on one activity's future: first a coroutine started with `io.async`,
 /// then the workflow function. Each then runs an activity of its own type, so the order of the
 /// two ScheduleActivity commands is the order the coroutines returned from `get`.
