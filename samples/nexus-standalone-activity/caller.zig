@@ -55,7 +55,7 @@ pub fn startGreet(
         .endpoint = endpoint_name,
         .service = service.GreetingService.service_name,
         .operation = service.Greet.operation_name,
-        .schedule_to_close_timeout = durationProto(schedule_to_close),
+        .schedule_to_close_timeout = try converter.durationToProto(schedule_to_close),
         .input = try converter.toPayload(arena, input),
     }, null);
     return .{ .id = operation_id, .run_id = response.run_id };
@@ -83,13 +83,6 @@ pub fn greetResult(client: *Client, arena: std.mem.Allocator, operation: Operati
         }
     }
     return error.NoOutcome;
-}
-
-fn durationProto(d: std.Io.Duration) temporal.proto.google.protobuf.Duration {
-    return .{
-        .seconds = @intCast(@divTrunc(d.nanoseconds, std.time.ns_per_s)),
-        .nanos = @intCast(@rem(d.nanoseconds, std.time.ns_per_s)),
-    };
 }
 
 /// Connects a client to `namespace`, with the rest of its options from the environment and

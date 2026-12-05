@@ -2211,6 +2211,8 @@ Notes:
 - `decode` accepts an enum by full name, by number, or by the short name older exports write (`Normal`, `WorkflowExecutionStarted`). Fields the type doesn't know are skipped, and an enum name that matches no value decodes as zero. Anything else that doesn't parse is `error.InvalidProtoJson`.
 - The result lives in the arena passed in and borrows nothing from the text. Messages inside a `google.protobuf.Any` keep their bytes-map values as base64 text and their short enum names unresolved.
 
+Durations and times in protobuf messages, such as a history event's `workflow_task_timeout` or `event_time`, are `google.protobuf.Duration` and `google.protobuf.Timestamp`. `converter.durationFromProto` and `converter.timestampFromProto` return them as `std.Io.Duration` and `std.Io.Timestamp`, exactly and without failing; `converter.durationToProto` and `converter.timestampToProto` go the other way and return `error.OutOfRange` for a value beyond protobuf's range (about ±10,000 years, and 0001-01-01 to 9999-12-31). Each passes null through.
+
 #### Payload codecs
 
 A `converter.PayloadCodec` transforms payloads after encoding and before decoding, to compress or encrypt them. Set codecs with `client.Options.codecs`; the client and every worker on it apply them. `converter.ZlibCodec` compresses each payload that compression makes smaller and leaves the others as they were, unless `always_encode` is set.

@@ -157,6 +157,20 @@ pub const decodePayloadsWithContext = codec.decodePayloadsWithContext;
 pub const encodeMessage = codec.encodeMessage;
 pub const decodeMessage = codec.decodeMessage;
 pub const visitPayloads = codec.visitPayloads;
+/// A protobuf `google.protobuf.Duration` as a `std.Io.Duration`, or null for null. Exact, with
+/// no rounding; never fails or panics, for any seconds and nanos (their sum is taken as is).
+pub const durationFromProto = proto_time.durationFromProto;
+/// A protobuf `google.protobuf.Timestamp` as a `std.Io.Timestamp`, or null for null. Exact, with
+/// no rounding; never fails or panics, for any seconds and nanos (their sum is taken as is).
+pub const timestampFromProto = proto_time.timestampFromProto;
+/// A `std.Io.Duration` as a protobuf Duration, or null for null. Exact, with no rounding:
+/// `seconds` and `nanos` carry the same sign (-1.5 s is `{ .seconds = -1, .nanos = -500_000_000 }`).
+/// `error.OutOfRange` beyond protobuf's range, ±315,576,000,000 s and 999,999,999 ns; never panics.
+pub const durationToProto = proto_time.durationToProtoChecked;
+/// A `std.Io.Timestamp` as a protobuf Timestamp, or null for null. Exact, with no rounding:
+/// `nanos` is in [0, 999_999_999] (floor division). `error.OutOfRange` before
+/// 0001-01-01T00:00:00Z or after 9999-12-31T23:59:59.999999999Z; never panics.
+pub const timestampToProto = proto_time.timestampToProtoChecked;
 const codec_handler = @import("converter/codec_handler.zig");
 pub const CodecHandler = codec_handler.CodecHandler;
 pub const CodecHandlerOptions = codec_handler.CodecHandlerOptions;
@@ -2363,4 +2377,19 @@ test "a json/protobuf message whose submessage has only key and value fields rou
     try testing.expectEqual(@as(usize, 1), back.labels.items.len);
     try testing.expectEqualStrings("iv", back.labels.items[0].key);
     try testing.expectEqualSlices(u8, &.{ 0xff, 0xfe, 0xfd }, back.labels.items[0].value);
+}
+
+test "converter exposes the protobuf Duration and Timestamp conversions" {
+    const Duration = proto.google.protobuf.Duration;
+    const Timestamp = proto.google.protobuf.Timestamp;
+    try testing.expectEqual(@as(i96, -1_500_000_000), durationFromProto(.{ .seconds = -1, .nanos = -500_000_000 }).?.nanoseconds);
+    try testing.expectEqual(@as(?std.Io.Duration, null), durationFromProto(null));
+    try testing.expectEqual(@as(i96, -500_000_000), timestampFromProto(.{ .seconds = -1, .nanos = 500_000_000 }).?.nanoseconds);
+    try testing.expectEqual(@as(?std.Io.Timestamp, null), timestampFromProto(null));
+    try testing.expectEqual(Duration{ .seconds = -1, .nanos = -500_000_000 }, (try durationToProto(.fromMilliseconds(-1500))).?);
+    try testing.expectEqual(@as(?Duration, null), try durationToProto(null));
+    try testing.expectError(error.OutOfRange, durationToProto(.{ .nanoseconds = proto_time.max_duration.nanoseconds + 1 }));
+    try testing.expectEqual(Timestamp{ .seconds = -1, .nanos = 500_000_000 }, (try timestampToProto(.{ .nanoseconds = -500_000_000 })).?);
+    try testing.expectEqual(@as(?Timestamp, null), try timestampToProto(null));
+    try testing.expectError(error.OutOfRange, timestampToProto(.{ .nanoseconds = proto_time.min_timestamp.nanoseconds - 1 }));
 }
