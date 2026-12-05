@@ -570,14 +570,20 @@ const schedule_pb = proto.temporal.api.schedule.v1;
 const DescribeScheduleResponse = proto.temporal.api.workflowservice.v1.DescribeScheduleResponse;
 
 /// A schedule with calendars, a skip calendar, intervals and cron expressions, a workflow
-/// start with arguments, a memo and search attributes, and every policy set, built in `a`.
+/// start with arguments, a memo, search attributes, a retry policy, a priority and a header,
+/// and every policy set, built in `a`.
 fn scheduleValue(a: Allocator) !schedule.Schedule {
+    var header: converter.HeaderWriter = .init(a);
+    try header.put("tenant", try converter.toPayload(a, @as([]const u8, "acme")));
     const action = try schedule.startWorkflowByName(a, "Checkout", .{ order, @as([]const u8, "nightly") }, .{
         .id = "checkout-nightly",
         .task_queue = "orders",
         .run_timeout = .fromSeconds(600),
         .memo = try converter.toFields(a, .{ .owner = "billing", .order = order }),
         .search_attributes = &.{ customer_id.set("c-42"), priority.set(3), regions.set(&.{ "eu-west", "us-east" }) },
+        .retry_policy = .{ .initial_interval = .fromSeconds(1), .maximum_attempts = 4, .non_retryable_error_types = &.{ "Fatal", "Declined" } },
+        .priority = .{ .priority_key = 2, .fairness_key = "billing" },
+        .header = header.header(),
     });
     return .{
         .action = action,

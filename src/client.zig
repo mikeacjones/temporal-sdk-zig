@@ -6032,8 +6032,17 @@ pub const ScheduleHandle = struct {
     /// Changes the schedule by read-modify-write: describes it, calls
     /// `f(context, arena, &description)`, and sends the `schedule.Update` it returns; null
     /// leaves the schedule as it is. The update carries the description's conflict token, so
-    /// the server doesn't apply it over a change made since the describe. The server applies
-    /// the update's search attributes a moment after the call returns.
+    /// the server doesn't apply it over a change made since the describe: it returns
+    /// `error.ScheduleConflict` then, and the caller calls `update` again, which re-describes
+    /// and calls `f` on the new description. `update` itself does not retry. A server whose
+    /// schedules are workflow-backed (the dev server's default) instead drops a stale update
+    /// without an error. The server applies the update's search attributes a moment after
+    /// the call returns.
+    ///
+    /// The start action's header goes back as the callback leaves `action.header`; one left
+    /// as described sends the description's `raw` header instead, so a change made there in
+    /// place is sent too. Either way, each field left unchanged goes back as the server
+    /// stored it.
     ///
     /// The description lives in `arena`, and anything the callback allocates from it lives
     /// until the request is sent; `update` frees it all before returning.
@@ -6073,12 +6082,25 @@ pub const ScheduleHandle = struct {
         // makes in place still shows.
         const described = try StoredHeader.snapshot(a, stored_header, startHeader(response.schedule));
         var description = try schedule.Description.fromProto(a, h.id, response);
+        const lifted_header = description.schedule.action.start_workflow.header.fields;
         const changes: schedule.Update = (try f(context, a, &description)) orelse return;
         var sent = try changes.schedule.toProto(a, description.raw.schedule);
         if (sent.action) |*action| if (action.start_workflow) |*sw| {
+            // An action header left as described sends `raw`'s, which the callback may have
+            // changed in place.
+            const header = changes.schedule.action.start_workflow.header.fields;
+            if (header.len == lifted_header.len and (header.len == 0 or header.ptr == lifted_header.ptr)) sw.header = startHeader(description.raw.schedule);
             if (sw.header) |hd| sw.header = try described.restore(a, hd);
         };
-        _ = c.rpc(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
+        var memo: ?proto.temporal.api.common.v1.Memo = null;
+        if (changes.memo) |fields| {
+            var m: proto.temporal.api.common.v1.Memo = .{};
+            try m.fields.ensureTotalCapacity(a, fields.len);
+            for (fields) |field| m.fields.appendAssumeCapacity(.{ .key = field.name, .value = field.value });
+            memo = m;
+        }
+        var status: ?Client.RpcStatus = null;
+        _ = c.rpcWithStatus(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
             .namespace = c.namespace,
             .schedule_id = h.id,
             .schedule = sent,
@@ -6086,10 +6108,23 @@ pub const ScheduleHandle = struct {
             .identity = c.identity,
             .request_id = try uuid(a, c.io),
             .search_attributes = if (changes.search_attributes) |updates| try search_attributes.toProto(a, updates, .start) else null,
-        }, a) catch |err| switch (err) {
+            .memo = memo,
+        }, a, &status) catch |err| return updateError(c.sdkLog(), err, status, h.id);
+    }
+
+    /// Maps a failed UpdateSchedule: a stale conflict token is `error.ScheduleConflict`;
+    /// any other refusal is logged and `error.RpcFailed`.
+    fn updateError(logger: log_mod.Logger, err: Client.RpcError, status: ?Client.RpcStatus, id: []const u8) UpdateScheduleError {
+        switch (err) {
             error.AlreadyExists => return error.InvalidResponse,
+            error.RpcFailed => {
+                const s = status orelse return error.RpcFailed;
+                if (s.code == 9 and std.ascii.findIgnoreCase(s.message, "conflict token") != null) return error.ScheduleConflict;
+                logger.print(.warn, "updating schedule {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(s.message), s.code });
+                return error.RpcFailed;
+            },
             else => |e| return e,
-        };
+        }
     }
 
     /// A schedule's start action header as the server stored it, beside its fields as
@@ -6218,6 +6253,8 @@ pub const ScheduleHandle = struct {
 pub const UpdateScheduleError = ScheduleError || error{
     /// A search attribute value in the update the server can't index (logged).
     InvalidSearchAttribute,
+    /// The schedule changed between `update`'s describe and its write. Call `update` again: it re-describes.
+    ScheduleConflict,
 };
 
 /// The schedules from `Client.listSchedules`. Fetches a page from the server whenever `next`
@@ -10126,6 +10163,19 @@ test "loadOptions copies TEMPORAL_GRPC_META_<NAME> values from an env map into t
         if (std.mem.eql(u8, h.key, "tenant")) try testing.expectEqualStrings("blue", h.value);
         if (std.mem.eql(u8, h.key, "trace-bin")) try testing.expectEqualStrings("\x00\xff", h.value);
     }
+}
+
+test "a schedule update refused for its conflict token is error.ScheduleConflict, and any other refusal error.RpcFailed" {
+    const logger: log_mod.Logger = .{};
+    const conflict: Client.RpcStatus = .{ .code = 9, .message = "mismatched Conflict Token", .details = "" };
+    try std.testing.expectEqual(error.ScheduleConflict, ScheduleHandle.updateError(logger, error.RpcFailed, conflict, "s"));
+    const memo: Client.RpcStatus = .{ .code = 9, .message = "memo updates are not supported on workflow-backed schedules", .details = "" };
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, memo, "s"));
+    const invalid: Client.RpcStatus = .{ .code = 3, .message = "conflict token is malformed", .details = "" };
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, invalid, "s"));
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, null, "s"));
+    try std.testing.expectEqual(error.InvalidResponse, ScheduleHandle.updateError(logger, error.AlreadyExists, null, "s"));
+    try std.testing.expectEqual(error.Canceled, ScheduleHandle.updateError(logger, error.Canceled, null, "s"));
 }
 
 test "a schedule update sends each start header field the callback left as described as stored, and every other as the callback left it" {

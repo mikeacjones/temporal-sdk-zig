@@ -8759,6 +8759,15 @@ test "client: list, count and group-count workflows by a visibility query on sea
 }
 
 const ScheduleFixtures = struct {
+    /// Dev server arguments for schedules kept by the server's CHASM scheduler, which checks
+    /// an update's conflict token and accepts a memo update; the workflow-backed scheduler
+    /// drops a stale update without an error and refuses a memo.
+    const chasm_scheduler_args = [_][]const u8{
+        "--dynamic-config-value", "history.enableChasm=true",
+        "--dynamic-config-value", "history.enableCHASMSchedulerCreation=true",
+        "--dynamic-config-value", "history.chasmSchedulerCreationRolloutPercent=100",
+    };
+
     /// Reports the search attributes the server sets on a workflow a schedule starts.
     fn scheduledBy(ctx: *workflow.Context, greeting: []const u8) ![]const u8 {
         const sa = ctx.searchAttributes();
@@ -8911,6 +8920,117 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     try handle.delete();
     try testing.expectError(error.NotFound, handle.describe(a));
     try testing.expectError(error.NotFound, handle.trigger(.unspecified));
+}
+
+test "client: a schedule's start action keeps its retry policy, priority and header, and an update replaces its memo" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &ScheduleFixtures.chasm_scheduler_args } });
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.allocPrint(a, "schedule-options-{s}", .{env.task_queue});
+
+    var header: converter.HeaderWriter = .init(a);
+    try header.put("tenant", try converter.toPayload(a, @as([]const u8, "acme")));
+    var handle = try env.client.createSchedule(id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflowByName(a, "Scheduled", .{}, .{
+                .id = "scheduled-options",
+                .task_queue = env.task_queue,
+                .retry_policy = .{ .initial_interval = .fromSeconds(2), .backoff_coefficient = 3, .maximum_attempts = 5, .non_retryable_error_types = &.{"Fatal"} },
+                .priority = .{ .priority_key = 2, .fairness_key = "tenant-a", .fairness_weight = 1.5 },
+                .header = header.header(),
+            }),
+            .spec = .{},
+            .state = .{ .paused = true },
+        },
+        .memo = try converter.toFields(a, .{ .owner = "scheduler", .team = "ops" }),
+    });
+    defer handle.deinit();
+
+    var d = try handle.describe(a);
+    const action = d.schedule.action.start_workflow;
+    const rp = action.retry_policy.?;
+    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(2)), rp.initial_interval);
+    try testing.expectEqual(@as(f64, 3), rp.backoff_coefficient);
+    try testing.expectEqual(@as(i32, 5), rp.maximum_attempts);
+    try testing.expectEqualStrings("Fatal", rp.non_retryable_error_types[0]);
+    const p = action.priority.?;
+    try testing.expectEqual(@as(i32, 2), p.priority_key);
+    try testing.expectEqualStrings("tenant-a", p.fairness_key);
+    try testing.expectEqual(@as(f32, 1.5), p.fairness_weight);
+    try testing.expectEqualStrings("acme", (try action.header.value([]const u8, a, "tenant")).?);
+
+    // An update that sets only the memo keeps the action's options as described.
+    try handle.update({}, struct {
+        fn f(_: void, arena_: Allocator, desc: *schedule.Description) !?schedule.Update {
+            return .{ .schedule = desc.schedule, .memo = try converter.toFields(arena_, .{ .owner = "operator" }) };
+        }
+    }.f);
+    d = try handle.describe(a);
+    try testing.expectEqualStrings("operator", (try d.memoValue([]const u8, a, "owner")).?);
+    // The new memo replaces the old one as a whole: a key it leaves out is gone.
+    try testing.expectEqual(@as(?[]const u8, null), try d.memoValue([]const u8, a, "team"));
+    try testing.expectEqual(@as(i32, 5), d.schedule.action.start_workflow.retry_policy.?.maximum_attempts);
+    try testing.expectEqual(@as(i32, 2), d.schedule.action.start_workflow.priority.?.priority_key);
+    try testing.expectEqualStrings("acme", (try d.schedule.action.start_workflow.header.value([]const u8, a, "tenant")).?);
+
+    // A null memo leaves it as it is; clearing the action's options removes them.
+    try handle.update({}, struct {
+        fn f(_: void, _: Allocator, desc: *schedule.Description) !?schedule.Update {
+            desc.schedule.action.start_workflow.retry_policy = null;
+            desc.schedule.action.start_workflow.priority = null;
+            desc.schedule.action.start_workflow.header = .{};
+            return .{ .schedule = desc.schedule };
+        }
+    }.f);
+    d = try handle.describe(a);
+    try testing.expectEqualStrings("operator", (try d.memoValue([]const u8, a, "owner")).?);
+    try testing.expectEqual(@as(?workflow.RetryPolicy, null), d.schedule.action.start_workflow.retry_policy);
+    try testing.expectEqual(@as(?workflow.Priority, null), d.schedule.action.start_workflow.priority);
+    try testing.expectEqual(@as(usize, 0), d.schedule.action.start_workflow.header.fields.len);
+    try handle.delete();
+}
+
+test "client: a schedule update whose describe another update has overtaken returns error.ScheduleConflict" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &ScheduleFixtures.chasm_scheduler_args } });
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.allocPrint(a, "schedule-conflict-{s}", .{env.task_queue});
+    var handle = try env.client.createSchedule(id, .{ .schedule = .{
+        .action = try schedule.startWorkflowByName(a, "Scheduled", .{}, .{ .id = "scheduled-conflict", .task_queue = env.task_queue }),
+        .spec = .{},
+        .state = .{ .paused = true, .note = "created" },
+    } });
+    defer handle.deinit();
+
+    const Notes = struct {
+        fn second(_: void, _: Allocator, d: *schedule.Description) !?schedule.Update {
+            d.schedule.state.note = "second";
+            return .{ .schedule = d.schedule };
+        }
+        /// Makes a whole update of its own after this one's describe, then returns this one's
+        /// change with the conflict token that describe gave.
+        fn first(h: *const client_mod.ScheduleHandle, _: Allocator, d: *schedule.Description) error{SecondUpdateFailed}!?schedule.Update {
+            h.update({}, second) catch return error.SecondUpdateFailed;
+            d.schedule.state.note = "first";
+            return .{ .schedule = d.schedule };
+        }
+    };
+    try testing.expectError(error.ScheduleConflict, handle.update(&handle, Notes.first));
+    try testing.expectEqualStrings("second", (try handle.describe(a)).schedule.state.note);
+
+    // Calling update again re-describes, so it applies.
+    try handle.update({}, struct {
+        fn f(_: void, _: Allocator, d: *schedule.Description) !?schedule.Update {
+            d.schedule.state.note = "retried";
+            return .{ .schedule = d.schedule };
+        }
+    }.f);
+    try testing.expectEqualStrings("retried", (try handle.describe(a)).schedule.state.note);
+    try handle.delete();
 }
 
 test "WorkflowEnvironment.startWorker serves a run a schedule starts on env.task_queue" {

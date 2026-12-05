@@ -1,0 +1,1 @@
+`schedule.StartWorkflowAction` and `schedule.StartWorkflowOptions` gain `retry_policy`, `priority` and `header`, sent when a schedule is created or updated and read back by `ScheduleHandle.describe`; `schedule.Update.memo` replaces a schedule's memo, on a server whose schedules run on its CHASM scheduler (the workflow-backed scheduler refuses it with `error.RpcFailed`).
