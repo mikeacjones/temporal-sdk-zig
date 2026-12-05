@@ -6,6 +6,8 @@ const protos = @import("deps/protos.zig");
 const manifest = @import("build.zig.zon");
 /// The fuzz corpus size limits, which src/fuzz.zig shares.
 const fuzz_limits = @import("src/fuzz/limits.zig");
+/// The measured memory bounds of `zig build test`'s heavy compiles, and the budget arithmetic.
+const memory = @import("build/memory.zig");
 
 const core_header_name = "temporal-sdk-core-c-bridge.h";
 const core_header = "deps/sdk-core/crates/sdk-core-c-bridge/include/" ++ core_header_name;
@@ -35,6 +37,8 @@ pub fn build(b: *std.Build) void {
     const protoc_opt = b.option([]const u8, "protoc", "Path to protoc used by the cargo build (default: pinned download)");
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this text (repeatable)") orelse &.{};
     const hang_report = b.option(u32, "test-hang-report", "Print the name, elapsed time and every thread's stack of a test still running after this many seconds, without ending it (default: 300; 0 turns the report off)") orelse 300;
+    const memory_limit_opt = b.option(u64, "memory-limit", "Memory in MiB that this build's compiles are scheduled to stay under (default: the cgroup memory limit on a Linux host that has one below the machine's memory, else the machine's memory; 0 declares no memory bounds)");
+    const budget = memoryBudget(b, memory_limit_opt);
     // Tests run against the test server release this repository's tests were last verified
     // with, in a checkout and in a project that depends on the SDK alike: a new release reaches
     // every machine without a cached copy at once, and one has broken updates (sdk-java
@@ -202,6 +206,16 @@ pub fn build(b: *std.Build) void {
             for (test_filters) |filter| nested.addArg(b.fmt("-Dtest-filter={s}", .{filter}));
             nested.addArg(b.fmt("-Dtest-hang-report={d}", .{hang_report}));
             nested.addArg(b.fmt("-Dtest-server-version={s}", .{test_server_version}));
+            // The outer build runner cannot see the compiles inside the nested one, so it holds
+            // one claim for the whole of it, and the nested build schedules its own compiles
+            // inside the same allotment.
+            const allotment = memory.mib(memory.nested_test_opentelemetry, optimize);
+            if (budget) |outer| {
+                nested.step.max_rss = outer.claim(allotment * 1024 * 1024);
+                nested.addArg(b.fmt("-Dmemory-limit={d}", .{allotment}));
+            } else {
+                nested.addArg("-Dmemory-limit=0");
+            }
             // After this build's core exists, so two cargo processes never build at once.
             core.lib.addStepDependencies(&nested.step);
             step.dependOn(&nested.step);
@@ -245,7 +259,15 @@ pub fn build(b: *std.Build) void {
         b.step("machine-watch-wiring-test", "Check that only test and core start the machine watch")
             .dependOn(&wiring_test.step);
     }
+    // The tests of build/memory.zig, which build.zig imports, so a fetched package has it too.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "build-memory", .root_module = b.createModule(.{
+        .root_source_file = b.path("build/memory.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }), .filters = test_filters })).step);
     if (have_conformance) addConformanceSteps(b, target, optimize, temporal, test_step, argsFileFilters(b, test_filters), hang_report, forwarded);
+    // After every call that hangs steps on test_step, so that each of its compiles is bounded.
+    budgetCompileMemory(b, test_step, budget);
     // Last, so that every step the calls above hang on test_step is inside the watched window.
     addMachineWatch(b, test_step, "test", target, optimize);
     addMachineWatch(b, core_step, "core", target, optimize);
@@ -343,6 +365,118 @@ const machine_watch_start_prefix = "machine-watch start ";
 
 fn isMachineWatchStart(step: *const std.Build.Step) bool {
     return std.mem.startsWith(u8, step.name, machine_watch_start_prefix);
+}
+
+/// The memory budget this build schedules its bounded compiles under, or null for no bounds
+/// (-Dmemory-limit=0, or std.process.totalSystemMemory() failed). The build runner starts a
+/// step with a max_rss only while the running claims fit in its --maxrss, which defaults to
+/// the machine's memory, but inside a container or a CI runner's cgroup the kernel kills at the
+/// cgroup's limit, well below that: `zig build test`'s unit-test and conformance compiles
+/// running at once were killed so. So each bound is scaled up by machine / usable
+/// (memory.Budget.claim), which keeps the bounds running at once under the limit without
+/// passing --maxrss, which a nested build and a user's command line would each have to repeat.
+fn memoryBudget(b: *std.Build, memory_limit_opt: ?u64) ?memory.Budget {
+    if (memory_limit_opt) |limit| if (limit == 0) return null;
+    const machine = std.process.totalSystemMemory() catch return null;
+    // The machine's memory and the cgroup limit are configure-time inputs the configure cache
+    // cannot track: the machine's memory is not a file, and cgroupfs files stat as size 0, so
+    // dependOnFileContents would miss a change. CI's runner and test-linux keep .zig-cache in
+    // volumes that outlive a container's --memory and Docker's VM size, so a Linux build never
+    // reuses a cached configuration. In a checkout findCargo's and samples-cross's
+    // b.findProgram poison the cache already; a fetched package that links a core bundle does
+    // not. macOS's hw.memsize is fixed for the machine, so nothing is poisoned there.
+    if (b.graph.host.result.os.tag == .linux) b.graph.poisonCache();
+    const limit = if (memory_limit_opt) |limit_mib|
+        std.math.mul(u64, limit_mib, 1024 * 1024) catch machine
+    else
+        cgroupMemoryLimit(b) orelse machine;
+    return .init(machine, limit);
+}
+
+/// The lowest cgroup memory limit that applies to this process on a Linux host, or null. A
+/// missing, unreadable or unparsable file counts as no limit.
+fn cgroupMemoryLimit(b: *std.Build) ?u64 {
+    if (b.graph.host.result.os.tag != .linux) return null;
+    var lowest: ?u64 = null;
+    // cgroup v2: the limits of this process's cgroup and of each ancestor, any of which the
+    // kernel enforces.
+    if (readKernelFile(b, "/proc/self/cgroup")) |text| {
+        if (memory.parseCgroupV2Path(text)) |cgroup_path| {
+            const root = "/sys/fs/cgroup";
+            var dir: []const u8 = b.pathJoin(&.{ root, cgroup_path });
+            while (std.mem.startsWith(u8, dir, root)) {
+                if (readKernelFile(b, b.pathJoin(&.{ dir, "memory.max" }))) |max| {
+                    if (memory.parseCgroupLimit(max)) |limit| lowest = @min(lowest orelse limit, limit);
+                }
+                if (dir.len <= root.len) break;
+                dir = std.fs.path.dirname(dir) orelse break;
+            }
+        }
+    }
+    if (lowest != null) return lowest;
+    // cgroup v1, whose "unlimited" is a huge number that the min with the machine's memory
+    // absorbs.
+    return memory.parseCgroupLimit(readKernelFile(b, "/sys/fs/cgroup/memory/memory.limit_in_bytes") orelse return null);
+}
+
+/// The text of a procfs or cgroupfs file, or null if it cannot be read. Those files stat as
+/// size 0, and readFileAlloc's reader takes the stat size as the end and returns them empty,
+/// so they are read as a stream.
+fn readKernelFile(b: *std.Build, path: []const u8) ?[]const u8 {
+    const io = b.graph.io;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var reader = file.readerStreaming(io, &.{});
+    return reader.interface.allocRemaining(b.allocator, .limited(64 * 1024)) catch null;
+}
+
+/// Sets max_rss on every Compile step in `top`'s graph that memory.boundFor gives a bound, so
+/// that the build runner starts them only while their bounds fit in the budget together and
+/// queues the rest. No dependency is added: the runner's memory queue does the ordering, so one
+/// compile's failure never turns another into "dependency failed". A bound is the step's
+/// measured peak with a margin (build/memory.zig), and the runner fails a step whose peak
+/// exceeds its max_rss, which is how the table is kept true as the code grows.
+fn budgetCompileMemory(b: *std.Build, top: *std.Build.Step, budget: ?memory.Budget) void {
+    const in_budget = budget orelse return;
+    var named: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var stack: std.ArrayList(*std.Build.Step) = .empty;
+    stack.appendSlice(b.allocator, top.dependencies.items) catch @panic("OOM");
+    while (stack.pop()) |step| {
+        const entry = seen.getOrPut(b.allocator, step) catch @panic("OOM");
+        if (entry.found_existing) continue;
+        stack.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        const compile = step.cast(std.Build.Step.Compile) orelse continue;
+        for (memory.listed) |row| {
+            if (!std.mem.eql(u8, row.name, compile.name)) continue;
+            const other = named.getOrPut(b.allocator, compile.name) catch @panic("OOM");
+            if (other.found_existing) std.process.fatal(
+                "build.zig: two compiles in the {s} step are named \"{s}\", which build/memory.zig lists, so its bound would land on either; give the one it does not measure another .name",
+                .{ top.name, compile.name },
+            );
+            other.value_ptr.* = compile;
+        }
+        const bound = memory.boundFor(compile.name, reachesSdk(b, compile.root_module)) orelse continue;
+        const optimize = compile.root_module.optimize orelse .debug;
+        step.max_rss = in_budget.claim(memory.mib(bound, optimize) * 1024 * 1024);
+    }
+}
+
+/// Whether `root` imports, directly or through other modules, this package's src/temporal.zig.
+fn reachesSdk(b: *std.Build, root: *std.Build.Module) bool {
+    var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+    var stack: std.ArrayList(*std.Build.Module) = .empty;
+    stack.append(b.allocator, root) catch @panic("OOM");
+    while (stack.pop()) |module| {
+        const entry = seen.getOrPut(b.allocator, module) catch @panic("OOM");
+        if (entry.found_existing) continue;
+        if (module.root_source_file) |source| switch (source) {
+            .src_path => |src| if (src.owner == b and std.mem.eql(u8, src.sub_path, "src/temporal.zig")) return true,
+            else => {},
+        };
+        stack.appendSlice(b.allocator, module.import_table.values()) catch @panic("OOM");
+    }
+    return false;
 }
 
 /// The modules of contrib/opentelemetry and of opentelemetry-zig that the contrib tests and the
@@ -468,7 +602,9 @@ fn addReadmeSteps(
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    const tool = b.addExecutable(.{ .name = "readme-examples", .root_module = tool_module });
+    // Not "readme-examples": build/memory.zig bounds the compile of that name, the examples'
+    // test binary above, and budgetCompileMemory refuses two compiles sharing a listed name.
+    const tool = b.addExecutable(.{ .name = "readme-tool", .root_module = tool_module });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "readme-examples-tool", .root_module = tool_module, .filters = test_filters })).step);
 
     inline for (.{ .{ "readme-check", "check", "Check that README.md's code blocks equal their regions in examples/readme, PARITY.md's feature table, and the default test server release README.md names" }, .{ "readme", "update", "Rewrite README.md's code blocks from their regions in examples/readme" } }) |s| {

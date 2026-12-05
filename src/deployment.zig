@@ -30,7 +30,7 @@ pub const Version = struct {
     deployment_name: []const u8,
     build_id: []const u8,
 
-    fn fromProto(v: ?pb.WorkerDeploymentVersion) ?Version {
+    pub fn fromProto(v: ?pb.WorkerDeploymentVersion) ?Version {
         const p = v orelse return null;
         if (p.build_id.len == 0) return null;
         return .{ .deployment_name = p.deployment_name, .build_id = p.build_id };
@@ -297,6 +297,18 @@ pub const RoutingOptions = struct {
     ignore_missing_task_queues: bool = false,
     /// Change the routing even if no worker of the new version has polled yet.
     allow_no_pollers: bool = false,
+};
+
+/// Options of `WorkerDeploymentHandle.waitForVersionReady`.
+pub const VersionReadyOptions = struct {
+    /// The task queue the version's workers must poll. Empty waits only until the deployment
+    /// lists the version.
+    task_queue: []const u8 = "",
+    /// The kinds of task the version must poll on `task_queue`. Ignored when `task_queue` is
+    /// empty.
+    types: []const TaskQueueType = &.{ .workflow, .activity },
+    /// How long to wait before `error.Timeout`. Required.
+    timeout: std.Io.Duration,
 };
 
 /// Options of `WorkerDeploymentHandle.deleteVersion`.

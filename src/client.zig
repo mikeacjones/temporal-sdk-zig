@@ -2523,9 +2523,13 @@ pub const Client = struct {
         const lifted = try executionInfo(arena, info);
         var d: WorkflowDescription = undefined;
         inline for (@typeInfo(WorkflowDescription).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities")) continue;
+            if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities") or
+                std.mem.eql(u8, name, "versioning_behavior") or std.mem.eql(u8, name, "deployment_version")) continue;
             @field(d, name) = @field(lifted, name);
         }
+        const versioning = info.versioning_info orelse proto.temporal.api.workflow.v1.WorkflowExecutionVersioningInfo{};
+        d.versioning_behavior = std.enums.fromInt(workflow.VersioningBehavior, @backingInt(versioning.behavior)) orelse .unspecified;
+        d.deployment_version = deployment.Version.fromProto(versioning.deployment_version);
         const pending = try arena.alloc(PendingActivity, response.pending_activities.items.len);
         for (response.pending_activities.items, pending) |activity_info, *out| out.* = .fromProto(activity_info);
         d.pending_activities = pending;
@@ -2560,7 +2564,7 @@ pub const Client = struct {
     /// The iterator fetches a page at a time as `next` reaches it; nothing is fetched here.
     /// Free it with `deinit`.
     pub fn listWorkflows(c: *Client, query: []const u8, options: ListWorkflowsOptions) error{OutOfMemory}!WorkflowExecutionIterator {
-        return .{ .client = c, .query = try c.gpa.dupe(u8, query), .page_size = options.page_size, .page = .init(c.gpa) };
+        return .{ .client = c, .query = try c.gpa.dupe(u8, query), .page_size = options.page_size, .keep_raw = options.keep_raw, .page = .init(c.gpa) };
     }
 
     /// The number of workflow executions matching the visibility `query` (see
@@ -2579,6 +2583,41 @@ pub const Client = struct {
             c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
+    }
+
+    /// Waits until `countWorkflows(query)` reports exactly `want`: visibility catches up with
+    /// starts, closes and upserts a moment later. Counts at least once, then every 100 ms on
+    /// the client's `Io` (awake clock), and returns `error.Timeout` once a count differed after
+    /// `timeout` has passed. A count's error is returned at once, so an invalid query fails
+    /// fast (`error.RpcFailed`, logged). Logs nothing on timeout. A count under way at the
+    /// deadline runs to its end, bounded by `Options.rpc_timeout`.
+    pub fn waitForWorkflowCount(c: *Client, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        return c.waitForCount(countWorkflows, query, want, timeout);
+    }
+
+    /// The number of workflow executions matching the visibility `query`, and, when the query
+    /// ends in a GROUP BY clause (such as `GROUP BY ExecutionStatus`), the count of each group.
+    /// Eventually consistent, like `listWorkflows`. The result and all its memory come from
+    /// `arena`.
+    pub fn countWorkflowsGrouped(c: *Client, arena: Allocator, query: []const u8) ListError!WorkflowCount {
+        var status: ?RpcStatus = null;
+        const response = c.rpcWithStatus(wfs.CountWorkflowExecutionsResponse, "CountWorkflowExecutions", wfs.CountWorkflowExecutionsRequest{
+            .namespace = c.namespace,
+            .query = query,
+        }, arena, &status) catch |err| return visibilityError(c.sdkLog(), err, status, "counting workflows", query);
+        const count = std.math.cast(u64, response.count) orelse {
+            c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
+            return error.InvalidResponse;
+        };
+        const groups = try arena.alloc(WorkflowCount.Group, response.groups.items.len);
+        for (response.groups.items, groups) |group, *out| out.* = .{
+            .values = group.group_values.items,
+            .count = std.math.cast(u64, group.count) orelse {
+                c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned a group with the count {d}", .{ log_mod.escaped(query), group.count });
+                return error.InvalidResponse;
+            },
+        };
+        return .{ .count = count, .groups = groups };
     }
 
     fn visibilityError(logger: log_mod.Logger, err: RpcError, status: ?RpcStatus, comptime what: []const u8, query: []const u8) ListError {
@@ -2778,6 +2817,24 @@ pub const Client = struct {
         };
     }
 
+    /// `waitForWorkflowCount` for `countActivities`: waits until exactly `want` activities
+    /// started with `executeActivity` match the visibility `query`.
+    pub fn waitForActivityCount(c: *Client, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        return c.waitForCount(countActivities, query, want, timeout);
+    }
+
+    const count_wait_interval: Duration = .fromMilliseconds(100);
+
+    fn waitForCount(c: *Client, comptime count: fn (*Client, []const u8) ListError!u64, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        const start = Io.Clock.awake.now(c.io);
+        while (try count(c, query) != want) {
+            const elapsed = start.durationTo(Io.Clock.awake.now(c.io));
+            if (elapsed.nanoseconds >= timeout.nanoseconds) return error.Timeout;
+            const left: Duration = .{ .nanoseconds = timeout.nanoseconds - elapsed.nanoseconds };
+            try c.io.sleep(if (left.nanoseconds < count_wait_interval.nanoseconds) left else count_wait_interval, .awake);
+        }
+    }
+
     /// Experimental: starts `Operation` (a `nexus.OperationDef`) of `NexusService` (a
     /// `nexus.ServiceDef`) through the endpoint `options.endpoint`, outside any workflow, and
     /// returns a handle to it. The operation runs wherever the endpoint routes, as it does for
@@ -2952,6 +3009,53 @@ pub const Client = struct {
     /// `next` reaches it; nothing is fetched here. Free it with `deinit`.
     pub fn listWorkerDeployments(c: *Client, options: ListWorkerDeploymentsOptions) WorkerDeploymentIterator {
         return .{ .client = c, .page_size = options.page_size, .page = .init(c.gpa) };
+    }
+
+    /// Describes task queue `name`: for each kind of task in `options.task_queue_types`, the
+    /// workers that polled it lately, its backlog when `report_stats`, and the Worker
+    /// Deployment routing the server applies to it. Makes one DescribeTaskQueue call per
+    /// kind, in order; the first that fails fails the whole call. A task queue nobody has
+    /// polled is described with no pollers, not as an error. All memory comes from `arena`.
+    /// Returns `error.InvalidOptions`, logged, for an empty `name` or `task_queue_types` or
+    /// an `.unspecified` type, and `error.NotFound` when the namespace doesn't exist.
+    pub fn describeTaskQueue(c: *Client, arena: Allocator, name: []const u8, options: DescribeTaskQueueOptions) DescribeTaskQueueError!TaskQueueDescription {
+        if (name.len == 0) {
+            c.sdkLog().print(.warn, "describeTaskQueue: the task queue name is empty; no call was made", .{});
+            return error.InvalidOptions;
+        }
+        if (options.task_queue_types.len == 0) {
+            c.sdkLog().print(.warn, "describeTaskQueue for task queue {f}: DescribeTaskQueueOptions.task_queue_types is empty; name at least one type; no call was made", .{log_mod.escaped(name)});
+            return error.InvalidOptions;
+        }
+        for (options.task_queue_types, 0..) |t, i| if (t == .unspecified) {
+            c.sdkLog().print(.warn, "describeTaskQueue for task queue {f}: DescribeTaskQueueOptions.task_queue_types[{d}] is .unspecified; use .workflow, .activity or .nexus; no call was made", .{ log_mod.escaped(name), i });
+            return error.InvalidOptions;
+        };
+        const types = try arena.alloc(TaskQueueDescription.TypeInfo, options.task_queue_types.len);
+        for (options.task_queue_types, types) |t, *out| {
+            var status: ?RpcStatus = null;
+            const response = c.rpcWithStatus(wfs.DescribeTaskQueueResponse, "DescribeTaskQueue", wfs.DescribeTaskQueueRequest{
+                .namespace = c.namespace,
+                .task_queue = .{ .name = name, .kind = .TASK_QUEUE_KIND_NORMAL },
+                .task_queue_type = switch (t) {
+                    .unspecified => unreachable,
+                    .workflow => .TASK_QUEUE_TYPE_WORKFLOW,
+                    .activity => .TASK_QUEUE_TYPE_ACTIVITY,
+                    .nexus => .TASK_QUEUE_TYPE_NEXUS,
+                },
+                .report_stats = options.report_stats,
+            }, arena, &status) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                error.RpcFailed => {
+                    const s = status orelse return error.RpcFailed;
+                    c.sdkLog().print(.warn, "DescribeTaskQueue for task queue {f}, type {t} failed: {f} (gRPC status {d})", .{ log_mod.escaped(name), t, log_mod.escaped(s.message), s.code });
+                    return error.RpcFailed;
+                },
+                else => |e| return e,
+            };
+            out.* = try .fromProto(arena, t, response, options);
+        }
+        return .{ .types = types, .versioning_info = types[0].versioning_info };
     }
 
     /// Sends `Query` (a `workflow.QueryDef`) with `args` to a workflow and returns the
@@ -4638,9 +4742,27 @@ pub const ListError = error{
     InvalidResponse,
 };
 
+pub const WaitForCountError = ListError || error{Timeout};
+
 pub const ListWorkflowsOptions = struct {
     /// Executions per page; 0 uses the server's default.
     page_size: u31 = 0,
+    /// Copies each execution's whole server record into `WorkflowExecutionInfo.raw`. Without
+    /// it, `next` copies only what the lifted fields hold.
+    keep_raw: bool = false,
+};
+
+/// What `Client.countWorkflowsGrouped` reports.
+pub const WorkflowCount = struct {
+    count: u64,
+    /// Empty unless the query has a GROUP BY clause.
+    groups: []const Group,
+
+    pub const Group = struct {
+        /// One payload per GROUP BY column; decode with `converter.fromPayload`.
+        values: []const converter.Payload,
+        count: u64,
+    };
 };
 
 /// A workflow run as a visibility query (`Client.listWorkflows`) reports it. Every slice
@@ -4662,8 +4784,9 @@ pub const WorkflowExecutionInfo = struct {
     memo: []const converter.Field,
     /// Read a value with `search_attributes.get(arena, key)`.
     search_attributes: search_attributes.View,
-    /// The server's record, for anything not lifted into the fields above.
-    raw: proto.temporal.api.workflow.v1.WorkflowExecutionInfo,
+    /// The server's record, for anything not lifted into the fields above; null unless
+    /// `ListWorkflowsOptions.keep_raw`.
+    raw: ?proto.temporal.api.workflow.v1.WorkflowExecutionInfo,
 
     /// Decodes the memo value called `name` as `T`, or returns null if the memo has no such
     /// value. Memory comes from `arena`.
@@ -4712,6 +4835,23 @@ fn executionInfo(arena: Allocator, info: proto.temporal.api.workflow.v1.Workflow
     };
 }
 
+/// A copy in `arena` of only the parts of `info` that `executionInfo` lifts.
+fn liftedExecutionInfo(arena: Allocator, info: proto.temporal.api.workflow.v1.WorkflowExecutionInfo) error{OutOfMemory}!proto.temporal.api.workflow.v1.WorkflowExecutionInfo {
+    const execution = info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
+    return .{
+        .execution = .{ .workflow_id = try arena.dupe(u8, execution.workflow_id), .run_id = try arena.dupe(u8, execution.run_id) },
+        .type = .{ .name = if (info.type) |t| try arena.dupe(u8, t.name) else "" },
+        .task_queue = try arena.dupe(u8, info.task_queue),
+        .status = info.status,
+        .start_time = info.start_time,
+        .execution_time = info.execution_time,
+        .close_time = info.close_time,
+        .history_length = info.history_length,
+        .memo = if (info.memo) |m| try m.dupe(arena) else null,
+        .search_attributes = if (info.search_attributes) |sa| try sa.dupe(arena) else null,
+    };
+}
+
 /// The workflow executions matching a visibility query, from `Client.listWorkflows`. Fetches
 /// a page from the server whenever `next` runs past the last one. Owns its memory with the
 /// client's allocator: free it with `deinit`. Not thread-safe.
@@ -4719,6 +4859,7 @@ pub const WorkflowExecutionIterator = struct {
     client: *Client,
     query: []u8,
     page_size: u31,
+    keep_raw: bool = false,
     /// Holds the current page.
     page: std.heap.ArenaAllocator,
     executions: []const proto.temporal.api.workflow.v1.WorkflowExecutionInfo = &.{},
@@ -4735,17 +4876,20 @@ pub const WorkflowExecutionIterator = struct {
         it.* = undefined;
     }
 
-    /// The next matching execution, copied into `arena`, or null after the last one. A
-    /// failed fetch can be retried by calling `next` again.
+    /// The next matching execution, copied into `arena`, or null after the last one. Only
+    /// the lifted fields are copied unless `ListWorkflowsOptions.keep_raw` is set. A failed
+    /// fetch can be retried by calling `next` again.
     pub fn next(it: *WorkflowExecutionIterator, arena: Allocator) ListError!?WorkflowExecutionInfo {
         // The server may return an empty page that still has a token.
         while (it.index == it.executions.len) {
             if (it.fetched and it.next_page_token.len == 0) return null;
             try it.fetch();
         }
-        const raw = try it.executions[it.index].dupe(arena);
+        const record = it.executions[it.index];
+        var info = try executionInfo(arena, if (it.keep_raw) try record.dupe(arena) else try liftedExecutionInfo(arena, record));
+        if (!it.keep_raw) info.raw = null;
         it.index += 1;
-        return try executionInfo(arena, raw);
+        return info;
     }
 
     fn fetch(it: *WorkflowExecutionIterator) ListError!void {
@@ -5918,8 +6062,17 @@ pub const ScheduleHandle = struct {
     /// Changes the schedule by read-modify-write: describes it, calls
     /// `f(context, arena, &description)`, and sends the `schedule.Update` it returns; null
     /// leaves the schedule as it is. The update carries the description's conflict token, so
-    /// the server doesn't apply it over a change made since the describe. The server applies
-    /// the update's search attributes a moment after the call returns.
+    /// the server doesn't apply it over a change made since the describe: it returns
+    /// `error.ScheduleConflict` then, and the caller calls `update` again, which re-describes
+    /// and calls `f` on the new description. `update` itself does not retry. A server whose
+    /// schedules are workflow-backed (the dev server's default) instead drops a stale update
+    /// without an error. The server applies the update's search attributes a moment after
+    /// the call returns.
+    ///
+    /// The start action's header goes back as the callback leaves `action.header`; one left
+    /// as described sends the description's `raw` header instead, so a change made there in
+    /// place is sent too. Either way, each field left unchanged goes back as the server
+    /// stored it.
     ///
     /// The description lives in `arena`, and anything the callback allocates from it lives
     /// until the request is sent; `update` frees it all before returning.
@@ -5959,12 +6112,25 @@ pub const ScheduleHandle = struct {
         // makes in place still shows.
         const described = try StoredHeader.snapshot(a, stored_header, startHeader(response.schedule));
         var description = try schedule.Description.fromProto(a, h.id, response);
+        const lifted_header = description.schedule.action.start_workflow.header.fields;
         const changes: schedule.Update = (try f(context, a, &description)) orelse return;
         var sent = try changes.schedule.toProto(a, description.raw.schedule);
         if (sent.action) |*action| if (action.start_workflow) |*sw| {
+            // An action header left as described sends `raw`'s, which the callback may have
+            // changed in place.
+            const header = changes.schedule.action.start_workflow.header.fields;
+            if (header.len == lifted_header.len and (header.len == 0 or header.ptr == lifted_header.ptr)) sw.header = startHeader(description.raw.schedule);
             if (sw.header) |hd| sw.header = try described.restore(a, hd);
         };
-        _ = c.rpc(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
+        var memo: ?proto.temporal.api.common.v1.Memo = null;
+        if (changes.memo) |fields| {
+            var m: proto.temporal.api.common.v1.Memo = .{};
+            try m.fields.ensureTotalCapacity(a, fields.len);
+            for (fields) |field| m.fields.appendAssumeCapacity(.{ .key = field.name, .value = field.value });
+            memo = m;
+        }
+        var status: ?Client.RpcStatus = null;
+        _ = c.rpcWithStatus(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
             .namespace = c.namespace,
             .schedule_id = h.id,
             .schedule = sent,
@@ -5972,10 +6138,23 @@ pub const ScheduleHandle = struct {
             .identity = c.identity,
             .request_id = try uuid(a, c.io),
             .search_attributes = if (changes.search_attributes) |updates| try search_attributes.toProto(a, updates, .start) else null,
-        }, a) catch |err| switch (err) {
+            .memo = memo,
+        }, a, &status) catch |err| return updateError(c.sdkLog(), err, status, h.id);
+    }
+
+    /// Maps a failed UpdateSchedule: a stale conflict token is `error.ScheduleConflict`;
+    /// any other refusal is logged and `error.RpcFailed`.
+    fn updateError(logger: log_mod.Logger, err: Client.RpcError, status: ?Client.RpcStatus, id: []const u8) UpdateScheduleError {
+        switch (err) {
             error.AlreadyExists => return error.InvalidResponse,
+            error.RpcFailed => {
+                const s = status orelse return error.RpcFailed;
+                if (s.code == 9 and std.ascii.findIgnoreCase(s.message, "conflict token") != null) return error.ScheduleConflict;
+                logger.print(.warn, "updating schedule {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(s.message), s.code });
+                return error.RpcFailed;
+            },
             else => |e| return e,
-        };
+        }
     }
 
     /// A schedule's start action header as the server stored it, beside its fields as
@@ -6104,6 +6283,8 @@ pub const ScheduleHandle = struct {
 pub const UpdateScheduleError = ScheduleError || error{
     /// A search attribute value in the update the server can't index (logged).
     InvalidSearchAttribute,
+    /// The schedule changed between `update`'s describe and its write. Call `update` again: it re-describes.
+    ScheduleConflict,
 };
 
 /// The schedules from `Client.listSchedules`. Fetches a page from the server whenever `next`
@@ -6184,9 +6365,108 @@ pub const WorkerDeploymentError = error{
     InvalidResponse,
 };
 
+pub const WaitForVersionError = WorkerDeploymentError || error{
+    /// `VersionReadyOptions.timeout` passed and the version was still not ready.
+    Timeout,
+};
+
 pub const ListWorkerDeploymentsOptions = struct {
     /// Deployments per page; 0 lets the server choose.
     page_size: u31 = 0,
+};
+
+pub const DescribeTaskQueueOptions = struct {
+    /// The kinds of task to report, in the order `TaskQueueDescription.types` lists them.
+    task_queue_types: []const deployment.TaskQueueType = &.{ .workflow, .activity },
+    /// False leaves every `TypeInfo.pollers` empty.
+    report_pollers: bool = true,
+    /// True fills `TypeInfo.stats`.
+    report_stats: bool = false,
+};
+
+pub const DescribeTaskQueueError = error{
+    /// A payload codec (`Options.codecs`) failed; logged.
+    CodecFailed,
+    OutOfMemory,
+    Canceled,
+    /// The server refused; its reason is logged with the task queue and type.
+    RpcFailed,
+    /// No such namespace.
+    NotFound,
+    InvalidResponse,
+    /// An empty name or type list, or an `.unspecified` type; logged, and nothing was sent.
+    InvalidOptions,
+};
+
+/// A task queue, from `Client.describeTaskQueue`. Memory from the call's arena.
+pub const TaskQueueDescription = struct {
+    /// One entry per requested type, in the requested order.
+    types: []const TypeInfo,
+    /// The routing of the first entry of `types`. Null when the server sent none.
+    versioning_info: ?VersioningInfo,
+
+    pub const TypeInfo = struct {
+        type: deployment.TaskQueueType,
+        pollers: []const Poller,
+        /// Null unless `report_stats`.
+        stats: ?Stats,
+        /// This type's own routing; the types can differ for a moment after a routing change.
+        versioning_info: ?VersioningInfo,
+        /// The server's response for this type.
+        raw: wfs.DescribeTaskQueueResponse,
+
+        fn fromProto(arena: Allocator, t: deployment.TaskQueueType, r: wfs.DescribeTaskQueueResponse, options: DescribeTaskQueueOptions) error{OutOfMemory}!TypeInfo {
+            const pollers: []Poller = if (options.report_pollers) try arena.alloc(Poller, r.pollers.items.len) else &.{};
+            for (pollers, r.pollers.items[0..pollers.len]) |*out, p| out.* = .{
+                .identity = p.identity,
+                .last_access_time = proto_time.timestampFromProto(p.last_access_time),
+                .rate_per_second = p.rate_per_second,
+                .deployment_version = if (p.deployment_options) |o|
+                    if (o.worker_versioning_mode == .WORKER_VERSIONING_MODE_UNVERSIONED) null else deployment.Version.fromProto(.{ .deployment_name = o.deployment_name, .build_id = o.build_id })
+                else
+                    null,
+            };
+            const stats: ?Stats = if (!options.report_stats) null else if (r.stats) |s| .{
+                .approximate_backlog_count = s.approximate_backlog_count,
+                .approximate_backlog_age = proto_time.durationFromProto(s.approximate_backlog_age) orelse .zero,
+                .tasks_add_rate = s.tasks_add_rate,
+                .tasks_dispatch_rate = s.tasks_dispatch_rate,
+            } else null;
+            const versioning: ?VersioningInfo = if (r.versioning_info) |v| .{
+                .current = deployment.Version.fromProto(v.current_deployment_version),
+                .ramping = deployment.Version.fromProto(v.ramping_deployment_version),
+                .ramping_percentage = v.ramping_version_percentage,
+                .update_time = proto_time.timestampFromProto(v.update_time),
+            } else null;
+            return .{ .type = t, .pollers = pollers, .stats = stats, .versioning_info = versioning, .raw = r };
+        }
+    };
+    pub const Poller = struct {
+        identity: []const u8,
+        last_access_time: ?Io.Timestamp,
+        rate_per_second: f64,
+        /// Null for an unversioned worker.
+        deployment_version: ?deployment.Version,
+    };
+    pub const Stats = struct {
+        approximate_backlog_count: i64,
+        approximate_backlog_age: Duration,
+        tasks_add_rate: f32,
+        tasks_dispatch_rate: f32,
+    };
+    pub const VersioningInfo = struct {
+        /// Null routes to unversioned workers.
+        current: ?deployment.Version,
+        ramping: ?deployment.Version,
+        ramping_percentage: f32,
+        update_time: ?Io.Timestamp,
+    };
+
+    /// The entry for `t`, or null if it was not requested.
+    pub fn typeInfo(d: *const TaskQueueDescription, t: deployment.TaskQueueType) ?TypeInfo {
+        for (d.types) |info| if (info.type == t) return info;
+        return null;
+    }
 };
 
 /// A Worker Deployment on the server, from `Client.workerDeployment`. Owns its name with the
@@ -6314,6 +6594,52 @@ pub const WorkerDeploymentHandle = struct {
         }, arena, build_id);
         const info = response.worker_deployment_version_info orelse return error.InvalidResponse;
         return deployment.VersionDescription.fromProto(arena, info);
+    }
+
+    /// Waits until version `build_id` is ready: the deployment lists it and, when
+    /// `options.task_queue` is not empty, its workers poll that task queue for every kind of
+    /// task in `options.types`, as `setCurrentVersion` requires of a new current version.
+    /// Polls every 100 ms on the client's `Io` (awake clock), at least once, and returns
+    /// `error.Timeout` once a poll found the version not ready after `options.timeout` has
+    /// passed. A deployment or version the server doesn't know yet counts as not ready. Changes
+    /// nothing on the server.
+    pub fn waitForVersionReady(h: *const WorkerDeploymentHandle, build_id: []const u8, options: deployment.VersionReadyOptions) WaitForVersionError!void {
+        const c = h.client;
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const start = Io.Clock.awake.now(c.io);
+        while (true) {
+            _ = arena_state.reset(.retain_capacity);
+            if (try h.versionReady(arena_state.allocator(), build_id, options)) return;
+            const elapsed = start.durationTo(Io.Clock.awake.now(c.io));
+            if (elapsed.nanoseconds >= options.timeout.nanoseconds) return error.Timeout;
+            const left: Duration = .{ .nanoseconds = options.timeout.nanoseconds - elapsed.nanoseconds };
+            try c.io.sleep(if (left.nanoseconds < version_ready_interval.nanoseconds) left else version_ready_interval, .awake);
+        }
+    }
+
+    const version_ready_interval: Duration = .fromMilliseconds(100);
+
+    fn versionReady(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: []const u8, options: deployment.VersionReadyOptions) WorkerDeploymentError!bool {
+        const d = h.describe(arena) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => |e| return e,
+        };
+        for (d.versions) |v| {
+            if (std.mem.eql(u8, v.version.build_id, build_id)) break;
+        } else return false;
+        if (options.task_queue.len == 0) return true;
+        // The version can be missing for a moment after the deployment lists it.
+        const version = h.describeVersion(arena, build_id) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => |e| return e,
+        };
+        for (options.types) |t| {
+            for (version.task_queues) |q| {
+                if (q.type == t and std.mem.eql(u8, q.name, options.task_queue)) break;
+            } else return false;
+        }
+        return true;
     }
 
     /// Deletes version `build_id`. The server refuses (`error.RpcFailed`, logged) while
@@ -6713,8 +7039,14 @@ pub const WorkflowDescription = struct {
     search_attributes: search_attributes.View,
     /// The run's activities that haven't closed, in the server's order.
     pending_activities: []const PendingActivity,
+    /// The behavior the run's latest workflow task reported; `.unspecified` before a
+    /// versioned worker ran one, and for a behavior this SDK has no name for.
+    versioning_behavior: workflow.VersioningBehavior,
+    /// The Worker Deployment Version that ran the latest workflow task; null before a
+    /// versioned worker ran one.
+    deployment_version: ?deployment.Version,
     /// The full server response, for anything not lifted into the fields above (children,
-    /// pending Nexus operations, versioning info, ...).
+    /// pending Nexus operations, versioning overrides and transitions, ...).
     raw: wfs.DescribeWorkflowExecutionResponse,
 
     /// Decodes the memo value called `name` as `T`, or returns null if the memo has no such
@@ -7800,6 +8132,76 @@ test "uuids are version 4 and well formed" {
     try std.testing.expectEqual(@as(u8, '4'), id[14]);
 }
 
+/// A page of one execution with a memo, search attributes and fields nothing lifts, for the
+/// `WorkflowExecutionIterator` tests. Its memory comes from `arena`.
+fn testExecutionPage(arena: Allocator) ![]const proto.temporal.api.workflow.v1.WorkflowExecutionInfo {
+    const common = proto.temporal.api.common.v1;
+    const records = try arena.alloc(proto.temporal.api.workflow.v1.WorkflowExecutionInfo, 1);
+    var memo: common.Memo = .{};
+    try memo.fields.append(arena, .{ .key = try arena.dupe(u8, "owner"), .value = try converter.toPayload(arena, @as([]const u8, "lister")) });
+    var attributes: common.SearchAttributes = .{};
+    try attributes.indexed_fields.append(arena, .{ .key = try arena.dupe(u8, "CustomIntField"), .value = try converter.toPayload(arena, @as(i64, 2)) });
+    var resets: proto.temporal.api.workflow.v1.ResetPoints = .{};
+    try resets.points.append(arena, .{ .build_id = try arena.dupe(u8, "build-1"), .run_id = try arena.dupe(u8, "run-1") });
+    records[0] = .{
+        .execution = .{ .workflow_id = try arena.dupe(u8, "wf-1"), .run_id = try arena.dupe(u8, "run-1") },
+        .type = .{ .name = try arena.dupe(u8, "Greet") },
+        .task_queue = try arena.dupe(u8, "queue-1"),
+        .status = .WORKFLOW_EXECUTION_STATUS_COMPLETED,
+        .history_length = 11,
+        .memo = memo,
+        .search_attributes = attributes,
+        .parent_namespace_id = try arena.dupe(u8, "parent-namespace-id"),
+        .parent_execution = .{ .workflow_id = try arena.dupe(u8, "parent-wf"), .run_id = try arena.dupe(u8, "parent-run") },
+        .root_execution = .{ .workflow_id = try arena.dupe(u8, "root-wf"), .run_id = try arena.dupe(u8, "root-run") },
+        .auto_reset_points = resets,
+        .first_run_id = try arena.dupe(u8, "run-0"),
+        .worker_deployment_name = try arena.dupe(u8, "deployment-1"),
+    };
+    return records;
+}
+
+/// Lists `testExecutionPage` with or without `keep_raw`, checks the item outlives the page,
+/// and returns the bytes `next` took from its arena.
+fn listedItemBytes(keep_raw: bool) !usize {
+    var it: WorkflowExecutionIterator = .{ .client = undefined, .query = &.{}, .page_size = 0, .keep_raw = keep_raw, .page = .init(std.testing.allocator), .fetched = true };
+    defer it.page.deinit();
+    it.executions = try testExecutionPage(it.page.allocator());
+    const buffer = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(buffer);
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    const info = (try it.next(fixed.allocator())).?;
+    const used = fixed.end_index;
+    // The next fetch resets the page; the item must not point into it.
+    _ = it.page.reset(.free_all);
+    it.executions = &.{};
+    it.index = 0;
+    try std.testing.expectEqualStrings("wf-1", info.workflow_id);
+    try std.testing.expectEqualStrings("run-1", info.run_id);
+    try std.testing.expectEqualStrings("Greet", info.workflow_type);
+    try std.testing.expectEqualStrings("queue-1", info.task_queue);
+    try std.testing.expectEqual(WorkflowExecutionStatus.completed, info.status);
+    try std.testing.expectEqual(@as(i64, 11), info.history_length);
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    try std.testing.expectEqualStrings("lister", (try info.memoValue([]const u8, scratch.allocator(), "owner")).?);
+    try std.testing.expectEqual(@as(?i64, 2), try info.search_attributes.get(scratch.allocator(), search_attributes.key(.int, "CustomIntField")));
+    if (keep_raw) {
+        try std.testing.expectEqualStrings("root-wf", info.raw.?.root_execution.?.workflow_id);
+        try std.testing.expectEqualStrings("build-1", info.raw.?.auto_reset_points.?.points.items[0].build_id);
+    } else {
+        try std.testing.expect(info.raw == null);
+    }
+    try std.testing.expect(try it.next(fixed.allocator()) == null);
+    return used;
+}
+
+test "a listed workflow copies only its lifted fields unless keep_raw is set" {
+    const lifted = try listedItemBytes(false);
+    const whole = try listedItemBytes(true);
+    try std.testing.expect(lifted < whole);
+}
+
 test "workflow execution statuses match the server's values" {
     const info = @typeInfo(WorkflowExecutionStatus).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
@@ -7825,6 +8227,80 @@ test "pending activity states match the server's values" {
         try std.testing.expectEqual(value, @backingInt(server));
     }
     try std.testing.expectEqual(@typeInfo(enums.PendingActivityState).@"enum".field_names.len, info.field_names.len);
+}
+
+test "a DescribeTaskQueue response lifts pollers, stats and routing, reading only the version messages" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var r: wfs.DescribeTaskQueueResponse = .{
+        .stats = .{
+            .approximate_backlog_count = 7,
+            .approximate_backlog_age = .{ .seconds = 2, .nanos = 500_000_000 },
+            .tasks_add_rate = 3.5,
+            .tasks_dispatch_rate = 1.25,
+        },
+        .versioning_info = .{
+            .current_deployment_version = .{ .deployment_name = "shop", .build_id = "b2" },
+            .current_version = "deprecated.ignored",
+            .ramping_deployment_version = .{ .deployment_name = "shop", .build_id = "" },
+            .ramping_version = "deprecated.ignored",
+            .ramping_version_percentage = 25,
+            .update_time = .{ .seconds = 10, .nanos = 3 },
+        },
+    };
+    try r.pollers.appendSlice(a, &.{
+        .{ .identity = "versioned", .last_access_time = .{ .seconds = 1 }, .rate_per_second = 2, .deployment_options = .{
+            .deployment_name = "shop",
+            .build_id = "b2",
+            .worker_versioning_mode = .WORKER_VERSIONING_MODE_VERSIONED,
+        } },
+        .{ .identity = "unversioned-mode", .deployment_options = .{
+            .deployment_name = "shop",
+            .build_id = "b1",
+            .worker_versioning_mode = .WORKER_VERSIONING_MODE_UNVERSIONED,
+        } },
+        .{ .identity = "no-build-id", .deployment_options = .{ .deployment_name = "shop" } },
+        .{ .identity = "no-options" },
+    });
+
+    const info = try TaskQueueDescription.TypeInfo.fromProto(a, .activity, r, .{ .report_stats = true });
+    try std.testing.expectEqual(deployment.TaskQueueType.activity, info.type);
+    try std.testing.expectEqual(@as(usize, 4), info.pollers.len);
+    try std.testing.expectEqualStrings("versioned", info.pollers[0].identity);
+    try std.testing.expectEqual(@as(i96, std.time.ns_per_s), info.pollers[0].last_access_time.?.nanoseconds);
+    try std.testing.expectEqual(@as(f64, 2), info.pollers[0].rate_per_second);
+    try std.testing.expectEqualStrings("b2", info.pollers[0].deployment_version.?.build_id);
+    try std.testing.expectEqualStrings("shop", info.pollers[0].deployment_version.?.deployment_name);
+    for (info.pollers[1..]) |p| try std.testing.expectEqual(@as(?deployment.Version, null), p.deployment_version);
+    try std.testing.expectEqual(@as(?Io.Timestamp, null), info.pollers[3].last_access_time);
+
+    const stats = info.stats.?;
+    try std.testing.expectEqual(@as(i64, 7), stats.approximate_backlog_count);
+    try std.testing.expectEqual(@as(i96, 2_500_000_000), stats.approximate_backlog_age.nanoseconds);
+    try std.testing.expectEqual(@as(f32, 3.5), stats.tasks_add_rate);
+    try std.testing.expectEqual(@as(f32, 1.25), stats.tasks_dispatch_rate);
+
+    const routing = info.versioning_info.?;
+    try std.testing.expectEqualStrings("b2", routing.current.?.build_id);
+    // An empty build ID ramps unversioned workers, as `deployment.Routing` reads it.
+    try std.testing.expectEqual(@as(?deployment.Version, null), routing.ramping);
+    try std.testing.expectEqual(@as(f32, 25), routing.ramping_percentage);
+    try std.testing.expectEqual(@as(i96, 10 * std.time.ns_per_s + 3), routing.update_time.?.nanoseconds);
+
+    // Without the reports, the lifted fields stay empty and `raw` keeps what the server sent.
+    const quiet = try TaskQueueDescription.TypeInfo.fromProto(a, .workflow, r, .{ .report_pollers = false });
+    try std.testing.expectEqual(@as(usize, 0), quiet.pollers.len);
+    try std.testing.expectEqual(@as(usize, 4), quiet.raw.pollers.items.len);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.Stats, null), quiet.stats);
+
+    const none = try TaskQueueDescription.TypeInfo.fromProto(a, .nexus, .{}, .{ .report_stats = true });
+    try std.testing.expectEqual(@as(?TaskQueueDescription.VersioningInfo, null), none.versioning_info);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.Stats, null), none.stats);
+
+    const d: TaskQueueDescription = .{ .types = &.{ quiet, info }, .versioning_info = quiet.versioning_info };
+    try std.testing.expectEqual(deployment.TaskQueueType.activity, d.typeInfo(.activity).?.type);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.TypeInfo, null), d.typeInfo(.nexus));
 }
 
 test "activity execution statuses match the server's values" {
@@ -9717,6 +10193,19 @@ test "loadOptions copies TEMPORAL_GRPC_META_<NAME> values from an env map into t
         if (std.mem.eql(u8, h.key, "tenant")) try testing.expectEqualStrings("blue", h.value);
         if (std.mem.eql(u8, h.key, "trace-bin")) try testing.expectEqualStrings("\x00\xff", h.value);
     }
+}
+
+test "a schedule update refused for its conflict token is error.ScheduleConflict, and any other refusal error.RpcFailed" {
+    const logger: log_mod.Logger = .{};
+    const conflict: Client.RpcStatus = .{ .code = 9, .message = "mismatched Conflict Token", .details = "" };
+    try std.testing.expectEqual(error.ScheduleConflict, ScheduleHandle.updateError(logger, error.RpcFailed, conflict, "s"));
+    const memo: Client.RpcStatus = .{ .code = 9, .message = "memo updates are not supported on workflow-backed schedules", .details = "" };
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, memo, "s"));
+    const invalid: Client.RpcStatus = .{ .code = 3, .message = "conflict token is malformed", .details = "" };
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, invalid, "s"));
+    try std.testing.expectEqual(error.RpcFailed, ScheduleHandle.updateError(logger, error.RpcFailed, null, "s"));
+    try std.testing.expectEqual(error.InvalidResponse, ScheduleHandle.updateError(logger, error.AlreadyExists, null, "s"));
+    try std.testing.expectEqual(error.Canceled, ScheduleHandle.updateError(logger, error.Canceled, null, "s"));
 }
 
 test "a schedule update sends each start header field the callback left as described as stored, and every other as the callback left it" {

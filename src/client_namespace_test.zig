@@ -219,14 +219,13 @@ test "a connected client closed first leaves the connection to the client for an
 /// Polls `countWorkflows("")` until it reports `want`, for at most 30 s: visibility catches
 /// up with starts a moment later.
 fn waitForCount(c: *Client, want: u64) !void {
-    var tries: usize = 0;
-    while (try c.countWorkflows("") != want) : (tries += 1) {
-        if (tries == 300) {
+    c.waitForWorkflowCount("", want, .fromSeconds(30)) catch |err| switch (err) {
+        error.Timeout => {
             std.log.err("namespace {s} never listed {d} workflows", .{ c.namespace, want });
             return error.TestUnexpectedResult;
-        }
-        try testing.io.sleep(.fromMilliseconds(100), .awake);
-    }
+        },
+        else => |e| return e,
+    };
 }
 
 /// The IDs of the workflows `c` lists, which must be exactly `want`.

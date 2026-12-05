@@ -5068,37 +5068,26 @@ const VersionFixtures = struct {
     /// Waits until the server knows version `build_id` of `h`'s deployment: its worker
     /// has polled.
     fn awaitVersion(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (true) {
-            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena.deinit();
-            const d = h.describe(arena.allocator()) catch |err| switch (err) {
-                error.NotFound => null,
-                else => return err,
-            };
-            if (d) |desc| for (desc.versions) |v| if (std.mem.eql(u8, v.version.build_id, build_id)) return;
-            try wait.again("version {s} of deployment {s} to be listed", .{ build_id, h.name });
-        }
+        h.waitForVersionReady(build_id, .{ .timeout = wait_limit }) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for version {s} of deployment {s} to be listed", .{ wait_limit.toSeconds(), build_id, h.name });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 
     /// Waits until version `build_id` of `h`'s deployment has polled `task_queue` for
     /// workflow tasks. That is necessary for the server to pin a workflow to the version on
     /// `task_queue`, not sufficient: see `awaitPinnable`.
     fn awaitPolled(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8, task_queue: []const u8) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (true) {
-            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer scratch.deinit();
-            // The version can be missing for a moment after the deployment lists it.
-            const version = h.describeVersion(scratch.allocator(), build_id) catch |err| switch (err) {
-                error.NotFound => null,
-                else => return err,
-            };
-            if (version) |v| for (v.task_queues) |q| {
-                if (q.type == .workflow and std.mem.eql(u8, q.name, task_queue)) return;
-            };
-            try wait.again("version {s} of deployment {s} to poll task queue {s} for workflow tasks", .{ build_id, h.name, task_queue });
-        }
+        h.waitForVersionReady(build_id, .{ .task_queue = task_queue, .types = &.{.workflow}, .timeout = wait_limit }) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for version {s} of deployment {s} to poll task queue {s} for workflow tasks", .{ wait_limit.toSeconds(), build_id, h.name, task_queue });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 
     /// Waits until the server accepts a workflow pinned to `version` on `task_queue`.
@@ -5163,6 +5152,55 @@ test "a worker that only reports its deployment version runs workflows that see 
     try env.replayRun(run.id, run.run_id);
 }
 
+test "worker deployment: waitForVersionReady waits for the version's pollers before setCurrentVersion; describe reports each run's version and behavior" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+    const task_queue = "version-ready";
+    var rollout = try c.workerDeployment("rollout");
+    defer rollout.deinit();
+
+    // The deployment doesn't exist yet: that is "not ready", not `error.NotFound`.
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .timeout = .fromMilliseconds(200) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .timeout = .zero }));
+
+    var v1: VersionFixtures.VersionWorker = undefined;
+    try v1.start(c, task_queue, "v1");
+    defer v1.stop();
+    try rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .types = &.{.workflow}, .timeout = wait_limit });
+    // The worker registers no activities, so it never polls for activity tasks.
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .timeout = .fromMilliseconds(300) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = "version-ready-other", .types = &.{.workflow}, .timeout = .fromMilliseconds(200) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v9", .{ .timeout = .fromMilliseconds(200) }));
+    _ = try rollout.setCurrentVersion(a, "v1", .{});
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+
+    var pinned = try c.executeWorkflow(VersionFixtures.PinnedRollout, .{ .task_queue = task_queue }, .{});
+    defer pinned.deinit();
+    var auto = try c.executeWorkflow(VersionFixtures.AutoRollout, .{ .task_queue = task_queue }, .{});
+    defer auto.deinit();
+    // A query is answered once the first workflow task has run.
+    try testing.expectEqualStrings("v1", try c.queryWorkflow(VersionFixtures.StartedOn, a, pinned.id, "", .{}));
+    try testing.expectEqualStrings("v1", try c.queryWorkflow(VersionFixtures.StartedOn, a, auto.id, "", .{}));
+
+    const pinned_d = try c.describeWorkflow(a, pinned.id, "");
+    try testing.expectEqual(workflow.VersioningBehavior.pinned, pinned_d.versioning_behavior);
+    try testing.expectEqualStrings("rollout", pinned_d.deployment_version.?.deployment_name);
+    try testing.expectEqualStrings("v1", pinned_d.deployment_version.?.build_id);
+    const auto_d = try c.describeWorkflow(a, auto.id, "");
+    try testing.expectEqual(workflow.VersioningBehavior.auto_upgrade, auto_d.versioning_behavior);
+    try testing.expectEqualStrings("rollout", auto_d.deployment_version.?.deployment_name);
+    try testing.expectEqualStrings("v1", auto_d.deployment_version.?.build_id);
+
+    try c.signalWorkflow(VersionFixtures.Release, pinned.id, "", .{});
+    try c.signalWorkflow(VersionFixtures.Release, auto.id, "", .{});
+    try testing.expectEqualStrings("v1->v1", try pinned.get(a));
+    try testing.expectEqualStrings("v1->v1", try auto.get(a));
+}
+
 test "worker deployment: a pinned run that continues as new with auto_upgrade runs its first workflow task on the current version" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
@@ -5208,6 +5246,93 @@ test "worker deployment: a pinned run that continues as new with auto_upgrade ru
     try env.registerWorkflow(VersionFixtures.ContinueUpgrade);
     try env.replayRun(upgrading.id, first_upgrading_run);
     try env.replayRun(staying.id, first_staying_run);
+}
+
+test "worker deployment: describeTaskQueue lists a versioned worker's pollers and the routing its deployment set" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+    const task_queue = "describe-task-queue";
+    const identity = "describe-task-queue-worker";
+    var rollout = try c.workerDeployment("rollout");
+    defer rollout.deinit();
+
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, "", .{}));
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{} }));
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{ .workflow, .unspecified } }));
+
+    var w = try worker_mod.Worker.init(testing.allocator, testing.io, c, task_queue, .{
+        .identity = identity,
+        .deployment = .{ .deployment_name = "rollout", .build_id = "v1" },
+    });
+    defer w.deinit();
+    try w.registerWorkflow(VersionFixtures.WhoRuns);
+    try w.registerActivity(Fixtures.Greet);
+    var running = try w.runInBackground();
+    defer {
+        w.stop();
+        running.await(testing.io) catch {};
+    }
+    try VersionFixtures.awaitVersion(&rollout, "v1");
+    try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
+    _ = try rollout.setCurrentVersion(a, "v1", .{});
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+
+    const wait: Wait = .begin(.fromMilliseconds(100));
+    while (true) {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const d = try c.describeTaskQueue(scratch.allocator(), task_queue, .{ .report_stats = true });
+        try testing.expectEqual(@as(usize, 2), d.types.len);
+        try testing.expectEqual(deployment_mod.TaskQueueType.workflow, d.types[0].type);
+        try testing.expectEqual(deployment_mod.TaskQueueType.activity, d.types[1].type);
+        if (describedAsSet(d, identity)) {
+            for (d.types) |t| {
+                try testing.expect(t.stats != null);
+                try testing.expect(t.versioning_info.?.update_time != null);
+            }
+            const routing = d.versioning_info.?;
+            try testing.expectEqualStrings("rollout", routing.current.?.deployment_name);
+            try testing.expectEqual(@as(?deployment_mod.Version, null), routing.ramping);
+            try testing.expectEqual(@as(f32, 0), routing.ramping_percentage);
+            break;
+        }
+        try wait.again("task queue {s} to list worker {s} of version v1 polling both types, and v1 as current", .{ task_queue, identity });
+    }
+
+    // Asking for one type sends one call and reports that type alone; without the reports
+    // the lifted fields stay empty while `raw` keeps the server's pollers.
+    const only = try c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{.activity}, .report_pollers = false });
+    try testing.expectEqual(@as(usize, 1), only.types.len);
+    try testing.expectEqual(@as(usize, 0), only.types[0].pollers.len);
+    try testing.expect(only.types[0].raw.pollers.items.len > 0);
+    try testing.expectEqual(@as(?client_mod.TaskQueueDescription.Stats, null), only.types[0].stats);
+    try testing.expect(only.typeInfo(.workflow) == null);
+    try testing.expectEqualStrings("v1", only.versioning_info.?.current.?.build_id);
+
+    // A task queue no worker has polled is described, not refused.
+    const empty = try c.describeTaskQueue(a, "describe-task-queue-unpolled", .{});
+    for (empty.types) |t| try testing.expectEqual(@as(usize, 0), t.pollers.len);
+}
+
+/// Whether every type of `d` lists a poller `identity` of version rollout.v1, with v1 as
+/// the current version.
+fn describedAsSet(d: client_mod.TaskQueueDescription, identity: []const u8) bool {
+    for (d.types) |t| {
+        const routing = t.versioning_info orelse return false;
+        const current = routing.current orelse return false;
+        if (!std.mem.eql(u8, current.build_id, "v1")) return false;
+        const polled = for (t.pollers) |p| {
+            if (!std.mem.eql(u8, p.identity, identity)) continue;
+            const v = p.deployment_version orelse continue;
+            if (std.mem.eql(u8, v.deployment_name, "rollout") and std.mem.eql(u8, v.build_id, "v1")) break true;
+        } else false;
+        if (!polled) return false;
+    }
+    return true;
 }
 
 test "worker deployment: a child started with a pinned override runs on that version while its parent runs on another" {
@@ -7745,6 +7870,9 @@ test "client: describe reads status and the memo set at start, while running and
     try testing.expectEqualStrings("nightly import", (try done.memoValue([]const u8, a, "description")).?);
     try testing.expectEqualStrings("data", (try done.memoValue(Owner, a, "owner")).?.team);
     try testing.expect(done.raw.workflow_execution_info != null);
+    // An unversioned worker ran it.
+    try testing.expectEqual(workflow.VersioningBehavior.unspecified, done.versioning_behavior);
+    try testing.expectEqual(@as(?deployment_mod.Version, null), done.deployment_version);
 
     try testing.expectError(error.NotFound, env.client.describeWorkflow(a, "no-such-workflow", ""));
 }
@@ -8536,11 +8664,16 @@ test "Wait sleeps its interval between tries and expires wait_limit after it beg
 /// Polls `countWorkflows(query)` until it reports `want`, for at most `wait_limit`:
 /// visibility catches up with starts and upserts a moment later.
 fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-    const wait: Wait = .begin(.fromMilliseconds(100));
-    while (try c.countWorkflows(query) != want) try wait.again("countWorkflows(\"{s}\") to reach {d}", .{ query, want });
+    c.waitForWorkflowCount(query, want, wait_limit) catch |err| switch (err) {
+        error.Timeout => {
+            log.err("timed out after {d} s waiting for countWorkflows(\"{s}\") to reach {d}", .{ wait_limit.toSeconds(), query, want });
+            return error.TestUnexpectedResult;
+        },
+        else => |e| return e,
+    };
 }
 
-test "client: list and count workflows by a visibility query on search attributes, a page at a time" {
+test "client: list, count and group-count workflows by a visibility query on search attributes, a page at a time" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(Fixtures.SearchAttributeUpdates);
@@ -8595,12 +8728,92 @@ test "client: list and count workflows by a visibility query on search attribute
     try testing.expectEqualStrings("idle-1,idle-2,upserts-tag", try std.mem.join(a, ",", ids.items));
     try testing.expectEqual(@as(?client_mod.WorkflowExecutionInfo, null), try it.next(a));
 
+    // Without `keep_raw` an item has no raw record; with it, the raw record is the server's.
+    var lean = try env.client.listWorkflows(upserted, .{});
+    defer lean.deinit();
+    const lean_item = (try lean.next(a)).?;
+    try testing.expect(lean_item.raw == null);
+    try testing.expectEqualStrings("upserts-tag", lean_item.workflow_id);
+    var full = try env.client.listWorkflows(upserted, .{ .keep_raw = true });
+    defer full.deinit();
+    const full_item = (try full.next(a)).?;
+    try testing.expectEqualStrings("upserts-tag", full_item.raw.?.execution.?.workflow_id);
+    try testing.expectEqualStrings(full_item.workflow_id, lean_item.workflow_id);
+
+    const grouped_query = try std.fmt.allocPrint(a, "{s} GROUP BY ExecutionStatus", .{tagged});
+    const grouped = try env.client.countWorkflowsGrouped(a, grouped_query);
+    try testing.expectEqual(@as(u64, 3), grouped.count);
+    try testing.expectEqual(@as(usize, 2), grouped.groups.len);
+    var running: ?u64 = null;
+    var completed: ?u64 = null;
+    for (grouped.groups) |group| {
+        try testing.expectEqual(@as(usize, 1), group.values.len);
+        const status = try converter.fromPayload([]const u8, a, group.values[0]);
+        if (std.mem.eql(u8, status, "Running")) running = group.count;
+        if (std.mem.eql(u8, status, "Completed")) completed = group.count;
+    }
+    try testing.expectEqual(@as(?u64, 2), running);
+    try testing.expectEqual(@as(?u64, 1), completed);
+    const ungrouped = try env.client.countWorkflowsGrouped(a, tagged);
+    try testing.expectEqual(@as(u64, 3), ungrouped.count);
+    try testing.expectEqual(@as(usize, 0), ungrouped.groups.len);
+
     var none = try env.client.listWorkflows("CustomKeywordListField = 'no-such-tag'", .{});
     defer none.deinit();
     try testing.expect(try none.next(a) == null);
 }
 
+test "client: waitForWorkflowCount waits for visibility, times out on a count that never comes, and fails fast on a bad query" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+
+    const tagged = try std.fmt.allocPrint(a, "CustomKeywordListField = '{s}'", .{env.task_queue});
+    // Already true: one count, no wait, even with no time at all.
+    try c.waitForWorkflowCount(tagged, 0, .zero);
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 1, .zero));
+
+    for ([_][]const u8{ "counted-1", "counted-2" }) |id| {
+        var idle = try c.executeWorkflow(Fixtures.Hello, .{
+            .id = id,
+            .task_queue = "nobody-polls-this",
+            .search_attributes = &.{Fixtures.tags.set(&.{env.task_queue})},
+        }, .{"x"});
+        idle.deinit();
+    }
+    try c.waitForWorkflowCount(tagged, 2, wait_limit);
+    try testing.expectEqual(@as(u64, 2), try c.countWorkflows(tagged));
+
+    // A count that never comes: the wait gives up once the timeout has passed, not before.
+    const short: Io.Duration = .fromMilliseconds(300);
+    var started = Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 3, short));
+    var took = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(took.nanoseconds >= short.nanoseconds);
+    try testing.expect(took.nanoseconds < wait_limit.nanoseconds);
+    // Exactly `want`: more matches than wanted is not a match.
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 1, short));
+
+    // The server refuses the query: returned at once (and logged), not retried until the timeout.
+    started = Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.RpcFailed, c.waitForWorkflowCount("NoSuchAttribute = 'x'", 0, wait_limit));
+    took = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(took.nanoseconds < wait_limit.nanoseconds / 2);
+}
+
 const ScheduleFixtures = struct {
+    /// Dev server arguments for schedules kept by the server's CHASM scheduler, which checks
+    /// an update's conflict token and accepts a memo update; the workflow-backed scheduler
+    /// drops a stale update without an error and refuses a memo.
+    const chasm_scheduler_args = [_][]const u8{
+        "--dynamic-config-value", "history.enableChasm=true",
+        "--dynamic-config-value", "history.enableCHASMSchedulerCreation=true",
+        "--dynamic-config-value", "history.chasmSchedulerCreationRolloutPercent=100",
+    };
+
     /// Reports the search attributes the server sets on a workflow a schedule starts.
     fn scheduledBy(ctx: *workflow.Context, greeting: []const u8) ![]const u8 {
         const sa = ctx.searchAttributes();
@@ -8753,6 +8966,117 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     try handle.delete();
     try testing.expectError(error.NotFound, handle.describe(a));
     try testing.expectError(error.NotFound, handle.trigger(.unspecified));
+}
+
+test "client: a schedule's start action keeps its retry policy, priority and header, and an update replaces its memo" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &ScheduleFixtures.chasm_scheduler_args } });
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.allocPrint(a, "schedule-options-{s}", .{env.task_queue});
+
+    var header: converter.HeaderWriter = .init(a);
+    try header.put("tenant", try converter.toPayload(a, @as([]const u8, "acme")));
+    var handle = try env.client.createSchedule(id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflowByName(a, "Scheduled", .{}, .{
+                .id = "scheduled-options",
+                .task_queue = env.task_queue,
+                .retry_policy = .{ .initial_interval = .fromSeconds(2), .backoff_coefficient = 3, .maximum_attempts = 5, .non_retryable_error_types = &.{"Fatal"} },
+                .priority = .{ .priority_key = 2, .fairness_key = "tenant-a", .fairness_weight = 1.5 },
+                .header = header.header(),
+            }),
+            .spec = .{},
+            .state = .{ .paused = true },
+        },
+        .memo = try converter.toFields(a, .{ .owner = "scheduler", .team = "ops" }),
+    });
+    defer handle.deinit();
+
+    var d = try handle.describe(a);
+    const action = d.schedule.action.start_workflow;
+    const rp = action.retry_policy.?;
+    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(2)), rp.initial_interval);
+    try testing.expectEqual(@as(f64, 3), rp.backoff_coefficient);
+    try testing.expectEqual(@as(i32, 5), rp.maximum_attempts);
+    try testing.expectEqualStrings("Fatal", rp.non_retryable_error_types[0]);
+    const p = action.priority.?;
+    try testing.expectEqual(@as(i32, 2), p.priority_key);
+    try testing.expectEqualStrings("tenant-a", p.fairness_key);
+    try testing.expectEqual(@as(f32, 1.5), p.fairness_weight);
+    try testing.expectEqualStrings("acme", (try action.header.value([]const u8, a, "tenant")).?);
+
+    // An update that sets only the memo keeps the action's options as described.
+    try handle.update({}, struct {
+        fn f(_: void, arena_: Allocator, desc: *schedule.Description) !?schedule.Update {
+            return .{ .schedule = desc.schedule, .memo = try converter.toFields(arena_, .{ .owner = "operator" }) };
+        }
+    }.f);
+    d = try handle.describe(a);
+    try testing.expectEqualStrings("operator", (try d.memoValue([]const u8, a, "owner")).?);
+    // The new memo replaces the old one as a whole: a key it leaves out is gone.
+    try testing.expectEqual(@as(?[]const u8, null), try d.memoValue([]const u8, a, "team"));
+    try testing.expectEqual(@as(i32, 5), d.schedule.action.start_workflow.retry_policy.?.maximum_attempts);
+    try testing.expectEqual(@as(i32, 2), d.schedule.action.start_workflow.priority.?.priority_key);
+    try testing.expectEqualStrings("acme", (try d.schedule.action.start_workflow.header.value([]const u8, a, "tenant")).?);
+
+    // A null memo leaves it as it is; clearing the action's options removes them.
+    try handle.update({}, struct {
+        fn f(_: void, _: Allocator, desc: *schedule.Description) !?schedule.Update {
+            desc.schedule.action.start_workflow.retry_policy = null;
+            desc.schedule.action.start_workflow.priority = null;
+            desc.schedule.action.start_workflow.header = .{};
+            return .{ .schedule = desc.schedule };
+        }
+    }.f);
+    d = try handle.describe(a);
+    try testing.expectEqualStrings("operator", (try d.memoValue([]const u8, a, "owner")).?);
+    try testing.expectEqual(@as(?workflow.RetryPolicy, null), d.schedule.action.start_workflow.retry_policy);
+    try testing.expectEqual(@as(?workflow.Priority, null), d.schedule.action.start_workflow.priority);
+    try testing.expectEqual(@as(usize, 0), d.schedule.action.start_workflow.header.fields.len);
+    try handle.delete();
+}
+
+test "client: a schedule update whose describe another update has overtaken returns error.ScheduleConflict" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &ScheduleFixtures.chasm_scheduler_args } });
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = try std.fmt.allocPrint(a, "schedule-conflict-{s}", .{env.task_queue});
+    var handle = try env.client.createSchedule(id, .{ .schedule = .{
+        .action = try schedule.startWorkflowByName(a, "Scheduled", .{}, .{ .id = "scheduled-conflict", .task_queue = env.task_queue }),
+        .spec = .{},
+        .state = .{ .paused = true, .note = "created" },
+    } });
+    defer handle.deinit();
+
+    const Notes = struct {
+        fn second(_: void, _: Allocator, d: *schedule.Description) !?schedule.Update {
+            d.schedule.state.note = "second";
+            return .{ .schedule = d.schedule };
+        }
+        /// Makes a whole update of its own after this one's describe, then returns this one's
+        /// change with the conflict token that describe gave.
+        fn first(h: *const client_mod.ScheduleHandle, _: Allocator, d: *schedule.Description) error{SecondUpdateFailed}!?schedule.Update {
+            h.update({}, second) catch return error.SecondUpdateFailed;
+            d.schedule.state.note = "first";
+            return .{ .schedule = d.schedule };
+        }
+    };
+    try testing.expectError(error.ScheduleConflict, handle.update(&handle, Notes.first));
+    try testing.expectEqualStrings("second", (try handle.describe(a)).schedule.state.note);
+
+    // Calling update again re-describes, so it applies.
+    try handle.update({}, struct {
+        fn f(_: void, _: Allocator, d: *schedule.Description) !?schedule.Update {
+            d.schedule.state.note = "retried";
+            return .{ .schedule = d.schedule };
+        }
+    }.f);
+    try testing.expectEqualStrings("retried", (try handle.describe(a)).schedule.state.note);
+    try handle.delete();
 }
 
 test "WorkflowEnvironment.startWorker serves a run a schedule starts on env.task_queue" {
@@ -9112,8 +9436,13 @@ const StandaloneFixtures = struct {
     }
 
     fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (try c.countActivities(query) != want) try wait.again("countActivities(\"{s}\") to reach {d}", .{ query, want });
+        c.waitForActivityCount(query, want, wait_limit) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for countActivities(\"{s}\") to reach {d}", .{ wait_limit.toSeconds(), query, want });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 };
 
@@ -9189,6 +9518,7 @@ test "client: standalone activities run without a workflow; get, describe, cance
 
     const query = try std.fmt.allocPrint(a, "TaskQueue = '{s}'", .{env.task_queue});
     try StandaloneFixtures.waitForCount(c, query, 4);
+    try testing.expectError(error.Timeout, c.waitForActivityCount(query, 5, .fromMilliseconds(200)));
     const charges = try std.fmt.allocPrint(a, "{s} AND ActivityType = 'Charge' AND ExecutionStatus = 'Completed'", .{query});
     try testing.expectEqual(@as(u64, 1), try c.countActivities(charges));
     var it = try c.listActivities(query, .{ .page_size = 3 });

@@ -1,0 +1,1 @@
+`WorkflowExecutionInfo.raw`, a listed workflow's server record, is now optional and null unless `ListWorkflowsOptions.keep_raw` is set: `WorkflowExecutionIterator.next` used to copy each execution's whole record, and now copies only what the lifted fields hold. Code that reads `raw` passes `.keep_raw = true` to `Client.listWorkflows` and reads `info.raw.?`.
