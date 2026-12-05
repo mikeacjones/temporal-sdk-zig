@@ -1535,7 +1535,8 @@ fn stackToolOutput(gpa: Allocator, io: Io, pid: std.posix.pid_t) ?StackToolOutpu
     return .{ .tool = argv[0], .stacks = stacks, .stderr = result.stderr };
 }
 
-const server_image = "temporalio/server:1.32.2";
+/// The image src/client_tls_test.zig runs too, set in build.zig.
+const server_image = @import("build_options").server_image;
 const jwt_key_id = "samples-runner";
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 

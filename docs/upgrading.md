@@ -42,3 +42,24 @@ while (working) {
     // ... do the next piece of work
 }
 ```
+
+### `Client.reconnect` frees the replaced connection once nothing holds it
+
+A connection from `Client.currentConnection` (or `Client.currentConnectionUnless`, now deprecated) used to stay valid until the last client sharing it closed, even after a `reconnect` replaced it. `reconnect` now frees the replaced connection as soon as no call and no `Client.acquireConnection` holds it, so using such a connection after a later `reconnect` is a use-after-free. Code that keeps a connection across a possible `reconnect` acquires it, and releases it when done; comparing the `ptr` of an unheld connection afterwards is still fine.
+
+Before:
+
+```zig
+const conn = try client.currentConnection();
+// ... another thread, or later code, calls client.reconnect(...)
+const bytes = try conn.call(gpa, io, .workflow, "GetSystemInfo", "", .{}, null);
+```
+
+After:
+
+```zig
+const conn = try client.acquireConnection();
+defer client.releaseConnection(conn);
+// ... another thread, or later code, calls client.reconnect(...)
+const bytes = try conn.call(gpa, io, .workflow, "GetSystemInfo", "", .{}, null);
+```

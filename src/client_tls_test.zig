@@ -17,8 +17,8 @@ const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const testing = std.testing;
 const wfs = proto.temporal.api.workflowservice.v1;
 
-/// The image tools/samples_runner.zig runs.
-const server_image = "temporalio/server:1.32.2";
+/// The image tools/samples_runner.zig runs too, set in build.zig.
+const server_image = @import("build_options").server_image;
 const jwt_key_id = "zig-sdk-tests";
 const permission_denied = 7;
 

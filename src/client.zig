@@ -593,6 +593,13 @@ pub const InitError = error{ OutOfMemory, InvalidOptions, RuntimeInitFailed };
 /// another. `connect` and `reconnect` wait without cancellation.
 pub const ConnectError = InitError || error{ ConnectFailed, Canceled };
 
+/// A connection `Client.reconnect` replaced while calls still held it.
+const RetiredConnection = struct {
+    connection: bridge.Connection,
+    /// The holds left; it is freed when the last goes.
+    users: u32,
+};
+
 /// What a client shares with the clients `Client.forNamespace` makes from it: the sdk-core
 /// runtime and the connection, with everything `reconnect`, `updateApiKey` and
 /// `updateHeaders` change. Reference-counted: each client holds one reference, and the
@@ -614,8 +621,8 @@ const Shared = struct {
     /// What the client connects with while `connection` is null; freed once it connects.
     pending_connection: ?PendingConnection = null,
     /// Guards `connection`, `pending_connection`, `pending_updates`, `connecting` and the
-    /// fields after it, `retired_connections` and `running_workers`. Never held while waiting
-    /// on the network.
+    /// fields after it, `connection_users`, `retired_connections` and `running_workers`. Never
+    /// held while waiting on the network.
     connection_mutex: Io.Mutex = .init,
     /// Counts the changes to `pending_connection`, so a first connection started before an
     /// update can be brought up to date.
@@ -650,9 +657,11 @@ const Shared = struct {
     /// never rejoins one. They count toward `Client.max_connect_attempts_in_flight`, and the
     /// capacity is always at least that. `destroy` treats them as `abandoned_attempts`.
     abandoned_reconnects: std.ArrayList(*bridge.Connection.Connecting) = .empty,
-    /// Connections `reconnect` replaced, freed by `destroy`: calls already sent on one may
-    /// still be using it.
-    retired_connections: std.ArrayList(bridge.Connection) = .empty,
+    /// The holds `Client.acquireConnection` has given on `connection` and not yet released.
+    connection_users: u32 = 0,
+    /// Connections `reconnect` replaced while something held them, each with its holds left:
+    /// `Client.releaseConnection` frees one when its last hold goes, `destroy` any left.
+    retired_connections: std.ArrayList(RetiredConnection) = .empty,
     /// The core workers running on any client sharing the connection, which `reconnect`
     /// moves to the new one. Registered by `worker.Worker.run`.
     running_workers: std.ArrayList(*bridge.c.TemporalCoreWorker) = .empty,
@@ -663,7 +672,7 @@ const Shared = struct {
         std.debug.assert(s.reconnecting == 0);
         const gpa = s.gpa;
         s.running_workers.deinit(gpa);
-        for (s.retired_connections.items) |conn| conn.deinit();
+        for (s.retired_connections.items) |r| r.connection.deinit();
         s.retired_connections.deinit(gpa);
         if (s.connection) |conn| conn.deinit();
         if (s.pending_connection) |*p| p.deinit();
@@ -1014,11 +1023,12 @@ pub const Client = struct {
         (health.HealthCheckRequest{ .service = health_service }).encode(&encoded.writer, a) catch return error.OutOfMemory;
         var failure: ?bridge.Connection.RpcFailure = null;
         defer if (failure) |f| f.deinit(c.gpa);
-        const connection = c.currentConnection() catch |err| return switch (err) {
+        const connection = c.acquireConnection() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => error.RpcFailed,
         };
+        defer c.releaseConnection(connection);
         const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, c.callDeadlineMs()), &failure) catch |err| switch (err) {
             error.RpcFailed, error.InvalidOptions => {
                 const f = failure orelse {
@@ -1103,14 +1113,15 @@ pub const Client = struct {
         }
         var encoded: Io.Writer.Allocating = .init(arena);
         request.encode(&encoded.writer, arena) catch return error.OutOfMemory;
-        const connection = c.currentConnection() catch |err| switch (err) {
+        const connection = c.acquireConnection() catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            // Logged by `currentConnection`.
+            // Logged by `acquireConnection`.
             else => {
                 if (failure) |out| out.* = .{ .code = null, .message = "connecting to the server failed", .details = "" };
                 return error.RpcFailed;
             },
         };
+        defer c.releaseConnection(connection);
         var bridge_failure: ?bridge.Connection.RpcFailure = null;
         defer if (bridge_failure) |f| f.deinit(c.gpa);
         const deadline_ms = c.callDeadlineMs();
@@ -1159,9 +1170,11 @@ pub const Client = struct {
     /// The connection and the runtime belong to every client that shares them (see
     /// `forNamespace`), and `close` frees them only when it closes the last of those
     /// clients, whichever that is: they may be closed in any order. Until then, the others
-    /// keep working, and so do the connections `currentConnection` returned and the
+    /// keep working, and so do the connections `currentConnection` returned (until a
+    /// `reconnect` replaces them and no call or `acquireConnection` holds them) and the
     /// handlers `metrics` returned on the closed one; sdk-core's logs keep reaching the
-    /// first client's `Options.logger`.
+    /// first client's `Options.logger`. A connection `reconnect` replaced while something
+    /// held it is freed by its last `releaseConnection`, or by this `close` at the latest.
     ///
     /// A first connection attempt that every call gave up on (see `init`), or one a
     /// `reconnect` gave up on at its deadline, may still be running in sdk-core, which has no deadline of its own for it (a server that
@@ -1188,23 +1201,78 @@ pub const Client = struct {
 
     /// The connection calls go over now, connecting first on a client that hasn't connected
     /// yet (see `init`; the failure is logged, and the client stays unconnected). It stays
-    /// valid until the last client sharing it closes (see `forNamespace`), even after a
-    /// `reconnect` replaces it. Thread-safe.
+    /// valid until a `reconnect` replaces it and the calls already using it finish, or until
+    /// the last client sharing it closes (see `forNamespace`). Code that uses the connection
+    /// itself across a possible `reconnect` uses `acquireConnection` and `releaseConnection`
+    /// instead. Thread-safe.
     pub fn currentConnection(c: *Client) ConnectError!bridge.Connection {
         return c.currentConnectionAs(.first_use);
     }
 
     fn currentConnectionAs(c: *Client, comptime attempt: Attempt) ConnectError!bridge.Connection {
-        return c.firstConnection(attempt, null) catch |err| switch (err) {
+        return c.firstConnection(attempt, null, false) catch |err| switch (err) {
             error.Stopped => unreachable, // Only with a stop flag.
             else => |e| e,
         };
     }
 
-    /// For `worker.Worker.run`: `currentConnection`, which also returns `error.Stopped`, without
-    /// connecting, once `stop` is set and `wakeConnecting` has been called after it.
+    /// The connection calls go over now, as `currentConnection`, held: it is not freed, even
+    /// if a `reconnect` replaces it, until `releaseConnection`. Pair every success with one
+    /// `releaseConnection`; on an error nothing is held. Thread-safe.
+    pub fn acquireConnection(c: *Client) ConnectError!bridge.Connection {
+        return c.firstConnection(.first_use, null, true) catch |err| switch (err) {
+            error.Stopped => unreachable, // Only with a stop flag.
+            else => |e| e,
+        };
+    }
+
+    /// For `worker.Worker.run`: `acquireConnection`, which also returns `error.Stopped`,
+    /// without connecting and without holding anything, once `stop` is set and
+    /// `wakeConnecting` has been called after it. Thread-safe.
+    pub fn acquireConnectionUnless(c: *Client, stop: *const std.atomic.Value(bool)) (ConnectError || error{Stopped})!bridge.Connection {
+        return c.firstConnection(.first_use, stop, true);
+    }
+
+    /// Deprecated: use acquireConnectionUnless (and releaseConnection). `currentConnection`,
+    /// which also returns `error.Stopped`, without connecting, once `stop` is set and
+    /// `wakeConnecting` has been called after it. Takes no hold: like `currentConnection`'s,
+    /// the connection it returns may be freed after a later `reconnect`.
     pub fn currentConnectionUnless(c: *Client, stop: *const std.atomic.Value(bool)) (ConnectError || error{Stopped})!bridge.Connection {
-        return c.firstConnection(.first_use, stop);
+        return c.firstConnection(.first_use, stop, false);
+    }
+
+    /// Ends one `acquireConnection` (or `acquireConnectionUnless`) of `connection`. If a
+    /// `reconnect` retired it and this was its last holder, frees it. Releasing a connection
+    /// that wasn't acquired, or releasing it twice, is a bug in the caller. Thread-safe.
+    pub fn releaseConnection(c: *Client, connection: bridge.Connection) void {
+        const freed: ?bridge.Connection = blk: {
+            c.shared.connection_mutex.lockUncancelable(c.io);
+            defer c.shared.connection_mutex.unlock(c.io);
+            if (c.shared.connection) |current| if (current.ptr == connection.ptr) {
+                std.debug.assert(c.shared.connection_users > 0); // Released more often than acquired.
+                c.shared.connection_users -= 1;
+                break :blk null;
+            };
+            for (c.shared.retired_connections.items, 0..) |*r, i| if (r.connection.ptr == connection.ptr) {
+                std.debug.assert(r.users > 0);
+                r.users -= 1;
+                if (r.users > 0) break :blk null;
+                break :blk c.shared.retired_connections.swapRemove(i).connection;
+            };
+            unreachable; // Not acquired, or already freed by its last release.
+        };
+        // Not under `connection_mutex`: the runtime may free the handle here.
+        if (freed) |conn| conn.deinit();
+    }
+
+    /// `conn`, the current connection, with a hold counted on it if `hold`. Call with
+    /// `connection_mutex` held.
+    fn holdIf(c: *Client, conn: bridge.Connection, comptime hold: bool) bridge.Connection {
+        if (hold) {
+            std.debug.assert(c.shared.connection.?.ptr == conn.ptr);
+            c.shared.connection_users += 1;
+        }
+        return conn;
     }
 
     /// For `worker.Worker.stop`: wakes the calls waiting for a first connection to check their
@@ -1218,8 +1286,10 @@ pub const Client = struct {
     /// The connection, connecting first if there is none: every call shares one attempt and
     /// waits for it until its own deadline (`Options.rpc_timeout` from now), its `stop` flag,
     /// or a cancel of its task, whichever comes first. A `.connect` waits until its deadline,
-    /// without either.
-    fn firstConnection(c: *Client, comptime attempt: Attempt, stop: ?*const std.atomic.Value(bool)) (ConnectError || error{Stopped})!bridge.Connection {
+    /// without either. With `hold`, the connection returned is counted as held (see
+    /// `acquireConnection`) under the same lock that read it, so a `reconnect` can't retire
+    /// it in between.
+    fn firstConnection(c: *Client, comptime attempt: Attempt, stop: ?*const std.atomic.Value(bool), comptime hold: bool) (ConnectError || error{Stopped})!bridge.Connection {
         // sdk-core's connect has no deadline of its own: a first connection made by a call
         // gets the call's, counted from now, and so does `Client.connect`.
         const deadline: Io.Clock.Timestamp = switch (attempt) {
@@ -1229,7 +1299,7 @@ pub const Client = struct {
         const connecting = blk: {
             c.shared.connection_mutex.lockUncancelable(c.io);
             defer c.shared.connection_mutex.unlock(c.io);
-            if (c.shared.connection) |conn| return conn;
+            if (c.shared.connection) |conn| return c.holdIf(conn, hold);
             if (stop) |f| if (f.load(.acquire)) return error.Stopped;
             if (c.shared.connecting == null) {
                 // Make room to keep the attempt for `close` if it is cleared before the core
@@ -1275,10 +1345,10 @@ pub const Client = struct {
         c.shared.connection_mutex.lockUncancelable(c.io);
         defer c.shared.connection_mutex.unlock(c.io);
         if (c.shared.connecting == connecting) c.shared.connecting_waiters -= 1;
-        if (connecting.isDone()) return c.finishConnecting(connecting, attempt);
+        if (connecting.isDone()) return c.holdIf(try c.finishConnecting(connecting, attempt), hold);
         if (c.shared.connecting == connecting and c.shared.connecting_waiters == 0) c.stopWaitingForConnecting();
         // A `reconnect` connected meanwhile and woke the waiters (`supersede`).
-        if (c.shared.connection) |conn| return conn;
+        if (c.shared.connection) |conn| return c.holdIf(conn, hold);
         waited catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Stopped => return error.Stopped,
@@ -1471,8 +1541,13 @@ pub const Client = struct {
     /// read again, so this is how to rotate a client certificate: sdk-core can't change the
     /// certificate of a live connection. The new connection is checked first; if that fails
     /// (`ConnectError`, logged as a warning), the client keeps the current one. The old
-    /// connection is freed when the last client sharing it closes, since calls already sent
-    /// may still be using it. A worker that is already shutting down can't move and
+    /// connection is freed once no call or `acquireConnection` holds it: at once on an idle
+    /// client, otherwise by the last `releaseConnection` (calls hold it until they return), or
+    /// when the last client sharing it closes. A connection `currentConnection` returned
+    /// before must not be used after this returns. With sdk-core's log forwarding on
+    /// (`Options.core_log_level` set, the default), the runtime keeps the freed handle, and
+    /// its socket, until the last client sharing it closes; with `core_log_level = null` the
+    /// socket closes when it is freed. A worker that is already shutting down can't move and
     /// finishes on the old connection (logged as a warning). On a client that hasn't connected yet (see `init`), it makes
     /// the first connection with `options` in place of those the client was created with;
     /// if that fails (logged as a warning), the client stays unconnected and keeps its own
@@ -1489,19 +1564,30 @@ pub const Client = struct {
             try c.reconnectAttempt(options, .first_use)
         else
             try c.reconnectAttempt(options, .reconnect);
-        c.shared.connection_mutex.lockUncancelable(c.io);
-        defer c.shared.connection_mutex.unlock(c.io);
-        if (c.shared.connection == null) {
-            // Calls waiting for a first connection in progress take this one instead.
-            if (c.shared.connecting) |p| p.supersede();
-            return c.connected(next);
-        }
-        c.shared.retired_connections.append(c.gpa, c.shared.connection.?) catch {
-            next.deinit();
-            return error.OutOfMemory;
+        const unused: bridge.Connection = blk: {
+            c.shared.connection_mutex.lockUncancelable(c.io);
+            defer c.shared.connection_mutex.unlock(c.io);
+            const old = c.shared.connection orelse {
+                // Calls waiting for a first connection in progress take this one instead.
+                if (c.shared.connecting) |p| p.supersede();
+                return c.connected(next);
+            };
+            const users = c.shared.connection_users;
+            // Calls that hold the old connection free it with their last release.
+            if (users > 0) c.shared.retired_connections.append(c.gpa, .{ .connection = old, .users = users }) catch {
+                next.deinit();
+                return error.OutOfMemory;
+            };
+            c.shared.connection = next;
+            c.shared.connection_users = 0;
+            // A worker sdk-core refuses to move keeps its own clone of the old client, not
+            // this handle.
+            for (c.shared.running_workers.items) |ptr| replaceWorkerClient(c, ptr, next);
+            if (users > 0) return;
+            break :blk old;
         };
-        c.shared.connection = next;
-        for (c.shared.running_workers.items) |ptr| replaceWorkerClient(c, ptr, next);
+        // Nothing holds it: free it now, outside `connection_mutex`.
+        unused.deinit();
     }
 
     /// For `worker.Worker.run`: registers a core worker it created on `created_on`, so
@@ -3455,11 +3541,12 @@ pub const Client = struct {
         defer if (failure) |f| f.deinit(c.gpa);
         const call_options = c.callOptions(callRetries(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
         // A failed first connection was logged by `currentConnection`.
-        const connection = c.currentConnection() catch |err| return switch (err) {
+        const connection = c.acquireConnection() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             else => error.RpcFailed,
         };
+        defer c.releaseConnection(connection);
         const bytes = connection.call(c.gpa, c.io, .workflow, method, encoded.written(), call_options, &failure) catch |err| switch (err) {
             error.RpcFailed => {
                 const f = failure.?;
@@ -7138,7 +7225,21 @@ const config_log: log_mod.Logger = .{};
 /// an extension that fails, return `error.InvalidConfig` (an extension's `error.OutOfMemory`
 /// returns `error.OutOfMemory`), with the reason logged, and later extensions don't run.
 /// Strings are allocated from `arena`.
+///
+/// A profile that sets `codec` (or TEMPORAL_CODEC_ENDPOINT / TEMPORAL_CODEC_AUTH) or
+/// `disable_host_verification` still loads, and each such setting is logged once as a
+/// warning saying it is not supported: the SDK applies neither (set `Options.codecs` for a
+/// codec, for example with `converter.RemoteCodec`; the server's certificate is always
+/// verified). `disable_host_verification` is noticed from
+/// TEMPORAL_TLS_DISABLE_HOST_VERIFICATION and from the TOML given as `config_data` or named
+/// by `config_file` or TEMPORAL_CONFIG_FILE; it is not noticed in the config file at the
+/// default path, which loads without the warning.
 pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
+    return loadOptionsLogged(arena, options, config_log);
+}
+
+/// `loadOptions`, logging the unsupported profile settings to `unsupported_log`.
+fn loadOptionsLogged(arena: Allocator, options: LoadOptions, unsupported_log: log_mod.Logger) LoadError!Options {
     for (options.extensions, 0..) |ext, i| {
         if (ext.name.len == 0) {
             config_log.print(.warn, "loading client configuration failed: the config extension at index {d} has an empty name", .{i});
@@ -7200,16 +7301,19 @@ pub fn loadOptions(arena: Allocator, options: LoadOptions) LoadError!Options {
     }
     var loaded: Options = .{};
     var ext: ?std.json.Value = null;
+    var codec = false;
     if (bridge.bytes.Owned.take(null, result.success)) |json| {
         defer json.deinit();
-        loaded = try profileOptions(arena, json.bytes(), &ext);
+        loaded = try profileOptions(arena, json.bytes(), &ext, &codec);
     }
     if (!options.disable_env) loaded.headers = try grpcMetaHeaders(arena, loaded.headers, env);
-    if (options.extensions.len == 0) return loaded;
 
     const profile: []const u8 = if (options.profile.len > 0) options.profile else for (env) |e| {
         if (!options.disable_env and std.mem.eql(u8, e.key, "TEMPORAL_PROFILE") and e.value.len > 0) break e.value;
     } else "default";
+    warnUnsupportedProfileSettings(unsupported_log, codec, hostVerificationDisabled(arena, options, env, profile));
+    if (options.extensions.len == 0) return loaded;
+
     for (options.extensions) |extension| {
         const table: ?std.json.ObjectMap = if (ext) |all| switch (all) {
             .object => |o| if (o.get(extension.name)) |t| switch (t) {
@@ -7314,10 +7418,198 @@ pub fn loadDefaultOptions(arena: Allocator) LoadError!Options {
     return loadOptions(arena, .{});
 }
 
+/// Logs, once each, the profile settings `loadOptions` loads past without applying.
+fn warnUnsupportedProfileSettings(log: log_mod.Logger, codec: bool, disable_host_verification: bool) void {
+    if (codec) log.print(.warn, "the profile sets codec (a remote codec endpoint), which this SDK does not apply: set Options.codecs, for example with converter.RemoteCodec", .{});
+    if (disable_host_verification) log.print(.warn, "the profile sets disable_host_verification, which this SDK does not support: the server's certificate is still verified", .{});
+}
+
+/// Whether the profile `loadOptions` loaded asks to turn off host verification, which
+/// sdk-core's profile JSON leaves out: from TEMPORAL_TLS_DISABLE_HOST_VERIFICATION, or from
+/// the TOML of `config_data` or of the file `config_file` or TEMPORAL_CONFIG_FILE names. The
+/// config file at the default path isn't read. Never fails: a file that can't be read gives
+/// false.
+fn hostVerificationDisabled(arena: Allocator, options: LoadOptions, env: []const bridge.bytes.MetadataEntry, profile: []const u8) bool {
+    const config_file_env: []const u8 = for (env) |e| {
+        if (std.mem.eql(u8, e.key, "TEMPORAL_CONFIG_FILE")) break e.value;
+    } else "";
+    // sdk-core applies the variable over the file's setting, either way.
+    if (!options.disable_env) for (env) |e| {
+        if (std.mem.eql(u8, e.key, "TEMPORAL_TLS_DISABLE_HOST_VERIFICATION")) if (tlsEnvBool(e.value)) |b| return b;
+    };
+    if (options.disable_file) return false;
+    // The order sdk-core picks the config in.
+    const toml = if (options.config_file.len > 0)
+        readConfigFile(arena, options.config_file) orelse return false
+    else if (options.config_data.len > 0)
+        options.config_data
+    else if (config_file_env.len > 0)
+        readConfigFile(arena, config_file_env) orelse return false
+    else
+        return false;
+    return profileDisablesHostVerification(toml, profile);
+}
+
+/// The contents of the file at `path`, read with libc (`loadOptions` has no `Io`), into
+/// `arena`; null if it can't be read or is larger than 1 MiB.
+fn readConfigFile(arena: Allocator, path: []const u8) ?[]const u8 {
+    const max = 1 << 20;
+    const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var data: std.ArrayList(u8) = .empty;
+    while (true) {
+        data.ensureUnusedCapacity(arena, 64 * 1024) catch return null;
+        const room = data.unusedCapacitySlice();
+        const n = std.c.read(fd, room.ptr, room.len);
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return null;
+        }
+        if (n == 0) return data.items;
+        data.items.len += @intCast(n);
+        if (data.items.len > max) return null;
+    }
+}
+
+/// The deepest key path `profileDisablesHostVerification` follows.
+const max_toml_path = 8;
+
+/// A TOML key path, such as `profile.default.tls`, its segments unquoted (escapes are kept
+/// as written).
+const TomlPath = struct {
+    segments: [max_toml_path][]const u8 = undefined,
+    len: usize = 0,
+
+    fn slice(p: *const TomlPath) []const []const u8 {
+        return p.segments[0..p.len];
+    }
+};
+
+/// Whether the TOML config `toml` sets `disable_host_verification = true` in the TLS table
+/// of profile `profile`: under `[profile.<name>.tls]`, as `tls.disable_host_verification`
+/// under `[profile.<name>]`, in an inline table, or as a dotted key, with the profile name
+/// bare or quoted. A line-by-line reading, never an error: what it doesn't recognise counts
+/// as not set.
+fn profileDisablesHostVerification(toml: []const u8, profile: []const u8) bool {
+    var table: TomlPath = .{};
+    var table_valid = true;
+    var lines = std.mem.splitScalar(u8, toml, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, tomlUncommented(raw_line), " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '[') {
+            table = .{};
+            table_valid = false;
+            // An array of tables isn't a profile's table.
+            if (line.len > 1 and line[1] == '[') continue;
+            const rest = tomlKey(line[1..], &table) orelse continue;
+            table_valid = std.mem.eql(u8, std.mem.trim(u8, rest, " \t"), "]");
+            continue;
+        }
+        if (!table_valid) continue;
+        var path = table;
+        const rest = tomlKey(line, &path) orelse continue;
+        if (rest.len == 0 or rest[0] != '=') continue;
+        if (tomlSetsHostVerificationOff(path, std.mem.trim(u8, rest[1..], " \t"), profile, 0)) return true;
+    }
+    return false;
+}
+
+/// Whether the key at `path` with the TOML value `value` sets the profile's
+/// `tls.disable_host_verification` to true, following inline tables.
+fn tomlSetsHostVerificationOff(path: TomlPath, value: []const u8, profile: []const u8, depth: usize) bool {
+    const want = [_][]const u8{ "profile", profile, "tls", "disable_host_verification" };
+    const keys = path.slice();
+    if (keys.len > want.len) return false;
+    for (keys, want[0..keys.len]) |k, w| if (!std.mem.eql(u8, k, w)) return false;
+    if (keys.len == want.len) return std.mem.eql(u8, value, "true");
+    if (value.len == 0 or value[0] != '{' or depth >= max_toml_path) return false;
+    // An inline table: its entries, split at the commas outside nested values and strings.
+    var level: usize = 0;
+    var quote: ?u8 = null;
+    var start: usize = 1;
+    var i: usize = 1;
+    while (i < value.len) : (i += 1) {
+        const ch = value[i];
+        if (quote) |q| {
+            if (ch == '\\' and q == '"') i += 1 else if (ch == q) quote = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => quote = ch,
+            '{', '[' => level += 1,
+            ',', '}', ']' => {
+                if (ch == ']' or (ch == '}' and level > 0)) {
+                    level -|= 1;
+                    continue;
+                }
+                if (ch == ',' and level > 0) continue;
+                var entry_path = path;
+                if (tomlKey(value[start..i], &entry_path)) |rest| {
+                    if (rest.len > 0 and rest[0] == '=' and
+                        tomlSetsHostVerificationOff(entry_path, std.mem.trim(u8, rest[1..], " \t"), profile, depth + 1)) return true;
+                }
+                if (ch == '}') return false;
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Parses the dotted key at the start of `s` (after spaces) onto `path`, and returns what
+/// follows it, spaces skipped; null if there is no key or it is too deep.
+fn tomlKey(s: []const u8, path: *TomlPath) ?[]const u8 {
+    var rest = s;
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, " \t");
+        if (rest.len == 0 or path.len == max_toml_path) return null;
+        const segment = switch (rest[0]) {
+            '"', '\'' => segment: {
+                const end = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse return null;
+                defer rest = rest[end + 1 ..];
+                break :segment rest[1..end];
+            },
+            else => segment: {
+                var n: usize = 0;
+                while (n < rest.len and (std.ascii.isAlphanumeric(rest[n]) or rest[n] == '_' or rest[n] == '-')) n += 1;
+                if (n == 0) return null;
+                defer rest = rest[n..];
+                break :segment rest[0..n];
+            },
+        };
+        path.segments[path.len] = segment;
+        path.len += 1;
+        rest = std.mem.trimStart(u8, rest, " \t");
+        if (rest.len == 0 or rest[0] != '.') return rest;
+        rest = rest[1..];
+    }
+}
+
+/// `line` up to a `#` comment outside a string.
+fn tomlUncommented(line: []const u8) []const u8 {
+    var quote: ?u8 = null;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const ch = line[i];
+        if (quote) |q| {
+            if (ch == '\\' and q == '"') i += 1 else if (ch == q) quote = null;
+        } else switch (ch) {
+            '"', '\'' => quote = ch,
+            '#' => return line[0..i],
+            else => {},
+        }
+    }
+    return line;
+}
+
 /// Options from sdk-core's JSON for a profile. A certificate's `data` is a JSON array of
 /// bytes. `ext` is set to the profile's `ext` object, its extensions' tables by name, if it
-/// has one.
-fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value) LoadError!Options {
+/// has one; `codec` to whether the profile sets a remote codec, which the options leave out.
+fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value, codec: *bool) LoadError!Options {
     const Source = struct { path: ?[]const u8 = null, data: ?[]const u8 = null };
     const Profile = struct {
         address: ?[]const u8 = null,
@@ -7331,6 +7623,7 @@ fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value) Loa
             client_key: ?Source = null,
         } = null,
         grpc_meta: ?std.json.ArrayHashMap([]const u8) = null,
+        codec: ?struct { endpoint: ?[]const u8 = null, auth: ?[]const u8 = null } = null,
         ext: ?std.json.Value = null,
     };
     const profile = std.json.parseFromSliceLeaky(Profile, arena, json, .{
@@ -7345,6 +7638,7 @@ fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value) Loa
     };
 
     ext.* = profile.ext;
+    codec.* = profile.codec != null;
     var options: Options = .{};
     if (profile.address) |v| options.host_port = v;
     if (profile.namespace) |v| options.namespace = v;
@@ -7743,6 +8037,135 @@ test "invalid configs fail: strict keys, missing profiles, conflicting sources, 
     // A missing file is no error; a named profile in it is.
     try testing.expectEqualStrings("localhost:7233", (try loadOptions(a, .{ .config_file = "/does/not/exist.toml", .disable_env = true })).host_port);
     try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .profile = "prod", .config_file = "/does/not/exist.toml", .disable_env = true }));
+}
+
+const codec_unsupported = "the profile sets codec (a remote codec endpoint), which this SDK does not apply: set Options.codecs, for example with converter.RemoteCodec";
+const host_verification_unsupported = "the profile sets disable_host_verification, which this SDK does not support: the server's certificate is still verified";
+
+/// The warnings about unsupported profile settings one `loadOptionsLogged` call logs.
+fn expectUnsupportedWarnings(options: LoadOptions, codec: usize, host_verification: usize) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var sink: @import("worker/test_support.zig").RecordingSink = .{};
+    defer sink.deinit();
+    _ = try loadOptionsLogged(arena.allocator(), options, .{ .sink = sink.sink() });
+    try testing.expectEqual(codec, sink.countAt(.warn, codec_unsupported, &.{}));
+    try testing.expectEqual(host_verification, sink.countAt(.warn, host_verification_unsupported, &.{}));
+    try testing.expectEqual(codec + host_verification, sink.records.items.len);
+}
+
+test "a profile that sets codec or disable_host_verification loads and logs one warning for each" {
+    const both =
+        \\[profile.default]
+        \\address = "localhost:7233"
+        \\[profile.default.tls]
+        \\disable_host_verification = true
+        \\[profile.default.codec]
+        \\endpoint = "http://localhost:8888"
+        \\auth = "Bearer x"
+    ;
+    try expectUnsupportedWarnings(.{ .config_data = both, .disable_env = true }, 1, 1);
+    // Still loads, with the settings it does apply.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var sink: @import("worker/test_support.zig").RecordingSink = .{};
+        defer sink.deinit();
+        const loaded = try loadOptionsLogged(arena.allocator(), .{ .config_data = both, .disable_env = true }, .{ .sink = sink.sink() });
+        try testing.expectEqualStrings("localhost:7233", loaded.host_port);
+        try testing.expect(loaded.tls != null);
+    }
+    // Another profile's settings and a false value give none.
+    try expectUnsupportedWarnings(.{ .config_data =
+        \\[profile.default]
+        \\address = "localhost:7233"
+        \\[profile.default.tls]
+        \\disable_host_verification = false
+        \\[profile.other.tls]
+        \\disable_host_verification = true
+        \\[profile.other.codec]
+        \\endpoint = "http://localhost:8888"
+    , .disable_env = true }, 0, 0);
+
+    // From the environment, unless `disable_env`.
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TEMPORAL_CODEC_ENDPOINT", "http://localhost:8888");
+    try env.put("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "TRUE");
+    try expectUnsupportedWarnings(.{ .env = &env, .disable_file = true }, 1, 1);
+    try expectUnsupportedWarnings(.{ .env = &env, .config_data = "[profile.default]\naddress = \"h:1\"", .disable_env = true }, 0, 0);
+    try env.put("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "0");
+    try expectUnsupportedWarnings(.{ .env = &env, .disable_file = true }, 1, 0);
+    _ = env.swapRemove("TEMPORAL_CODEC_ENDPOINT");
+    try env.put("TEMPORAL_CODEC_AUTH", "Bearer x");
+    try expectUnsupportedWarnings(.{ .env = &env, .disable_file = true }, 1, 0);
+
+    // From a file named by `config_file` or TEMPORAL_CONFIG_FILE, unless `disable_file`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "temporal.toml", .data = "[profile.prod]\naddress = \"h:1\"\ntls = { disable_host_verification = true }\n" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "temporal.toml" });
+    try expectUnsupportedWarnings(.{ .config_file = path, .profile = "prod", .disable_env = true }, 0, 1);
+    var file_env: std.process.Environ.Map = .init(testing.allocator);
+    defer file_env.deinit();
+    try file_env.put("TEMPORAL_CONFIG_FILE", path);
+    try file_env.put("TEMPORAL_PROFILE", "prod");
+    try expectUnsupportedWarnings(.{ .env = &file_env }, 0, 1);
+    // With `disable_env`, TEMPORAL_CONFIG_FILE still names the file, as sdk-core reads it.
+    try expectUnsupportedWarnings(.{ .env = &file_env, .profile = "prod", .disable_env = true }, 0, 1);
+    // The variable set to false overrides the file's setting, as sdk-core applies it.
+    try file_env.put("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "false");
+    try expectUnsupportedWarnings(.{ .env = &file_env }, 0, 0);
+    _ = file_env.swapRemove("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION");
+    var only_file: std.process.Environ.Map = .init(testing.allocator);
+    defer only_file.deinit();
+    try only_file.put("TEMPORAL_CONFIG_FILE", path);
+    try expectUnsupportedWarnings(.{ .env = &only_file, .disable_file = true }, 0, 0);
+    // A file that can't be read gives no warning, and loads as sdk-core loads it.
+    try expectUnsupportedWarnings(.{ .config_file = "/does/not/exist.toml", .disable_env = true }, 0, 0);
+}
+
+test "profileDisablesHostVerification reads the profile's TLS table in each TOML spelling" {
+    const yes = [_][]const u8{
+        "[profile.default.tls]\ndisable_host_verification = true",
+        "[profile.default.tls]\r\ndisable_host_verification=true # off\r\n",
+        "[ profile . \"default\" . tls ]\n  disable_host_verification = true",
+        "[profile.'default'.tls]\ndisable_host_verification = true",
+        "[profile.default]\ntls.disable_host_verification = true",
+        "[profile.default]\ntls = { server_name = \"a,b}\", disable_host_verification = true }",
+        "[profile.default]\ntls = { client_cert = { path = \"x\" }, disable_host_verification = true }",
+        "[profile]\ndefault.tls.disable_host_verification = true",
+        "profile.default.tls.disable_host_verification = true",
+        "profile = { default = { tls = { disable_host_verification = true } } }",
+        "[profile.other.tls]\ndisable_host_verification = false\n[profile.default.tls]\ndisable_host_verification = true",
+    };
+    for (yes) |toml| testing.expect(profileDisablesHostVerification(toml, "default")) catch |err| {
+        std.debug.print("not noticed in: {s}\n", .{toml});
+        return err;
+    };
+    const no = [_][]const u8{
+        "",
+        "[profile.default.tls]\ndisable_host_verification = false",
+        "[profile.default.tls]\n# disable_host_verification = true",
+        "[profile.default.tls]\nserver_name = \"disable_host_verification = true\"",
+        "[profile.other.tls]\ndisable_host_verification = true",
+        "[profile.default.tls.extra]\ndisable_host_verification = true",
+        "[profile.default.tls]\n[profile.default.codec]\ndisable_host_verification = true",
+        "[[profile.default.tls]]\ndisable_host_verification = true",
+        "[profile.default]\ntls = { disable_host_verification = false, server_name = \"disable_host_verification = true\" }",
+        "[profile.default]\ntls = { nested = { disable_host_verification = true } }",
+        "disable_host_verification = true",
+        "[profile.default.tls\ndisable_host_verification = true",
+    };
+    for (no) |toml| testing.expect(!profileDisablesHostVerification(toml, "default")) catch |err| {
+        std.debug.print("wrongly noticed in: {s}\n", .{toml});
+        return err;
+    };
+    // The profile name as written, dots included, when quoted.
+    try testing.expect(profileDisablesHostVerification("[profile.\"a.b\".tls]\ndisable_host_verification = true", "a.b"));
+    try testing.expect(!profileDisablesHostVerification("[profile.a.b.tls]\ndisable_host_verification = true", "a.b"));
 }
 
 test "TLS PEM is read from the paths when connecting" {
@@ -8589,6 +9012,120 @@ test "reconnect makes the first connection of a client from init" {
     try testing.expect(c.shared.connection != null);
     try testing.expectEqual(@as(usize, 0), c.shared.retired_connections.items.len);
     try c.checkHealth();
+}
+
+test "reconnect frees the replaced connection of an idle client at once" {
+    var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var c = try Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer c.close();
+    _ = try c.countWorkflows("");
+    const before = try c.currentConnection();
+    try c.reconnect(server.clientOptions().connectionOptions());
+    try testing.expect((try c.currentConnection()).ptr != before.ptr);
+    try testing.expectEqual(@as(usize, 0), c.shared.retired_connections.items.len);
+    try testing.expectEqual(@as(u32, 0), c.shared.connection_users);
+    _ = try c.countWorkflows("");
+}
+
+test "a connection acquired before a reconnect is retired until its release frees it" {
+    var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var c = try Client.init(testing.allocator, testing.io, server.clientOptions());
+    defer c.close();
+    // Acquired by the call that connects, and again on the connected client.
+    const first = try c.acquireConnection();
+    const again = try c.acquireConnection();
+    try testing.expectEqual(first.ptr, again.ptr);
+    try testing.expectEqual(@as(u32, 2), c.shared.connection_users);
+    try c.reconnect(server.clientOptions().connectionOptions());
+    try testing.expectEqual(@as(usize, 1), c.shared.retired_connections.items.len);
+    try testing.expectEqual(@as(u32, 2), c.shared.retired_connections.items[0].users);
+    try testing.expectEqual(@as(u32, 0), c.shared.connection_users);
+    // Still usable: the call goes over the old connection.
+    var failure: ?bridge.Connection.RpcFailure = null;
+    defer if (failure) |f| f.deinit(testing.allocator);
+    const bytes = try first.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", "", .{}, &failure);
+    testing.allocator.free(bytes);
+    c.releaseConnection(first);
+    try testing.expectEqual(@as(usize, 1), c.shared.retired_connections.items.len);
+    c.releaseConnection(again);
+    try testing.expectEqual(@as(usize, 0), c.shared.retired_connections.items.len);
+
+    // A hold on the current connection is counted on it, and released from it.
+    const current = try c.acquireConnection();
+    try testing.expectEqual(@as(u32, 1), c.shared.connection_users);
+    c.releaseConnection(current);
+    try testing.expectEqual(@as(u32, 0), c.shared.connection_users);
+    _ = try c.countWorkflows("");
+}
+
+test "acquireConnectionUnless holds nothing once stopped, and currentConnectionUnless holds nothing" {
+    var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var c = try Client.init(testing.allocator, testing.io, server.clientOptions());
+    defer c.close();
+    var stop: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Stopped, c.acquireConnectionUnless(&stop));
+    try testing.expectError(error.Stopped, c.currentConnectionUnless(&stop));
+    try testing.expect(c.shared.connection == null);
+    stop.store(false, .release);
+    const unheld = try c.currentConnectionUnless(&stop);
+    try testing.expectEqual(c.shared.connection.?.ptr, unheld.ptr);
+    try testing.expectEqual(@as(u32, 0), c.shared.connection_users);
+    const held = try c.acquireConnectionUnless(&stop);
+    try testing.expectEqual(unheld.ptr, held.ptr);
+    try testing.expectEqual(@as(u32, 1), c.shared.connection_users);
+    // Once stopped, a connected client still returns its connection.
+    stop.store(true, .release);
+    try testing.expectEqual(held.ptr, (try c.currentConnectionUnless(&stop)).ptr);
+    c.releaseConnection(held);
+    try testing.expectEqual(@as(u32, 0), c.shared.connection_users);
+}
+
+const InFlightReconnectTest = struct {
+    fn waitForResult(run: *WorkflowRun(void), result: *?ResultError!void) void {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        result.* = run.get(arena.allocator());
+    }
+
+    fn users(c: *Client) u32 {
+        c.shared.connection_mutex.lockUncancelable(c.io);
+        defer c.shared.connection_mutex.unlock(c.io);
+        return c.shared.connection_users;
+    }
+};
+
+test "a call in flight during a reconnect finishes on the old connection, which is freed after it" {
+    var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var c = try Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // No worker polls this task queue: the result's long poll waits until the terminate.
+    var run = try c.executeWorkflowByName(void, "Unpolled", .{ .task_queue = try uuid(arena.allocator(), testing.io) }, .{});
+    defer run.deinit();
+    var result: ?ResultError!void = null;
+    const waiter = try std.Thread.spawn(.{}, InFlightReconnectTest.waitForResult, .{ &run, &result });
+    var joined = false;
+    defer if (!joined) {
+        c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
+        waiter.join();
+    };
+    const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+    while (InFlightReconnectTest.users(&c) == 0) {
+        if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try c.reconnect(server.clientOptions().connectionOptions());
+    try testing.expectEqual(@as(usize, 1), c.shared.retired_connections.items.len);
+    try c.terminateWorkflow(run.id, run.run_id, "test done");
+    waiter.join();
+    joined = true;
+    try testing.expectError(error.WorkflowTerminated, result.?);
+    try testing.expectEqual(@as(usize, 0), c.shared.retired_connections.items.len);
 }
 
 const LazyConnectTest = struct {
