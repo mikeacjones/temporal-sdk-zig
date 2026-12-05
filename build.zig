@@ -1178,6 +1178,9 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         OutputCase.add(b, in.test_step, output_tool, "test runner shows a panicking test's log lines", TestRunnerFixture.build(b, "panics", runner), &.{
             "crashes", "1", "--has=p-line", "--has=the panics fixture panicked",
         });
+        OutputCase.add(b, in.test_step, output_tool, "test runner shows the record a panicking format method had begun", TestRunnerFixture.build(b, "panics_in_format", runner), &.{
+            "crashes", "1", "--has=f-line partial-", "--has=the format fixture panicked",
+        });
         OutputCase.add(b, in.test_step, output_tool, "test runner shows a crashing test's log lines", TestRunnerFixture.build(b, "segfaults", runner), &.{
             "crashes", "1", "--has=s-line",
         });
