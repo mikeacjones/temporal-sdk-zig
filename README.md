@@ -2239,6 +2239,7 @@ Notes:
 - A codec returns as many payloads as it was given and passes through payloads it didn't encode. It runs on many threads at once, never in workflow code.
 - Header fields skip the codecs on the way out unless the propagator that writes them sets `encode_fields` (see [Context propagation](#context-propagation)); fields an interceptor or other code writes into a header are sent as written. On the way in every header field goes through the codecs' decode, so a codec's `decode` must return a payload it didn't encode unchanged: a codec that fails on one fails the workflow task, activity task, or client call that carries it.
 - `encodeWithContext` and `decodeWithContext` give a codec the call's `converter.Context`: namespace, workflow, activity, Nexus operation, and propagated values. On the workflow's worker a codec gets the run's context, except for an activity's, local activity's or child's arguments and results, which carry the activity's type and ID or the child's workflow ID and type, as on the worker that runs it, and a Nexus operation's payloads (see the next paragraph). A signal to another workflow carries the target's workflow ID, and for a signal through a child's handle the child's type, as the receiving worker decodes it; a workflow's signal to its own workflow ID carries its own type too. Any other signal sent by workflow ID has an empty type, which the sender can't know.
+- A codec sets `encode` and `decode`, `encodeWithContext` and `decodeWithContext`, or both pairs. Without the plain entries, calls that have no context (the codec server's, `converter.encodePayloads`) reach the context ones with an empty `converter.Context`. `Client.connect` and `Client.init` reject a codec that sets neither form for a direction (`error.InvalidOptions`).
 - `converter.codecHandler(codecs, options)` serves `POST /encode` and `/decode` for the Temporal Web UI and CLI. It doesn't authenticate callers. A client or worker can call such a server with a [Remote codec client](#remote-codec-client).
 
 Experimental: a Nexus operation's payloads carry `converter.Context.nexus`, a `converter.NexusContext` with the endpoint the caller called through and the service and operation, so a codec can pick a key per endpoint. Both sides see the same context: the caller's operation input, summary, result and failure, and the handler's input, synchronous result and failure, carry `nexus` and the local namespace and propagated values, with the workflow and activity fields empty. The payload converter's context hooks and the failure converter get the same context.
@@ -2252,8 +2253,6 @@ const EndpointKeyCodec = struct {
 
     fn codec(c: *const EndpointKeyCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(c), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -2287,14 +2286,6 @@ const EndpointKeyCodec = struct {
             if (!std.mem.eql(u8, key, keyFor(context))) return error.CodecFailed;
         }
         return out;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
-    }
-
-    fn decode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return decodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 };
 ```

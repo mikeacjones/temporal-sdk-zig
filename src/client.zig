@@ -381,6 +381,18 @@ fn startConnecting(logger: log_mod.Logger, gpa: Allocator, io: Io, runtime: brid
     };
 }
 
+/// Rejects a codec that cannot encode or cannot decode (`PayloadCodec.isComplete`). Fills
+/// `rejection` when it returns `error.InvalidOptions`.
+fn codecsRejection(codecs: []const converter.PayloadCodec, rejection: *Rejection) error{InvalidOptions}!void {
+    for (codecs, 0..) |c, i| {
+        if (c.isComplete()) continue;
+        if (c.vtable.encode == null and c.vtable.encodeWithContext == null)
+            return rejection.reject("Options.codecs[{d}] sets neither encode nor encodeWithContext", .{i});
+        if (c.vtable.decode == null and c.vtable.decodeWithContext == null)
+            return rejection.reject("Options.codecs[{d}] sets neither decode nor decodeWithContext", .{i});
+    }
+}
+
 /// The bridge's options for `options`, with the TLS files read into `arena`.
 fn connectionBridgeOptions(arena: Allocator, io: Io, identity: []const u8, options: ConnectionOptions, rejection: *Rejection) error{ OutOfMemory, InvalidOptions }!bridge.Connection.Options {
     try headersRejection(options.headers, rejection);
@@ -828,6 +840,10 @@ pub const Client = struct {
             return err;
         };
         checkConnectionOptions(options.connectionOptions(), &rejection) catch |err| {
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
+            return err;
+        };
+        codecsRejection(options.codecs, &rejection) catch |err| {
             sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
@@ -8520,6 +8536,38 @@ test "default options send what the client always sent" {
         try testing.expectEqual(@as(u64, 60_000), try heartbeatIntervalMs(o.worker_heartbeat_interval, &rejection));
         try testing.expectEqual(@as(u32, 0), try rpcTimeoutMs(o.rpc_timeout, &rejection));
     }
+}
+
+fn noPayloads(_: *anyopaque, _: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+    return @constCast(payloads);
+}
+
+fn noPayloadsWithContext(_: *anyopaque, _: Allocator, _: Io, _: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+    return @constCast(payloads);
+}
+
+test "Options.codecs rejects a codec that cannot encode or cannot decode" {
+    var r: Rejection = .{};
+    const plain: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encode = noPayloads, .decode = noPayloads } };
+    const context_only: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = noPayloadsWithContext, .decodeWithContext = noPayloadsWithContext } };
+    const mixed: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encode = noPayloads, .decodeWithContext = noPayloadsWithContext } };
+    const no_encode: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .decode = noPayloads, .decodeWithContext = noPayloadsWithContext } };
+    const no_decode: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = noPayloadsWithContext } };
+    const neither: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{} };
+    try codecsRejection(&.{ plain, context_only, mixed }, &r);
+    try expectRejected(codecsRejection(&.{ plain, no_encode }, &r), &r, "Options.codecs[1] sets neither encode nor encodeWithContext");
+    try expectRejected(codecsRejection(&.{no_decode}, &r), &r, "Options.codecs[0] sets neither decode nor decodeWithContext");
+    try expectRejected(codecsRejection(&.{ context_only, mixed, neither }, &r), &r, "Options.codecs[2] sets neither encode nor encodeWithContext");
+
+    // Client.init and Client.connect reject it before connecting, and log why.
+    var sink: @import("worker/test_support.zig").RecordingSink = .{};
+    defer sink.deinit();
+    try testing.expectError(error.InvalidOptions, Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .codecs = &.{no_decode} }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "creating a client for 127.0.0.1:1 failed: Options.codecs[0] sets neither decode nor decodeWithContext", &.{}));
+    try testing.expectError(error.InvalidOptions, Client.connect(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .codecs = &.{neither} }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "connecting to 127.0.0.1:1 failed: Options.codecs[0] sets neither encode nor encodeWithContext", &.{}));
+    var ok = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = &.{context_only} });
+    ok.close();
 }
 
 test "Options.worker_heartbeat_interval reaches the client's sdk-core runtime" {

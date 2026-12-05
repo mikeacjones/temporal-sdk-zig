@@ -172,8 +172,6 @@ const EndpointKeyCodec = struct {
 
     fn codec(c: *const EndpointKeyCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(c), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -207,14 +205,6 @@ const EndpointKeyCodec = struct {
             if (!std.mem.eql(u8, key, keyFor(context))) return error.CodecFailed;
         }
         return out;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
-    }
-
-    fn decode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return decodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 };
 // end-example

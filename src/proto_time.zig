@@ -147,6 +147,15 @@ pub fn timestampToProtoChecked(t: ?std.Io.Timestamp) error{OutOfRange}!?pb.Times
     return timestampToProto(v);
 }
 
+/// Writes `t` in UTC as RFC 3339: "YYYY-MM-DDTHH:MM:SSZ", with 3, 6 or 9 fraction digits
+/// when the nanoseconds are not zero (the fewest of those that is exact). The text is a slice
+/// of `buf`; nothing is allocated. `error.OutOfRange` before 0001-01-01T00:00:00Z
+/// (`min_timestamp`) or after 9999-12-31T23:59:59.999999999Z (`max_timestamp`).
+pub fn formatIoTimestamp(t: std.Io.Timestamp, buf: *[timestamp_text_max]u8) error{OutOfRange}![]const u8 {
+    if (t.nanoseconds < min_timestamp.nanoseconds or t.nanoseconds > max_timestamp.nanoseconds) return error.OutOfRange;
+    return formatTimestamp(timestampToProto(t).?, buf);
+}
+
 /// The protobuf value as std.Io's type, or null for null. Exact, with no rounding and no
 /// range check: i64 seconds times 10^9 plus i32 nanos always fits i96, so this never fails or
 /// panics, whatever the server or core sends. `seconds` and `nanos` are added as they are, so
@@ -261,6 +270,36 @@ test "formatTimestamp refuses a Timestamp outside protobuf's range" {
         .{ .nanos = 1_000_000_000 },
         .{ .nanos = std.math.minInt(i32) },
     }) |t| try testing.expectError(error.OutOfRange, formatTimestamp(t, &buf));
+}
+
+fn expectFormatIo(want: []const u8, nanoseconds: i96) !void {
+    var buf: [timestamp_text_max]u8 = undefined;
+    try testing.expectEqualStrings(want, try formatIoTimestamp(.{ .nanoseconds = nanoseconds }, &buf));
+}
+
+test "formatIoTimestamp writes a std.Io.Timestamp as RFC 3339" {
+    const s: i96 = 1_596_069_003 * std.time.ns_per_s;
+    try expectFormatIo("1970-01-01T00:00:00Z", 0);
+    try expectFormatIo("2020-07-30T00:30:03Z", s);
+    try expectFormatIo("2020-07-30T00:30:03.082Z", s + 82_000_000);
+    try expectFormatIo("2020-07-30T00:30:03.082421Z", s + 82_421_000);
+    try expectFormatIo("2020-07-30T00:30:03.082421843Z", s + 82_421_843);
+    try expectFormatIo("2020-07-30T00:30:03.000000001Z", s + 1);
+    try expectFormatIo("1970-01-01T00:00:00.000000001Z", 1);
+    try expectFormatIo("1969-12-31T23:59:59.999999999Z", -1);
+    try expectFormatIo("1969-12-31T23:59:58.500Z", -1_500_000_000);
+    try expectFormatIo("0001-01-01T00:00:00Z", min_timestamp.nanoseconds);
+    try expectFormatIo("9999-12-31T23:59:59.999999999Z", max_timestamp.nanoseconds);
+}
+
+test "formatIoTimestamp refuses a std.Io.Timestamp outside protobuf's range" {
+    var buf: [timestamp_text_max]u8 = undefined;
+    for ([_]i96{
+        min_timestamp.nanoseconds - 1,
+        max_timestamp.nanoseconds + 1,
+        std.math.minInt(i96),
+        std.math.maxInt(i96),
+    }) |ns| try testing.expectError(error.OutOfRange, formatIoTimestamp(.{ .nanoseconds = ns }, &buf));
 }
 
 test "the protobuf Duration and Timestamp conversions clamp going out and are exact coming in" {

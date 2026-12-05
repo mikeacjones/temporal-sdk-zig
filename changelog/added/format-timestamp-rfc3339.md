@@ -1,0 +1,2 @@
+`converter.formatTimestamp` writes a `std.Io.Timestamp` as RFC 3339 UTC text, such as `2026-06-21T09:30:45.250Z`, into a caller's buffer of `converter.timestamp_text_max` bytes, without allocating, and returns `error.OutOfRange` outside 0001-01-01 to 9999-12-31.
+A `converter.PayloadCodec` may set only `encodeWithContext` and `decodeWithContext`: calls without a context reach them with an empty `converter.Context`.

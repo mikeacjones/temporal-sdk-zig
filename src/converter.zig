@@ -171,6 +171,14 @@ pub const durationToProto = proto_time.durationToProtoChecked;
 /// `nanos` is in [0, 999_999_999] (floor division). `error.OutOfRange` before
 /// 0001-01-01T00:00:00Z or after 9999-12-31T23:59:59.999999999Z; never panics.
 pub const timestampToProto = proto_time.timestampToProtoChecked;
+/// The longest text `formatTimestamp` writes (30): "9999-12-31T23:59:59.999999999Z".
+pub const timestamp_text_max = proto_time.timestamp_text_max;
+/// Writes a `std.Io.Timestamp` in UTC as RFC 3339: "YYYY-MM-DDTHH:MM:SSZ", with 3, 6 or 9
+/// fraction digits when the nanoseconds are not zero (the fewest of those that is exact). The
+/// text is a slice of `buf`; nothing is allocated and no clock is read, so it is safe in
+/// workflow code. `error.OutOfRange` before 0001-01-01T00:00:00Z or after
+/// 9999-12-31T23:59:59.999999999Z.
+pub const formatTimestamp = proto_time.formatIoTimestamp;
 const codec_handler = @import("converter/codec_handler.zig");
 pub const CodecHandler = codec_handler.CodecHandler;
 pub const CodecHandlerOptions = codec_handler.CodecHandlerOptions;
@@ -2392,4 +2400,10 @@ test "converter exposes the protobuf Duration and Timestamp conversions" {
     try testing.expectEqual(Timestamp{ .seconds = -1, .nanos = 500_000_000 }, (try timestampToProto(.{ .nanoseconds = -500_000_000 })).?);
     try testing.expectEqual(@as(?Timestamp, null), try timestampToProto(null));
     try testing.expectError(error.OutOfRange, timestampToProto(.{ .nanoseconds = proto_time.min_timestamp.nanoseconds - 1 }));
+}
+
+test "converter.formatTimestamp writes a std.Io.Timestamp as RFC 3339" {
+    var buf: [timestamp_text_max]u8 = undefined;
+    try testing.expectEqualStrings("2024-02-29T12:00:00.250Z", try formatTimestamp(.{ .nanoseconds = 1_709_208_000 * std.time.ns_per_s + 250_000_000 }, &buf));
+    try testing.expectError(error.OutOfRange, formatTimestamp(.{ .nanoseconds = proto_time.max_timestamp.nanoseconds + 1 }, &buf));
 }
