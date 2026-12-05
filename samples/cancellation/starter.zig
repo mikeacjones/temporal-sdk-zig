@@ -75,7 +75,7 @@ fn waitForHeartbeat(client: *temporal.client.Client, gpa: std.mem.Allocator, io:
         _ = scratch.reset(.retain_capacity);
         const description = try client.describeWorkflow(scratch.allocator(), workflow_id, run_id);
         if (description.status != .running) return error.WorkflowNotRunning;
-        for (description.raw.pending_activities.items) |pending| {
+        for (description.pending_activities) |pending| {
             if (pending.last_heartbeat_time != null) return;
         }
         try io.sleep(.fromMilliseconds(500), .awake);

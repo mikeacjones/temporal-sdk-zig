@@ -162,7 +162,7 @@ pub fn controlStandaloneActivity(client: *temporal.client.Client, arena: Allocat
     try handle.unpause(.{ .reason = "go ahead" });
     const greeting = try handle.get(arena);
     const description = try handle.describe(arena);
-    std.log.info("{s}: {s}", .{ description.summary, @tagName(description.status) });
+    std.log.info("{s}: {s}", .{ description.summary, description.status.name() });
     if (description.heartbeat_details.len() > 0) {
         const progress = try description.heartbeat_details.get(u32, arena, 0);
         std.log.info("last progress: {d}", .{progress});
@@ -305,7 +305,12 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     defer run.deinit();
     const description = try client.describeWorkflow(arena, run.id, run.run_id);
     const history = try client.fetchHistory(arena, run.id, run.run_id);
-    std.log.info("{t}, {d} events", .{ description.status, history.events.items.len });
+    std.log.info("{s}, {d} events", .{ description.status.name(), history.events.items.len });
+    for (description.pending_activities) |pending| {
+        std.log.info("activity {s} ({s}): {s}, attempt {d}", .{ pending.activity_id, pending.activity_type, pending.state.name(), pending.attempt });
+    }
+    // A memo value of any type, as JSON text.
+    for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
 
     var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
     defer it.deinit();

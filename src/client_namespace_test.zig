@@ -196,8 +196,8 @@ test "reconnect on either client sharing a connection moves both" {
     const third = try b.currentConnection();
     try testing.expect(third.ptr != second.ptr);
     try testing.expectEqual(third.ptr, (try a.currentConnection()).ptr);
-    // The replaced connections stay open, once, until both clients close.
-    try testing.expectEqual(@as(usize, 2), a.shared.retired_connections.items.len);
+    // Nothing held the replaced connections, so each reconnect freed its own at once.
+    try testing.expectEqual(@as(usize, 0), a.shared.retired_connections.items.len);
     _ = try a.countWorkflows("");
     _ = try b.countWorkflows("");
 }

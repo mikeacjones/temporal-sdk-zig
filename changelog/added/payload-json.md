@@ -1,0 +1,1 @@
+`converter.payloadJsonAlloc` and `converter.Field.jsonAlloc` show a payload or a memo field of unknown type as JSON text: a JSON payload as stored, `null` for a null one, and anything else as an object with its encoding and base64 data.

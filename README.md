@@ -236,6 +236,8 @@ The SDK's public API is the `temporal` module: `temporal.client`, `temporal.work
 
 `temporal.client.Client` connects to one server and namespace. It starts and manages workflows, schedules, and standalone activities, and completes activities from outside a worker. Every handle it returns owns its IDs: free it with `deinit`.
 
+One client may be used from several threads at once: by the workers built on it, by their activities and Nexus handlers (`ctx.client()`), and by application threads. Every call that talks to the server (start, signal, query, update, describe, list and count, cancel, terminate and reset, history, schedules, worker deployments, standalone activities and Nexus operations, asynchronous activity completion and heartbeats, `checkHealth`, `callService`), and `reconnect`, `updateApiKey`, `updateHeaders`, `metrics`, `forNamespace` and `withRpcOptions`, is safe to make concurrently: each call allocates its own scratch memory and the connection is thread-safe. `close` is the exception: no call may be running on the client when it is closed, and it must not race `reconnect`. The handles and iterators a call returns are used by one thread at a time unless their own documentation says otherwise, and the arena passed to a call is the caller's and is not locked.
+
 #### Connecting
 
 `Client.connect` takes `client.Options`: address, namespace, TLS, API key, headers, retry policy, codecs, interceptors, and more. `client.loadOptions` reads them from a config file profile and the environment; `client.loadDefaultOptions` uses the default profile.
@@ -256,6 +258,7 @@ defer staging.close();
 Notes:
 - `connect` checks the connection. It returns `error.ConnectFailed`, `error.InvalidOptions`, or `error.RuntimeInitFailed` (sdk-core's runtime couldn't be created), logged with the reason, or `error.OutOfMemory`. Free the client with `close`.
 - `api_key` alone doesn't turn TLS on; `loadOptions` does for a profile with an API key or TLS settings, and returns `error.InvalidConfig`, logged, for a named profile that doesn't exist (in a config file or a missing one), a config file that exists but can't be read or parsed, a key `strict` rejects, a certificate given as both a path and data, a `TEMPORAL_TLS` other than `true`, `false`, `1` or `0` (in any case; an empty value too), or both `disable_file` and `disable_env` set. A missing config file without a named profile isn't an error: its defaults are used. TLS file paths are read on each connect, so `Client.reconnect` picks up rotated certificates.
+- The SDK doesn't apply a profile's `codec` (set `Options.codecs`, for example with `converter.RemoteCodec`) or `disable_host_verification` (the server's certificate is always verified). A profile that sets either still loads, and `loadOptions` logs a warning for each. `codec` is noticed wherever it is set, `TEMPORAL_CODEC_ENDPOINT` and `TEMPORAL_CODEC_AUTH` included; `disable_host_verification` from `TEMPORAL_TLS_DISABLE_HOST_VERIFICATION` and from a config given as `LoadOptions.config_data` or named by `LoadOptions.config_file` or `TEMPORAL_CONFIG_FILE`, but not from the config file at the default path, which loads without the warning.
 - `Options.rpc_timeout` (default 30 s) bounds each call, but not waits for a result. It also bounds `connect`: a server that hasn't answered by then, such as one that accepts the connection but never completes the TLS handshake, fails it with `error.ConnectFailed`, logged with the reason. `connect` copies `namespace` and `identity`; `codecs`, `logger`, `propagators`, `worker_interceptors`, and `interceptors` are borrowed and must outlive the client and its workers.
 - `Options.headers` are sent with every call. A name ending in `-bin` (any case) is a gRPC binary header, whose value may be any bytes (gRPC sends it base64-encoded); any other header's value must be visible ASCII, space, or tab. `connect`, `init`, and `reconnect` return `error.InvalidOptions`, logged with the header's name, for a value or name gRPC can't send or two names that differ only in case (a name repeated exactly sends its last value), whether the header was set in code or loaded from `TEMPORAL_GRPC_META_<NAME>` or a profile's `grpc_meta`.
 
@@ -308,6 +311,7 @@ Notes:
 - A first connection that fails is logged as a warning with the reason and leaves the client unconnected, so the next call tries again. `ensureConnected` and `currentConnection` return `error.ConnectFailed` (or `error.InvalidOptions` for a TLS file that can't be read), the client's other calls `error.RpcFailed`, and `Worker.run` `error.ConnectFailed`.
 - `updateApiKey` replaces the API key every later call sends, this client's and its workers'; empty sends none. `updateHeaders` replaces `Options.headers` the same way, the ASCII and the binary ones, and returns `error.InvalidOptions`, logged, for a name that isn't a gRPC header name or an ASCII header's value with bytes other than visible ASCII, space, and tab, leaving the headers unchanged. Calls already sent keep what they had. On a client that hasn't connected yet, they change what it connects with.
 - `Client.reconnect` connects again with its own `client.ConnectionOptions`, so after it the client sends that `api_key` and those `headers`, not those of earlier updates. On a client that hasn't connected yet, `reconnect` makes the first connection with its options, and calls waiting for a first connection get it; if that fails the client stays unconnected and keeps its own. `checkHealth` on such a client connects first. `close` frees a client whether it connected or not, without waiting on the network. If every call gave up on a first connection that sdk-core is still making (sdk-core gives it no deadline, and a server that never answers a TLS handshake keeps it going for good), sdk-core still uses the client's runtime, so `close` leaves the runtime and that attempt allocated for the rest of the process instead of freeing them. The same applies after a `connect` that gave up on its deadline, and after a `reconnect` that gave up on its: `reconnect` waits until `Options.rpc_timeout` (30 s without one) and then fails with `error.ConnectFailed`, logged, keeping the client's current connection (or leaving it unconnected). A client keeps at most 4 connection attempts in flight, counting the ones `reconnect` and first connections gave up on, and a `reconnect` beyond that fails at once with `error.ConnectFailed`, logged. A first connection never takes over an attempt a `reconnect` gave up on, since that one was made with the reconnect's options; when such attempts fill every slot, it fails at once with `error.ConnectFailed`, logged. sdk-core's logs stop reaching `Options.logger`, but a custom metrics handler stays in use by that runtime and must then outlive the process.
+- `reconnect` frees the connection it replaces once nothing holds it: at once on an idle client, otherwise when the calls still using it return. A connection from `currentConnection` must not be used after a later `reconnect`; code that uses a connection itself across one holds it with `Client.acquireConnection` and ends the hold with `Client.releaseConnection` (`acquireConnectionUnless` also stops waiting for a first connection once its stop flag is set, as `worker.Worker.run` uses it; `currentConnectionUnless` is deprecated). With sdk-core's log forwarding on (`Options.core_log_level` set, the default), the runtime keeps a freed connection's socket open until the last client sharing it closes; with `core_log_level = null` it closes when the connection is freed.
 
 A program that works in several namespaces of one server connects once: `Client.forNamespace` returns a client for another namespace that uses the existing client's connection and sdk-core runtime.
 
@@ -501,7 +505,7 @@ pub fn updateThenWait(client: *temporal.client.Client, arena: Allocator) ![]cons
 
 #### Describing, listing, cancelling, and terminating
 
-`Client.describeWorkflow` reports a run's status and times, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
+`Client.describeWorkflow` reports a run's status, times, memo, search attributes and pending activities, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
 
 <!-- example: client-manage -->
 ```zig
@@ -509,7 +513,12 @@ var run = try client.executeWorkflow(GreeterWorkflow, .{ .task_queue = "greeting
 defer run.deinit();
 const description = try client.describeWorkflow(arena, run.id, run.run_id);
 const history = try client.fetchHistory(arena, run.id, run.run_id);
-std.log.info("{t}, {d} events", .{ description.status, history.events.items.len });
+std.log.info("{s}, {d} events", .{ description.status.name(), history.events.items.len });
+for (description.pending_activities) |pending| {
+    std.log.info("activity {s} ({s}): {s}, attempt {d}", .{ pending.activity_id, pending.activity_type, pending.state.name(), pending.attempt });
+}
+// A memo value of any type, as JSON text.
+for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
 
 var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
 defer it.deinit();
@@ -519,7 +528,9 @@ std.log.info("{d} in all", .{try client.countWorkflows("WorkflowType = 'greeter'
 try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
 ```
 Notes:
-- Results are allocated from the arena passed in. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
+- Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
+- `pending_activities` lists the run's activities that haven't closed, in the server's order, as `client.PendingActivity`: the activity ID and type, its `state` (`client.PendingActivityState`, open like the statuses: `scheduled`, `started`, `cancel_requested`, `paused`, `pause_requested`), the current `attempt` (from 1), `last_heartbeat_time` (null before the first heartbeat), `last_failure_message` (null while no attempt has failed), and `raw`, the server's full record with the heartbeat details, timeouts and pause info.
+- Decode a memo value of a known type with `memoValue`. `converter.Field.jsonAlloc` (or `converter.payloadJsonAlloc` for a bare payload) shows a value whose type isn't known as JSON text: a JSON payload as stored, `null` for a null one, and anything else, such as binary data or a payload a codec left encoded, as `{"encoding":"...","data":"<base64>"}`. It fails only with `error.OutOfMemory`.
 - Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason.
 - A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.
@@ -613,7 +624,7 @@ try handle.pause("hold on");
 try handle.unpause(.{ .reason = "go ahead" });
 const greeting = try handle.get(arena);
 const description = try handle.describe(arena);
-std.log.info("{s}: {s}", .{ description.summary, @tagName(description.status) });
+std.log.info("{s}: {s}", .{ description.summary, description.status.name() });
 if (description.heartbeat_details.len() > 0) {
     const progress = try description.heartbeat_details.get(u32, arena, 0);
     std.log.info("last progress: {d}", .{progress});
@@ -651,7 +662,7 @@ pub fn finishGreeting(client: *temporal.client.Client, task_token: []const u8) !
 ```
 Notes:
 - Copy `ctx.info().task_token`: it is freed with the activity's other memory.
-- `failActivity`, `recordActivityHeartbeat` (true once cancellation is requested), and `reportActivityCancellation` cover the other outcomes; each has a `ById` variant taking `client.ActivityId`. Copy the workflow type and activity type into its `workflow_type` and `activity_type` from `ctx.info()` along with the IDs: a codec or converter that depends on the context needs them to match the worker's.
+- `failActivity`, `recordActivityHeartbeat` (its `ActivityHeartbeatResult` says whether cancellation was requested or the activity was paused or reset), and `reportActivityCancellation` cover the other outcomes; each has a `ById` variant taking `client.ActivityId`. Copy the workflow type and activity type into its `workflow_type` and `activity_type` from `ctx.info()` along with the IDs: a codec or converter that depends on the context needs them to match the worker's.
 - Each call returns `error.NotFound` once the activity is no longer waiting. Local activities can't complete asynchronously.
 
 #### Worker deployments
@@ -1804,7 +1815,8 @@ fn approve(client: *temporal.client.Client, token: []const u8) !void {
 
 Notes:
 - `completeAsync` returns `error.CompleteAsync`, so `errdefer`s still in scope run; do the hand-off in an inner block.
-- Finish with `Client.completeActivity`, `failActivity`, or `reportActivityCancellation` (by token, or `*ById`), and heartbeat with `recordActivityHeartbeat`, which returns true once cancellation is requested. All return `error.NotFound` once the activity is no longer waiting.
+- Finish with `Client.completeActivity`, `failActivity`, or `reportActivityCancellation` (by token, or `*ById`), and heartbeat with `recordActivityHeartbeat`, whose `ActivityHeartbeatResult` sets `cancel_requested` once cancellation is requested, and `paused` or `reset` once the activity was paused or reset: neither ends the attempt, and the server still accepts its result, so to give it up, fail it (`failActivity` with a retryable failure, which counts against the retry policy as the worker's `ActivityPause` failure does) rather than abandoning it, which leaves it open until its start-to-close timeout. All return `error.NotFound` once the activity is no longer waiting.
+- Experimental: `failActivityWithOptions` and `failActivityByIdWithOptions` take `ActivityCompletionOptions.last_heartbeat_details`, already-converted payloads (`(try converter.toPayloads(arena, .{progress})).items`) that the next attempt reads with `ctx.heartbeatDetails` in place of the last recorded heartbeat's.
 - The `*ById` calls take the workflow type and activity type in `client.ActivityId` (`workflow_type`, `activity_type`), for the converter context only. A context-sensitive codec or converter needs them: copy them from `ctx.info()` with the IDs. Left empty, the context's types are empty and won't match the worker's.
 - Experimental: an activity a Nexus handler started has `info().nexus_context` set (see [Payload codecs](#payload-codecs)). Hand a copy of it with the token, and pass it to `completeActivityWithOptions`, `failActivityWithOptions`, `reportActivityCancellationWithOptions` or `recordActivityHeartbeatWithOptions` as `ActivityCompletionOptions.nexus_context`, or as `ActivityId.nexus_context` to the `*ById` calls, so those payloads are converted with the caller's context as the worker would.
 - A local activity that returns `completeAsync` fails with the non-retryable type `LocalActivityCompleteAsync`.
@@ -3449,11 +3461,11 @@ fn greetStandalone(client: *temporal.client.Client, arena: std.mem.Allocator) ![
     defer handle.deinit();
     const result = try handle.get(arena);
     const description = try handle.describe(arena);
-    std.log.info("{s} through {s}: {t}", .{ description.operation, description.endpoint, description.status });
+    std.log.info("{s} through {s}: {s}", .{ description.operation, description.endpoint, description.status.name() });
 
     var it = try client.listNexusOperations("Endpoint = 'greeting-endpoint'", .{});
     defer it.deinit();
-    while (try it.next(arena)) |op| std.log.info("{s}: {t}", .{ op.operation_id, op.status });
+    while (try it.next(arena)) |op| std.log.info("{s}: {s}", .{ op.operation_id, op.status.name() });
     std.log.info("{d} operations", .{try client.countNexusOperations("Endpoint = 'greeting-endpoint'")});
     return result;
 }

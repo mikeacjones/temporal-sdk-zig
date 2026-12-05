@@ -731,6 +731,11 @@ pub const EncodedValue = struct {
 pub const Field = struct {
     name: []const u8,
     value: Payload,
+
+    /// The field's value as JSON text; see `payloadJsonAlloc`.
+    pub fn jsonAlloc(f: Field, arena: Allocator) error{OutOfMemory}![]const u8 {
+        return payloadJsonAlloc(arena, f.value);
+    }
 };
 
 /// Encodes each field of the struct `values` as a `Field`, in declaration order, so the
@@ -757,6 +762,33 @@ pub fn fieldValue(comptime T: type, arena: Allocator, fields: []const Field, nam
         if (std.mem.eql(u8, field.name, name)) return try fromPayload(T, arena, field.value);
     }
     return null;
+}
+
+/// `p` as JSON text, for showing a value whose type isn't known, such as a memo field. A
+/// `json/plain` or `json/protobuf` payload whose data is valid JSON gives its data as
+/// stored; `binary/null` gives `null`; anything else (binary data, an encoding a codec left,
+/// invalid JSON) gives the object `{"encoding":"<encoding>","data":"<standard base64 of the
+/// data>"}`, with an empty encoding for a payload that has none and each byte of an
+/// encoding that isn't UTF-8 shown as U+FFFD. Fails only for lack of memory. Memory comes
+/// from `arena`; the result may borrow `p`.
+pub fn payloadJsonAlloc(arena: Allocator, p: Payload) error{OutOfMemory}![]const u8 {
+    const encoding = encodingOf(p) orelse "";
+    if (std.mem.eql(u8, encoding, "binary/null")) return "null";
+    if (std.mem.eql(u8, encoding, "json/plain") or std.mem.eql(u8, encoding, "json/protobuf")) {
+        if (try std.json.validate(arena, p.data)) return p.data;
+    }
+    const shown = if (std.unicode.utf8ValidateSlice(encoding))
+        encoding
+    else
+        try std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(encoding)});
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.writeAll("{\"encoding\":") catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(shown, .{}, w) catch return error.OutOfMemory;
+    w.writeAll(",\"data\":\"") catch return error.OutOfMemory;
+    std.base64.standard.Encoder.encodeWriter(w, p.data) catch return error.OutOfMemory;
+    w.writeAll("\"}") catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// The header of an operation: named payloads sent alongside its arguments (a workflow
@@ -1427,6 +1459,56 @@ test "fields from a proto map keep wire order and decode by name" {
     try testing.expectEqualStrings("empty", fields[1].name);
     try testing.expectEqual(@as(usize, 0), fields[1].value.data.len);
     try testing.expectEqual(@as(usize, 0), (try fieldsFromMap(a, memo.fields.items[0..0])).len);
+}
+
+test "payloadJsonAlloc shows JSON payloads as stored, null as null, and anything else as its encoding and base64 data" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fields = try toFields(a, .{
+        .description = "nightly \"import\"",
+        .limits = .{ .max = 3, .tags = .{ "a", "b" } },
+        .owner = @as(?[]const u8, null),
+        .raw = Bytes{ .data = "\x00\xff" },
+        .message = proto.temporal.api.common.v1.WorkflowExecution{ .workflow_id = "w" },
+    });
+    try testing.expectEqualStrings("\"nightly \\\"import\\\"\"", try fields[0].jsonAlloc(a));
+    try testing.expectEqualStrings("{\"max\":3,\"tags\":[\"a\",\"b\"]}", try fields[1].jsonAlloc(a));
+    try testing.expectEqualStrings("null", try fields[2].jsonAlloc(a));
+    try testing.expectEqualStrings("{\"encoding\":\"binary/plain\",\"data\":\"AP8=\"}", try fields[3].jsonAlloc(a));
+    try testing.expectEqualStrings("json/protobuf", encodingOf(fields[4].value).?);
+    try testing.expectEqualStrings(fields[4].value.data, try fields[4].jsonAlloc(a));
+    // Data stored as JSON is returned as stored, whitespace included, borrowing the payload.
+    const spaced = try payloadOf(a, "json/plain", " [1, 2] ");
+    const spaced_json = try payloadJsonAlloc(a, spaced);
+    try testing.expectEqualStrings(" [1, 2] ", spaced_json);
+    try testing.expectEqual(spaced.data.ptr, spaced_json.ptr);
+
+    // JSON encodings whose data isn't one valid JSON value, non-UTF-8 text included.
+    inline for (.{ "", "{\"a\":", "1 2", "\"\xff\"", "nan" }) |bad| {
+        const p = try payloadOf(a, "json/plain", bad);
+        const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(bad.len));
+        const want = try std.fmt.allocPrint(a, "{{\"encoding\":\"json/plain\",\"data\":\"{s}\"}}", .{std.base64.standard.Encoder.encode(b64, bad)});
+        try testing.expectEqualStrings(want, try payloadJsonAlloc(a, p));
+    }
+    // An encoding a codec left, with characters JSON must escape.
+    try testing.expectEqualStrings(
+        "{\"encoding\":\"binary/\\\"encrypted\\\"\\n\",\"data\":\"c2VjcmV0\"}",
+        try payloadJsonAlloc(a, try payloadOf(a, "binary/\"encrypted\"\n", "secret")),
+    );
+    // An encoding that isn't UTF-8 still gives valid JSON.
+    const odd = try payloadJsonAlloc(a, try payloadOf(a, "x\xffy", ""));
+    try testing.expectEqualStrings("{\"encoding\":\"x\u{fffd}y\",\"data\":\"\"}", odd);
+    try testing.expect(try std.json.validate(a, odd));
+    // No encoding at all.
+    try testing.expectEqualStrings("{\"encoding\":\"\",\"data\":\"e30=\"}", try payloadJsonAlloc(a, .{ .data = "{}" }));
+}
+
+fn payloadOf(a: Allocator, encoding: []const u8, data: []const u8) !Payload {
+    var p: Payload = .{ .data = data };
+    try p.metadata.append(a, .{ .key = encoding_key, .value = encoding });
+    return p;
 }
 
 test "a header writes sorted fields that survive the wire and decode by name" {

@@ -53,9 +53,7 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to list activities: {t}", .{err});
         std.process.exit(1);
     }) |info| {
-        // The status enum is open, so a status from a newer server may have no name.
-        const status = std.enums.tagName(temporal.client.ActivityExecutionStatus, info.status) orelse "unknown";
-        std.log.info("\tActivityID: {s}, Type: {s}, Status: {s}", .{ info.activity_id, info.activity_type, status });
+        std.log.info("\tActivityID: {s}, Type: {s}, Status: {s}", .{ info.activity_id, info.activity_type, info.status.name() });
     }
 
     const count = client.countActivities(query) catch |err| {
