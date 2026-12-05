@@ -1324,8 +1324,12 @@ pub const Worker = struct {
     }
 
     /// Asks the core to evict every workflow run this worker has cached, and returns how many
-    /// runs it asked for. Each run is removed from the cache after its in-flight workflow task,
-    /// if one is being processed, and its next workflow task replays it from its history.
+    /// runs it asked for. Each run is removed from the cache, and its next workflow task replays
+    /// it from its history.
+    ///
+    /// Eviction does not wait for all of a run's in-flight work. A local activity that has not
+    /// completed when its run is evicted has no marker in the history, so it is executed again
+    /// when the run replays: like any local activity, it must be idempotent.
     ///
     /// Evictions are asynchronous: the call returns before the runs are gone. A run that
     /// becomes cached after the call is not affected. Returns 0 when the worker is not
