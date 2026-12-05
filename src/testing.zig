@@ -1358,8 +1358,10 @@ pub const ActivityEnvironment = struct {
     /// on a task of its own while this call waits for it; canceling the calling task cancels
     /// the activity, which sees `error.Canceled` with no `cancelReason`. Without a thread for
     /// that task it runs on the calling one, where `cancel` only sets the reason and wakes
-    /// `waitForWorkerStop`. Allocations through `ctx.allocator()` reach `arena` with cancels
-    /// blocked, as under a worker.
+    /// `waitForWorkerStop`. Every allocation the environment makes for the activity
+    /// (extracting the propagated values from `header`, the `ctx.propagated()` map, encoding a
+    /// dynamic activity's arguments) and every allocation through `ctx.allocator()` reach
+    /// `arena` with cancels blocked, as under a worker.
     pub fn executeActivityWith(env: *ActivityEnvironment, comptime Activity: type, receiver: ?*Activity.Receiver, args: Activity.Args, arena: Allocator) !Activity.Result {
         const Typed = struct {
             const Args = Activity.Args;
@@ -1397,8 +1399,9 @@ pub const ActivityEnvironment = struct {
 
     /// The body of the typed and dynamic calls. `Invoke` declares `Args`, the argument the
     /// activity receives; `prepare(ctx, arena, input) !Args`, run on this frame once the
-    /// context is built and before the activity's task starts; and `call(receiver, ctx, args)`.
-    fn runActivity(env: *ActivityEnvironment, comptime Invoke: type, activity_type: []const u8, receiver: ?*anyopaque, input: anytype, arena: Allocator) !CallResult(Invoke) {
+    /// context is built and before the activity's task starts, with the cancel-blocking
+    /// `arena` built over `caller_arena`; and `call(receiver, ctx, args)`.
+    fn runActivity(env: *ActivityEnvironment, comptime Invoke: type, activity_type: []const u8, receiver: ?*anyopaque, input: anytype, caller_arena: Allocator) !CallResult(Invoke) {
         var info = env.info;
         info.activity_type = activity_type;
         // The fields a worker adds, kept on this frame, which outlives the activity: building
@@ -1417,12 +1420,14 @@ pub const ActivityEnvironment = struct {
             // As a worker does for a standalone activity, which has no workflow.
             .context = if (info.workflow_id.len > 0) &context else context[0..3],
         } else .{};
-        // Blocks cancels around each of the activity's allocations, as a worker does, so an
-        // allocation cannot consume a cancel meant for the activity's next wait. On this
-        // frame, which outlives the activity; memory from it may be freed through `arena`.
-        var task_gpa: CancelBlockingAllocator = .{ .io = env.io, .backing = arena };
+        // Blocks cancels around each of the activity's allocations, and the setup allocations
+        // made on this frame for it, as a worker does, so an allocation cannot consume a cancel
+        // meant for the next wait. On this frame, which outlives the activity; memory from it
+        // may be freed through `caller_arena`, which must not be used below this point.
+        var task_gpa: CancelBlockingAllocator = .{ .io = env.io, .backing = caller_arena };
+        const arena = task_gpa.allocator();
         var ctx: activity.Context = .{
-            .arena = task_gpa.allocator(),
+            .arena = arena,
             .io_ = env.io,
             .info_ = info,
             .logger_ = logger,
@@ -3932,6 +3937,55 @@ const CancelProbeFixtures = struct {
         return gpa.dupe(u8, "allocated");
     }
     const Allocates = activity.Def("ProbeAllocates", allocates);
+
+    /// The state of `setupPropagator`'s propagator: what the probe counted during and after
+    /// extraction, and when the activity started.
+    const SetupProbe = struct {
+        probe: *CancelProbeAllocator,
+        extract_calls: usize = 0,
+        calls_after_extract: usize = 0,
+        calls_at_activity_start: usize = 0,
+    };
+
+    /// The `SetupProbe` the `Echo` activity records into.
+    var setup: ?*SetupProbe = null;
+
+    const tenant = propagation.key([]const u8, "x-probe-tenant");
+
+    fn inject(_: ?*anyopaque, _: Allocator, _: *const propagation.Values, _: *converter.HeaderWriter) error{OutOfMemory}!void {}
+
+    /// Allocates from the arena it is given and puts a value into the map, which allocates
+    /// through the map's own allocator.
+    fn extract(ptr: ?*anyopaque, arena: Allocator, _: converter.Header, values: *propagation.Values) converter.DecodeError!void {
+        const s: *SetupProbe = @ptrCast(@alignCast(ptr.?));
+        const before = s.probe.calls.load(.monotonic);
+        const value = try arena.dupe(u8, "tenant-a");
+        try values.put(tenant, value);
+        const after = s.probe.calls.load(.monotonic);
+        s.extract_calls = after - before;
+        s.calls_after_extract = after;
+    }
+    const setup_vtable: propagation.ContextPropagator.VTable = .{ .inject = inject, .extract = extract };
+
+    fn setupPropagator(s: *SetupProbe) propagation.ContextPropagator {
+        return .{ .ptr = s, .vtable = &setup_vtable };
+    }
+
+    /// Records when it started, then returns the length of its one argument.
+    fn echo(ctx: *activity.Context, args: converter.EncodedValues) !usize {
+        const s = setup.?;
+        s.calls_at_activity_start = s.probe.calls.load(.monotonic);
+        const text = try args.get([]const u8, ctx.allocator(), 0);
+        return text.len;
+    }
+    const Echo = activity.DynamicDef(echo);
+
+    /// Runs `Echo` with one argument. The test calls it on a task of its own: on a thread
+    /// that is not a task, `swapCancelProtection` keeps nothing and always returns
+    /// `.unblocked`, so the probe could not tell blocked from unblocked there.
+    fn runEcho(env: *ActivityEnvironment, arena: Allocator) !usize {
+        return env.executeDynamicActivity(Echo, "ProbeEcho", .{"twelve chars"}, arena);
+    }
 };
 
 test "ActivityEnvironment blocks cancels around each allocation the activity makes" {
@@ -3944,6 +3998,33 @@ test "ActivityEnvironment blocks cancels around each allocation the activity mak
     try testing.expectEqualStrings("allocated", result);
     // alloc, resize or remap (or an alloc and a free if neither grows in place), free, alloc.
     try testing.expect(probe.calls.load(.monotonic) >= 3);
+    try testing.expectEqual(@as(usize, 0), probe.unblocked.load(.monotonic));
+}
+
+test "ActivityEnvironment blocks cancels around the allocations it makes before the activity runs: extraction, the propagated map and argument encoding" {
+    const F = CancelProbeFixtures;
+    // The propagated map and the encoded arguments are never freed one by one.
+    var backing: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer backing.deinit();
+    var probe: CancelProbeAllocator = .{ .io = testing.io, .backing = backing.allocator() };
+    // The header is built outside the probe, so building it is not counted.
+    var header_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer header_arena.deinit();
+    var w: converter.HeaderWriter = .init(header_arena.allocator());
+    try w.set("x-probe-tenant", "tenant-a");
+    var state: F.SetupProbe = .{ .probe = &probe };
+    F.setup = &state;
+    defer F.setup = null;
+    var env: ActivityEnvironment = .init(testing.io);
+    env.header = w.header();
+    env.propagators = &.{F.setupPropagator(&state)};
+    var running = try testing.io.concurrent(F.runEcho, .{ &env, probe.allocator() });
+    const len = try running.await(testing.io);
+    try testing.expectEqual(@as(usize, 12), len);
+    // The allocation from the arena `extract` is given and the map's own allocation.
+    try testing.expect(state.extract_calls >= 2);
+    // Encoding the argument allocated through the probe before the activity started.
+    try testing.expect(state.calls_at_activity_start > state.calls_after_extract);
     try testing.expectEqual(@as(usize, 0), probe.unblocked.load(.monotonic));
 }
 
