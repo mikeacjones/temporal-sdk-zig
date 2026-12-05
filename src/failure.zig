@@ -202,8 +202,8 @@ pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{
 /// behind it, and on an x86_64 macOS runner it outlasted the activity's 10 s StartToClose
 /// timeout. With an instance of its own the SDK neither waits for nor holds std's mutex, and
 /// the worker starts loading it as it starts (`worker.zig`'s `warmDebugInfo`), on a thread
-/// beside its poll loops. A failed activity's trace doesn't wait for that read
-/// (`addressesTextIfLoaded`). It is never freed, like std's.
+/// beside its poll loops. The trace of a failed activity, workflow, signal handler or update
+/// doesn't wait for that read (`addressesTextIfLoaded`). It is never freed, like std's.
 var sdk_debug_info: if (std.debug.SelfInfo == void) void else std.debug.SelfInfo = if (std.debug.SelfInfo == void) {} else .init;
 
 /// Set once a call of `addressesText` has finished its lookups through `sdk_debug_info`.
@@ -216,7 +216,7 @@ var test_debug_info_unloaded: bool = false;
 /// `addressesText`, unless no read of the executable's debug info has ended in this process
 /// yet: then "" at once, without reading it or waiting for a read in progress. For code that
 /// must not be delayed by the process's first read, which takes seconds under load: a failed
-/// activity's completion.
+/// activity's completion and a workflow task's completion.
 pub fn addressesTextIfLoaded(arena: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
     if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return "";
     if (addresses.len == 0) return "";
@@ -1245,6 +1245,138 @@ test "an activity that fails while the executable's debug info is still loading 
         std.debug.print("the activity's failure arrived without its stack trace:\n{s}\n", .{trace});
         return error.TestUnexpectedResult;
     }
+}
+
+/// A workflow that fails, and an update that fails, while the executable's debug info is still
+/// being read for the first time. Its first test holds the SDK's reader as `SlowFirstRead`'s
+/// does. A workflow task completion that waited for the read outlasted the 10 s workflow task
+/// timeout under load: the server timed the task out, and attempt 2 ran the workflow code, and
+/// logged its error, a second time.
+const SlowFirstReadWorkflow = struct {
+    const workflow_mod = @import("workflow.zig");
+
+    const message = "refused: the order has no items";
+
+    /// Takes the attempt for the same reason as `SlowFirstRead.declined`: so that the linker
+    /// doesn't fold it into another leaf that only returns an error.
+    noinline fn empty(attempt: u32) error{EmptyOrder}!void {
+        if (attempt > 0) return error.EmptyOrder;
+    }
+
+    /// Logs once per non-replay execution, then fails.
+    fn refuse(ctx: *workflow_mod.Context) !void {
+        ctx.logger().err(message, .{});
+        try empty(ctx.info().attempt);
+    }
+    const Refuse = workflow_mod.Def("SlowFirstReadRefuse", refuse);
+
+    const Check = workflow_mod.UpdateDef("SlowFirstReadCheck", fn () void);
+    const Done = workflow_mod.SignalDef("SlowFirstReadDone", fn () void);
+
+    const State = struct {
+        done: bool = false,
+        attempt: u32,
+
+        fn check(s: *State) !void {
+            try empty(s.attempt);
+        }
+        fn finish(s: *State) void {
+            s.done = true;
+        }
+        fn finished(s: *State) bool {
+            return s.done;
+        }
+    };
+
+    /// Answers `Check` with a failure until `Done` arrives.
+    fn store(ctx: *workflow_mod.Context) !void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .attempt = ctx.info().attempt };
+        try ctx.setUpdateHandler(Check, s, State.check);
+        try ctx.setSignalHandler(Done, s, State.finish);
+        try ctx.await(s, State.finished);
+    }
+    const Store = workflow_mod.Def("SlowFirstReadStore", store);
+};
+
+test "a workflow that fails while the executable's debug info is still loading completes its task without waiting for it and logs once, and later failures carry their stack traces" {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
+    if (@errorReturnTrace() == null) return error.SkipZigTest;
+    const testing_mod = @import("testing.zig");
+    SlowFirstRead.held = .unset;
+    SlowFirstRead.seen = .unset;
+    SlowFirstRead.timed_out = false;
+    // An earlier test or worker may have ended a read already: answer as if none had.
+    test_debug_info_unloaded = true;
+    defer test_debug_info_unloaded = false;
+    // The workflow logs at error level, which fails a Zig test through `std.log`; the recorder
+    // keeps the records instead. It must outlive the environment.
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    const env = try testing_mod.WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .logger = recorder.sink() });
+    defer env.deinit();
+    try env.registerWorkflow(SlowFirstReadWorkflow.Refuse);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Where the reader's lock can be held, the read is also "in progress": a workflow task
+    // completion that waited for it would block until `hold_limit`, past the workflow task
+    // timeout, and the task's second attempt would run the workflow again.
+    var holder: ?std.Io.Future(void) = if (comptime DebugInfoLock.holdable) try testing.io.concurrent(SlowFirstRead.hold, .{}) else null;
+    defer if (holder) |*h| {
+        SlowFirstRead.seen.set(testing.io);
+        h.await(testing.io);
+    };
+    if (holder != null) try SlowFirstRead.held.wait(testing.io);
+    var failure: ?Failure = null;
+    try testing.expectError(error.WorkflowFailed, env.executeWorkflow(SlowFirstReadWorkflow.Refuse, .{}, a, &failure));
+    if (holder) |*h| {
+        SlowFirstRead.seen.set(testing.io);
+        h.await(testing.io);
+        holder = null;
+    }
+    if (SlowFirstRead.timed_out) {
+        std.debug.print("the workflow's failure waited for the debug info read\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(1, recorder.count(.err, SlowFirstReadWorkflow.message));
+    try testing.expectEqualStrings("", failure.?.stack_trace);
+
+    test_debug_info_unloaded = false;
+    // Ends a read, as the worker's own read does once it finishes.
+    _ = try addressesText(a, &.{@returnAddress()});
+    failure = null;
+    try testing.expectError(error.WorkflowFailed, env.executeWorkflow(SlowFirstReadWorkflow.Refuse, .{}, a, &failure));
+    const trace = failure.?.stack_trace;
+    if (std.mem.indexOf(u8, trace, "failure.zig:") == null or std.mem.indexOf(u8, trace, "empty") == null) {
+        std.debug.print("the workflow's failure arrived without its stack trace:\n{s}\n", .{trace});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an update that fails while the executable's debug info is still loading is answered without a stack trace" {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
+    if (@errorReturnTrace() == null) return error.SkipZigTest;
+    // An earlier test or worker may have ended a read already: answer as if none had.
+    test_debug_info_unloaded = true;
+    defer test_debug_info_unloaded = false;
+    const env = try @import("testing.zig").WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(SlowFirstReadWorkflow.Store);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(SlowFirstReadWorkflow.Store, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    var checked = try env.client.updateWorkflow(SlowFirstReadWorkflow.Check, run.id, run.run_id, .{}, .{});
+    defer checked.deinit();
+    try testing.expectError(error.UpdateFailed, checked.get(a));
+    try testing.expectEqualStrings("EmptyOrder", checked.failure().?.message);
+    try testing.expectEqualStrings("", checked.failure().?.stack_trace);
+    try env.client.signalWorkflow(SlowFirstReadWorkflow.Done, run.id, run.run_id, .{});
+    try env.getResult(SlowFirstReadWorkflow.Store, &run, a, null);
 }
 
 /// A worker stopped before it runs, while the executable's debug info is still being read for

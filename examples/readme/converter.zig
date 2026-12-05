@@ -429,6 +429,9 @@ test "converter: causes, kinds and stack traces of failures" {
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
+    // A failure's trace is empty until a read of the debug info has ended
+    // (`failure.addressesTextIfLoaded`): end one here rather than race the worker's own.
+    _ = try temporal.failure.addressesText(arena.allocator(), &.{@returnAddress()});
     var failure: ?temporal.failure.Failure = null;
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(Fulfill, .{"sku-1"}, arena.allocator(), &failure));
     try testing.expectEqualStrings("ReserveFailed for sku-1: warehouse offline", failure.?.message);

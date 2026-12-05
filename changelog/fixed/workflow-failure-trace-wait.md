@@ -1,0 +1,1 @@
+A workflow, signal handler or update that fails before the worker's first read of the executable's debug info has ended is now reported at once with an empty `stack_trace` instead of waiting for the read; under load the wait could outlast the workflow task timeout, so the task was retried and the workflow code ran, and logged, a second time.

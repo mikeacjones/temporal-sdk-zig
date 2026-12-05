@@ -234,9 +234,11 @@ pub const Options = struct {
     /// otherwise the stack trace is empty. A failure passed on unchanged (a future's failure,
     /// `ctx.failWith`) keeps its own. The first worker of a process reads the executable's
     /// debug info on a thread beside its poll loops (in a large Debug build, seconds), and
-    /// neither `run`, `stop` nor `deinit` waits for it. An activity (local activities
-    /// included) that fails before any read has ended is reported at once with an empty
-    /// `stack_trace`; for traces from the first failure, call
+    /// neither `run`, `stop` nor `deinit` waits for it. A failure built from an error a
+    /// workflow function, a signal handler or an update handler returned (update rejections
+    /// from a validator included), or an activity (local activities included), before any
+    /// read of the executable's debug info has ended in the process, is reported at once with
+    /// an empty `stack_trace`; for traces from the first failure, call
     /// `failure.addressesText(arena, &.{@returnAddress()})` before running the worker.
     failure_stack_traces: bool = true,
     /// Errors that fail the workflow task instead of the workflow when a workflow function,
@@ -716,12 +718,13 @@ pub const Worker = struct {
         const registered: Registered = .{ .workflows = w.hasWorkflows(), .activities = w.hasActivities(), .nexus = w.hasNexusServices() };
         try checkOptions(w.logger(), w.options, w.task_queue, registered);
         const strategy = try w.versioningStrategy();
-        // Read beside the worker, which polls without waiting for it: only a failed activity's
-        // stack trace needs it (`warmDebugInfo`). On a thread of its own, not a task of the
+        // Read beside the worker, which polls without waiting for it: only the stack traces of
+        // failures need it (`warmDebugInfo`). On a thread of its own, not a task of the
         // worker's Io: the read uses std's debug Io, and as a task it would hold one of the
         // `concurrent` slots of an Io the user limited while the poll loops and the first
-        // tasks need them all. Without a thread, failed activities don't read it: their
-        // traces stay empty until a later `run` starts the read or a workflow's failure reads it.
+        // tasks need them all. Without a thread, failures don't read it: the traces of failed
+        // activities, workflows, signal handlers and updates stay empty until a later `run`
+        // starts the read or something else calls `failure.addressesText`.
         if (w.readsDebugInfo()) DebugInfoRead.start();
         var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
@@ -2220,7 +2223,8 @@ const DebugInfoRead = struct {
     }
 
     /// Starts the read unless it is running or has ended. When the thread can't be spawned,
-    /// a later worker tries again; until a read ends, failed activities carry no stack trace.
+    /// a later worker tries again; until a read ends, failed activities, workflows, signal
+    /// handlers and updates carry no stack trace.
     fn start() void {
         if (debug_info_warm.load(.acquire)) return;
         lock();
@@ -2265,7 +2269,7 @@ const DebugInfoRead = struct {
 var test_worker_start_hold: ?*const fn () void = null;
 
 /// Reads the executable's debug info for stack traces (`failure.addressesText`), so failed
-/// activities get them. The first read loads and parses the debug info, and its time grows with
+/// activities, workflows, signal handlers and updates get them. The first read loads and parses the debug info, and its time grows with
 /// the executable and the machine's load: bead temporal-sdk-zig-d51.1.34 measured 0.6 s alone
 /// and 2.1 s within the unit tests on an Apple-silicon Mac in Debug, all of it on the failed
 /// activity's thread before its completion, and on an x86_64 macOS runner the activity's
@@ -2273,9 +2277,11 @@ var test_worker_start_hold: ?*const fn () void = null;
 /// thread of its own that takes no `concurrent` slot of the worker's Io, and polls without
 /// waiting for it: when `run` waited, bead temporal-sdk-zig-ww7 measured workers under
 /// `zig build samples-test` waiting 2.2 s on average and up to 9.4 s before their first poll,
-/// past the request deadline of a Nexus operation started beside them. An activity that
-/// fails before the read has ended doesn't wait for it, and goes without a stack trace
-/// (`failure.addressesTextIfLoaded`): waiting outlasted a 2 s heartbeat timeout.
+/// past the request deadline of a Nexus operation started beside them. An activity, workflow,
+/// signal handler or update that fails before the read has ended doesn't wait for it, and goes
+/// without a stack trace (`failure.addressesTextIfLoaded`): an activity's wait outlasted a 2 s
+/// heartbeat timeout, and a workflow task's the 10 s workflow task timeout, so the task's next
+/// attempt ran the workflow code, and logged, a second time.
 /// `DebugInfoRead` starts it and owns its thread.
 noinline fn warmDebugInfo() void {
     defer debug_info_warm.store(true, .release);
