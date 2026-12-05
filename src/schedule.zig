@@ -20,6 +20,7 @@ const proto_time = @import("proto_time.zig");
 const converter = @import("converter.zig");
 const search_attributes = @import("search_attributes.zig");
 const client_mod = @import("client.zig");
+const workflow = @import("workflow.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Duration = Io.Duration;
@@ -47,8 +48,10 @@ pub const Schedule = struct {
     state: State = .{},
 
     /// The schedule as the proto the server reads, allocated from `arena`. Fields of `base`
-    /// (the schedule as described) that `Schedule` doesn't carry, such as a workflow's retry
-    /// policy or header, are kept, so a read-modify-write doesn't drop them.
+    /// (the schedule as described) that `Schedule` doesn't carry, such as the start action's
+    /// cron schedule or user metadata, are kept, so a read-modify-write doesn't drop them.
+    /// The start action's retry policy, priority and header come from the action: null or
+    /// empty clears them.
     pub fn toProto(s: Schedule, arena: Allocator, base: ?pb.Schedule) error{OutOfMemory}!pb.Schedule {
         const b = base orelse pb.Schedule{};
         var out = b;
@@ -215,6 +218,12 @@ pub const StartWorkflowAction = struct {
     memo: []const converter.Field = &.{},
     /// Read a value with `search_attributes.get(arena, key)`.
     search_attributes: search_attributes.View = .{},
+    /// Null uses the server's default policy.
+    retry_policy: ?workflow.RetryPolicy = null,
+    /// Null uses the server's defaults.
+    priority: ?workflow.Priority = null,
+    /// Fields put into each started workflow's header as given: header fields skip the payload codecs.
+    header: converter.Header = .{},
 
     fn toProto(sw: StartWorkflowAction, arena: Allocator, base: ?proto.temporal.api.workflow.v1.NewWorkflowExecutionInfo) error{OutOfMemory}!proto.temporal.api.workflow.v1.NewWorkflowExecutionInfo {
         var out = base orelse proto.temporal.api.workflow.v1.NewWorkflowExecutionInfo{};
@@ -233,6 +242,9 @@ pub const StartWorkflowAction = struct {
             out.memo = memo;
         }
         out.search_attributes = if (sw.search_attributes.len() > 0) try sw.search_attributes.toProto(arena) else null;
+        out.retry_policy = if (sw.retry_policy) |rp| try retryPolicyToProto(arena, rp) else null;
+        out.priority = if (sw.priority) |p| .{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight } else null;
+        out.header = if (sw.header.fields.len > 0) .{ .fields = try sw.header.toEntries(common.Header.FieldsEntry, arena) } else null;
         return out;
     }
 
@@ -247,9 +259,32 @@ pub const StartWorkflowAction = struct {
             .task_timeout = proto_time.durationFromProto(sw.workflow_task_timeout),
             .memo = if (sw.memo) |m| try converter.fieldsFromMap(arena, m.fields.items) else &.{},
             .search_attributes = try .fromProto(arena, sw.search_attributes),
+            .retry_policy = if (sw.retry_policy) |rp| retryPolicyFromProto(rp) else null,
+            .priority = if (sw.priority) |p| if (p.priority_key == 0 and p.fairness_key.len == 0 and p.fairness_weight == 0) null else .{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight } else null,
+            .header = if (sw.header) |h| try converter.Header.fromEntries(arena, h.fields.items) else .{},
         };
     }
 };
+
+fn retryPolicyToProto(arena: Allocator, rp: workflow.RetryPolicy) error{OutOfMemory}!common.RetryPolicy {
+    return .{
+        .initial_interval = proto_time.durationToProto(rp.initial_interval),
+        .backoff_coefficient = rp.backoff_coefficient,
+        .maximum_interval = proto_time.durationToProto(rp.maximum_interval),
+        .maximum_attempts = rp.maximum_attempts,
+        .non_retryable_error_types = .fromOwnedSlice(try arena.dupe([]const u8, rp.non_retryable_error_types)),
+    };
+}
+
+fn retryPolicyFromProto(rp: common.RetryPolicy) workflow.RetryPolicy {
+    return .{
+        .initial_interval = proto_time.durationFromProto(rp.initial_interval),
+        .backoff_coefficient = rp.backoff_coefficient,
+        .maximum_interval = proto_time.durationFromProto(rp.maximum_interval),
+        .maximum_attempts = rp.maximum_attempts,
+        .non_retryable_error_types = rp.non_retryable_error_types.items,
+    };
+}
 
 /// How each workflow a schedule starts is started. A duration longer than protobuf can carry
 /// (about 10,000 years), such as `Duration.max`, is sent as the longest one it can; a
@@ -266,6 +301,12 @@ pub const StartWorkflowOptions = struct {
     /// Built with `search_attributes.Key.set`; unsets are ignored. The server adds
     /// `scheduled_start_time` and `scheduled_by_id` to each start.
     search_attributes: []const search_attributes.Update = &.{},
+    /// Null uses the server's default policy.
+    retry_policy: ?workflow.RetryPolicy = null,
+    /// Null uses the server's defaults.
+    priority: ?workflow.Priority = null,
+    /// Fields put into each started workflow's header as given: header fields skip the payload codecs.
+    header: converter.Header = .{},
 };
 
 /// An action that starts `Workflow` (a `workflow.Def`) with `args`. Arguments and search
@@ -288,6 +329,9 @@ pub fn startWorkflowByName(arena: Allocator, workflow_type: []const u8, args: an
         .task_timeout = options.task_timeout,
         .memo = options.memo,
         .search_attributes = try .fromProto(arena, attributes),
+        .retry_policy = options.retry_policy,
+        .priority = options.priority,
+        .header = options.header,
     } };
 }
 
@@ -371,6 +415,11 @@ pub const Update = struct {
     schedule: Schedule,
     /// Replaces the schedule's search attributes; null keeps them.
     search_attributes: ?[]const search_attributes.Update = null,
+    /// Replaces the schedule's memo; null leaves it as it is. Build with `converter.toFields`.
+    /// The new memo replaces the old one as a whole: a key it leaves out is removed. Only a
+    /// schedule kept by the server's CHASM scheduler takes it; the workflow-backed scheduler
+    /// refuses it, and `update` returns `error.RpcFailed` (logged).
+    memo: ?[]const converter.Field = null,
 };
 
 pub const ListOptions = struct {
@@ -620,7 +669,8 @@ test "a schedule survives a round trip through its proto, keeping fields it does
     const encoded = try s.toProto(a, base);
     const sw = encoded.action.?.start_workflow.?;
     try testing.expectEqualStrings("kept", sw.cron_schedule);
-    try testing.expectEqual(@as(i32, 3), sw.retry_policy.?.maximum_attempts);
+    // The action carries the retry policy, so the action's null clears `base`'s.
+    try testing.expectEqual(null, sw.retry_policy);
     try testing.expectEqualStrings("tzdata", encoded.spec.?.timezone_data);
     try testing.expectEqual(proto.temporal.api.enums.v1.ScheduleOverlapPolicy.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE, encoded.policies.?.overlap_policy);
     try testing.expect(encoded.state.?.limited_actions);
@@ -659,6 +709,69 @@ test "a schedule survives a round trip through its proto, keeping fields it does
     const unlimited = try Schedule.fromProto(a, try (Schedule{ .action = s.action, .spec = .{} }).toProto(a, null));
     try testing.expectEqual(@as(?u64, null), unlimited.state.remaining_actions);
     try testing.expectEqual(OverlapPolicy.unspecified, unlimited.policies.overlap);
+}
+
+test "a start action's retry policy, priority and header survive a round trip through its proto" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: converter.HeaderWriter = .init(a);
+    try w.put("tenant", try converter.toPayload(a, @as([]const u8, "acme")));
+    try w.put("region", try converter.toPayload(a, @as([]const u8, "eu")));
+    const action = try startWorkflowByName(a, "Report", .{}, .{
+        .id = "report",
+        .task_queue = "reports",
+        .retry_policy = .{
+            .initial_interval = .fromMilliseconds(1500),
+            .backoff_coefficient = 3,
+            .maximum_interval = .fromSeconds(60),
+            .maximum_attempts = 7,
+            .non_retryable_error_types = &.{ "Fatal", "Bad" },
+        },
+        .priority = .{ .priority_key = 2, .fairness_key = "tenant-a", .fairness_weight = 1.5 },
+        .header = w.header(),
+    });
+    var base: pb.Schedule = .{ .action = .{ .start_workflow = .{ .retry_policy = .{ .maximum_attempts = 99 }, .priority = .{ .priority_key = 9 } } } };
+    var hb: common.Header = .{};
+    try hb.fields.append(a, .{ .key = "old", .value = try converter.toPayload(a, @as([]const u8, "x")) });
+    base.action.?.start_workflow.?.header = hb;
+    const s: Schedule = .{ .action = action, .spec = .{} };
+
+    const sw = (try s.toProto(a, base)).action.?.start_workflow.?;
+    try testing.expectEqual(@as(i32, 7), sw.retry_policy.?.maximum_attempts);
+    try testing.expectEqual(@as(i32, 2), sw.priority.?.priority_key);
+    try testing.expectEqual(@as(usize, 2), sw.header.?.fields.items.len);
+
+    const back = (try Schedule.fromProto(a, try s.toProto(a, base))).action.start_workflow;
+    const rp = back.retry_policy.?;
+    try testing.expectEqual(@as(?Duration, .fromMilliseconds(1500)), rp.initial_interval);
+    try testing.expectEqual(@as(f64, 3), rp.backoff_coefficient);
+    try testing.expectEqual(@as(?Duration, .fromSeconds(60)), rp.maximum_interval);
+    try testing.expectEqual(@as(i32, 7), rp.maximum_attempts);
+    try testing.expectEqual(@as(usize, 2), rp.non_retryable_error_types.len);
+    try testing.expectEqualStrings("Fatal", rp.non_retryable_error_types[0]);
+    try testing.expectEqualStrings("Bad", rp.non_retryable_error_types[1]);
+    const p = back.priority.?;
+    try testing.expectEqual(@as(i32, 2), p.priority_key);
+    try testing.expectEqualStrings("tenant-a", p.fairness_key);
+    try testing.expectEqual(@as(f32, 1.5), p.fairness_weight);
+    try testing.expectEqual(@as(usize, 2), back.header.fields.len);
+    try testing.expectEqualStrings("acme", (try back.header.value([]const u8, a, "tenant")).?);
+    try testing.expectEqualStrings("eu", (try back.header.value([]const u8, a, "region")).?);
+    try testing.expectEqual(null, back.header.get("old"));
+
+    // Null and empty clear what `base` had, and an all-zero priority reads back as null.
+    var cleared = back;
+    cleared.retry_policy = null;
+    cleared.priority = null;
+    cleared.header = .{};
+    const none = (try (Schedule{ .action = .{ .start_workflow = cleared }, .spec = .{} }).toProto(a, base)).action.?.start_workflow.?;
+    try testing.expectEqual(null, none.retry_policy);
+    try testing.expectEqual(null, none.priority);
+    try testing.expectEqual(null, none.header);
+    var zero = none;
+    zero.priority = .{};
+    try testing.expectEqual(null, (try StartWorkflowAction.fromProto(a, zero)).priority);
 }
 
 test "times and durations beyond protobuf's range are clamped to its bounds" {

@@ -42,7 +42,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     for (description.search_attributes.fields) |field| {
-        std.log.info("Described search attribute: {s}={s}", .{ field.name, field.value.data });
+        const value = description.search_attributes.value(arena, field.name) catch |err| {
+            std.log.err("Unable to decode search attribute {s} of workflow {s}: {t}", .{ field.name, run.id, err });
+            std.process.exit(1);
+        };
+        std.log.info("Described search attribute: {s}={f}", .{ field.name, value.? });
     }
     const double = description.search_attributes.get(arena, searchattributes.custom_double_field) catch |err| {
         std.log.err("Unable to decode CustomDoubleField of workflow {s}: {t}", .{ run.id, err });
@@ -59,18 +63,9 @@ pub fn main(init: std.process.Init) !void {
         run.id,
         searchattributes.custom_int_field.name,
     });
-    var tries: usize = 0;
-    while (true) : (tries += 1) {
-        const count = client.countWorkflows(query) catch |err| {
-            std.log.err("Unable to count workflows matching \"{s}\": {t}", .{ query, err });
-            std.process.exit(1);
-        };
-        if (count == 1) break;
-        if (tries == 100) {
-            std.log.err("No workflow matched \"{s}\" after {d} tries", .{ query, tries });
-            std.process.exit(1);
-        }
-        try io.sleep(.fromMilliseconds(100), .awake);
-    }
+    client.waitForWorkflowCount(query, 1, .fromSeconds(10)) catch |err| {
+        std.log.err("No workflow matched \"{s}\": {t}", .{ query, err });
+        std.process.exit(1);
+    };
     std.log.info("Visibility query found the completed workflow with CustomIntField=2", .{});
 }

@@ -1,0 +1,1 @@
+`Client.countWorkflowsGrouped` counts the workflows matching a visibility query and, for a query with a GROUP BY clause such as `GROUP BY ExecutionStatus`, returns each group's values and count as a `client.WorkflowCount`.

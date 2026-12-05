@@ -1,0 +1,2 @@
+`WorkflowDescription` gains `versioning_behavior` and `deployment_version`, the behavior and the Worker Deployment Version of the run's latest workflow task, read from the description's versioning info.
+`WorkerDeploymentHandle.waitForVersionReady(build_id, options)` waits until a deployment lists a version and its workers poll a task queue for every kind of task in `deployment.VersionReadyOptions.types`, or returns `error.Timeout`; `deployment.Version.fromProto` is now public.

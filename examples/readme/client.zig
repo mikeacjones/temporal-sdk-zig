@@ -311,11 +311,24 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     }
     // A memo value of any type, as JSON text.
     for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
+    // A search attribute of any type, printed as text.
+    for (description.search_attributes.fields) |field| {
+        const value = try description.search_attributes.value(arena, field.name);
+        std.log.info("search attribute {s} = {f}", .{ field.name, value.? });
+    }
 
+    // Visibility lags a moment behind the start: wait until a query sees the run.
+    const this_run = try std.fmt.allocPrint(arena, "WorkflowId = '{s}'", .{run.id});
+    try client.waitForWorkflowCount(this_run, 1, .fromSeconds(10));
     var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
     defer it.deinit();
     while (try it.next(arena)) |info| std.log.info("running: {s}", .{info.workflow_id});
     std.log.info("{d} in all", .{try client.countWorkflows("WorkflowType = 'greeter'")});
+    const by_status = try client.countWorkflowsGrouped(arena, "WorkflowType = 'greeter' GROUP BY ExecutionStatus");
+    for (by_status.groups) |group| {
+        const status = try temporal.converter.fromPayload([]const u8, arena, group.values[0]);
+        std.log.info("{s}: {d}", .{ status, group.count });
+    }
 
     try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
     // end-example
@@ -396,6 +409,22 @@ pub fn overrideVersioning(client: *temporal.client.Client, arena: Allocator, wor
     // Back to the definition's behavior and the default priority.
     _ = try client.updateWorkflowExecutionOptions(arena, workflow_id, "", .{ .versioning_override = .remove, .priority = .{} });
     // end-example
+}
+
+pub fn describeGreetingsQueue(client: *temporal.client.Client, arena: Allocator) !temporal.client.TaskQueueDescription {
+    // example: client-describe-task-queue
+    // Who polls the task queue, how far behind it is, and where its deployment routes it.
+    // One call per type, workflow and activity by default.
+    const d = try client.describeTaskQueue(arena, "greetings", .{ .report_stats = true });
+    for (d.types) |t| {
+        for (t.pollers) |p| std.log.info("{t} poller {s}, build {s}", .{
+            t.type, p.identity, if (p.deployment_version) |v| v.build_id else "unversioned",
+        });
+        if (t.stats) |s| std.log.info("{t} backlog: {d} tasks, oldest {d} ms", .{ t.type, s.approximate_backlog_count, s.approximate_backlog_age.toMilliseconds() });
+    }
+    if (d.versioning_info) |v| std.log.info("current version: {s}", .{if (v.current) |c| c.build_id else "unversioned"});
+    // end-example
+    return d;
 }
 
 pub fn resetBefore(client: *temporal.client.Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, before: Io.Timestamp) ![]const u8 {
@@ -758,6 +787,10 @@ test "client: examples against a dev server" {
     try std.testing.expectEqualStrings("Hey, Mo!", try slow.get(arena));
 
     try manageWorkflows(&client, arena);
+    const described = try describeGreetingsQueue(&client, arena);
+    try std.testing.expectEqual(2, described.types.len);
+    // The workflows above ran on this worker, so it has polled for workflow tasks.
+    try std.testing.expect(described.typeInfo(.workflow).?.pollers.len > 0);
 
     var greeter = try client.executeWorkflow(GreeterWorkflow, .{ .id = "greeter-reset", .task_queue = "greetings" }, .{"Ada"});
     defer greeter.deinit();
