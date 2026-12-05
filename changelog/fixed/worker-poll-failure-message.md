@@ -1,0 +1,1 @@
+A `worker.Worker` whose polls fail more than once no longer leaks the earlier failure's message, and a later poll failure whose message can't be copied, or that ran out of memory, is now logged with its own error rather than an earlier failure's text.
