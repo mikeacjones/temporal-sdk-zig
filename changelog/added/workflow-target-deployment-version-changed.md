@@ -1,0 +1,1 @@
+**Experimental**: `workflow.Context.targetWorkerDeploymentVersionChanged` says whether the current workflow task reports that the Worker Deployment Version the run is routed to has changed, for example to continue a pinned run as new onto the new version.

@@ -281,6 +281,10 @@ continue_as_new_codec_fields: []const []const u8 = &.{},
 history_length: u32 = 0,
 history_size_bytes: u64 = 0,
 continue_as_new_suggested: bool = false,
+/// Whether the server reported that the Worker Deployment Version this run's tasks are routed
+/// to has changed since the run's version was set, from the latest activation that wasn't
+/// query-only.
+target_worker_deployment_version_changed: bool = false,
 /// Whether a workflow task of this run has completed before the current one, from the latest
 /// activation that wasn't query-only: the core reports the SDK version recorded in the run's
 /// earliest WorkflowTaskCompleted event (`last_sdk_version`), which the first completion writes
@@ -1095,6 +1099,7 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
         inst.history_length = act.history_length;
         inst.history_size_bytes = act.history_size_bytes;
         inst.continue_as_new_suggested = act.continue_as_new_suggested;
+        inst.target_worker_deployment_version_changed = act.target_worker_deployment_version_changed;
         inst.task_completed_before = act.last_sdk_version.len > 0;
         try inst.setDeploymentVersion(act.deployment_version_for_current_task);
     }
@@ -2864,6 +2869,13 @@ pub fn currentMetrics(inst: *Instance) metrics_mod.Handler {
     return inst.outboundNext().metrics(.{});
 }
 
+/// `ctx.patched` (`deprecated` false) and `ctx.deprecatePatch` (true): `patch`, through the
+/// outbound interceptors.
+pub fn patched(inst: *Instance, patch_id: []const u8, deprecated: bool) bool {
+    if (inst.outbound.len == 0) return inst.patch(patch_id, deprecated);
+    return inst.outboundNext().patched(.{ .patch_id = patch_id, .deprecated = deprecated });
+}
+
 /// Encodes `args` and schedules an activity through the outbound interceptors.
 pub fn executeActivity(inst: *Instance, activity_type: []const u8, options: workflow.ActivityOptions, args: anytype) workflow.ActivityFuture(converter.Payload) {
     if (inst.wio.refuse("executeActivity")) return .{ .ctx = &inst.ctx, .state = error.InvalidOptions };
@@ -4359,6 +4371,7 @@ const outbound_root: interceptor.WorkflowOutbound.VTable = .{
     .signalWithStartWorkflow = rootSignalWithStartWorkflow,
     .logger = rootLogger,
     .metrics = rootMetrics,
+    .patched = rootPatched,
 };
 
 fn rootExecuteActivity(ptr: *anyopaque, input: interceptor.ActivityInput, _: interceptor.WorkflowOutbound.Next) workflow.ActivityFuture(converter.Payload) {
@@ -4453,6 +4466,11 @@ fn rootLogger(ptr: *anyopaque, _: interceptor.LoggerInput, _: interceptor.Workfl
 fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.WorkflowOutbound.Next) metrics_mod.Handler {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
     return inst.metrics;
+}
+
+fn rootPatched(ptr: *anyopaque, input: interceptor.PatchInput, _: interceptor.WorkflowOutbound.Next) bool {
+    const inst: *Instance = @ptrCast(@alignCast(ptr));
+    return inst.patch(input.patch_id, input.deprecated);
 }
 
 /// The logger workflow code gets before the outbound interceptors: the run's `logger`, gated
@@ -4917,6 +4935,80 @@ test "patches: a replay with markers takes the recorded paths and versions" {
     try expectMarker(cmds[0], "p1", false);
     try expectMarker(cmds[1], "pricing@v1", false);
     try testing.expectEqualStrings("\"true true 1 1\"", cmds[2].variant.?.complete_workflow_execution.result.?.data);
+}
+
+/// Records each `ctx.patched` and `ctx.deprecatePatch` call it sees and passes it on.
+const PatchRecorder = struct {
+    seen: [8]interceptor.PatchInput = undefined,
+    count: usize = 0,
+    /// What the interceptor answers without calling `next`, when set.
+    answer: ?bool = null,
+
+    pub fn interceptWorkflow(r: *PatchRecorder, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+        return .{ .outbound = interceptor.WorkflowOutbound.from(PatchRecorder, r) };
+    }
+
+    pub fn patched(r: *PatchRecorder, input: interceptor.PatchInput, next: interceptor.WorkflowOutbound.Next) bool {
+        r.seen[r.count] = input;
+        r.count += 1;
+        return r.answer orelse next.patched(input);
+    }
+
+    fn expectSeen(r: *const PatchRecorder) !void {
+        // getVersion's "pricing@v2" never reaches the interceptor.
+        try testing.expectEqual(@as(usize, 3), r.count);
+        try testing.expectEqualStrings("p1", r.seen[0].patch_id);
+        try testing.expect(!r.seen[0].deprecated);
+        try testing.expectEqualStrings("p1", r.seen[1].patch_id);
+        try testing.expect(!r.seen[1].deprecated);
+        try testing.expectEqualStrings("old", r.seen[2].patch_id);
+        try testing.expect(r.seen[2].deprecated);
+    }
+};
+
+test "patches: an outbound interceptor sees each patched and deprecatePatch call, and passing them on changes nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    var first: PatchRecorder = .{};
+    const first_interceptors = [_]interceptor.Worker{.from(PatchRecorder, &first)};
+    const fresh = try create(testing.allocator, PatchesWf.registered, .{ .interceptors = &first_interceptors });
+    defer fresh.destroy();
+    const cmds = commandsOf(try runPatches(fresh, a, false, &.{}, workflow.default_version));
+    try first.expectSeen();
+    try testing.expectEqual(@as(usize, 4), cmds.len);
+    try expectMarker(cmds[0], "p1", false);
+    try expectMarker(cmds[1], "old", true);
+    try expectMarker(cmds[2], "pricing@v2", false);
+    try testing.expectEqualStrings("\"true true 2 2\"", cmds[3].variant.?.complete_workflow_execution.result.?.data);
+
+    var replay: PatchRecorder = .{};
+    const replay_interceptors = [_]interceptor.Worker{.from(PatchRecorder, &replay)};
+    const replayed = try create(testing.allocator, PatchesWf.registered, .{ .interceptors = &replay_interceptors });
+    defer replayed.destroy();
+    const replay_cmds = commandsOf(try runPatches(replayed, a, true, &.{ "p1", "pricing@v1" }, workflow.default_version));
+    try replay.expectSeen();
+    try testing.expectEqual(@as(usize, 3), replay_cmds.len);
+    try expectMarker(replay_cmds[0], "p1", false);
+    try expectMarker(replay_cmds[1], "pricing@v1", false);
+    try testing.expectEqualStrings("\"true true 1 1\"", replay_cmds[2].variant.?.complete_workflow_execution.result.?.data);
+}
+
+test "patches: an outbound interceptor's answer is what ctx.patched returns" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var refuse: PatchRecorder = .{ .answer = false };
+    const interceptors = [_]interceptor.Worker{.from(PatchRecorder, &refuse)};
+    const inst = try create(testing.allocator, PatchesWf.registered, .{ .interceptors = &interceptors });
+    defer inst.destroy();
+    const cmds = commandsOf(try runPatches(inst, a, false, &.{}, workflow.default_version));
+    try refuse.expectSeen();
+    // Answered without `next`: no patch marker is recorded, only getVersion's.
+    try testing.expectEqual(@as(usize, 2), cmds.len);
+    try expectMarker(cmds[0], "pricing@v2", false);
+    try testing.expectEqualStrings("\"false false 2 2\"", cmds[1].variant.?.complete_workflow_execution.result.?.data);
 }
 
 test "patches: getVersion fails the task for a recorded version below min_supported" {
@@ -13518,6 +13610,30 @@ test "continue-as-new: history length, size and suggestion follow each activatio
     try testing.expectEqual(@as(u32, 8), inst.ctx.historyLength());
     try testing.expectEqual(@as(u64, 800), inst.ctx.historySizeBytes());
     try testing.expect(inst.ctx.continueAsNewSuggested());
+}
+
+test "targetWorkerDeploymentVersionChanged follows each activation, but not a query-only one" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, Nap.registered, .{});
+    defer inst.destroy();
+
+    _ = try inst.activate(&try initActivation(a, "Nap", .{}), a);
+    try testing.expect(!inst.ctx.targetWorkerDeploymentVersionChanged());
+
+    var changed = try oneJob(a, .{ .signal_workflow = .{ .signal_name = "none" } });
+    changed.target_worker_deployment_version_changed = true;
+    _ = try inst.activate(&changed, a);
+    try testing.expect(inst.ctx.targetWorkerDeploymentVersionChanged());
+
+    // A query-only activation keeps the last workflow task's value.
+    const query = try oneJob(a, .{ .query_workflow = .{ .query_id = "q", .query_type = "none" } });
+    _ = try inst.activate(&query, a);
+    try testing.expect(inst.ctx.targetWorkerDeploymentVersionChanged());
+
+    _ = try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a);
+    try testing.expect(!inst.ctx.targetWorkerDeploymentVersionChanged());
 }
 
 test "task_completed_before follows the activation's last_sdk_version, but not a query-only one" {
