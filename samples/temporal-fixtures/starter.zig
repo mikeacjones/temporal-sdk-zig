@@ -116,10 +116,10 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         if (status != s.status) {
-            std.log.err("Workflow {s} has status {s}, not {s}", .{ s.id, statusName(status), statusName(s.status) });
+            std.log.err("Workflow {s} has status {s}, not {s}", .{ s.id, status.name(), s.status.name() });
             std.process.exit(1);
         }
-        std.log.info("{s} status={s} WorkflowID={s}", .{ s.label, statusName(status), s.id });
+        std.log.info("{s} status={s} WorkflowID={s}", .{ s.label, status.name(), s.id });
     }
 }
 
@@ -128,11 +128,6 @@ const fixture_names = blk: {
     for (std.meta.fieldNames(Fixture), 0..) |name, i| text = text ++ (if (i == 0) "" else ", ") ++ name;
     break :blk text;
 };
-
-/// The tag of `s`, or "unknown" for a status this SDK does not name.
-fn statusName(s: Status) []const u8 {
-    return std.enums.tagName(Status, s) orelse "unknown";
-}
 
 /// Describes the run every `poll_interval` until it has the status `s` is for, for up to
 /// `wait_limit`, and returns the status it last had. A run that has closed with another

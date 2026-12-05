@@ -67,6 +67,9 @@ pub const Options = struct {
     /// How many workflow runs the worker keeps in memory between workflow tasks. Over the
     /// limit, the least recently used run is evicted, and replayed from its history when its
     /// next task arrives. 0 disables the cache: every task replays its run from the start.
+    /// The cache belongs to this worker: each `Worker` has its own, and there is no
+    /// process-wide size, so code that sets one size for every worker sets this option on each.
+    /// `Worker.purgeWorkflowCache` empties the cache of a running worker.
     max_cached_workflows: u32 = 1000,
     /// How many workflow activations the worker processes at once, each on its own thread,
     /// for different runs.
@@ -234,9 +237,11 @@ pub const Options = struct {
     /// otherwise the stack trace is empty. A failure passed on unchanged (a future's failure,
     /// `ctx.failWith`) keeps its own. The first worker of a process reads the executable's
     /// debug info on a thread beside its poll loops (in a large Debug build, seconds), and
-    /// neither `run`, `stop` nor `deinit` waits for it. An activity (local activities
-    /// included) that fails before any read has ended is reported at once with an empty
-    /// `stack_trace`; for traces from the first failure, call
+    /// neither `run`, `stop` nor `deinit` waits for it. A failure built from an error a
+    /// workflow function, a signal handler or an update handler returned (update rejections
+    /// from a validator included), or an activity (local activities included), before any
+    /// read of the executable's debug info has ended in the process, is reported at once with
+    /// an empty `stack_trace`; for traces from the first failure, call
     /// `failure.addressesText(arena, &.{@returnAddress()})` before running the worker.
     failure_stack_traces: bool = true,
     /// Errors that fail the workflow task instead of the workflow when a workflow function,
@@ -400,9 +405,10 @@ pub const Worker = struct {
     nexus_services: std.StringHashMapUnmanaged(nexus.Registered) = .empty,
     /// The core workers while `run` is active, for `stop` on other threads: the task queue's,
     /// then with sessions, the session queue's and the host queue's.
-    /// Guards `core_ptrs`, `stop_requested`, `fatal`, `fatal_message` and the start outcome
-    /// (`run_generation`, `started_generation`, `start_failed`), which `stop` (any thread), the
-    /// poll loops, `waitUntilRunning` and `run` share.
+    /// Guards `core_ptrs`, `stop_requested`, `fatal`, `fatal_message`, `activity_runner`,
+    /// `workflow_cache` and the start outcome (`run_generation`, `started_generation`,
+    /// `start_failed`), which `stop` and `purgeWorkflowCache` (any thread), the poll loops,
+    /// `waitUntilRunning` and `run` share. Taken before `WorkflowRunner.mutex`, never after.
     stop_mutex: Io.Mutex = .init,
     core_ptrs: [3]?*bridge.c.TemporalCoreWorker = @splat(null),
     /// Set by `stop` only, and never cleared: a Worker the user stopped stays stopped.
@@ -410,6 +416,9 @@ pub const Worker = struct {
     /// The current run's activity runner, so `stop` can tell its activities the worker is
     /// stopping (`activity.Context.isWorkerStopping`). Guarded by `stop_mutex`.
     activity_runner: ?*ActivityRunner = null,
+    /// The current run's workflow runner and its core worker, while the workflow poll loop is
+    /// active, for `purgeWorkflowCache`. Guarded by `stop_mutex`.
+    workflow_cache: ?WorkflowCache = null,
     /// Set before `activity_runner` is told, by `stop`, by a poll failure (`shutDownRun`) and
     /// by a poll loop that couldn't start (`startFailed`); an activity starting later reads it,
     /// and so does `run` while its client makes its first connection. `run` resets it to
@@ -716,12 +725,13 @@ pub const Worker = struct {
         const registered: Registered = .{ .workflows = w.hasWorkflows(), .activities = w.hasActivities(), .nexus = w.hasNexusServices() };
         try checkOptions(w.logger(), w.options, w.task_queue, registered);
         const strategy = try w.versioningStrategy();
-        // Read beside the worker, which polls without waiting for it: only a failed activity's
-        // stack trace needs it (`warmDebugInfo`). On a thread of its own, not a task of the
+        // Read beside the worker, which polls without waiting for it: only the stack traces of
+        // failures need it (`warmDebugInfo`). On a thread of its own, not a task of the
         // worker's Io: the read uses std's debug Io, and as a task it would hold one of the
         // `concurrent` slots of an Io the user limited while the poll loops and the first
-        // tasks need them all. Without a thread, failed activities don't read it: their
-        // traces stay empty until a later `run` starts the read or a workflow's failure reads it.
+        // tasks need them all. Without a thread, failures don't read it: the traces of failed
+        // activities, workflows, signal handlers and updates stay empty until a later `run`
+        // starts the read or something else calls `failure.addressesText`.
         if (w.readsDebugInfo()) DebugInfoRead.start();
         var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
@@ -741,7 +751,7 @@ pub const Worker = struct {
             defer w.stop_mutex.unlock(w.io);
             w.waiting_for_connection = true;
         }
-        const connected = w.client.currentConnectionUnless(&w.stopping);
+        const connected = w.client.acquireConnectionUnless(&w.stopping);
         {
             w.stop_mutex.lockUncancelable(w.io);
             defer w.stop_mutex.unlock(w.io);
@@ -766,6 +776,11 @@ pub const Worker = struct {
                 },
             };
         };
+        // Held only until the cores are tracked: `trackWorker` moves them to a later
+        // `reconnect`'s connection, and a core keeps its own clone of the client, so holding it
+        // for the whole run would keep a retired connection alive.
+        var holding = true;
+        defer if (holding) w.client.releaseConnection(created_on);
         // Set once the finalizing below has run. A return before it frees cores that never
         // polled: they are shut down first, because `bridge.Runtime.release` may keep a freed
         // core worker, and one not shut down stays registered with the client.
@@ -799,6 +814,8 @@ pub const Worker = struct {
             try w.client.trackWorker(c.core.ptr, created_on);
             tracked += 1;
         }
+        w.client.releaseConnection(created_on);
+        holding = false;
         w.session_host = if (host) |*h| h else null;
         defer w.session_host = null;
         // Every activity loop feeds it; it is freed after they have all returned.
@@ -1183,7 +1200,14 @@ pub const Worker = struct {
     /// core after `w.gpa` has run out, or `run` never returns. A poll loop reports the
     /// refusal as a poll failure, which shuts the run down, so its later polls only drain
     /// the core; `freeUnpolledCore`, draining a core already shut down, polls again.
+    /// `message`, which holds `w.gpa` memory or null, is freed and set to null first, so after
+    /// the poll it holds that poll's failure text or null, never an earlier poll's: the polls
+    /// after a refusal never pass it to the bridge, which would otherwise clear it.
     fn pollCore(w: *Worker, core: bridge.Worker, poll: PollTask, message: ?*?[]u8, gpa_refused: *bool) PollError!?bridge.Worker.Polled {
+        if (message) |m| {
+            if (m.*) |text| w.gpa.free(text);
+            m.* = null;
+        }
         if (gpa_refused.*) return poll(core, std.heap.page_allocator, w.io, null);
         return poll(core, w.gpa, w.io, message) catch |err| {
             if (err == error.OutOfMemory) gpa_refused.* = true;
@@ -1299,6 +1323,28 @@ pub const Worker = struct {
         return w.fatal_message;
     }
 
+    /// Asks the core to evict every workflow run this worker has cached, and returns how many
+    /// runs it asked for. Each run is removed from the cache, and its next workflow task replays
+    /// it from its history.
+    ///
+    /// Eviction does not wait for all of a run's in-flight work. A local activity that has not
+    /// completed when its run is evicted has no marker in the history, so it is executed again
+    /// when the run replays: like any local activity, it must be idempotent.
+    ///
+    /// Evictions are asynchronous: the call returns before the runs are gone. A run that
+    /// becomes cached after the call is not affected. Returns 0 when the worker is not
+    /// running, has no registered workflows, or its cache is empty. Allocates nothing.
+    /// Safe to call from any thread, before, during or after `run`; do not call it from
+    /// workflow code.
+    pub fn purgeWorkflowCache(w: *Worker) usize {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        // Held across the requests: `workflowLoop` clears the field under this mutex before
+        // its runner and core are freed.
+        const cache = w.workflow_cache orelse return 0;
+        return cache.runner.requestEvictionOfAll(cache.core, w.io);
+    }
+
     const PollKind = enum { workflow, activity, nexus };
 
     /// Reports a failed poll from a poll loop: the core has already retried what it considers
@@ -1364,6 +1410,9 @@ pub const Worker = struct {
 
 // ---------------------------------------------------------------- workflows
 
+/// What `Worker.workflow_cache` publishes while the workflow poll loop runs.
+const WorkflowCache = struct { runner: *WorkflowRunner, core: bridge.Worker };
+
 fn workflowLoop(w: *Worker, core: bridge.Worker) void {
     var runner: WorkflowRunner = .{
         .gpa = w.gpa,
@@ -1387,6 +1436,18 @@ fn workflowLoop(w: *Worker, core: bridge.Worker) void {
         .send_versioning_behavior = if (w.options.deployment) |d| d.use_worker_versioning else false,
     };
     defer runner.deinit();
+    {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        w.workflow_cache = .{ .runner = &runner, .core = core };
+    }
+    // Runs before `runner.deinit` and before this loop returns (`run` frees the core only
+    // after that), so `purgeWorkflowCache` never reaches a freed runner or core.
+    defer {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        w.workflow_cache = null;
+    }
     var message: ?[]u8 = null;
     defer if (message) |m| w.gpa.free(m);
 
@@ -1532,6 +1593,18 @@ pub const WorkflowRunner = struct {
         var it = r.runs.iterator();
         while (it.next()) |kv| r.destroyRun(kv.key_ptr.*, kv.value_ptr.*);
         r.runs.deinit(r.gpa);
+    }
+
+    /// Asks `core` to evict every run in the cache, and returns how many it asked for. The
+    /// core copies each run ID and only queues the request, so this allocates nothing and
+    /// doesn't wait for the evictions, which arrive as activations. `core` must poll workflow
+    /// tasks. Safe to call from any thread while the runner is alive.
+    pub fn requestEvictionOfAll(r: *WorkflowRunner, core: bridge.Worker, io: Io) usize {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        var it = r.runs.keyIterator();
+        while (it.next()) |key| core.requestWorkflowEviction(key.*);
+        return r.runs.count();
     }
 
     fn destroyRun(r: *WorkflowRunner, key: []const u8, run: CachedRun) void {
@@ -2220,7 +2293,8 @@ const DebugInfoRead = struct {
     }
 
     /// Starts the read unless it is running or has ended. When the thread can't be spawned,
-    /// a later worker tries again; until a read ends, failed activities carry no stack trace.
+    /// a later worker tries again; until a read ends, failed activities, workflows, signal
+    /// handlers and updates carry no stack trace.
     fn start() void {
         if (debug_info_warm.load(.acquire)) return;
         lock();
@@ -2265,7 +2339,7 @@ const DebugInfoRead = struct {
 var test_worker_start_hold: ?*const fn () void = null;
 
 /// Reads the executable's debug info for stack traces (`failure.addressesText`), so failed
-/// activities get them. The first read loads and parses the debug info, and its time grows with
+/// activities, workflows, signal handlers and updates get them. The first read loads and parses the debug info, and its time grows with
 /// the executable and the machine's load: bead temporal-sdk-zig-d51.1.34 measured 0.6 s alone
 /// and 2.1 s within the unit tests on an Apple-silicon Mac in Debug, all of it on the failed
 /// activity's thread before its completion, and on an x86_64 macOS runner the activity's
@@ -2273,9 +2347,11 @@ var test_worker_start_hold: ?*const fn () void = null;
 /// thread of its own that takes no `concurrent` slot of the worker's Io, and polls without
 /// waiting for it: when `run` waited, bead temporal-sdk-zig-ww7 measured workers under
 /// `zig build samples-test` waiting 2.2 s on average and up to 9.4 s before their first poll,
-/// past the request deadline of a Nexus operation started beside them. An activity that
-/// fails before the read has ended doesn't wait for it, and goes without a stack trace
-/// (`failure.addressesTextIfLoaded`): waiting outlasted a 2 s heartbeat timeout.
+/// past the request deadline of a Nexus operation started beside them. An activity, workflow,
+/// signal handler or update that fails before the read has ended doesn't wait for it, and goes
+/// without a stack trace (`failure.addressesTextIfLoaded`): an activity's wait outlasted a 2 s
+/// heartbeat timeout, and a workflow task's the 10 s workflow task timeout, so the task's next
+/// attempt ran the workflow code, and logged, a second time.
 /// `DebugInfoRead` starts it and owns its thread.
 noinline fn warmDebugInfo() void {
     defer debug_info_warm.store(true, .release);
@@ -4591,6 +4667,54 @@ test "a poll the worker's allocator refuses is reported, and the polls after it 
     // Shut down and never polled, the core has nothing more to give: the poll returns null.
     try testing.expectEqual(null, try w.pollCore(core, bridge.Worker.pollActivityTask, null, &gpa_refused));
     try core.finalizeShutdown(testing.allocator, testing.io, null);
+}
+
+// The poll loops reuse one message slot, and a failed poll's text was written over it
+// without freeing the last one, so each failure after the first leaked the one before; a poll
+// that failed without a text of its own (its copy refused, or `w.gpa` refusing its cell) was
+// then logged with the earlier poll's text. A real core can't be made to fail a poll twice on
+// demand, so this drives `pollCore`, which owns the slot, with fake polls.
+test "pollCore leaves each failed poll's own message in the slot, or none, and leaks none" {
+    const Fake = struct {
+        // Writes over the slot without freeing it, as the bridge's writers did.
+        fn failWithText(_: bridge.Worker, gpa: Allocator, _: Io, failure: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            if (failure) |f| f.* = gpa.dupe(u8, "first") catch null;
+            return error.PollFailed;
+        }
+        fn failWithSecondText(_: bridge.Worker, gpa: Allocator, _: Io, failure: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            if (failure) |f| f.* = gpa.dupe(u8, "second") catch null;
+            return error.PollFailed;
+        }
+        // The core's message couldn't be copied.
+        fn failWithoutText(_: bridge.Worker, _: Allocator, _: Io, _: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            return error.PollFailed;
+        }
+        fn refuse(_: bridge.Worker, _: Allocator, _: Io, _: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            return error.OutOfMemory;
+        }
+    };
+    var w: Worker = undefined;
+    w.gpa = testing.allocator;
+    w.io = testing.io;
+    const core: bridge.Worker = undefined;
+    var message: ?[]u8 = null;
+    defer if (message) |m| testing.allocator.free(m);
+    var gpa_refused = false;
+
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectEqualStrings("first", message.?);
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithSecondText, &message, &gpa_refused));
+    try testing.expectEqualStrings("second", message.?);
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithoutText, &message, &gpa_refused));
+    try testing.expectEqual(null, message);
+
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectError(error.OutOfMemory, w.pollCore(core, Fake.refuse, &message, &gpa_refused));
+    try testing.expect(gpa_refused);
+    try testing.expectEqual(null, message);
+    // After the refusal the polls pass no slot, so it stays empty.
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectEqual(null, message);
 }
 
 /// An allocator that refuses one allocation, the first once `armed` is set, and gives every other
@@ -7239,6 +7363,83 @@ test "a full cache evicts a waiting run, which replays when signaled" {
     try client.signalWorkflow(CacheTest.Release, "cache-full-2", second.run_id, .{});
     try testing.expectEqualStrings("first", try first.get(arena.allocator()));
     try testing.expectEqualStrings("second", try second.get(arena.allocator()));
+}
+
+/// A workflow that counts how often its function is entered (a new instance, or a replay of
+/// the run from its history) and returns its name once released. Test-only global state.
+const PurgeTest = struct {
+    var entries: std.atomic.Value(usize) = .init(0);
+
+    fn countedWait(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        _ = entries.fetchAdd(1, .acq_rel);
+        return CacheTest.waitForRelease(ctx, name);
+    }
+    const CountedWait = workflow.Def("CountedWait", countedWait);
+
+    /// Waits until the run's history has a completed workflow task: its first task is done,
+    /// and the run is in the worker's cache.
+    fn waitForFirstTask(c: *client_mod.Client, id: []const u8, run_id: []const u8) !void {
+        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+        while (true) {
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const history = try c.fetchHistory(scratch.allocator(), id, run_id);
+            for (history.events.items) |event| switch (event.attributes orelse continue) {
+                .workflow_task_completed_event_attributes => return,
+                else => {},
+            };
+            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+    }
+};
+
+test "purgeWorkflowCache evicts a waiting run, which replays from history when signaled" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var w = try Worker.init(testing.allocator, testing.io, &client, "purge-cache", .{ .logger = sink.sink() });
+    defer w.deinit();
+    try w.registerWorkflow(PurgeTest.CountedWait);
+    // Not running yet: nothing is cached.
+    try testing.expectEqual(0, w.purgeWorkflowCache());
+    PurgeTest.entries.store(0, .release);
+    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+    var stopped = false;
+    defer if (!stopped) {
+        w.stop();
+        running.await(testing.io) catch {};
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var run = try client.executeWorkflow(PurgeTest.CountedWait, .{ .id = "purge-cache-1", .task_queue = "purge-cache" }, .{"purged"});
+    defer run.deinit();
+    defer client.terminateWorkflow("purge-cache-1", run.run_id, "test done") catch {};
+    try PurgeTest.waitForFirstTask(&client, "purge-cache-1", run.run_id);
+    try testing.expectEqual(1, PurgeTest.entries.load(.acquire));
+
+    try testing.expectEqual(1, w.purgeWorkflowCache());
+    try sink.waitFor("workflow run evicted from the cache", &.{ .{ .key = "run_id", .value = run.run_id }, .{ .key = "reason", .value = "LANG_REQUESTED" } }, .fromSeconds(30));
+    // Evicted: nothing left to purge.
+    try testing.expectEqual(0, w.purgeWorkflowCache());
+
+    // The signal's task rebuilds the run from its history: the workflow function runs again.
+    try client.signalWorkflow(CacheTest.Release, "purge-cache-1", run.run_id, .{});
+    try testing.expectEqualStrings("purged", try run.get(arena.allocator()));
+    try testing.expectEqual(2, PurgeTest.entries.load(.acquire));
+
+    // Stopped: the loop has unpublished its runner.
+    w.stop();
+    stopped = true;
+    try running.await(testing.io);
+    try testing.expectEqual(0, w.purgeWorkflowCache());
 }
 
 // The cache holds one run, not none: with max_cached_workflows = 0 the core requests a

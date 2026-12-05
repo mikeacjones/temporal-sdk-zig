@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     if (std.mem.eql(u8, description.run_id, trip_run.run_id) or description.status != .running) {
-        std.log.err("Workflow {s} wasn't restarted: its latest run is {s} ({t})", .{ trip_workflow_id, description.run_id, description.status });
+        std.log.err("Workflow {s} wasn't restarted: its latest run is {s} ({s})", .{ trip_workflow_id, description.run_id, description.status.name() });
         std.process.exit(1);
     }
     std.log.info("Trip workflow restarted in a new run RunID={s}", .{description.run_id});

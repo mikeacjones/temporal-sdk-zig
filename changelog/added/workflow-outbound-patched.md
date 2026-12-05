@@ -1,0 +1,1 @@
+`interceptor.WorkflowOutbound.patched` sees every `ctx.patched` and `ctx.deprecatePatch` call, as an `interceptor.PatchInput` with the patch ID and whether it is deprecated, and returns what `ctx.patched` returns.

@@ -73,9 +73,7 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to list Nexus operations: {t}", .{err});
         std.process.exit(1);
     }) |info| {
-        // The status enum is open, so a status from a newer server may have no name.
-        const status = std.enums.tagName(temporal.client.NexusOperationExecutionStatus, info.status) orelse "unknown";
-        std.log.info("\tOperationID: {s}, Operation: {s}, Status: {s}", .{ info.operation_id, info.operation, status });
+        std.log.info("\tOperationID: {s}, Operation: {s}, Status: {s}", .{ info.operation_id, info.operation, info.status.name() });
     }
 
     const count = client.countNexusOperations(query) catch |err| {

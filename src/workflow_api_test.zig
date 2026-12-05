@@ -4,6 +4,7 @@ const std = @import("std");
 const workflow = @import("workflow.zig");
 const activity = @import("activity.zig");
 const converter = @import("converter.zig");
+const failure_mod = @import("failure.zig");
 const interceptor = @import("interceptor.zig");
 const testing_ns = @import("testing.zig");
 const log = @import("log.zig");
@@ -744,10 +745,11 @@ const CurrentDetailsWorkflow = struct {
     fn run(ctx: *workflow.Context) ![]const u8 {
         const released = try ctx.allocator().create(bool);
         released.* = false;
+        // Before registering: an update buffered in the first task runs its handler there.
+        try ctx.setCurrentDetails("Waiting for **approval**");
         try ctx.setSignalHandler(ReleaseBlocked, released, release);
         try ctx.setUpdateHandler(Read, ctx, read);
         try ctx.setUpdateHandler(Set, ctx, set);
-        try ctx.setCurrentDetails("Waiting for **approval**");
         try ctx.await(released, isReleased);
         return "released";
     }
@@ -1449,6 +1451,75 @@ test "WorkflowReplayer replays mutableSideEffect histories without calling its f
 
 // ---------------------------------------------------------------- workflow-local variables
 
+/// The workflow function awaits an activity that fails and stores its result; the update
+/// handler returns that stored error without awaiting the future itself.
+const StoredActivityError = struct {
+    const Decline = activity.Def("stored_error_decline", struct {
+        fn decline(ctx: *activity.Context) !void {
+            return ctx.fail(.{ .message = "card declined", .type = "Declined", .non_retryable = true });
+        }
+    }.decline);
+    const Read = workflow.UpdateDef("stored_error_read", fn () void);
+    const Finish = workflow.SignalDef("stored_error_finish", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        result: ?workflow.ActivityError!void = null,
+        done: bool = false,
+
+        fn hasResult(s: *State) bool {
+            return s.result != null;
+        }
+        fn read(s: *State) !void {
+            try s.ctx.await(s, hasResult);
+            return s.result.?;
+        }
+        fn finish(s: *State) void {
+            s.done = true;
+        }
+        fn isDone(s: *State) bool {
+            return s.done;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) !void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setUpdateHandler(Read, s, State.read);
+        try ctx.setSignalHandler(Finish, s, State.finish);
+        s.result = ctx.executeActivity(Decline, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
+        try ctx.await(s, State.isDone);
+    }
+    const Def = workflow.Def("stored_error_workflow", run);
+};
+
+test "workflow: an update handler returning an activity error the workflow function awaited is rejected with that activity's failure" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(StoredActivityError.Def);
+    try env.registerActivity(StoredActivityError.Decline);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(StoredActivityError.Def, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+
+    var why: ?failure_mod.Failure = null;
+    try testing.expectError(error.UpdateFailed, env.updateWorkflow(StoredActivityError.Read, a, run.id, .{}, &why));
+    // The activity's failure, not a bare "ActivityFailed": its activity failure info, with
+    // the activity's own failure as the cause.
+    try testing.expect(why.?.failure_info.? == .activity_failure_info);
+    try testing.expect(!std.mem.eql(u8, why.?.message, "ActivityFailed"));
+    const cause = why.?.cause.?;
+    try testing.expectEqualStrings("card declined", cause.message);
+    try testing.expectEqualStrings("Declined", cause.failure_info.?.application_failure_info.type);
+
+    try env.signalWorkflow(StoredActivityError.Finish, run.id, .{});
+    // The result also replays the history.
+    try env.getResult(StoredActivityError.Def, &run, a, null);
+}
+
 const Instance = @import("workflow/Instance.zig");
 const proto = @import("proto.zig");
 const act_pb = proto.coresdk.workflow_activation;
@@ -1841,4 +1912,106 @@ test "LocalVar: the same name with another type whose @typeName is equal is anot
     // `big` was never set, so it reads its default, not the 1-byte box of `small` and the
     // arena memory after it.
     try testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xAA)), &LocalVarSameTypeName.big_read);
+}
+
+/// Fixtures for `ExternalFuture.cancel` and `Context.cancelExternalWorkflowWithOptions`.
+const ExternalCancel = struct {
+    const Approve = workflow.SignalDef("external_cancel_approve", fn (approver: []const u8) void);
+    const reason = "external_cancel: no longer needed";
+
+    const State = struct {
+        approver: ?[]const u8 = null,
+        fn approve(s: *State, approver: []const u8) void {
+            if (s.approver == null) s.approver = approver;
+        }
+        fn approved(s: *State) bool {
+            return s.approver != null;
+        }
+    };
+
+    /// Returns the first approver; canceled, returns error.Canceled.
+    fn waitForApproval(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{};
+        try ctx.setSignalHandler(Approve, s, State.approve);
+        try ctx.await(s, State.approved);
+        return s.approver.?;
+    }
+    const Target = workflow.Def("external_cancel_target", waitForApproval);
+
+    /// Signals "ann" and withdraws it before the task completes, so it is never sent; then
+    /// signals "bob". Returns "<ann's outcome> <bob's outcome>".
+    fn withdraw(ctx: *workflow.Context, workflow_id: []const u8) ![]const u8 {
+        const ann = ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"ann"});
+        ann.cancel();
+        ann.cancel(); // a second cancel changes nothing
+        const first: []const u8 = if (ann.get()) "delivered" else |err| @errorName(err);
+        try ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"bob"}).get();
+        return std.fmt.allocPrint(ctx.allocator(), "{s} delivered", .{first});
+    }
+    const Withdraw = workflow.Def("external_cancel_withdraw", withdraw);
+
+    /// Requests the cancellation of `workflow_id` with `reason`.
+    fn cancelWithReason(ctx: *workflow.Context, workflow_id: []const u8) !void {
+        const f = ctx.cancelExternalWorkflowWithOptions(workflow_id, "", .{ .reason = reason });
+        f.cancel(); // a cancellation request can't be withdrawn: this does nothing
+        try f.get();
+    }
+    const CancelWithReason = workflow.Def("external_cancel_with_reason", cancelWithReason);
+};
+
+test "workflow: SignalExternalFuture.cancel withdraws a signal not yet sent, get returns Canceled, and the run replays" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ExternalCancel.Target);
+    try env.registerWorkflow(ExternalCancel.Withdraw);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target = try env.startWorkflow(ExternalCancel.Target, .{}, .{});
+    defer target.deinit();
+    var run = try env.startWorkflow(ExternalCancel.Withdraw, .{}, .{target.id});
+    defer run.deinit();
+    try testing.expectEqualStrings("Canceled delivered", try env.getResult(ExternalCancel.Withdraw, &run, a, null));
+    // The withdrawn signal never reached the target: its first approver is "bob".
+    try testing.expectEqualStrings("bob", try env.getResult(ExternalCancel.Target, &target, a, null));
+
+    // Only "bob"'s signal is in the history, and the run replays it.
+    const history = try env.client.fetchHistory(a, run.id, run.run_id);
+    var initiated: usize = 0;
+    for (history.events.items) |event| switch (event.attributes orelse continue) {
+        .signal_external_workflow_execution_initiated_event_attributes => initiated += 1,
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), initiated);
+    var replayer: testing_ns.WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer replayer.deinit();
+    try replayer.registerWorkflow(ExternalCancel.Withdraw);
+    try replayer.replayHistory(history);
+}
+
+test "workflow: cancelExternalWorkflowWithOptions records the reason as the cause of the target's cancel request" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ExternalCancel.Target);
+    try env.registerWorkflow(ExternalCancel.CancelWithReason);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target = try env.startWorkflow(ExternalCancel.Target, .{}, .{});
+    defer target.deinit();
+    try env.executeWorkflow(ExternalCancel.CancelWithReason, .{target.id}, a, null);
+    try testing.expectError(error.WorkflowCanceled, env.getResult(ExternalCancel.Target, &target, a, null));
+
+    const history = try env.client.fetchHistory(a, target.id, target.run_id);
+    var cause: ?[]const u8 = null;
+    for (history.events.items) |event| switch (event.attributes orelse continue) {
+        .workflow_execution_cancel_requested_event_attributes => |e| cause = e.cause,
+        else => {},
+    };
+    // The server prefixes the requester: "Cancel requested by workflow with run id <id> with
+    // reason: <reason>".
+    try testing.expectStringEndsWith(cause.?, " with reason: " ++ ExternalCancel.reason);
 }

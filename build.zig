@@ -16,6 +16,9 @@ const core_lib_name = "libtemporalio_sdk_core_c_bridge.a";
 /// one `testing.TestServer` downloads unless `-Dtest-server-version` says otherwise. Move it
 /// forward when a newer release passes `zig build test` on Linux and macOS.
 const verified_test_server_version = "v1.41.1";
+/// The Temporal server image the Docker-backed tests (src/client_tls_test.zig) and
+/// tools/samples_runner.zig run, as `build_options.server_image`.
+const server_image = "temporalio/server:1.32.2";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -49,6 +52,7 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "test_server_version", test_server_version);
     build_options.addOption([]const u8, "version", manifest.version);
+    build_options.addOption([]const u8, "server_image", server_image);
 
     // A fetched package has neither the submodule nor samples/, so the steps that need them
     // exist only in a checkout.
@@ -1310,6 +1314,9 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         OutputCase.add(b, in.test_step, output_tool, "test runner shows a panicking test's log lines", TestRunnerFixture.build(b, "panics", runner), &.{
             "crashes", "1", "--has=p-line", "--has=the panics fixture panicked",
         });
+        OutputCase.add(b, in.test_step, output_tool, "test runner shows the record a panicking format method had begun", TestRunnerFixture.build(b, "panics_in_format", runner), &.{
+            "crashes", "1", "--has=f-line partial-", "--has=the format fixture panicked",
+        });
         OutputCase.add(b, in.test_step, output_tool, "test runner shows a crashing test's log lines", TestRunnerFixture.build(b, "segfaults", runner), &.{
             "crashes", "1", "--has=s-line",
         });
@@ -1706,6 +1713,11 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             .imports = &.{.{ .name = "temporal", .module = temporal }},
         }),
     });
+    // Its own options, not the SDK's: the `temporal` module already has those, and a file
+    // may belong to only one module.
+    const runner_options = b.addOptions();
+    runner_options.addOption([]const u8, "server_image", server_image);
+    runner.root_module.addOptions("build_options", runner_options);
     // The runner's own logic (reading sample.zon, planning namespaces and endpoints).
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "samples-runner", .root_module = runner.root_module, .filters = test_filters })).step);
     const only = b.option([]const u8, "sample", "Only validate this sample in samples-test and samples-cross");

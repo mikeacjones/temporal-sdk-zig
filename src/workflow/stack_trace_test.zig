@@ -644,6 +644,9 @@ fn runFailing(case: FailCase, options: Instance.Options, sampler: *SdkWorkSample
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
+    // A failure's trace is empty until a read of the debug info has ended
+    // (`failure.addressesTextIfLoaded`): end one here rather than depend on an earlier test.
+    _ = try @import("../failure.zig").addressesText(a, &.{@returnAddress()});
     const inst = try Instance.create(testing.allocator, switch (case) {
         .workflow => FailsWf.registered,
         .update => RejectsWf.registered,
@@ -706,6 +709,26 @@ test "a failed workflow's and a failed update's stack trace text is built as SDK
             const refused = try runFailing(case, .{}, &failing);
             try testing.expect(failing.during > 0);
             try testing.expect(refused.stack_trace == null);
+        }
+    }
+}
+
+test "a failed workflow's and a failed update's stack trace is built under the SDK work mark also when no earlier test of the process ended a debug info read" {
+    // A failure's trace stays empty until a read of the executable's debug info has ended in
+    // the process (`failure.addressesTextIfLoaded`). Run on its own, as
+    // `-Dtest-filter` does, no earlier test has ended one: `runFailing` must end one itself,
+    // or the trace is empty and the SDK work mark is never exercised.
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]FailCase{ .workflow, .update }) |case| {
+        var with: SdkWorkSampler = .{ .backing = a, .sdk_work = undefined };
+        const traced = try runFailing(case, .{}, &with);
+        const text = traced.stack_trace orelse return error.TestExpectedFailure;
+        if (builtin.mode == .debug) {
+            if (text.len == 0) std.debug.print("the {t} case's failure has an empty stack trace: no debug info read had ended\n", .{case});
+            try testing.expect(text.len > 0);
+            try testing.expect(with.during > 0);
         }
     }
 }

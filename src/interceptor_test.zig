@@ -797,6 +797,55 @@ test "WorkflowReplayer replays a Nexus call shaped by a workflow outbound interc
     try replayer.replayHistoryJson(nexus_interceptor_history);
 }
 
+// ---------------------------------------------------------------- patches, replay
+
+const PatchReplay = struct {
+    fn farewell(ctx: *activity.Context, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(ctx.allocator(), "Goodbye {s}!", .{name});
+    }
+    const Farewell = activity.Def("Farewell", farewell);
+    fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    }
+    const Greet = activity.Def("Greet", greet);
+
+    /// The workflow that recorded patch_marker_history.json: the "farewell" patch's new path.
+    fn patched(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        const opts: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
+        if (ctx.patched("farewell")) return ctx.executeActivity(Farewell, opts, .{name}).get();
+        return ctx.executeActivity(Greet, opts, .{name}).get();
+    }
+    const Patched = workflow.Def("Patched", patched);
+
+    /// Counts the `ctx.patched` calls it sees and passes each on unchanged.
+    const PassThrough = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+
+        pub fn interceptWorkflow(p: *PassThrough, _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+            return .{ .outbound = interceptor.WorkflowOutbound.from(PassThrough, p) };
+        }
+
+        pub fn patched(p: *PassThrough, input: interceptor.PatchInput, next: interceptor.WorkflowOutbound.Next) bool {
+            if (std.mem.eql(u8, input.patch_id, "farewell") and !input.deprecated) _ = p.calls.fetchAdd(1, .monotonic);
+            return next.patched(input);
+        }
+    };
+};
+
+/// A dev-server run of a workflow that took the "farewell" patch's new path (it records the
+/// patch marker), as `PatchReplay.patched`.
+const patch_marker_history = @embedFile("testdata/patch_marker_history.json");
+
+test "WorkflowReplayer replays a patch marker through a pass-through patched interceptor" {
+    var pass: PatchReplay.PassThrough = .{};
+    const interceptors = [_]interceptor.Worker{interceptor.Worker.from(PatchReplay.PassThrough, &pass)};
+    var replayer: testing_mod.WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .interceptors = &interceptors });
+    defer replayer.deinit();
+    try replayer.registerWorkflow(PatchReplay.Patched);
+    try replayer.replayHistoryJson(patch_marker_history);
+    try testing.expect(pass.calls.load(.monotonic) >= 1);
+}
+
 /// Refuses every Nexus call with a failure whose cause it builds on its own stack, then reuses
 /// that memory, as `RefusingWithCause` does for activities.
 const RefusingNexus = struct {

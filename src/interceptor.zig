@@ -34,6 +34,8 @@
 //! Clients take `Client` interceptors (`client.Options.interceptors`), which wrap every request
 //! the client sends to the server (`ClientCall`): they see each operation's method and its
 //! typed request and response, change the header of calls that carry one, or refuse a call.
+//! The exceptions are `Client.checkHealth`, which checks the connection itself and bypasses
+//! them, and `Client.callService`, the raw service call.
 //!
 //! Inputs are type-erased, since workflows, activities, and their handlers are typed at
 //! compile time: names, `converter.EncodedValues` arguments, a `converter.Header`, and
@@ -285,6 +287,8 @@ pub const SignalWithStartInput = struct {
 pub const CancelExternalInput = struct {
     workflow_id: []const u8,
     run_id: []const u8,
+    /// `CancelExternalOptions.reason`; an interceptor may change it.
+    reason: []const u8 = "",
 };
 
 /// The next run the workflow continues as, from `continueAsNew` or `continueAsNewByName`; as
@@ -320,6 +324,14 @@ pub const LoggerInput = struct {};
 /// A request for the metrics handler workflow, activity or Nexus handler code uses. Nothing
 /// yet; as `LoggerInput`.
 pub const MetricsInput = struct {};
+
+/// A `ctx.patched` or `ctx.deprecatePatch` call. Changing `patch_id`, or answering without
+/// calling `next`, is a nondeterministic change for histories recorded without it.
+pub const PatchInput = struct {
+    patch_id: []const u8,
+    /// True for `ctx.deprecatePatch`, false for `ctx.patched`.
+    deprecated: bool,
+};
 
 /// Wraps what a workflow run sends. See the namespace documentation.
 ///
@@ -373,6 +385,12 @@ pub const WorkflowOutbound = struct {
         /// from `metrics.Handler.with` is the interceptor's to free: create it once and free
         /// it when the run ends. Callers get a copy that isn't `owned`.
         metrics: ?*const fn (ptr: *anyopaque, input: MetricsInput, next: Next) metrics_mod.Handler = null,
+        /// Whether the run takes the patched code path, called on every `ctx.patched` and
+        /// `ctx.deprecatePatch`: also on the repeated calls the run already has an answer for,
+        /// and on calls from read-only code such as queries and update validators. Returns
+        /// what `ctx.patched` returns; `ctx.deprecatePatch` ignores the result.
+        /// `ctx.getVersion` does not call it.
+        patched: ?*const fn (ptr: *anyopaque, input: PatchInput, next: Next) bool = null,
     };
 
     /// The interceptors after this one, ending in the workflow's commands.
@@ -412,6 +430,9 @@ pub const WorkflowOutbound = struct {
         }
         pub fn metrics(n: Next, input: MetricsInput) metrics_mod.Handler {
             return dispatch(WorkflowOutbound, "metrics", n, input);
+        }
+        pub fn patched(n: Next, input: PatchInput) bool {
+            return dispatch(WorkflowOutbound, "patched", n, input);
         }
     };
 
@@ -664,8 +685,10 @@ pub const ClientCall = struct {
     }
 };
 
-/// Wraps every request a client sends (`client.Options.interceptors`). Runs on whichever
-/// thread makes the call, so it must be thread-safe.
+/// Wraps every request a client sends (`client.Options.interceptors`), except
+/// `Client.checkHealth`, which checks the connection itself and bypasses client interceptors,
+/// and `Client.callService`. Runs on whichever thread makes the call, so it must be
+/// thread-safe.
 ///
 /// A worker's polls, task completions and activity heartbeats go through sdk-core, not this
 /// client, so they never reach client interceptors, even on a worker built on the client. To

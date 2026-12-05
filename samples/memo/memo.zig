@@ -8,10 +8,10 @@ const workflow = temporal.workflow;
 const activity = temporal.activity;
 const converter = temporal.converter;
 
-/// One memo entry with its value decoded from JSON.
+/// One memo entry with its value as JSON text, whatever its type.
 pub const MemoEntry = struct {
     name: []const u8,
-    value: std.json.Value,
+    value: []const u8,
 };
 
 pub const Activities = struct {
@@ -27,23 +27,22 @@ pub const Activities = struct {
 
 pub const DescribeWorkflow = activity.Def("DescribeWorkflow", Activities.describeWorkflow);
 
-/// Decodes every memo field into `arena`, keeping the fields' order.
+/// Shows every memo field as JSON text in `arena`, keeping the fields' order.
 pub fn memoEntries(arena: std.mem.Allocator, fields: []const converter.Field) ![]const MemoEntry {
     const entries = try arena.alloc(MemoEntry, fields.len);
     for (fields, entries) |field, *entry| {
-        entry.* = .{ .name = field.name, .value = try converter.fromPayload(std.json.Value, arena, field.value) };
+        entry.* = .{ .name = field.name, .value = try field.jsonAlloc(arena) };
     }
     return entries;
 }
 
-fn printMemo(logger: temporal.log.Logger, arena: std.mem.Allocator, entries: []const MemoEntry) !void {
+fn printMemo(logger: temporal.log.Logger, entries: []const MemoEntry) void {
     if (entries.len == 0) {
         logger.info("Current memo is empty.", .{});
         return;
     }
     for (entries) |entry| {
-        const value = try std.json.Stringify.valueAlloc(arena, entry.value, .{});
-        logger.info("Current memo value.", .{ .name = entry.name, .value = value });
+        logger.info("Current memo value.", .{ .name = entry.name, .value = entry.value });
     }
 }
 
@@ -65,7 +64,7 @@ fn memoWorkflow(ctx: *workflow.Context) ![]const MemoEntry {
     // Update the memo. `ctx.memo()` sees the change right away; the server records it when
     // this workflow task completes.
     try ctx.upsertMemo(.{ .description = "Test upsert memo workflow" });
-    try printMemo(logger, ctx.allocator(), try memoEntries(ctx.allocator(), ctx.memo()));
+    printMemo(logger, try memoEntries(ctx.allocator(), ctx.memo()));
 
     // Sleeping completes the workflow task, so the server has stored the upsert before the
     // activity describes the workflow.
@@ -78,7 +77,7 @@ fn memoWorkflow(ctx: *workflow.Context) ![]const MemoEntry {
     };
 
     // Print the memo as the server stores it.
-    try printMemo(logger, ctx.allocator(), described);
+    printMemo(logger, described);
 
     logger.info("Workflow completed.", .{});
     return described;

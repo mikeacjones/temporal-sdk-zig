@@ -46,6 +46,14 @@ tsan_thread: tsan.Handle = undefined,
 current: ?*Fiber = null,
 ready_head: ?*Fiber = null,
 ready_tail: ?*Fiber = null,
+/// Set while `runThrough` runs: `wake` and `spawn` put the fibers they make ready on the held
+/// list instead of the ready queue.
+holding: bool = false,
+/// Fibers made ready during `runThrough` by `wake` or `spawn`, in that order, linked through
+/// `Fiber.queue_next`. They are ready but not queued; `run` puts them ahead of the ready queue,
+/// and `runFirst` takes its `from` from here.
+held_head: ?*Fiber = null,
+held_tail: ?*Fiber = null,
 /// Stacks of finished fibers that no unfinished fiber can point into, reused by later spawns.
 free_stacks: std.ArrayList(Stack) = .empty,
 /// Fibers spawned and not yet finished, parked ones included until `abandonParked`.
@@ -144,6 +152,7 @@ pub fn deinit(s: *Scheduler) void {
 pub fn abandonLive(s: *Scheduler) usize {
     assert(s.current == null);
     assert(s.ready_head == null);
+    assert(s.held_head == null);
     const count = s.live;
     var it = s.live_head;
     while (it) |f| {
@@ -249,53 +258,89 @@ fn spawnWithParent(s: *Scheduler, name: []const u8, comptime func: anytype, args
     f.live_prev = s.live_tail;
     if (s.live_tail) |t| t.live_next = f else s.live_head = f;
     s.live_tail = f;
-    s.push(f);
+    s.makeReady(f);
     return f;
 }
 
 /// Resumes ready fibers in FIFO order until none are ready. Returns with every live fiber
-/// blocked or parked. Must not be called from a fiber.
+/// blocked or parked. Must not be called from a fiber. The fibers `runThrough` held run first,
+/// in the order they were made ready, then the ready queue.
 pub fn run(s: *Scheduler) void {
     assert(s.current == null);
     s.tsan_thread = tsan.current();
+    if (s.held_tail) |t| {
+        t.queue_next = s.ready_head;
+        if (s.ready_tail == null) s.ready_tail = t;
+        s.ready_head = s.held_head;
+        s.held_head = null;
+        s.held_tail = null;
+    }
+    while (s.pop()) |f| _ = s.resumeFiber(f);
+}
+
+/// Outside any fiber: runs the ready queue from its head until `last` has blocked, parked or
+/// finished. `last` must be ready. Meanwhile a fiber that `wake` or `spawn` makes ready is
+/// held, not queued: it runs at the next `run`, ahead of the queue, not in this or a later
+/// `runThrough`, unless a fiber that runs here hands it its turn with `runFirst` (a handler
+/// registering handlers for buffered signals or updates). A fiber woken by `wakeFirst` goes to
+/// the head of the queue, so it runs next, before `last` if `last` has not had its turn yet.
+pub fn runThrough(s: *Scheduler, last: *Fiber) void {
+    assert(s.current == null);
+    assert(last.state == .ready);
+    s.tsan_thread = tsan.current();
+    s.holding = true;
+    defer s.holding = false;
     while (s.pop()) |f| {
-        assert(f.state == .ready);
-        f.state = .running;
-        s.current = f;
-        tsan.switchTo(f.tsan_fiber);
-        switchStack(&s.main_sp, f.sp);
-        // Back on the scheduler: the fiber blocked, yielded, or finished.
-        _ = s.switches.fetchAdd(1, .release);
-        const prev = s.current.?;
-        s.current = null;
-        switch (prev.state) {
-            .done => {
-                // The handle lives on the stack, so it goes before the stack can be unmapped.
-                tsan.destroy(prev.tsan_fiber);
-                if (prev.children > 0) {
-                    s.retain(prev);
-                } else if (s.keep_finished) {
-                    // Kept for eviction, but no longer a child: its parent need not wait for it.
-                    s.retain(prev);
-                    const up = prev.parent;
-                    prev.parent = null;
-                    s.childGone(up);
-                } else {
-                    // The header is on the stack: read it before the stack goes.
-                    const up = prev.parent;
-                    s.releaseStack(prev.stack);
-                    s.childGone(up);
-                }
-            },
-            .parked => {
+        // `last` came back ready when it yielded or let others run first (`runFirst`): it is
+        // back in the queue, so its first segment goes on. The state is the one it came back
+        // in, not read from `last` afterwards: a finished fiber's header goes with its stack.
+        const back_as = s.resumeFiber(f);
+        if (f == last and back_as != .ready) return;
+    }
+}
+
+/// Switches to the popped ready fiber `f` until it blocks, yields, parks or finishes, then
+/// does the scheduler's bookkeeping for how it came back. Returns the state it came back in;
+/// `f` must not be read afterwards when that is `.done`.
+fn resumeFiber(s: *Scheduler, f: *Fiber) Fiber.State {
+    assert(f.state == .ready);
+    f.state = .running;
+    s.current = f;
+    tsan.switchTo(f.tsan_fiber);
+    switchStack(&s.main_sp, f.sp);
+    // Back on the scheduler: the fiber blocked, yielded, or finished.
+    _ = s.switches.fetchAdd(1, .release);
+    const prev = s.current.?;
+    s.current = null;
+    const back_as = prev.state;
+    switch (back_as) {
+        .done => {
+            // The handle lives on the stack, so it goes before the stack can be unmapped.
+            tsan.destroy(prev.tsan_fiber);
+            if (prev.children > 0) {
+                s.retain(prev);
+            } else if (s.keep_finished) {
+                // Kept for eviction, but no longer a child: its parent need not wait for it.
+                s.retain(prev);
                 const up = prev.parent;
                 prev.parent = null;
                 s.childGone(up);
-            },
-            .ready, .blocked => {},
-            .running => unreachable,
-        }
+            } else {
+                // The header is on the stack: read it before the stack goes.
+                const up = prev.parent;
+                s.releaseStack(prev.stack);
+                s.childGone(up);
+            }
+        },
+        .parked => {
+            const up = prev.parent;
+            prev.parent = null;
+            s.childGone(up);
+        },
+        .ready, .blocked => {},
+        .running => unreachable,
     }
+    return back_as;
 }
 
 fn retain(s: *Scheduler, f: *Fiber) void {
@@ -520,19 +565,34 @@ pub fn yield(s: *Scheduler) void {
 
 /// Lets the ready fiber `from`, and every fiber behind it in the ready queue, run before the
 /// calling fiber, which runs right after them and before the fibers that were ahead of `from`.
+/// During `runThrough`, `from` may be held instead (spawned there): then `from` and the fibers
+/// held after it run before the caller, which runs before the ready queue.
 pub fn runFirst(s: *Scheduler, from: *Fiber) void {
     const f = s.current orelse unreachable; // runFirst called outside a fiber
     assert(from.state == .ready);
     assert(f.queue_next == null);
-    // The queue A ++ [from..tail] becomes [from..tail] ++ [f] ++ A.
-    var before: ?*Fiber = null;
-    var it = s.ready_head;
-    while (it) |q| : (it = q.queue_next) {
-        if (q == from) break;
-        before = q;
-    } else unreachable; // `from` is not in the ready queue
-    const tail = s.ready_tail.?;
     f.state = .ready;
+    if (inList(s.held_head, from)) |before| {
+        // Held H ++ [from..held_tail] and queue Q become held H and queue
+        // [from..held_tail] ++ [f] ++ Q.
+        const tail = s.held_tail.?;
+        if (before) |last_of_h| {
+            last_of_h.queue_next = null;
+            s.held_tail = last_of_h;
+        } else {
+            s.held_head = null;
+            s.held_tail = null;
+        }
+        f.queue_next = s.ready_head;
+        if (s.ready_tail == null) s.ready_tail = f;
+        tail.queue_next = f;
+        s.ready_head = from;
+        s.switchToMain(f);
+        return;
+    }
+    // The queue A ++ [from..tail] becomes [from..tail] ++ [f] ++ A.
+    const before = inList(s.ready_head, from) orelse unreachable; // `from` is neither queued nor held
+    const tail = s.ready_tail.?;
     if (before) |last_of_a| {
         f.queue_next = s.ready_head;
         last_of_a.queue_next = null;
@@ -545,11 +605,24 @@ pub fn runFirst(s: *Scheduler, from: *Fiber) void {
     s.switchToMain(f);
 }
 
-/// Makes a blocked fiber ready. It runs during the current or next call to `run`.
+/// Null when `f` is not in the list starting at `head` (linked through `queue_next`);
+/// otherwise the fiber before it, null itself when `f` is the head.
+fn inList(head: ?*Fiber, f: *Fiber) ??*Fiber {
+    var before: ?*Fiber = null;
+    var it = head;
+    while (it) |q| : (it = q.queue_next) {
+        if (q == f) return before;
+        before = q;
+    }
+    return null;
+}
+
+/// Makes a blocked fiber ready. It runs during the current or next call to `run`, or is held
+/// during `runThrough` (see there).
 pub fn wake(s: *Scheduler, f: *Fiber) void {
     assert(f.state == .blocked);
     f.state = .ready;
-    s.push(f);
+    s.makeReady(f);
 }
 
 /// `wake`, but the fiber goes to the front of the ready queue: it runs next.
@@ -567,6 +640,14 @@ fn switchToMain(s: *Scheduler, f: *Fiber) void {
     switchStack(&f.sp, s.main_sp);
     // Resumed by `run`.
     assert(s.current == f);
+}
+
+/// Queues `f` at the tail, or holds it during `runThrough`.
+fn makeReady(s: *Scheduler, f: *Fiber) void {
+    if (!s.holding) return s.push(f);
+    assert(f.queue_next == null);
+    if (s.held_tail) |tail| tail.queue_next = f else s.held_head = f;
+    s.held_tail = f;
 }
 
 fn push(s: *Scheduler, f: *Fiber) void {
@@ -1047,6 +1128,84 @@ test "runFirst nests: a fiber run first may let its own children run before it" 
     _ = try s.spawn("earlier", child, .{ &log, 4 });
     s.run();
     try testing.expectEqualSlices(u32, &.{ 10, 1, 3, 101, 2, 11, 4 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+test "runThrough goes on past a runFirst of `last` until `last` finishes, and leaves fibers queued behind it" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    _ = try s.spawn("earlier", child, .{ &log, 4 });
+    const last = try s.spawn("last", nestingHandler, .{ &s, &log, 1 });
+    _ = try s.spawn("later", child, .{ &log, 5 });
+    s.runThrough(last);
+    // `last` let inner fiber 3 run first, then went on to finish; 5 was behind it.
+    try testing.expectEqualSlices(u32, &.{ 4, 1, 3, 101 }, log.items());
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 4, 1, 3, 101, 5 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+/// Lets handler 3 run first, then blocks.
+fn nestingBlockingHandler(s: *Scheduler, log: *Log, id: u32) void {
+    log.add(id);
+    const f = s.spawn("inner", handler, .{ s, log, 3 }) catch unreachable;
+    s.runFirst(f);
+    log.add(id + 100);
+    blocking_gate = s.currentFiber();
+    s.block();
+    log.add(id + 200);
+}
+
+test "runThrough returns once `last` blocks after a runFirst" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    blocking_gate = null;
+    const last = try s.spawn("last", nestingBlockingHandler, .{ &s, &log, 1 });
+    _ = try s.spawn("later", child, .{ &log, 5 });
+    s.runThrough(last);
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 101 }, log.items());
+    try testing.expectEqual(Fiber.State.blocked, last.state);
+    s.wake(blocking_gate.?);
+    s.run();
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 101, 5, 201 }, log.items());
+    try testing.expectEqual(@as(usize, 0), s.live);
+}
+
+var waking_gate: ?*Fiber = null;
+
+/// Wakes the fiber blocked at `blocking_gate`, spawns child `id + 50`, then blocks.
+fn wakeSpawnThenBlock(s: *Scheduler, log: *Log, id: u32) void {
+    log.add(id);
+    s.wake(blocking_gate.?);
+    _ = s.spawn("spawned", child, .{ log, id + 50 }) catch unreachable;
+    waking_gate = s.currentFiber();
+    s.block();
+    log.add(id + 100);
+}
+
+test "runThrough holds the fibers `last` wakes or spawns: a later runThrough does not run them, run runs them first" {
+    var s: Scheduler = .init(testing.allocator, .{});
+    defer s.deinit();
+    var log: Log = .{};
+    blocking_gate = null;
+    waking_gate = null;
+    _ = try s.spawn("waiter", blockingHandler, .{ &s, &log, 7 });
+    s.run();
+    const first = try s.spawn("first", wakeSpawnThenBlock, .{ &s, &log, 1 });
+    s.runThrough(first);
+    try testing.expectEqualSlices(u32, &.{ 7, 1 }, log.items());
+    const second = try s.spawn("second", child, .{ &log, 2 });
+    s.runThrough(second);
+    // Neither the woken waiter (107) nor the spawned child (51) ran before `second`.
+    try testing.expectEqualSlices(u32, &.{ 7, 1, 2 }, log.items());
+    _ = try s.spawn("queued", child, .{ &log, 3 });
+    s.run();
+    // Held fibers first, in the order they were made ready, then the queue.
+    try testing.expectEqualSlices(u32, &.{ 7, 1, 2, 107, 51, 3 }, log.items());
+    s.wake(waking_gate.?);
+    s.run();
     try testing.expectEqual(@as(usize, 0), s.live);
 }
 
