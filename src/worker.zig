@@ -124,8 +124,10 @@ pub const Options = struct {
     /// How long a workflow task may wait on this worker's sticky queue before the server
     /// times it out and hands it to any worker on the task queue, which replays the run from
     /// its history. Must not be negative; counted in whole milliseconds. Zero, or anything
-    /// under 1 ms, is accepted and makes the server hand every sticky task to the task queue
-    /// at once.
+    /// under 1 ms, is accepted: a sticky task that no sticky poller takes at once then goes
+    /// straight to the task queue, at the cost of a `WorkflowTaskTimedOut` event and a
+    /// replay on whichever worker takes it. A task a waiting sticky poller takes at once
+    /// still runs on this worker.
     sticky_schedule_to_start_timeout: Io.Duration = .fromSeconds(10),
     /// The most activities per second this worker starts from its task queue; it polls no
     /// more while starting another would go over. Null: no limit. Must be positive and finite.
