@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tests scripts/lazy-deps-check.sh's --pkg-dir mode on made-up package directories, named by the
 # hashes build.zig.zon pins, so it changes nothing in this checkout and needs no network. It
-# also runs the full mode with a stub for zig and, where the checkout's zig-pkg holds protobuf
-# and the host's protoc, offline with the real Zig. Prints one line per failed case and exits 1
-# if any failed.
+# also runs the full mode with a stub for zig (including a case that checks a protobuf fetch adds
+# nothing to Zig's global tmp/) and, where the checkout's zig-pkg holds protobuf and the host's
+# protoc, offline with the real Zig. Prints one line per failed case and exits 1 if any failed.
 #
 # Usage: scripts/lazy-deps-check-test.sh
 #        ZIG=<zig> scripts/lazy-deps-check-test.sh
@@ -81,7 +81,9 @@ expect 2 "too many arguments" "usage: scripts/lazy-deps-check.sh" zig extra argu
 # The full mode with a stub for zig, steered by the environment, so these cases need neither
 # network nor this checkout's zig-pkg or global cache: each names a package directory
 # (ZIG_LOCAL_PKG_DIR) and a global cache (STUB_GLOBAL, which `env` prints) it made. The stub's
-# `fetch <dir>` puts p/<basename>.tar.gz in ZIG_GLOBAL_CACHE_DIR. Its `build` fails like Zig
+# `fetch <dir>` puts p/<basename>.tar.gz in ZIG_GLOBAL_CACHE_DIR, and first leaves an entry in its
+# tmp/, as Zig 0.17.1's fetch leaves its unpacked copy there; it does not create tmp/ itself,
+# so the check must give its global cache one. Its `build` fails like Zig
 # ("NotDir") when a link in ZIG_GLOBAL_CACHE_DIR dangles or leads back into a scratch directory
 # of the check, fails unless its arguments after `--cache-dir <dir>` are STUB_ARGS, and fails
 # when protobuf is already in the package directory. Then, as Zig does, it unpacks protobuf into
@@ -89,10 +91,23 @@ expect 2 "too many arguments" "usage: scripts/lazy-deps-check.sh" zig extra argu
 # set (an override Zig ignored), and creates STUB_EXTRA there too (a request the check forbids).
 cat >"$tmp/stub-zig" <<'EOF'
 #!/usr/bin/env bash
+# device <dir>: the made-up filesystem <dir> is on, named by the nearest directory above it that
+# holds a .stub-device file ("" for none). Zig compiles into the global cache's tmp/ and renames
+# the result into its o/, which fails ("CrossDevice") when the two are on different filesystems.
+device() {
+  d="$(cd -P "$1" && pwd -P)" || return 1
+  while [ -n "$d" ] && [ ! -e "$d/.stub-device" ]; do d="${d%/*}"; done
+  printf '%s\n' "$d"
+}
 case "$1" in
   env) printf '%s\n' '.{' "    .global_cache_dir = \"$STUB_GLOBAL\"," '}' ;;
   fetch)
     [ $# -eq 2 ] || exit 1
+    if [ -d "$ZIG_GLOBAL_CACHE_DIR/o" ] && [ "$(device "$ZIG_GLOBAL_CACHE_DIR/tmp")" != "$(device "$ZIG_GLOBAL_CACHE_DIR/o")" ]; then
+      echo "stub-zig: failed to rename compilation results from tmp/ into o/: CrossDevice" >&2
+      exit 1
+    fi
+    mkdir "$ZIG_GLOBAL_CACHE_DIR/tmp/stub-fetch.$$" || exit 1
     : >"$ZIG_GLOBAL_CACHE_DIR/p/${2##*/}.tar.gz" || exit 1
     printf '%s\n' "${2##*/}"
     ;;
@@ -118,6 +133,7 @@ EOF
 chmod +x "$tmp/stub-zig"
 export STUB_PROTOBUF="$protobuf"
 mkdir -p "$tmp/global-with-protobuf/p" "$tmp/global-empty/p"
+mkdir -p "$tmp/global-with-tmp/p" "$tmp/global-with-tmp/tmp/earlier"
 : >"$tmp/global-with-protobuf/p/$protobuf.tar.gz"
 
 # A global cache under the checkout, as CI sets ZIG_GLOBAL_CACHE_DIR to its .zig-cache: `zig
@@ -140,6 +156,25 @@ STUB_GLOBAL="$tmp/global-with-protobuf" ZIG_LOCAL_PKG_DIR="$dir" STUB_IGNORE_PKG
 # cache (the stub fails if it was linked instead) and the configure unpacks it from there.
 STUB_GLOBAL="$tmp/global-empty" ZIG_LOCAL_PKG_DIR="$(pkg "$protobuf")" \
   expect 0 "protobuf only in the package directory" "" "$tmp/stub-zig"
+
+# The same with a global cache that has a tmp/: what the fetch leaves in the check's own tmp/ must
+# not reach Zig's, which nothing would ever clean.
+STUB_GLOBAL="$tmp/global-with-tmp" ZIG_LOCAL_PKG_DIR="$(pkg "$protobuf")" \
+  expect 0 "protobuf fetched with a global tmp present" "" "$tmp/stub-zig"
+cases=$((cases + 1))
+left="$(ls -A "$tmp/global-with-tmp/tmp")"
+if [ "$left" != earlier ]; then
+  echo "$name: Zig's global tmp after a protobuf fetch: want only \"earlier\", got: $(printf '%s\n' "$left" | tr '\n' ' ')"
+  failures=$((failures + 1))
+fi
+
+# Zig's global cache on a filesystem other than the checkout's (another volume, a tmpfs /tmp):
+# what Zig compiles into the scratch cache's tmp/ it renames into the o/ the scratch cache links,
+# so that tmp/ must be on the o/'s filesystem, as Zig's own tmp/ is.
+mkdir -p "$tmp/other-device/global/p" "$tmp/other-device/global/tmp" "$tmp/other-device/global/o"
+: >"$tmp/other-device/.stub-device"
+STUB_GLOBAL="$tmp/other-device/global" ZIG_LOCAL_PKG_DIR="$(pkg "$protobuf")" \
+  expect 0 "protobuf fetched with Zig's global cache on another filesystem" "" "$tmp/stub-zig"
 
 dir="$(pkg)"
 mkdir -p "$dir/real-protobuf"

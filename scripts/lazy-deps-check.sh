@@ -16,14 +16,21 @@
 #
 # Zig unpacks every package it finds in the global cache's p/ into the package directory,
 # requested or not, so the configure gets a global cache of its own: links to every entry of
-# Zig's, except that its p/ holds no package of a lazy dependency the check forbids. A request
-# for one then fetches it from its URL into the package directory, which the check reports (or,
-# offline, the configure fails). The packages of the checkout's own package directory
-# (ZIG_LOCAL_PKG_DIR, default zig-pkg/) are linked into the fresh one under the same rule,
-# except protobuf: when Zig's global cache has no protobuf tarball, `<zig> fetch` packs the
-# checkout's copy into the fresh global cache's p/, from which the configure unpacks it. So no
-# network is needed once either that directory or Zig's global cache holds protobuf and the
-# host's protoc, as for `zig build core`.
+# Zig's except p/ and tmp/. Its p/ links Zig's packages except those of a lazy dependency the
+# check forbids; a request for one then fetches it from its URL into the package directory,
+# which the check reports (or, offline, the configure fails). Its tmp/ is a fresh directory of
+# its own, because Zig 0.17.1's `zig fetch <dir>` leaves its unpacked copy in the global cache's
+# tmp/. The fresh global cache is itself a directory in Zig's tmp/ (tmp/lazy-deps-check.<pid>/),
+# removed on every exit: Zig renames what it compiles in tmp/ into o/, linked or created on
+# demand, which fails (CrossDevice) unless both are on the filesystem of Zig's global cache.
+# The packages of the checkout's own package directory (ZIG_LOCAL_PKG_DIR, default zig-pkg/)
+# are linked into the fresh one under the same rule, except protobuf: when Zig's global cache
+# has no protobuf tarball, `<zig> fetch` packs the checkout's copy into the fresh global cache's
+# p/, from which the configure unpacks it. So no network is needed once either that directory or
+# Zig's global cache holds protobuf and the host's protoc, as for `zig build core`. The script
+# leaves nothing outside .zig-cache/lazy-deps-check.<pid>/ except through the linked compile
+# caches (build runner artifacts in o/, h/, z/, b/), and nothing in Zig's global tmp/ or p/
+# beyond that fresh global cache while it runs.
 #
 # Usage: scripts/lazy-deps-check.sh [<zig> [-D<option>...]]
 #          Configures with <zig> (default: zig) in .zig-cache/lazy-deps-check.<pid>/, removed on
@@ -98,10 +105,11 @@ if [ -z "$pkg_dir" ]; then
   # cached configuration cannot hide a request. Not `zig build --system`, which panics with this
   # build on Zig 0.17.1.
   scratch=".zig-cache/$name.$$"
-  trap 'rm -rf "$scratch"' EXIT
+  sglobal=""
+  trap 'rm -rf "$scratch" ${sglobal:+"$sglobal"}' EXIT
   trap 'exit 1' HUP INT TERM
   rm -rf "$scratch"
-  mkdir -p "$scratch/global/p" || exit 1
+  mkdir -p "$scratch" || exit 1
   global="$("$zig" env | sed -n 's/^ *\.global_cache_dir = "\(.*\)",$/\1/p')"
   if [ -z "$global" ] || [ ! -d "$global" ]; then
     echo "$name: cannot find Zig's global cache directory with $zig env" >&2
@@ -111,15 +119,22 @@ if [ -z "$pkg_dir" ]; then
   # ZIG_GLOBAL_CACHE_DIR to the checkout's .zig-cache), and a relative link target is read from
   # the link's own directory, so every link would dangle. Link absolute paths.
   global="$(cd "$global" && pwd)" || exit 1
+  # Named by the pid, as the scratch directory is: one left by a killed run of an earlier process
+  # with this pid is removed first.
+  sglobal="$global/tmp/$name.$$"
+  rm -rf "$sglobal"
+  mkdir -p "$sglobal/p" "$sglobal/tmp" || exit 1
   for entry in "$global"/*; do
     [ -e "$entry" ] || continue
     base="${entry##*/}"
     case "$base" in
-      p) continue ;;
+      # p/ is filtered below; tmp/ is the fresh cache's own, so that what a fetch unpacks there
+      # is removed on exit.
+      p | tmp) continue ;;
       # This run's scratch directory and other runs', when the global cache is .zig-cache.
       "$name".*) continue ;;
     esac
-    ln -s "$entry" "$scratch/global/$base" || exit 1
+    ln -s "$entry" "$sglobal/$base" || exit 1
   done
   hidden=" "
   protobuf=""
@@ -133,7 +148,7 @@ EOF
     [ -e "$entry" ] || continue
     base="${entry##*/}"
     case "$hidden" in *" ${base%.tar.gz} "*) continue ;; esac
-    ln -s "$entry" "$scratch/global/p/$base" || exit 1
+    ln -s "$entry" "$sglobal/p/$base" || exit 1
   done
   # The checkout's own package directory too: a build reads its packages from there and never
   # copies them into the global cache, so a checkout whose global cache was cleared (or a
@@ -153,15 +168,15 @@ EOF
   # Offers the checkout's protobuf through the fresh global cache, with no network. Without
   # --save, so the fetch changes neither zig-pkg nor build.zig.zon. A copy whose hash does not
   # match leaves no tarball, and the configure then fetches protobuf from its URL.
-  if [ -n "$protobuf" ] && [ ! -e "$scratch/global/p/$protobuf.tar.gz" ] && [ -d "$local_pkg/$protobuf" ]; then
-    if ! ZIG_GLOBAL_CACHE_DIR="$PWD/$scratch/global" \
+  if [ -n "$protobuf" ] && [ ! -e "$sglobal/p/$protobuf.tar.gz" ] && [ -d "$local_pkg/$protobuf" ]; then
+    if ! ZIG_GLOBAL_CACHE_DIR="$sglobal" \
       "$zig" fetch "$local_pkg/$protobuf" >"$scratch/fetch.log" 2>&1; then
       cat "$scratch/fetch.log" >&2
       echo "$name: $zig fetch $local_pkg/$protobuf failed" >&2
       exit 1
     fi
   fi
-  if ! ZIG_GLOBAL_CACHE_DIR="$PWD/$scratch/global" ZIG_LOCAL_PKG_DIR="$scratch/pkg" \
+  if ! ZIG_GLOBAL_CACHE_DIR="$sglobal" ZIG_LOCAL_PKG_DIR="$scratch/pkg" \
     "$zig" build -l --cache-dir "$scratch/cache" ${opts[@]+"${opts[@]}"} >"$scratch/configure.log" 2>&1; then
     cat "$scratch/configure.log" >&2
     echo "$name: zig build -l failed in $config" >&2
