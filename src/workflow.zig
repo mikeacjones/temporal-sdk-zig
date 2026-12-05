@@ -1146,6 +1146,15 @@ pub const Context = struct {
         return ctx.instance.deployment_version;
     }
 
+    /// Experimental: may change or be removed without notice.
+    /// Whether the server reported, with the current workflow task, that the Worker Deployment
+    /// Version this run's tasks are routed to has changed since the run's version was set
+    /// (for example for a pinned run, to decide to continue as new onto the new version).
+    /// Updated with each workflow task, the same way on replay; false until a task says so.
+    pub fn targetWorkerDeploymentVersionChanged(ctx: *const Context) bool {
+        return ctx.instance.target_worker_deployment_version_changed;
+    }
+
     /// Whether this run takes the new code path of the change named `patch_id`, so a changed
     /// workflow still replays the histories of runs that started before the change:
     ///
@@ -1168,9 +1177,11 @@ pub const Context = struct {
     /// code doesn't change. An auto-upgrade workflow moves to the new version's code in the
     /// middle of its history, so an incompatible change to it needs a patch.
     ///
+    /// Each call goes through the outbound interceptors' `interceptor.WorkflowOutbound.patched`.
+    ///
     /// Out of memory fails the workflow task, which the server retries.
     pub fn patched(ctx: *Context, patch_id: []const u8) bool {
-        return ctx.instance.patch(patch_id, false);
+        return ctx.instance.patched(patch_id, false);
     }
 
     /// Marks the change named `patch_id` as one whose old code path is gone: the run records
@@ -1181,7 +1192,7 @@ pub const Context = struct {
     ///     ctx.deprecatePatch("send-receipt");
     ///     _ = try ctx.executeActivity(SendReceipt, opts, .{order}).get();
     pub fn deprecatePatch(ctx: *Context, patch_id: []const u8) void {
-        _ = ctx.instance.patch(patch_id, true);
+        _ = ctx.instance.patched(patch_id, true);
     }
 
     /// The version of the change named `change_id` this run uses, for changes made a version
