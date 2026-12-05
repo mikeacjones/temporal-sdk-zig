@@ -7762,10 +7762,165 @@ test "client: every connection option at once, a health check, and a stopped ser
     try c.checkHealth();
     _ = try c.countWorkflows("");
 
-    // A server that is gone fails the check at once (it isn't retried).
+    // A server that is gone fails the check. That checkHealth makes one attempt whatever
+    // `retry` allows is tested in src/client.zig against a server that counts them.
     server.stop(testing.io);
     running = false;
     try testing.expectError(error.RpcFailed, c.checkHealth());
+}
+
+/// An HTTP CONNECT proxy on 127.0.0.1 for the tests: for each connection it reads the CONNECT
+/// request, records its target and Proxy-Authorization header, connects to the target, answers
+/// 200 and copies bytes both ways until either side ends.
+const ConnectProxy = struct {
+    io: Io,
+    listener: Io.net.Server,
+    serving: Io.Future(void) = undefined,
+    /// Guards `tunnels`, `target` and `authorization`.
+    mutex: Io.Mutex = .init,
+    tunnels: usize = 0,
+    /// The first CONNECT request's target and Proxy-Authorization value.
+    target_buf: [128]u8 = undefined,
+    target: []const u8 = "",
+    authorization_buf: [128]u8 = undefined,
+    authorization: []const u8 = "",
+    host_port_buf: [32]u8 = undefined,
+
+    fn start(p: *ConnectProxy) !void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        p.* = .{ .io = testing.io, .listener = try address.listen(testing.io, .{ .reuse_address = true }) };
+        errdefer p.listener.deinit(p.io);
+        p.serving = try io_tasks.concurrent(p.io, serve, .{p});
+    }
+
+    fn stop(p: *ConnectProxy) void {
+        p.serving.cancel(p.io);
+        p.listener.deinit(p.io);
+    }
+
+    fn hostPort(p: *ConnectProxy) []const u8 {
+        return std.fmt.bufPrint(&p.host_port_buf, "127.0.0.1:{d}", .{p.listener.socket.address.getPort()}) catch unreachable;
+    }
+
+    /// The tunnels opened so far and the first one's target and Proxy-Authorization, copied.
+    fn seen(p: *ConnectProxy, target: []u8, authorization: []u8) struct { tunnels: usize, target: []const u8, authorization: []const u8 } {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        @memcpy(target[0..p.target.len], p.target);
+        @memcpy(authorization[0..p.authorization.len], p.authorization);
+        return .{ .tunnels = p.tunnels, .target = target[0..p.target.len], .authorization = authorization[0..p.authorization.len] };
+    }
+
+    fn serve(p: *ConnectProxy) void {
+        var group: Io.Group = .init;
+        defer group.cancel(p.io);
+        while (true) {
+            const stream = p.listener.accept(p.io) catch return;
+            group.concurrent(p.io, serveConnection, .{ p, stream }) catch {
+                stream.close(p.io);
+                return;
+            };
+        }
+    }
+
+    fn serveConnection(p: *ConnectProxy, client: Io.net.Stream) Io.Cancelable!void {
+        defer client.close(p.io);
+        var head_buf: [2048]u8 = undefined;
+        var len: usize = 0;
+        const head_end = while (true) {
+            if (std.mem.indexOf(u8, head_buf[0..len], "\r\n\r\n")) |i| break i + 4;
+            if (len == head_buf.len) return;
+            var bufs = [_][]u8{head_buf[len..]};
+            const n = client.read(p.io, &bufs) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (n == 0) return;
+            len += n;
+        };
+        var lines = std.mem.splitSequence(u8, head_buf[0 .. head_end - 4], "\r\n");
+        var request = std.mem.tokenizeScalar(u8, lines.first(), ' ');
+        if (!std.mem.eql(u8, request.next() orelse "", "CONNECT")) return;
+        const target = request.next() orelse return;
+        var authorization: []const u8 = "";
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "proxy-authorization"))
+                authorization = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+        {
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            p.tunnels += 1;
+            if (p.tunnels == 1 and target.len <= p.target_buf.len and authorization.len <= p.authorization_buf.len) {
+                @memcpy(p.target_buf[0..target.len], target);
+                p.target = p.target_buf[0..target.len];
+                @memcpy(p.authorization_buf[0..authorization.len], authorization);
+                p.authorization = p.authorization_buf[0..authorization.len];
+            }
+        }
+        const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return;
+        const port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return;
+        const host = target[0..colon];
+        const address = Io.net.IpAddress.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, port) catch return;
+        const upstream = address.connect(p.io, .{ .mode = .stream }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
+        defer upstream.close(p.io);
+        try writeAll(p.io, client, "HTTP/1.1 200 Connection established\r\n\r\n");
+        try writeAll(p.io, upstream, head_buf[head_end..len]);
+        var back = io_tasks.concurrent(p.io, copy, .{ p.io, upstream, client }) catch return;
+        defer back.cancel(p.io) catch {};
+        try copy(p.io, client, upstream);
+    }
+
+    /// Copies `from` to `to` until `from` ends or either fails, then shuts `to`'s sending
+    /// side so its peer sees the end.
+    fn copy(io: Io, from: Io.net.Stream, to: Io.net.Stream) Io.Cancelable!void {
+        defer to.shutdown(io, .send) catch {};
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            var bufs = [_][]u8{&buf};
+            const n = from.read(io, &bufs) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (n == 0) return;
+            try writeAll(io, to, buf[0..n]);
+        }
+    }
+
+    /// Writes `data` to `to`; a failed write other than a cancel ends nothing but this write.
+    fn writeAll(io: Io, to: Io.net.Stream, data: []const u8) Io.Cancelable!void {
+        var w = to.writer(io, &.{});
+        w.interface.writeAll(data) catch {
+            if (w.err) |err| if (err == error.Canceled) return error.Canceled;
+        };
+    }
+};
+
+test "client: calls go through the HTTP CONNECT proxy set by http_connect_proxy" {
+    var server = try DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var proxy: ConnectProxy = undefined;
+    try proxy.start();
+    defer proxy.stop();
+
+    var options = server.clientOptions();
+    options.http_connect_proxy = .{ .host_port = proxy.hostPort(), .username = "svc", .password = "pw" };
+    var c = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer c.close();
+    try c.checkHealth();
+    _ = try c.countWorkflows("");
+
+    var target: [128]u8 = undefined;
+    var authorization: [128]u8 = undefined;
+    const seen = proxy.seen(&target, &authorization);
+    try testing.expect(seen.tunnels >= 1);
+    try testing.expectEqualStrings(server.clientOptions().host_port, seen.target);
+    // Basic auth with "svc:pw".
+    try testing.expectEqualStrings("Basic c3ZjOnB3", seen.authorization);
 }
 
 test "client: rpc_timeout doesn't cut short waiting for a workflow's result" {

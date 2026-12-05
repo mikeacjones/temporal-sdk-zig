@@ -13,8 +13,8 @@
 //! server returns that a call hands back as an error is logged at warn, as is a request the
 //! client refuses before sending it (a string field that isn't valid UTF-8): these are
 //! mostly the caller's mistakes, which the returned error already reports. Error level is
-//! kept for faults of the SDK or the server, such as a response that doesn't decode or
-//! lacks a required part, or a runtime that can't be created. NOT_FOUND and ALREADY_EXISTS,
+//! kept for faults of the SDK or the server, such as a response that lacks a required part,
+//! a count out of range, or a runtime that can't be created. NOT_FOUND and ALREADY_EXISTS,
 //! which callers handle as outcomes, aren't logged. Calls that send or
 //! receive payloads return `error.CodecFailed`, also logged, when a payload codec
 //! (`Options.codecs`) fails.
@@ -7772,6 +7772,55 @@ test "Options.headers send a binary header's bytes to the server" {
     try testing.expectEqualStrings("\x00\xff\n", decoded);
 }
 
+test "checkHealth makes one attempt against a refusing server, whatever Options.retry allows" {
+    // The refusals are logged as warnings.
+    testing.log_level = .err;
+    const Refuser = struct {
+        checks: std.atomic.Value(usize) = .init(0),
+        override: bridge.Connection.GrpcOverride = .{ .handle = handle },
+
+        fn handle(ctx: ?*anyopaque, req: bridge.Connection.GrpcRequest) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, req.rpc(), "GetSystemInfo")) return req.respond(testing.allocator, .{});
+            if (std.mem.eql(u8, req.service(), "grpc.health.v1.Health") and std.mem.eql(u8, req.rpc(), "Check"))
+                _ = r.checks.fetchAdd(1, .acq_rel);
+            // UNAVAILABLE, a status sdk-core's retry policy retries.
+            req.respond(testing.allocator, .{ .status_code = 14, .message = "refused by the test" });
+        }
+    };
+    var refuser: Refuser = .{};
+    refuser.override.ctx = &refuser;
+
+    const options: Options = .{
+        .host_port = "127.0.0.1:1",
+        .core_log_level = null,
+        .retry = .{ .initial_interval = .fromMilliseconds(1), .max_interval = .fromMilliseconds(2), .max_retries = 2, .max_elapsed_time = .fromSeconds(10) },
+    };
+    var c = try Client.init(testing.allocator, testing.io, options);
+    defer c.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    // The options `Client.connect` would connect with, `Options.retry` included, answered by
+    // the refuser.
+    var r: Rejection = .{};
+    var bridge_options = try connectionBridgeOptions(arena_state.allocator(), testing.io, c.identity, options.connectionOptions(), &r);
+    try testing.expectEqual(@as(usize, 2), bridge_options.retry.?.max_retries);
+    bridge_options.grpc_override = &refuser.override;
+    const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, bridge_options, null);
+    c.shared.connection_mutex.lockUncancelable(testing.io);
+    c.shared.connection = conn;
+    c.shared.connection_mutex.unlock(testing.io);
+
+    try testing.expectError(error.RpcFailed, c.checkHealth());
+    try testing.expectEqual(@as(usize, 1), refuser.checks.load(.acquire));
+
+    // The same connection does retry a call that asks for it, so the single attempt above is
+    // checkHealth's choice, not a policy that never retries.
+    var retrying = try c.withRpcOptions(.{ .retry = true });
+    try testing.expectError(error.RpcFailed, retrying.checkHealth());
+    try testing.expect(refuser.checks.load(.acquire) > 1 + 1);
+}
+
 test "a binary header from TEMPORAL_GRPC_META_<NAME> in an env map keeps bytes that aren't UTF-8" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -7923,6 +7972,19 @@ test "default options send what the client always sent" {
         try testing.expectEqual(@as(u64, 2 * 1024), b.memo_warn_size);
         try testing.expectEqual(@as(u64, 60_000), try heartbeatIntervalMs(o.worker_heartbeat_interval, &rejection));
         try testing.expectEqual(@as(u32, 0), try rpcTimeoutMs(o.rpc_timeout, &rejection));
+    }
+}
+
+test "Options.worker_heartbeat_interval reaches the client's sdk-core runtime" {
+    const cases = [_]struct { interval: ?Duration, ms: u64 }{
+        .{ .interval = .zero, .ms = 0 },
+        .{ .interval = .fromSeconds(5), .ms = 5_000 },
+        .{ .interval = null, .ms = 60_000 },
+    };
+    for (cases) |case| {
+        var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .worker_heartbeat_interval = case.interval });
+        defer c.close();
+        try testing.expectEqual(case.ms, c.shared.runtime.worker_heartbeat_interval_ms);
     }
 }
 
