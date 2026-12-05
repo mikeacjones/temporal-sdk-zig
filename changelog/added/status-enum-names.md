@@ -1,0 +1,1 @@
+`client.ActivityExecutionStatus`, `client.WorkflowExecutionStatus` and `client.NexusOperationExecutionStatus` have a `name()` that returns the status's name, or `"unknown"` for a status a newer server added that this SDK doesn't name, so printing a status no longer needs a fallback for those values.

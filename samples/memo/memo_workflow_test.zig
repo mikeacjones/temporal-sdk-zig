@@ -12,7 +12,7 @@ const Doubles = struct {
     fn describeWorkflow(ctx: *temporal.activity.Context, workflow_id: []const u8) ![]const memo.MemoEntry {
         _ = ctx;
         try testing.expectEqualStrings(double_workflow_id, workflow_id);
-        return &.{.{ .name = "description", .value = .{ .string = "described by the test double" } }};
+        return &.{.{ .name = "description", .value = "\"described by the test double\"" }};
     }
 };
 
@@ -32,7 +32,7 @@ test "workflow reads its start memo and upserts it, with a test double for descr
     }, .{}, a, null);
     try testing.expectEqual(1, result.len);
     try testing.expectEqualStrings("description", result[0].name);
-    try testing.expectEqualStrings("described by the test double", result[0].value.string);
+    try testing.expectEqualStrings("\"described by the test double\"", result[0].value);
 
     // The upsert replaced the start memo on the server.
     const description = try env.client.describeWorkflow(a, double_workflow_id, "");
@@ -56,7 +56,7 @@ test "describe activity reads the upserted memo from the server" {
     }, .{}, a, null);
     try testing.expectEqual(1, result.len);
     try testing.expectEqualStrings("description", result[0].name);
-    try testing.expectEqualStrings("Test upsert memo workflow", result[0].value.string);
+    try testing.expectEqualStrings("\"Test upsert memo workflow\"", result[0].value);
 }
 
 test "workflow started without a description memo logs an error and fails" {

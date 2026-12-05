@@ -23,8 +23,8 @@ test "the completed status completes" {
 fn waitForStartedActivity(env: *temporal.testing.WorkflowEnvironment, arena: std.mem.Allocator, id: []const u8, run_id: []const u8) !void {
     for (0..600) |_| {
         const d = try env.client.describeWorkflow(arena, id, run_id);
-        const pending = d.raw.pending_activities.items;
-        if (pending.len == 1 and pending[0].state == .PENDING_ACTIVITY_STATE_STARTED) return;
+        const pending = d.pending_activities;
+        if (pending.len == 1 and pending[0].state == .started) return;
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     }
     return error.ActivityNeverStarted;

@@ -744,7 +744,7 @@ pub const Worker = struct {
             defer w.stop_mutex.unlock(w.io);
             w.waiting_for_connection = true;
         }
-        const connected = w.client.currentConnectionUnless(&w.stopping);
+        const connected = w.client.acquireConnectionUnless(&w.stopping);
         {
             w.stop_mutex.lockUncancelable(w.io);
             defer w.stop_mutex.unlock(w.io);
@@ -769,6 +769,11 @@ pub const Worker = struct {
                 },
             };
         };
+        // Held only until the cores are tracked: `trackWorker` moves them to a later
+        // `reconnect`'s connection, and a core keeps its own clone of the client, so holding it
+        // for the whole run would keep a retired connection alive.
+        var holding = true;
+        defer if (holding) w.client.releaseConnection(created_on);
         // Set once the finalizing below has run. A return before it frees cores that never
         // polled: they are shut down first, because `bridge.Runtime.release` may keep a freed
         // core worker, and one not shut down stays registered with the client.
@@ -802,6 +807,8 @@ pub const Worker = struct {
             try w.client.trackWorker(c.core.ptr, created_on);
             tracked += 1;
         }
+        w.client.releaseConnection(created_on);
+        holding = false;
         w.session_host = if (host) |*h| h else null;
         defer w.session_host = null;
         // Every activity loop feeds it; it is freed after they have all returned.

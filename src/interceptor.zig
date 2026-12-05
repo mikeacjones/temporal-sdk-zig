@@ -34,6 +34,8 @@
 //! Clients take `Client` interceptors (`client.Options.interceptors`), which wrap every request
 //! the client sends to the server (`ClientCall`): they see each operation's method and its
 //! typed request and response, change the header of calls that carry one, or refuse a call.
+//! The exceptions are `Client.checkHealth`, which checks the connection itself and bypasses
+//! them, and `Client.callService`, the raw service call.
 //!
 //! Inputs are type-erased, since workflows, activities, and their handlers are typed at
 //! compile time: names, `converter.EncodedValues` arguments, a `converter.Header`, and
@@ -666,8 +668,10 @@ pub const ClientCall = struct {
     }
 };
 
-/// Wraps every request a client sends (`client.Options.interceptors`). Runs on whichever
-/// thread makes the call, so it must be thread-safe.
+/// Wraps every request a client sends (`client.Options.interceptors`), except
+/// `Client.checkHealth`, which checks the connection itself and bypasses client interceptors,
+/// and `Client.callService`. Runs on whichever thread makes the call, so it must be
+/// thread-safe.
 ///
 /// A worker's polls, task completions and activity heartbeats go through sdk-core, not this
 /// client, so they never reach client interceptors, even on a worker built on the client. To

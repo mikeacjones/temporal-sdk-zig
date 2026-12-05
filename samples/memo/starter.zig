@@ -35,7 +35,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     for (entries) |entry| {
-        std.log.info("Workflow result memo: {s}={f}", .{ entry.name, std.json.fmt(entry.value, .{}) });
+        std.log.info("Workflow result memo: {s}={s}", .{ entry.name, entry.value });
     }
 
     const description = client.describeWorkflow(arena, run.id, run.run_id) catch |err| {

@@ -35,6 +35,7 @@ const nexus = @import("nexus.zig");
 const CancelBlockingAllocator = @import("CancelBlockingAllocator.zig");
 const io_tasks = @import("io_tasks.zig");
 const build_options = @import("build_options");
+const RecordingSink = @import("worker/test_support.zig").RecordingSink;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -336,11 +337,12 @@ fn serviceCall(client: *client_mod.Client, service: bridge.Connection.Service, c
     request.encode(&encoded.writer, arena) catch return error.OutOfMemory;
     var rpc_failure: ?bridge.Connection.RpcFailure = null;
     defer if (rpc_failure) |f| f.deinit(client.gpa);
-    const connection = client.currentConnection() catch |err| return switch (err) {
+    const connection = client.acquireConnection() catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
         else => error.RpcFailed,
     };
+    defer client.releaseConnection(connection);
     const bytes = connection.call(client.gpa, client.io, service, method, encoded.written(), .{}, &rpc_failure) catch |err| switch (err) {
         error.RpcFailed => {
             const f = rpc_failure.?;
@@ -6942,6 +6944,69 @@ test "client: terminate details a codec fails to encode are CodecFailed, and the
     try testing.expectError(error.WorkflowTerminated, run.get(a));
 }
 
+/// Asserts `sink` holds one record, at warn, whose message starts with `prefix`.
+fn expectOneWarning(sink: *RecordingSink, prefix: []const u8) !void {
+    sink.mutex.lockUncancelable(testing.io);
+    defer sink.mutex.unlock(testing.io);
+    try testing.expectEqual(1, sink.records.items.len);
+    const rec = sink.records.items[0];
+    try testing.expectStringStartsWith(rec.message, prefix);
+    try testing.expectEqual(log_mod.Level.warn, rec.level);
+}
+
+test "client: terminate with details over the server's message size limit is refused, logged at warn, and the workflow keeps running" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.client.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-oversized", .task_queue = "nobody-polls-this" }, .{"oversized"});
+    defer run.deinit();
+    defer env.client.terminateWorkflow(run.id, "", "test cleanup") catch {};
+
+    // Over the server's 4 MiB gRPC message limit: refused with RESOURCE_EXHAUSTED.
+    const big = try a.alloc(u8, 5 * 1024 * 1024);
+    @memset(big, 'x');
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var options = env.server.clientOptions();
+    options.logger = sink.sink();
+    var recorded = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer recorded.close();
+    try testing.expectError(error.RpcFailed, recorded.terminateWorkflowWithOptions(run.id, "", "too big", big, .{}));
+    try expectOneWarning(&sink, "TerminateWorkflowExecution failed: ");
+    // Through std.log, where an error record would fail this test.
+    try testing.expectError(error.RpcFailed, env.client.terminateWorkflowWithOptions(run.id, "", "too big", big, .{}));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, run.id, run.run_id)).status);
+}
+
+test "client: terminate with a non-UTF-8 first-execution run ID is refused before the call, logged at warn, and the workflow keeps running" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.client.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-non-utf8", .task_queue = "nobody-polls-this" }, .{"non-utf8"});
+    defer run.deinit();
+    defer env.client.terminateWorkflow(run.id, "", "test cleanup") catch {};
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var options = env.server.clientOptions();
+    options.logger = sink.sink();
+    var recorded = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer recorded.close();
+    const bad: client_mod.TerminateOptions = .{ .first_execution_run_id = "\xff\xfe-not-utf8" };
+    try testing.expectError(error.RpcFailed, recorded.terminateWorkflowWithOptions(run.id, "", "bad run ID", {}, bad));
+    try expectOneWarning(&sink, "TerminateWorkflowExecution failed: the request's field first_execution_run_id is not valid UTF-8; no call was made");
+    // Through std.log, where an error record would fail this test.
+    try testing.expectError(error.RpcFailed, env.client.terminateWorkflowWithOptions(run.id, "", "bad run ID", {}, bad));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, run.id, run.run_id)).status);
+}
+
 test "client: reset, terminate and execution options take the interceptor chain's answers, errors and cancellation as the server's" {
     var capture: RequestCapture = .{ .io = testing.io, .arena = .init(testing.allocator) };
     defer capture.arena.deinit();
@@ -7779,10 +7844,165 @@ test "client: every connection option at once, a health check, and a stopped ser
     try c.checkHealth();
     _ = try c.countWorkflows("");
 
-    // A server that is gone fails the check at once (it isn't retried).
+    // A server that is gone fails the check. That checkHealth makes one attempt whatever
+    // `retry` allows is tested in src/client.zig against a server that counts them.
     server.stop(testing.io);
     running = false;
     try testing.expectError(error.RpcFailed, c.checkHealth());
+}
+
+/// An HTTP CONNECT proxy on 127.0.0.1 for the tests: for each connection it reads the CONNECT
+/// request, records its target and Proxy-Authorization header, connects to the target, answers
+/// 200 and copies bytes both ways until either side ends.
+const ConnectProxy = struct {
+    io: Io,
+    listener: Io.net.Server,
+    serving: Io.Future(void) = undefined,
+    /// Guards `tunnels`, `target` and `authorization`.
+    mutex: Io.Mutex = .init,
+    tunnels: usize = 0,
+    /// The first CONNECT request's target and Proxy-Authorization value.
+    target_buf: [128]u8 = undefined,
+    target: []const u8 = "",
+    authorization_buf: [128]u8 = undefined,
+    authorization: []const u8 = "",
+    host_port_buf: [32]u8 = undefined,
+
+    fn start(p: *ConnectProxy) !void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        p.* = .{ .io = testing.io, .listener = try address.listen(testing.io, .{ .reuse_address = true }) };
+        errdefer p.listener.deinit(p.io);
+        p.serving = try io_tasks.concurrent(p.io, serve, .{p});
+    }
+
+    fn stop(p: *ConnectProxy) void {
+        p.serving.cancel(p.io);
+        p.listener.deinit(p.io);
+    }
+
+    fn hostPort(p: *ConnectProxy) []const u8 {
+        return std.fmt.bufPrint(&p.host_port_buf, "127.0.0.1:{d}", .{p.listener.socket.address.getPort()}) catch unreachable;
+    }
+
+    /// The tunnels opened so far and the first one's target and Proxy-Authorization, copied.
+    fn seen(p: *ConnectProxy, target: []u8, authorization: []u8) struct { tunnels: usize, target: []const u8, authorization: []const u8 } {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        @memcpy(target[0..p.target.len], p.target);
+        @memcpy(authorization[0..p.authorization.len], p.authorization);
+        return .{ .tunnels = p.tunnels, .target = target[0..p.target.len], .authorization = authorization[0..p.authorization.len] };
+    }
+
+    fn serve(p: *ConnectProxy) void {
+        var group: Io.Group = .init;
+        defer group.cancel(p.io);
+        while (true) {
+            const stream = p.listener.accept(p.io) catch return;
+            group.concurrent(p.io, serveConnection, .{ p, stream }) catch {
+                stream.close(p.io);
+                return;
+            };
+        }
+    }
+
+    fn serveConnection(p: *ConnectProxy, client: Io.net.Stream) Io.Cancelable!void {
+        defer client.close(p.io);
+        var head_buf: [2048]u8 = undefined;
+        var len: usize = 0;
+        const head_end = while (true) {
+            if (std.mem.indexOf(u8, head_buf[0..len], "\r\n\r\n")) |i| break i + 4;
+            if (len == head_buf.len) return;
+            var bufs = [_][]u8{head_buf[len..]};
+            const n = client.read(p.io, &bufs) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (n == 0) return;
+            len += n;
+        };
+        var lines = std.mem.splitSequence(u8, head_buf[0 .. head_end - 4], "\r\n");
+        var request = std.mem.tokenizeScalar(u8, lines.first(), ' ');
+        if (!std.mem.eql(u8, request.next() orelse "", "CONNECT")) return;
+        const target = request.next() orelse return;
+        var authorization: []const u8 = "";
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "proxy-authorization"))
+                authorization = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+        {
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            p.tunnels += 1;
+            if (p.tunnels == 1 and target.len <= p.target_buf.len and authorization.len <= p.authorization_buf.len) {
+                @memcpy(p.target_buf[0..target.len], target);
+                p.target = p.target_buf[0..target.len];
+                @memcpy(p.authorization_buf[0..authorization.len], authorization);
+                p.authorization = p.authorization_buf[0..authorization.len];
+            }
+        }
+        const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return;
+        const port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return;
+        const host = target[0..colon];
+        const address = Io.net.IpAddress.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, port) catch return;
+        const upstream = address.connect(p.io, .{ .mode = .stream }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
+        defer upstream.close(p.io);
+        try writeAll(p.io, client, "HTTP/1.1 200 Connection established\r\n\r\n");
+        try writeAll(p.io, upstream, head_buf[head_end..len]);
+        var back = io_tasks.concurrent(p.io, copy, .{ p.io, upstream, client }) catch return;
+        defer back.cancel(p.io) catch {};
+        try copy(p.io, client, upstream);
+    }
+
+    /// Copies `from` to `to` until `from` ends or either fails, then shuts `to`'s sending
+    /// side so its peer sees the end.
+    fn copy(io: Io, from: Io.net.Stream, to: Io.net.Stream) Io.Cancelable!void {
+        defer to.shutdown(io, .send) catch {};
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            var bufs = [_][]u8{&buf};
+            const n = from.read(io, &bufs) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            if (n == 0) return;
+            try writeAll(io, to, buf[0..n]);
+        }
+    }
+
+    /// Writes `data` to `to`; a failed write other than a cancel ends nothing but this write.
+    fn writeAll(io: Io, to: Io.net.Stream, data: []const u8) Io.Cancelable!void {
+        var w = to.writer(io, &.{});
+        w.interface.writeAll(data) catch {
+            if (w.err) |err| if (err == error.Canceled) return error.Canceled;
+        };
+    }
+};
+
+test "client: calls go through the HTTP CONNECT proxy set by http_connect_proxy" {
+    var server = try DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var proxy: ConnectProxy = undefined;
+    try proxy.start();
+    defer proxy.stop();
+
+    var options = server.clientOptions();
+    options.http_connect_proxy = .{ .host_port = proxy.hostPort(), .username = "svc", .password = "pw" };
+    var c = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer c.close();
+    try c.checkHealth();
+    _ = try c.countWorkflows("");
+
+    var target: [128]u8 = undefined;
+    var authorization: [128]u8 = undefined;
+    const seen = proxy.seen(&target, &authorization);
+    try testing.expect(seen.tunnels >= 1);
+    try testing.expectEqualStrings(server.clientOptions().host_port, seen.target);
+    // Basic auth with "svc:pw".
+    try testing.expectEqualStrings("Basic c3ZjOnB3", seen.authorization);
 }
 
 test "client: rpc_timeout doesn't cut short waiting for a workflow's result" {
@@ -9828,6 +10048,12 @@ const AsyncFixtures = struct {
         activity_id = "";
     }
 
+    /// Waits, for at most `wait_limit`, until an attempt has handed off its task token.
+    fn waitStarted() !void {
+        const wait: Wait = .begin(.fromMilliseconds(20));
+        while (!started.isSet()) try wait.again("the async activity to hand off its task token", .{});
+    }
+
     fn keep(buf: []u8, value: []const u8) error{ValueTooLong}![]const u8 {
         if (value.len > buf.len) return error.ValueTooLong;
         @memcpy(buf[0..value.len], value);
@@ -9863,6 +10089,23 @@ const AsyncFixtures = struct {
     }
     const Approve = workflow.Def("Approve", approve);
 
+    /// On its first attempt, hands off its task token as `awaitApproval` does; a retry
+    /// returns the heartbeat details the first attempt left, as text.
+    fn resumeApproval(ctx: *activity.Context) ![]const u8 {
+        if (ctx.info().attempt == 1) return awaitApproval(ctx);
+        return ctx.heartbeatDetails([]const u8);
+    }
+    const ResumeApproval = activity.Def("ResumeApproval", resumeApproval);
+
+    /// Runs `ResumeApproval` with one retry and returns what the retry read.
+    fn approveOnRetry(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(ResumeApproval, .{
+            .start_to_close_timeout = .fromSeconds(60),
+            .retry_policy = .{ .maximum_attempts = 2, .initial_interval = .fromMilliseconds(10) },
+        }, .{}).get();
+    }
+    const ApproveOnRetry = workflow.Def("ApproveOnRetry", approveOnRetry);
+
     fn approveLocally(ctx: *workflow.Context) ![]const u8 {
         const approval = ctx.executeLocalActivity(AwaitApproval, .{ .start_to_close_timeout = .fromSeconds(60) }, .{});
         return approval.get() catch |err| switch (err) {
@@ -9878,7 +10121,9 @@ const AsyncFixtures = struct {
         errdefer env.deinit();
         try env.registerWorkflow(Approve);
         try env.registerWorkflow(ApproveLocally);
+        try env.registerWorkflow(ApproveOnRetry);
         try env.registerActivity(AwaitApproval);
+        try env.registerActivity(ResumeApproval);
         return env;
     }
 };
@@ -9901,6 +10146,69 @@ test "an activity that completes async stays started on the server; a local one 
     try env.client.terminateWorkflow(run.id, run.run_id, "test cleanup");
 
     try testing.expectEqualStrings("LocalActivityCompleteAsync", try env.executeWorkflow(AsyncFixtures.ApproveLocally, .{}, a, null));
+}
+
+const PendingActivityFixtures = struct {
+    var started: Io.Event = .unset;
+    var token_buf: [1024]u8 = undefined;
+    var token: []const u8 = "";
+
+    /// Fails its first attempt; the second hands its task token to the test and stays open
+    /// for the client to complete.
+    fn failThenAwait(ctx: *activity.Context) ![]const u8 {
+        if (ctx.info().attempt == 1) return ctx.fail(.{ .message = "first attempt fails", .type = "Flaky" });
+        token = try AsyncFixtures.keep(&token_buf, ctx.info().task_token);
+        started.set(ctx.io());
+        return ctx.completeAsync();
+    }
+    const FailThenAwait = activity.Def("FailThenAwait", failThenAwait);
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(FailThenAwait, .{
+            .activity_id = "pending-activity",
+            .start_to_close_timeout = .fromSeconds(60),
+            .retry_policy = .{ .initial_interval = .fromMilliseconds(100), .backoff_coefficient = 1, .maximum_attempts = 3 },
+        }, .{}).get();
+    }
+    const Run = workflow.Def("DescribePendingActivity", run);
+};
+
+test "client: describeWorkflow lists a running activity with its attempt, heartbeat and last failure" {
+    PendingActivityFixtures.started = .unset;
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(PendingActivityFixtures.Run);
+    try env.registerActivity(PendingActivityFixtures.FailThenAwait);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(PendingActivityFixtures.Run, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try PendingActivityFixtures.started.wait(testing.io);
+
+    const before = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(1, before.pending_activities.len);
+    try testing.expectEqual(null, before.pending_activities[0].last_heartbeat_time);
+
+    _ = try env.client.recordActivityHeartbeat(PendingActivityFixtures.token, @as([]const u8, "halfway"));
+    const description = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(1, description.pending_activities.len);
+    const pending = description.pending_activities[0];
+    try testing.expectEqualStrings("pending-activity", pending.activity_id);
+    try testing.expectEqualStrings("FailThenAwait", pending.activity_type);
+    try testing.expectEqual(client_mod.PendingActivityState.started, pending.state);
+    try testing.expectEqualStrings("started", pending.state.name());
+    try testing.expectEqual(@as(i32, 2), pending.attempt);
+    try testing.expect(pending.last_heartbeat_time != null);
+    try testing.expectEqualStrings("first attempt fails", pending.last_failure_message.?);
+    const details = pending.raw.heartbeat_details.?.payloads.items;
+    try testing.expectEqualStrings("halfway", try converter.fromPayload([]const u8, a, details[0]));
+
+    try env.client.completeActivity(PendingActivityFixtures.token, @as([]const u8, "done"));
+    try testing.expectEqualStrings("done", try env.getResult(PendingActivityFixtures.Run, &run, a, null));
+    const closed = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(0, closed.pending_activities.len);
 }
 
 test "client: complete an async activity by task token or by ID; completing it again is NotFound" {
@@ -9962,18 +10270,81 @@ test "client: heartbeating an async activity reports its cancellation once the w
     try AsyncFixtures.started.wait(testing.io);
     const token = AsyncFixtures.token;
     const id: client_mod.ActivityId = .{ .workflow_id = run.id, .run_id = run.run_id, .activity_id = AsyncFixtures.activity_id };
-    try testing.expect(!try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
-    try testing.expect(!try env.client.recordActivityHeartbeatById(id, {}));
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeatById(id, {}));
 
     // Canceling the run cancels the activity, and the workflow waits for it to report.
     try env.client.cancelWorkflow(run.id, run.run_id, "testing async activity cancellation");
     const wait: Wait = .begin(.fromMilliseconds(20));
-    while (!try env.client.recordActivityHeartbeat(token, @as(u32, 2))) try wait.again("a heartbeat to report activity {s} of workflow {s} canceled", .{ id.activity_id, run.id });
-    try testing.expect(try env.client.recordActivityHeartbeatById(id, {}));
+    while (!(try env.client.recordActivityHeartbeat(token, @as(u32, 2))).cancel_requested) try wait.again("a heartbeat to report activity {s} of workflow {s} canceled", .{ id.activity_id, run.id });
+    try testing.expect((try env.client.recordActivityHeartbeatById(id, {})).cancel_requested);
     try env.client.reportActivityCancellationById(id, @as([]const u8, "stopped at step 2"));
     try testing.expectError(error.WorkflowCanceled, env.getResult(AsyncFixtures.Approve, &run, a, null));
     try testing.expectError(error.NotFound, env.client.reportActivityCancellation(token, {}));
     try testing.expectError(error.NotFound, env.client.recordActivityHeartbeat(token, {}));
+}
+
+test "client: failing an async activity with last heartbeat details hands them to the retry" {
+    const env = try AsyncFixtures.start();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // By task token: the details given with the failure replace the last heartbeat's.
+    var by_token = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer by_token.deinit();
+    try AsyncFixtures.waitStarted();
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(AsyncFixtures.token, @as([]const u8, "from the heartbeat")));
+    const from_token = try converter.toPayloads(a, .{@as([]const u8, "from the failure by token")});
+    try env.client.failActivityWithOptions(AsyncFixtures.token, .{ .message = "try again" }, .{ .last_heartbeat_details = from_token.items });
+    try testing.expectEqualStrings("from the failure by token", try env.getResult(AsyncFixtures.ApproveOnRetry, &by_token, a, null));
+
+    // By ID.
+    AsyncFixtures.reset();
+    var by_id = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer by_id.deinit();
+    try AsyncFixtures.waitStarted();
+    const id: client_mod.ActivityId = .{ .workflow_id = by_id.id, .run_id = by_id.run_id, .activity_id = AsyncFixtures.activity_id };
+    _ = try env.client.recordActivityHeartbeatById(id, @as([]const u8, "from the heartbeat"));
+    const from_id = try converter.toPayloads(a, .{@as([]const u8, "from the failure by ID")});
+    try env.client.failActivityByIdWithOptions(id, .{ .message = "try again" }, .{ .last_heartbeat_details = from_id.items });
+    try testing.expectEqualStrings("from the failure by ID", try env.getResult(AsyncFixtures.ApproveOnRetry, &by_id, a, null));
+
+    // Without details, the retry reads the last recorded heartbeat's.
+    AsyncFixtures.reset();
+    var kept = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer kept.deinit();
+    try AsyncFixtures.waitStarted();
+    _ = try env.client.recordActivityHeartbeat(AsyncFixtures.token, @as([]const u8, "from the heartbeat"));
+    try env.client.failActivityWithOptions(AsyncFixtures.token, .{ .message = "try again" }, .{});
+    try testing.expectEqualStrings("from the heartbeat", try env.getResult(AsyncFixtures.ApproveOnRetry, &kept, a, null));
+}
+
+test "client: heartbeating a paused async standalone activity reports it paused" {
+    StandaloneFixtures.reset();
+    AsyncFixtures.reset();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
+    defer StandaloneFixtures.stop(env);
+    try env.registerActivity(AsyncFixtures.AwaitApproval);
+    try env.startWorker();
+    var handle = try env.client.executeActivity(AsyncFixtures.AwaitApproval, .{ .id = "await-approval", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60) }, .{});
+    defer handle.deinit();
+    errdefer handle.terminate("test failed") catch {};
+    try AsyncFixtures.waitStarted();
+    const token = AsyncFixtures.token;
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
+
+    try handle.pause("maintenance");
+    const wait: Wait = .begin(.fromMilliseconds(20));
+    while (true) {
+        const result = try env.client.recordActivityHeartbeat(token, @as(u32, 2));
+        try testing.expect(!result.cancel_requested);
+        try testing.expect(!result.reset);
+        if (result.paused) break;
+        try wait.again("a heartbeat to report activity {s} paused", .{AsyncFixtures.activity_id});
+    }
+    try handle.terminate("done");
 }
 
 const DynamicFixtures = struct {

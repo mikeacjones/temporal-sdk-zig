@@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
 ptr: *c.TemporalCoreRuntime,
 /// The forwarding slot this runtime's core logs go through, released by `deinit`.
 forward_slot: ?usize = null,
+/// `Options.worker_heartbeat_interval_ms` as `init` passed it to sdk-core.
+worker_heartbeat_interval_ms: u64 = 60_000,
 
 pub const Options = struct {
     logging: ?Logging = null,
@@ -324,7 +326,7 @@ pub fn init(gpa: Allocator, options: Options, failure: ?*?[]u8) InitError!Runtim
         c.temporal_core_runtime_free(ptr);
         return error.RuntimeInitFailed;
     }
-    return .{ .ptr = ptr, .forward_slot = forward_slot };
+    return .{ .ptr = ptr, .forward_slot = forward_slot, .worker_heartbeat_interval_ms = options.worker_heartbeat_interval_ms };
 }
 
 /// Changes this thread's signal mask only. On macOS, sigprocmask changes every thread's mask.
