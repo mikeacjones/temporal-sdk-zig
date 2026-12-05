@@ -1843,7 +1843,8 @@ A dynamic activity, `fn (*Context, converter.EncodedValues) !Result` wrapped in 
 Notes:
 - A registered `Def` always wins; a second dynamic activity returns `error.AlreadyRegistered`.
 - Decode arguments with `args.get(T, allocator, index)` or `args.decode(Tuple, allocator)`. Past the last argument, `get` returns null for an optional `T` and `error.WrongArgumentCount` for any other type, and `decode` does the same for each missing field. A payload that doesn't decode as its type returns `fromPayload`'s errors: `error.InvalidPayload` or `error.UnknownEncoding` (see [Payloads](#payloads)).
-- A method form is registered with `registerDynamicActivityWith`; `activity.defs` skips methods of that shape. `testing.ActivityEnvironment` can't run a dynamic activity.
+- A method form is registered with `registerDynamicActivityWith`; `activity.defs` skips methods of that shape.
+- `testing.ActivityEnvironment.executeDynamicActivity` runs one in a test as the type it names (see [Activity environment](#activity-environment)).
 
 ### Workers
 
@@ -2710,8 +2711,9 @@ test "testing: an activity on its own" {
 Notes:
 
 - The result comes from the arena passed in; the failure a `ctx.fail` call describes isn't exposed.
-- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` (such as a [`LogRecorder`](#log-recorder)'s sink) to control what the activity sees; `info.activity_type` is always the activity's name. Its timeouts and `retry_policy` start out null and its `priority` zero.
+- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` (such as a [`LogRecorder`](#log-recorder)'s sink) to control what the activity sees; `info.activity_type` is always the activity's name, or the type a dynamic call names. Its timeouts and `retry_policy` start out null and its `priority` zero.
 - Set `header` (built with `converter.HeaderWriter`) to give the activity the header it was "scheduled with", which `ctx.headers()` returns, and `propagators` to extract values from it before each call, as a worker runs its client's propagators: what they extract is `ctx.propagated()`. A field that doesn't decode is logged at warn and skipped, as on a worker; a propagator that runs out of memory makes the call return `error.OutOfMemory` before the activity runs. Both are borrowed.
+- `executeDynamicActivity(AnyActivity, "charge", .{ order_id, amount }, arena)` runs a dynamic activity (`activity.DynamicDef`) as the activity type `"charge"`, which `ctx.info().activity_type` returns. It encodes the argument tuple as a worker's caller would, with the converter context `ctx.converterContext()` returns, and hands the payloads over as `converter.EncodedValues`; the typed result comes from the arena. `executeDynamicActivityWith` takes the receiver of a method form. Heartbeats, `cancel` and `stopWorker` work as for `executeActivity`.
 - `executeActivity` takes the environment by pointer (`var env`) and runs the activity on a task of its own while it waits; canceling the calling task cancels the activity, without a `cancelReason`.
 
 `cancel(reason)` cancels the running activity as a worker does, and `stopWorker()` fires the worker-stop signal:

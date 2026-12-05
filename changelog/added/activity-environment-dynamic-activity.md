@@ -1,0 +1,1 @@
+`testing.ActivityEnvironment.executeDynamicActivity` and `executeDynamicActivityWith` run a dynamic activity (`activity.DynamicDef`) in a test as the activity type they name, with the argument tuple encoded as a worker would pass it.

@@ -7,8 +7,8 @@
 //!   workflows and activities, replace activities with test doubles, and
 //!   execute workflows to their result. `WorkflowEnvironment.fromClient` makes one on a
 //!   server the test already runs.
-//! - `ActivityEnvironment`: runs an activity function with a test context, and cancels it or
-//!   stops its "worker" on request.
+//! - `ActivityEnvironment`: runs an activity function, or a dynamic activity as a type named
+//!   by the test, with a test context, and cancels it or stops its "worker" on request.
 //! - `WorkflowReplayer`: replays recorded histories against current workflow code to catch
 //!   nondeterministic changes.
 
@@ -1286,7 +1286,9 @@ pub const WorkflowEnvironment = struct {
 };
 
 /// Runs activities without a server, each on a task of its own so `cancel` reaches it as a
-/// worker's cancel would.
+/// worker's cancel would. `executeActivity` calls an `activity.Def`; `executeDynamicActivity`
+/// calls an `activity.DynamicDef` as the activity type the test names, with its arguments
+/// encoded as a worker receives them.
 pub const ActivityEnvironment = struct {
     io: Io,
     info: activity.Info = .{
@@ -1330,7 +1332,7 @@ pub const ActivityEnvironment = struct {
 
     const Running = struct {
         ctx: *activity.Context,
-        /// Set when the activity returns or is canceled; wakes `executeActivityWith`.
+        /// Set when the activity returns or is canceled; wakes `runActivity`.
         wake: Io.Event = .unset,
         next: ?*Running = null,
     };
@@ -1357,8 +1359,46 @@ pub const ActivityEnvironment = struct {
     /// `waitForWorkerStop`. Allocations through `ctx.allocator()` reach `arena` with cancels
     /// blocked, as under a worker.
     pub fn executeActivityWith(env: *ActivityEnvironment, comptime Activity: type, receiver: ?*Activity.Receiver, args: Activity.Args, arena: Allocator) !Activity.Result {
+        const Typed = struct {
+            const Args = Activity.Args;
+            const call = Activity.call;
+            fn prepare(_: *activity.Context, _: Allocator, a: Activity.Args) error{}!Activity.Args {
+                return a;
+            }
+        };
+        return env.runActivity(Typed, Activity.activity_name, receiver, args, arena);
+    }
+
+    /// Runs the dynamic activity `Dynamic` (an `activity.DynamicDef`) as the activity type
+    /// `activity_type`, which `ctx.info().activity_type` returns, with `args` (a tuple of
+    /// argument values) encoded as a worker's caller would: into `arena`, with the converter
+    /// context `ctx.converterContext()` returns. The result is allocated from `arena`. Running
+    /// out of memory while encoding returns `error.OutOfMemory` before the activity runs;
+    /// otherwise it runs as `executeActivityWith` runs an activity.
+    pub fn executeDynamicActivity(env: *ActivityEnvironment, comptime Dynamic: type, activity_type: []const u8, args: anytype, arena: Allocator) !Dynamic.Result {
+        return env.executeDynamicActivityWith(Dynamic, null, activity_type, args, arena);
+    }
+
+    /// `executeDynamicActivity` for a method dynamic activity bound to `receiver` (null for a
+    /// plain function). `activity_type` and `receiver` are borrowed for the call.
+    pub fn executeDynamicActivityWith(env: *ActivityEnvironment, comptime Dynamic: type, receiver: ?*Dynamic.Receiver, activity_type: []const u8, args: anytype, arena: Allocator) !Dynamic.Result {
+        const Encoded = struct {
+            const Args = converter.EncodedValues;
+            const call = Dynamic.call;
+            fn prepare(ctx: *activity.Context, a: Allocator, values: @TypeOf(args)) error{OutOfMemory}!converter.EncodedValues {
+                const payloads = try converter.toPayloadsWithContext(a, ctx.converterContext(), values);
+                return .{ .payloads = payloads.items, .context = ctx.converterContext() };
+            }
+        };
+        return env.runActivity(Encoded, activity_type, receiver, args, arena);
+    }
+
+    /// The body of the typed and dynamic calls. `Invoke` declares `Args`, the argument the
+    /// activity receives; `prepare(ctx, arena, input) !Args`, run on this frame once the
+    /// context is built and before the activity's task starts; and `call(receiver, ctx, args)`.
+    fn runActivity(env: *ActivityEnvironment, comptime Invoke: type, activity_type: []const u8, receiver: ?*anyopaque, input: anytype, arena: Allocator) !CallResult(Invoke) {
         var info = env.info;
-        info.activity_type = Activity.activity_name;
+        info.activity_type = activity_type;
         // The fields a worker adds, kept on this frame, which outlives the activity: building
         // them allocates nothing, so the option adds no error to the activity's.
         var attempt_text: [10]u8 = undefined;
@@ -1405,6 +1445,7 @@ pub const ActivityEnvironment = struct {
         ctx.header_ = env.header;
         ctx.propagated_ = .init(arena);
         try propagation.extractAll(env.propagators, arena, env.header, &ctx.propagated_, "an ActivityEnvironment activity");
+        const args = try Invoke.prepare(&ctx, arena, input);
         var run: Running = .{ .ctx = &ctx };
         {
             env.mutex.lockUncancelable(env.io);
@@ -1420,25 +1461,34 @@ pub const ActivityEnvironment = struct {
             while (link.*.? != &run) link = &link.*.?.next;
             link.* = run.next;
         }
-        const Ret = @typeInfo(@TypeOf(Activity.call)).@"fn".return_type.?;
+        const Ret = @typeInfo(@TypeOf(Invoke.call)).@"fn".return_type.?;
         // The task hands its result back through `ret`, on this frame, which awaits or
         // cancels the task before it returns: a result aligned above 8 (an error union holding
         // `std.Io.Duration`, say) would overrun its future's allocation (see io_tasks.zig).
         const S = struct {
-            fn call(r: ?*Activity.Receiver, c: *activity.Context, a: Activity.Args, wake: *Io.Event, out: *Ret) void {
+            fn call(r: ?*anyopaque, c: *activity.Context, a: Invoke.Args, wake: *Io.Event, out: *Ret) void {
                 defer wake.set(c.io_);
-                out.* = Activity.call(r, c, a);
+                out.* = Invoke.call(r, c, a);
             }
         };
         var ret: Ret = undefined;
         var task = io_tasks.concurrent(env.io, S.call, .{ receiver, &ctx, args, &run.wake, &ret }) catch
-            return Activity.call(receiver, &ctx, args);
+            return Invoke.call(receiver, &ctx, args);
         run.wake.wait(env.io) catch {
             task.cancel(env.io);
             return ret;
         };
         if (ctx.cancelReason() != null) task.cancel(env.io) else task.await(env.io);
         return ret;
+    }
+
+    /// The value `Invoke.call` returns, without its error set.
+    fn CallResult(comptime Invoke: type) type {
+        const Ret = @typeInfo(@TypeOf(Invoke.call)).@"fn".return_type.?;
+        return switch (@typeInfo(Ret)) {
+            .error_union => |eu| eu.payload,
+            else => Ret,
+        };
     }
 
     /// Cancels the activities this environment is running, as a worker does: each sees
@@ -3937,6 +3987,94 @@ test "ActivityEnvironment's info has no timeouts, retry policy or priority unles
     env.info.retry_policy = .{ .maximum_attempts = 3 };
     env.info.priority = .{ .priority_key = 1, .fairness_key = "tenant", .fairness_weight = 2 };
     try testing.expectEqualStrings("1m|10s|2s|3|1|tenant|2|true", try env.executeActivity(EnvironmentStopFixtures.Info, .{}, arena.allocator()));
+}
+
+const EnvironmentDynamicFixtures = struct {
+    /// Echoes the type and its arguments; an empty name is an error. Checks the arguments
+    /// decode with the context's converter context.
+    fn any(ctx: *activity.Context, args: converter.EncodedValues) ![]const u8 {
+        if (args.context != ctx.converterContext()) return error.WrongContext;
+        const name, const count = try args.decode(struct { []const u8, u32 }, ctx.allocator());
+        if (name.len == 0) return error.NoName;
+        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}|{d}|{d}", .{ ctx.info().activity_type, args.context.activity_type, name, count, args.len() });
+    }
+    const Any = activity.DynamicDef(any);
+
+    const Counter = struct {
+        prefix: []const u8,
+        heartbeats: u32 = 0,
+
+        fn tick(c: *Counter, ctx: *activity.Context, args: converter.EncodedValues) !u32 {
+            const n = try args.get(u32, ctx.allocator(), 0);
+            var i: u32 = 0;
+            while (i < n) : (i += 1) ctx.heartbeat(i + 1);
+            if (!std.mem.eql(u8, ctx.info().activity_type, c.prefix)) return error.WrongType;
+            return n;
+        }
+
+        fn record(context: *anyopaque, details: []const converter.Payload) void {
+            const c: *Counter = @ptrCast(@alignCast(context));
+            c.heartbeats = std.fmt.parseInt(u32, details[0].data, 10) catch 0;
+        }
+    };
+    const Tick = activity.DynamicDef(Counter.tick);
+
+    /// Waits until canceled, recording the reason and the type it ran as.
+    fn hold(ctx: *activity.Context, _: converter.EncodedValues) ![]const u8 {
+        EnvironmentStopFixtures.started.set(ctx.io());
+        while (true) ctx.io().sleep(.fromSeconds(60), .awake) catch |err| {
+            EnvironmentStopFixtures.seen_reason = ctx.cancelReason();
+            if (err == error.Canceled) return ctx.info().activity_type;
+            return err;
+        };
+    }
+    const Hold = activity.DynamicDef(hold);
+
+    fn runHold(env: *ActivityEnvironment, arena: Allocator) ![]const u8 {
+        return env.executeDynamicActivity(Hold, "HoldAnything", .{}, arena);
+    }
+};
+
+test "ActivityEnvironment.executeDynamicActivity runs a dynamic activity as the type named, with encoded arguments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    const D = EnvironmentDynamicFixtures;
+    try testing.expectEqualStrings(
+        "Charge|Charge|Ana|3|2",
+        try env.executeDynamicActivity(D.Any, "Charge", .{ @as([]const u8, "Ana"), @as(u32, 3) }, arena.allocator()),
+    );
+    // The type is the call's; the environment's info keeps its own.
+    try testing.expectEqualStrings("", env.info.activity_type);
+    try testing.expectError(error.NoName, env.executeDynamicActivity(D.Any, "Charge", .{ @as([]const u8, ""), @as(u32, 1) }, arena.allocator()));
+    // Too few arguments fail as they do under a worker: in the activity's decode.
+    try testing.expectError(error.WrongArgumentCount, env.executeDynamicActivity(D.Any, "Charge", .{@as([]const u8, "Ana")}, arena.allocator()));
+    try testing.expectEqual(null, env.running);
+}
+
+test "ActivityEnvironment.executeDynamicActivityWith binds a method dynamic activity and records its heartbeats" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    var counter: EnvironmentDynamicFixtures.Counter = .{ .prefix = "Tick" };
+    env.on_heartbeat = .{ .gpa = testing.allocator, .context = &counter, .record = EnvironmentDynamicFixtures.Counter.record };
+    try testing.expectEqual(@as(u32, 4), try env.executeDynamicActivityWith(EnvironmentDynamicFixtures.Tick, &counter, "Tick", .{@as(u32, 4)}, arena.allocator()));
+    try testing.expectEqual(@as(u32, 4), counter.heartbeats);
+    try testing.expectError(error.WrongType, env.executeDynamicActivityWith(EnvironmentDynamicFixtures.Tick, &counter, "Tock", .{@as(u32, 0)}, arena.allocator()));
+}
+
+test "ActivityEnvironment.cancel cancels a running dynamic activity with the reason" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    EnvironmentStopFixtures.started = .unset;
+    EnvironmentStopFixtures.seen_reason = null;
+    var running = try testing.io.concurrent(EnvironmentDynamicFixtures.runHold, .{ &env, arena.allocator() });
+    try EnvironmentStopFixtures.started.wait(testing.io);
+    env.cancel(.timed_out);
+    try testing.expectEqualStrings("HoldAnything", try running.await(testing.io));
+    try testing.expectEqual(@as(?activity.CancelReason, .timed_out), EnvironmentStopFixtures.seen_reason);
+    try testing.expectEqual(null, env.running);
 }
 
 const EnvironmentLogFixtures = struct {
