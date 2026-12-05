@@ -316,6 +316,11 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     defer it.deinit();
     while (try it.next(arena)) |info| std.log.info("running: {s}", .{info.workflow_id});
     std.log.info("{d} in all", .{try client.countWorkflows("WorkflowType = 'greeter'")});
+    const by_status = try client.countWorkflowsGrouped(arena, "WorkflowType = 'greeter' GROUP BY ExecutionStatus");
+    for (by_status.groups) |group| {
+        const status = try temporal.converter.fromPayload([]const u8, arena, group.values[0]);
+        std.log.info("{s}: {d}", .{ status, group.count });
+    }
 
     try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
     // end-example

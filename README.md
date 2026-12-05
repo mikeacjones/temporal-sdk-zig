@@ -505,7 +505,7 @@ pub fn updateThenWait(client: *temporal.client.Client, arena: Allocator) ![]cons
 
 #### Describing, listing, cancelling, and terminating
 
-`Client.describeWorkflow` reports a run's status, times, memo, search attributes and pending activities, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
+`Client.describeWorkflow` reports a run's status, times, memo, search attributes and pending activities, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query, and `Client.countWorkflowsGrouped` also counts each group of a GROUP BY query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
 
 <!-- example: client-manage -->
 ```zig
@@ -524,14 +524,20 @@ var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus 
 defer it.deinit();
 while (try it.next(arena)) |info| std.log.info("running: {s}", .{info.workflow_id});
 std.log.info("{d} in all", .{try client.countWorkflows("WorkflowType = 'greeter'")});
+const by_status = try client.countWorkflowsGrouped(arena, "WorkflowType = 'greeter' GROUP BY ExecutionStatus");
+for (by_status.groups) |group| {
+    const status = try temporal.converter.fromPayload([]const u8, arena, group.values[0]);
+    std.log.info("{s}: {d}", .{ status, group.count });
+}
 
 try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
 ```
 Notes:
-- Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
+- Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response. A listed workflow's `raw` is the server's record of that execution, copied only when `ListWorkflowsOptions.keep_raw` is set; otherwise it is null and `next` copies just the lifted fields.
 - `pending_activities` lists the run's activities that haven't closed, in the server's order, as `client.PendingActivity`: the activity ID and type, its `state` (`client.PendingActivityState`, open like the statuses: `scheduled`, `started`, `cancel_requested`, `paused`, `pause_requested`), the current `attempt` (from 1), `last_heartbeat_time` (null before the first heartbeat), `last_failure_message` (null while no attempt has failed), and `raw`, the server's full record with the heartbeat details, timeouts and pause info.
 - Decode a memo value of a known type with `memoValue`. `converter.Field.jsonAlloc` (or `converter.payloadJsonAlloc` for a bare payload) shows a value whose type isn't known as JSON text: a JSON payload as stored, `null` for a null one, and anything else, such as binary data or a payload a codec left encoded, as `{"encoding":"...","data":"<base64>"}`. It fails only with `error.OutOfMemory`.
 - Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason.
+- `countWorkflowsGrouped` returns a `client.WorkflowCount`: the total and, for a query ending in `GROUP BY`, one `Group` per distinct value with its `count` and one payload per GROUP BY column in `values`. Without GROUP BY, `groups` is empty.
 - A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.
 

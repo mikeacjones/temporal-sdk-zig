@@ -2564,7 +2564,7 @@ pub const Client = struct {
     /// The iterator fetches a page at a time as `next` reaches it; nothing is fetched here.
     /// Free it with `deinit`.
     pub fn listWorkflows(c: *Client, query: []const u8, options: ListWorkflowsOptions) error{OutOfMemory}!WorkflowExecutionIterator {
-        return .{ .client = c, .query = try c.gpa.dupe(u8, query), .page_size = options.page_size, .page = .init(c.gpa) };
+        return .{ .client = c, .query = try c.gpa.dupe(u8, query), .page_size = options.page_size, .keep_raw = options.keep_raw, .page = .init(c.gpa) };
     }
 
     /// The number of workflow executions matching the visibility `query` (see
@@ -2583,6 +2583,31 @@ pub const Client = struct {
             c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
+    }
+
+    /// The number of workflow executions matching the visibility `query`, and, when the query
+    /// ends in a GROUP BY clause (such as `GROUP BY ExecutionStatus`), the count of each group.
+    /// Eventually consistent, like `listWorkflows`. The result and all its memory come from
+    /// `arena`.
+    pub fn countWorkflowsGrouped(c: *Client, arena: Allocator, query: []const u8) ListError!WorkflowCount {
+        var status: ?RpcStatus = null;
+        const response = c.rpcWithStatus(wfs.CountWorkflowExecutionsResponse, "CountWorkflowExecutions", wfs.CountWorkflowExecutionsRequest{
+            .namespace = c.namespace,
+            .query = query,
+        }, arena, &status) catch |err| return visibilityError(c.sdkLog(), err, status, "counting workflows", query);
+        const count = std.math.cast(u64, response.count) orelse {
+            c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
+            return error.InvalidResponse;
+        };
+        const groups = try arena.alloc(WorkflowCount.Group, response.groups.items.len);
+        for (response.groups.items, groups) |group, *out| out.* = .{
+            .values = group.group_values.items,
+            .count = std.math.cast(u64, group.count) orelse {
+                c.sdkLog().print(.err, "CountWorkflowExecutions for query \"{f}\" returned a group with the count {d}", .{ log_mod.escaped(query), group.count });
+                return error.InvalidResponse;
+            },
+        };
+        return .{ .count = count, .groups = groups };
     }
 
     fn visibilityError(logger: log_mod.Logger, err: RpcError, status: ?RpcStatus, comptime what: []const u8, query: []const u8) ListError {
@@ -4692,6 +4717,22 @@ pub const ListError = error{
 pub const ListWorkflowsOptions = struct {
     /// Executions per page; 0 uses the server's default.
     page_size: u31 = 0,
+    /// Copies each execution's whole server record into `WorkflowExecutionInfo.raw`. Without
+    /// it, `next` copies only what the lifted fields hold.
+    keep_raw: bool = false,
+};
+
+/// What `Client.countWorkflowsGrouped` reports.
+pub const WorkflowCount = struct {
+    count: u64,
+    /// Empty unless the query has a GROUP BY clause.
+    groups: []const Group,
+
+    pub const Group = struct {
+        /// One payload per GROUP BY column; decode with `converter.fromPayload`.
+        values: []const converter.Payload,
+        count: u64,
+    };
 };
 
 /// A workflow run as a visibility query (`Client.listWorkflows`) reports it. Every slice
@@ -4713,8 +4754,9 @@ pub const WorkflowExecutionInfo = struct {
     memo: []const converter.Field,
     /// Read a value with `search_attributes.get(arena, key)`.
     search_attributes: search_attributes.View,
-    /// The server's record, for anything not lifted into the fields above.
-    raw: proto.temporal.api.workflow.v1.WorkflowExecutionInfo,
+    /// The server's record, for anything not lifted into the fields above; null unless
+    /// `ListWorkflowsOptions.keep_raw`.
+    raw: ?proto.temporal.api.workflow.v1.WorkflowExecutionInfo,
 
     /// Decodes the memo value called `name` as `T`, or returns null if the memo has no such
     /// value. Memory comes from `arena`.
@@ -4763,6 +4805,23 @@ fn executionInfo(arena: Allocator, info: proto.temporal.api.workflow.v1.Workflow
     };
 }
 
+/// A copy in `arena` of only the parts of `info` that `executionInfo` lifts.
+fn liftedExecutionInfo(arena: Allocator, info: proto.temporal.api.workflow.v1.WorkflowExecutionInfo) error{OutOfMemory}!proto.temporal.api.workflow.v1.WorkflowExecutionInfo {
+    const execution = info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{};
+    return .{
+        .execution = .{ .workflow_id = try arena.dupe(u8, execution.workflow_id), .run_id = try arena.dupe(u8, execution.run_id) },
+        .type = .{ .name = if (info.type) |t| try arena.dupe(u8, t.name) else "" },
+        .task_queue = try arena.dupe(u8, info.task_queue),
+        .status = info.status,
+        .start_time = info.start_time,
+        .execution_time = info.execution_time,
+        .close_time = info.close_time,
+        .history_length = info.history_length,
+        .memo = if (info.memo) |m| try m.dupe(arena) else null,
+        .search_attributes = if (info.search_attributes) |sa| try sa.dupe(arena) else null,
+    };
+}
+
 /// The workflow executions matching a visibility query, from `Client.listWorkflows`. Fetches
 /// a page from the server whenever `next` runs past the last one. Owns its memory with the
 /// client's allocator: free it with `deinit`. Not thread-safe.
@@ -4770,6 +4829,7 @@ pub const WorkflowExecutionIterator = struct {
     client: *Client,
     query: []u8,
     page_size: u31,
+    keep_raw: bool = false,
     /// Holds the current page.
     page: std.heap.ArenaAllocator,
     executions: []const proto.temporal.api.workflow.v1.WorkflowExecutionInfo = &.{},
@@ -4786,17 +4846,20 @@ pub const WorkflowExecutionIterator = struct {
         it.* = undefined;
     }
 
-    /// The next matching execution, copied into `arena`, or null after the last one. A
-    /// failed fetch can be retried by calling `next` again.
+    /// The next matching execution, copied into `arena`, or null after the last one. Only
+    /// the lifted fields are copied unless `ListWorkflowsOptions.keep_raw` is set. A failed
+    /// fetch can be retried by calling `next` again.
     pub fn next(it: *WorkflowExecutionIterator, arena: Allocator) ListError!?WorkflowExecutionInfo {
         // The server may return an empty page that still has a token.
         while (it.index == it.executions.len) {
             if (it.fetched and it.next_page_token.len == 0) return null;
             try it.fetch();
         }
-        const raw = try it.executions[it.index].dupe(arena);
+        const record = it.executions[it.index];
+        var info = try executionInfo(arena, if (it.keep_raw) try record.dupe(arena) else try liftedExecutionInfo(arena, record));
+        if (!it.keep_raw) info.raw = null;
         it.index += 1;
-        return try executionInfo(arena, raw);
+        return info;
     }
 
     fn fetch(it: *WorkflowExecutionIterator) ListError!void {
@@ -8000,6 +8063,76 @@ test "uuids are version 4 and well formed" {
     const id = try uuid(arena.allocator(), std.testing.io);
     try std.testing.expectEqual(@as(usize, 36), id.len);
     try std.testing.expectEqual(@as(u8, '4'), id[14]);
+}
+
+/// A page of one execution with a memo, search attributes and fields nothing lifts, for the
+/// `WorkflowExecutionIterator` tests. Its memory comes from `arena`.
+fn testExecutionPage(arena: Allocator) ![]const proto.temporal.api.workflow.v1.WorkflowExecutionInfo {
+    const common = proto.temporal.api.common.v1;
+    const records = try arena.alloc(proto.temporal.api.workflow.v1.WorkflowExecutionInfo, 1);
+    var memo: common.Memo = .{};
+    try memo.fields.append(arena, .{ .key = try arena.dupe(u8, "owner"), .value = try converter.toPayload(arena, @as([]const u8, "lister")) });
+    var attributes: common.SearchAttributes = .{};
+    try attributes.indexed_fields.append(arena, .{ .key = try arena.dupe(u8, "CustomIntField"), .value = try converter.toPayload(arena, @as(i64, 2)) });
+    var resets: proto.temporal.api.workflow.v1.ResetPoints = .{};
+    try resets.points.append(arena, .{ .build_id = try arena.dupe(u8, "build-1"), .run_id = try arena.dupe(u8, "run-1") });
+    records[0] = .{
+        .execution = .{ .workflow_id = try arena.dupe(u8, "wf-1"), .run_id = try arena.dupe(u8, "run-1") },
+        .type = .{ .name = try arena.dupe(u8, "Greet") },
+        .task_queue = try arena.dupe(u8, "queue-1"),
+        .status = .WORKFLOW_EXECUTION_STATUS_COMPLETED,
+        .history_length = 11,
+        .memo = memo,
+        .search_attributes = attributes,
+        .parent_namespace_id = try arena.dupe(u8, "parent-namespace-id"),
+        .parent_execution = .{ .workflow_id = try arena.dupe(u8, "parent-wf"), .run_id = try arena.dupe(u8, "parent-run") },
+        .root_execution = .{ .workflow_id = try arena.dupe(u8, "root-wf"), .run_id = try arena.dupe(u8, "root-run") },
+        .auto_reset_points = resets,
+        .first_run_id = try arena.dupe(u8, "run-0"),
+        .worker_deployment_name = try arena.dupe(u8, "deployment-1"),
+    };
+    return records;
+}
+
+/// Lists `testExecutionPage` with or without `keep_raw`, checks the item outlives the page,
+/// and returns the bytes `next` took from its arena.
+fn listedItemBytes(keep_raw: bool) !usize {
+    var it: WorkflowExecutionIterator = .{ .client = undefined, .query = &.{}, .page_size = 0, .keep_raw = keep_raw, .page = .init(std.testing.allocator), .fetched = true };
+    defer it.page.deinit();
+    it.executions = try testExecutionPage(it.page.allocator());
+    const buffer = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(buffer);
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    const info = (try it.next(fixed.allocator())).?;
+    const used = fixed.end_index;
+    // The next fetch resets the page; the item must not point into it.
+    _ = it.page.reset(.free_all);
+    it.executions = &.{};
+    it.index = 0;
+    try std.testing.expectEqualStrings("wf-1", info.workflow_id);
+    try std.testing.expectEqualStrings("run-1", info.run_id);
+    try std.testing.expectEqualStrings("Greet", info.workflow_type);
+    try std.testing.expectEqualStrings("queue-1", info.task_queue);
+    try std.testing.expectEqual(WorkflowExecutionStatus.completed, info.status);
+    try std.testing.expectEqual(@as(i64, 11), info.history_length);
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    try std.testing.expectEqualStrings("lister", (try info.memoValue([]const u8, scratch.allocator(), "owner")).?);
+    try std.testing.expectEqual(@as(?i64, 2), try info.search_attributes.get(scratch.allocator(), search_attributes.key(.int, "CustomIntField")));
+    if (keep_raw) {
+        try std.testing.expectEqualStrings("root-wf", info.raw.?.root_execution.?.workflow_id);
+        try std.testing.expectEqualStrings("build-1", info.raw.?.auto_reset_points.?.points.items[0].build_id);
+    } else {
+        try std.testing.expect(info.raw == null);
+    }
+    try std.testing.expect(try it.next(fixed.allocator()) == null);
+    return used;
+}
+
+test "a listed workflow copies only its lifted fields unless keep_raw is set" {
+    const lifted = try listedItemBytes(false);
+    const whole = try listedItemBytes(true);
+    try std.testing.expect(lifted < whole);
 }
 
 test "workflow execution statuses match the server's values" {

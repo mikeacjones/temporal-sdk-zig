@@ -8668,7 +8668,7 @@ fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
     while (try c.countWorkflows(query) != want) try wait.again("countWorkflows(\"{s}\") to reach {d}", .{ query, want });
 }
 
-test "client: list and count workflows by a visibility query on search attributes, a page at a time" {
+test "client: list, count and group-count workflows by a visibility query on search attributes, a page at a time" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(Fixtures.SearchAttributeUpdates);
@@ -8722,6 +8722,36 @@ test "client: list and count workflows by a visibility query on search attribute
     }.lt);
     try testing.expectEqualStrings("idle-1,idle-2,upserts-tag", try std.mem.join(a, ",", ids.items));
     try testing.expectEqual(@as(?client_mod.WorkflowExecutionInfo, null), try it.next(a));
+
+    // Without `keep_raw` an item has no raw record; with it, the raw record is the server's.
+    var lean = try env.client.listWorkflows(upserted, .{});
+    defer lean.deinit();
+    const lean_item = (try lean.next(a)).?;
+    try testing.expect(lean_item.raw == null);
+    try testing.expectEqualStrings("upserts-tag", lean_item.workflow_id);
+    var full = try env.client.listWorkflows(upserted, .{ .keep_raw = true });
+    defer full.deinit();
+    const full_item = (try full.next(a)).?;
+    try testing.expectEqualStrings("upserts-tag", full_item.raw.?.execution.?.workflow_id);
+    try testing.expectEqualStrings(full_item.workflow_id, lean_item.workflow_id);
+
+    const grouped_query = try std.fmt.allocPrint(a, "{s} GROUP BY ExecutionStatus", .{tagged});
+    const grouped = try env.client.countWorkflowsGrouped(a, grouped_query);
+    try testing.expectEqual(@as(u64, 3), grouped.count);
+    try testing.expectEqual(@as(usize, 2), grouped.groups.len);
+    var running: ?u64 = null;
+    var completed: ?u64 = null;
+    for (grouped.groups) |group| {
+        try testing.expectEqual(@as(usize, 1), group.values.len);
+        const status = try converter.fromPayload([]const u8, a, group.values[0]);
+        if (std.mem.eql(u8, status, "Running")) running = group.count;
+        if (std.mem.eql(u8, status, "Completed")) completed = group.count;
+    }
+    try testing.expectEqual(@as(?u64, 2), running);
+    try testing.expectEqual(@as(?u64, 1), completed);
+    const ungrouped = try env.client.countWorkflowsGrouped(a, tagged);
+    try testing.expectEqual(@as(u64, 3), ungrouped.count);
+    try testing.expectEqual(@as(usize, 0), ungrouped.groups.len);
 
     var none = try env.client.listWorkflows("CustomKeywordListField = 'no-such-tag'", .{});
     defer none.deinit();
