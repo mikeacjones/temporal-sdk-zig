@@ -509,7 +509,7 @@ var run = try client.executeWorkflow(GreeterWorkflow, .{ .task_queue = "greeting
 defer run.deinit();
 const description = try client.describeWorkflow(arena, run.id, run.run_id);
 const history = try client.fetchHistory(arena, run.id, run.run_id);
-std.log.info("{t}, {d} events", .{ description.status, history.events.items.len });
+std.log.info("{s}, {d} events", .{ description.status.name(), history.events.items.len });
 
 var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
 defer it.deinit();
@@ -519,7 +519,7 @@ std.log.info("{d} in all", .{try client.countWorkflows("WorkflowType = 'greeter'
 try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
 ```
 Notes:
-- Results are allocated from the arena passed in. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
+- Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
 - Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason.
 - A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.
@@ -613,7 +613,7 @@ try handle.pause("hold on");
 try handle.unpause(.{ .reason = "go ahead" });
 const greeting = try handle.get(arena);
 const description = try handle.describe(arena);
-std.log.info("{s}: {s}", .{ description.summary, @tagName(description.status) });
+std.log.info("{s}: {s}", .{ description.summary, description.status.name() });
 if (description.heartbeat_details.len() > 0) {
     const progress = try description.heartbeat_details.get(u32, arena, 0);
     std.log.info("last progress: {d}", .{progress});
@@ -3449,11 +3449,11 @@ fn greetStandalone(client: *temporal.client.Client, arena: std.mem.Allocator) ![
     defer handle.deinit();
     const result = try handle.get(arena);
     const description = try handle.describe(arena);
-    std.log.info("{s} through {s}: {t}", .{ description.operation, description.endpoint, description.status });
+    std.log.info("{s} through {s}: {s}", .{ description.operation, description.endpoint, description.status.name() });
 
     var it = try client.listNexusOperations("Endpoint = 'greeting-endpoint'", .{});
     defer it.deinit();
-    while (try it.next(arena)) |op| std.log.info("{s}: {t}", .{ op.operation_id, op.status });
+    while (try it.next(arena)) |op| std.log.info("{s}: {s}", .{ op.operation_id, op.status.name() });
     std.log.info("{d} operations", .{try client.countNexusOperations("Endpoint = 'greeting-endpoint'")});
     return result;
 }

@@ -4729,6 +4729,12 @@ pub const ActivityExecutionStatus = enum(i32) {
     timed_out = 6,
     paused = 7,
     _,
+
+    /// The status's name, such as "running", or "unknown" for a value this SDK doesn't
+    /// name (one a newer server added). The returned slice is static.
+    pub fn name(self: ActivityExecutionStatus) []const u8 {
+        return std.enums.tagName(ActivityExecutionStatus, self) orelse "unknown";
+    }
 };
 
 /// A standalone activity as `ActivityHandle.describe` reports it. Every slice borrows the
@@ -5331,6 +5337,12 @@ pub const NexusOperationExecutionStatus = enum(i32) {
     terminated = 5,
     timed_out = 6,
     _,
+
+    /// The status's name, such as "running", or "unknown" for a value this SDK doesn't
+    /// name (one a newer server added). The returned slice is static.
+    pub fn name(self: NexusOperationExecutionStatus) []const u8 {
+        return std.enums.tagName(NexusOperationExecutionStatus, self) orelse "unknown";
+    }
 };
 
 /// Experimental: a standalone Nexus operation as `NexusOperationHandle.describe` reports it.
@@ -6526,6 +6538,12 @@ pub const WorkflowExecutionStatus = enum(i32) {
     timed_out = 7,
     paused = 8,
     _,
+
+    /// The status's name, such as "running", or "unknown" for a value this SDK doesn't
+    /// name (one a newer server added). The returned slice is static.
+    pub fn name(self: WorkflowExecutionStatus) []const u8 {
+        return std.enums.tagName(WorkflowExecutionStatus, self) orelse "unknown";
+    }
 };
 
 /// A workflow run as `Client.describeWorkflow` reports it. Every slice borrows the arena
@@ -7404,6 +7422,18 @@ test "activity execution statuses match the server's values" {
         const server = @field(enums.ActivityExecutionStatus, "ACTIVITY_EXECUTION_STATUS_" ++ upper);
         try std.testing.expectEqual(value, @backingInt(server));
     }
+}
+
+test "execution status names are the tag names, and \"unknown\" for an unnamed value" {
+    inline for (.{ ActivityExecutionStatus, WorkflowExecutionStatus, NexusOperationExecutionStatus }) |Status| {
+        const info = @typeInfo(Status).@"enum";
+        inline for (info.field_names) |field_name| {
+            try std.testing.expectEqualStrings(field_name, @field(Status, field_name).name());
+        }
+        try std.testing.expectEqualStrings("unknown", @as(Status, @fromBackingInt(@intCast(99))).name());
+    }
+    try std.testing.expectEqualStrings("running", ActivityExecutionStatus.running.name());
+    try std.testing.expectEqualStrings("continued_as_new", WorkflowExecutionStatus.continued_as_new.name());
 }
 
 const testing = std.testing;

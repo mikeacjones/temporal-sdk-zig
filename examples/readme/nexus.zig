@@ -181,11 +181,11 @@ fn greetStandalone(client: *temporal.client.Client, arena: std.mem.Allocator) ![
     defer handle.deinit();
     const result = try handle.get(arena);
     const description = try handle.describe(arena);
-    std.log.info("{s} through {s}: {t}", .{ description.operation, description.endpoint, description.status });
+    std.log.info("{s} through {s}: {s}", .{ description.operation, description.endpoint, description.status.name() });
 
     var it = try client.listNexusOperations("Endpoint = 'greeting-endpoint'", .{});
     defer it.deinit();
-    while (try it.next(arena)) |op| std.log.info("{s}: {t}", .{ op.operation_id, op.status });
+    while (try it.next(arena)) |op| std.log.info("{s}: {s}", .{ op.operation_id, op.status.name() });
     std.log.info("{d} operations", .{try client.countNexusOperations("Endpoint = 'greeting-endpoint'")});
     return result;
 }
