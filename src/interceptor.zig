@@ -325,6 +325,14 @@ pub const LoggerInput = struct {};
 /// yet; as `LoggerInput`.
 pub const MetricsInput = struct {};
 
+/// A `ctx.patched` or `ctx.deprecatePatch` call. Changing `patch_id`, or answering without
+/// calling `next`, is a nondeterministic change for histories recorded without it.
+pub const PatchInput = struct {
+    patch_id: []const u8,
+    /// True for `ctx.deprecatePatch`, false for `ctx.patched`.
+    deprecated: bool,
+};
+
 /// Wraps what a workflow run sends. See the namespace documentation.
 ///
 /// To refuse an activity, child workflow or Nexus operation, return `rejectActivity`,
@@ -377,6 +385,12 @@ pub const WorkflowOutbound = struct {
         /// from `metrics.Handler.with` is the interceptor's to free: create it once and free
         /// it when the run ends. Callers get a copy that isn't `owned`.
         metrics: ?*const fn (ptr: *anyopaque, input: MetricsInput, next: Next) metrics_mod.Handler = null,
+        /// Whether the run takes the patched code path, called on every `ctx.patched` and
+        /// `ctx.deprecatePatch`: also on the repeated calls the run already has an answer for,
+        /// and on calls from read-only code such as queries and update validators. Returns
+        /// what `ctx.patched` returns; `ctx.deprecatePatch` ignores the result.
+        /// `ctx.getVersion` does not call it.
+        patched: ?*const fn (ptr: *anyopaque, input: PatchInput, next: Next) bool = null,
     };
 
     /// The interceptors after this one, ending in the workflow's commands.
@@ -416,6 +430,9 @@ pub const WorkflowOutbound = struct {
         }
         pub fn metrics(n: Next, input: MetricsInput) metrics_mod.Handler {
             return dispatch(WorkflowOutbound, "metrics", n, input);
+        }
+        pub fn patched(n: Next, input: PatchInput) bool {
+            return dispatch(WorkflowOutbound, "patched", n, input);
         }
     };
 

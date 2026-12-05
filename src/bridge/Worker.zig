@@ -15,6 +15,13 @@
 //!
 //! Polls wait without cancellation: abandoning one could drop an activation the core then
 //! waits on forever. Stop polling with `initiateShutdown` instead.
+//!
+//! The `failure: ?*?[]u8` slot that many functions take belongs to the caller, who sets it to
+//! null before the first call and frees it when done. It must be null or hold memory from the
+//! same `gpa` passed to the call. Each such function frees what the slot holds and sets it to
+//! null before doing anything else, so after the call the slot holds this call's message or
+//! null: never an earlier call's text, also when the call succeeded, returned
+//! `error.OutOfMemory` before reaching the core, or could not copy the core's message.
 
 const Worker = @This();
 
@@ -116,6 +123,7 @@ pub const InitError = error{ OutOfMemory, InvalidOptions, WorkerInitFailed };
 /// Creates a worker on `connection`. The core copies the options. On
 /// `error.WorkerInitFailed`, `failure` (if given) receives the core's message.
 pub fn init(gpa: Allocator, connection: Connection, options: Options, failure: ?*?[]u8) InitError!Worker {
+    clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const core = try coreOptions(arena_state.allocator(), options);
@@ -139,6 +147,7 @@ pub const Replayer = struct {
 
     /// Pushes a serialized temporal.api.history.v1.History to replay as `workflow_id`.
     pub fn push(r: Replayer, gpa: Allocator, workflow_id: []const u8, history: []const u8, failure: ?*?[]u8) error{ReplayPushFailed}!void {
+        clearFailure(gpa, failure);
         const result = c.temporal_core_worker_replay_push(r.worker.ptr, r.pusher, bytes.ref(workflow_id), bytes.ref(history));
         const fail = bytes.Owned.take(r.worker.runtime.ptr, result.fail) orelse return;
         defer fail.deinit();
@@ -155,6 +164,7 @@ pub const Replayer = struct {
 
 /// Creates a replay worker. Only workflow task options matter for replay.
 pub fn initReplayer(gpa: Allocator, runtime: Runtime, options: Options, failure: ?*?[]u8) InitError!Replayer {
+    clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const core = try coreOptions(arena_state.allocator(), options);
@@ -239,6 +249,7 @@ pub fn deinit(w: Worker) void {
 /// Checks the namespace and task queue with the server. On `error.ValidationFailed`,
 /// `failure` (if given) receives the reason.
 pub fn validate(w: Worker, gpa: Allocator, io: Io, failure: ?*?[]u8) error{ OutOfMemory, ValidationFailed }!void {
+    clearFailure(gpa, failure);
     const done = try Completion(?bytes.Owned).create(gpa, io, freeOwned);
     handToCore(done);
     c.temporal_core_worker_validate(w.ptr, done, onDone);
@@ -269,6 +280,7 @@ pub fn pollNexusTask(w: Worker, gpa: Allocator, io: Io, failure: ?*?[]u8) PollEr
 const PollFn = *const fn (?*c.TemporalCoreWorker, ?*anyopaque, c.TemporalCoreWorkerPollCallback) callconv(.c) void;
 
 fn poll(w: Worker, gpa: Allocator, io: Io, poll_fn: PollFn, failure: ?*?[]u8) PollError!?Polled {
+    clearFailure(gpa, failure);
     const done = try Completion(PollResult).create(gpa, io, PollResult.free);
     handToCore(done);
     poll_fn(w.ptr, done, onPoll);
@@ -303,6 +315,7 @@ pub fn completeNexusTask(w: Worker, gpa: Allocator, io: Io, completion: []const 
 const CompleteFn = *const fn (?*c.TemporalCoreWorker, c.TemporalCoreByteArrayRef, ?*anyopaque, c.TemporalCoreWorkerCallback) callconv(.c) void;
 
 fn complete(w: Worker, gpa: Allocator, io: Io, complete_fn: CompleteFn, completion: []const u8, failure: ?*?[]u8) CompleteError!void {
+    clearFailure(gpa, failure);
     const done = try Completion(?bytes.Owned).create(gpa, io, freeOwned);
     handToCore(done);
     complete_fn(w.ptr, bytes.ref(completion), done, onDone);
@@ -312,6 +325,7 @@ fn complete(w: Worker, gpa: Allocator, io: Io, complete_fn: CompleteFn, completi
 
 /// Records a serialized coresdk.ActivityHeartbeat. The core batches and throttles heartbeats.
 pub fn recordActivityHeartbeat(w: Worker, gpa: Allocator, heartbeat: []const u8, failure: ?*?[]u8) error{HeartbeatFailed}!void {
+    clearFailure(gpa, failure);
     const fail = bytes.Owned.take(w.runtime.ptr, c.temporal_core_worker_record_activity_heartbeat(w.ptr, bytes.ref(heartbeat))) orelse return;
     defer fail.deinit();
     if (failure) |f| f.* = fail.dupe(gpa) catch null;
@@ -325,6 +339,7 @@ pub fn requestWorkflowEviction(w: Worker, run_id: []const u8) void {
 
 /// Points the worker at a different connection (for example after rotating credentials).
 pub fn replaceClient(w: Worker, gpa: Allocator, connection: Connection, failure: ?*?[]u8) error{ReplaceFailed}!void {
+    clearFailure(gpa, failure);
     const fail = bytes.Owned.take(w.runtime.ptr, c.temporal_core_worker_replace_client(w.ptr, connection.ptr)) orelse return;
     defer fail.deinit();
     if (failure) |f| f.* = fail.dupe(gpa) catch null;
@@ -340,6 +355,7 @@ pub fn initiateShutdown(w: Worker) void {
 /// have finished first; otherwise this fails. No `initiateShutdown` may be running or start on
 /// another thread (see the lifecycle above): the core does not guard against that, and it hangs.
 pub fn finalizeShutdown(w: Worker, gpa: Allocator, io: Io, failure: ?*?[]u8) error{ OutOfMemory, ShutdownFailed }!void {
+    clearFailure(gpa, failure);
     const done = try Completion(?bytes.Owned).create(gpa, io, freeOwned);
     handToCore(done);
     c.temporal_core_worker_finalize_shutdown(w.ptr, done, onDone);
@@ -370,6 +386,14 @@ fn onDone(user_data: ?*anyopaque, fail: ?*const c.TemporalCoreByteArray) callcon
 
 fn freeOwned(o: ?bytes.Owned) void {
     if (o) |v| v.deinit();
+}
+
+/// Frees what a `failure` slot holds and sets it to null (see the module doc comment); a null
+/// `failure` is left alone.
+fn clearFailure(gpa: Allocator, failure: ?*?[]u8) void {
+    const f = failure orelse return;
+    if (f.*) |m| gpa.free(m);
+    f.* = null;
 }
 
 fn finishDone(gpa: Allocator, fail: ?bytes.Owned, failure: ?*?[]u8, comptime err: anytype) @TypeOf(err)!void {
@@ -614,3 +638,69 @@ test "invalid worker options fail with the core's message" {
     }, &failure));
     try testing.expect(failure != null and failure.?.len > 0);
 }
+
+// Writers set the slot without freeing it, so a slot reused across calls leaked the earlier
+// message, and a call that couldn't copy its own left the earlier text behind.
+test "clearFailure frees and nulls a slot's message and accepts no slot" {
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, null);
+}
+
+test "a failure slot holding an earlier message gets the core's new one without a leak" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    defer testing.allocator.free(url);
+    const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
+    defer conn.deinit();
+
+    const invalid: Options = .{
+        .namespace = "default",
+        .task_queue = "q",
+        .versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "1", .default_versioning_behavior = 99 } },
+    };
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.WorkerInitFailed, Worker.init(testing.allocator, conn, invalid, &failure));
+    try testing.expect(failure != null and !std.mem.eql(u8, failure.?, "an earlier failure"));
+
+    // The core's message can't be copied: the slot is left empty, not with the earlier text.
+    var refusing: RefuseLen = .{ .len = failure.?.len };
+    const a = refusing.allocator();
+    var stale: ?[]u8 = try a.dupe(u8, "an earlier failure, of another length than the core's");
+    defer if (stale) |f| a.free(f);
+    try testing.expect(stale.?.len != refusing.len);
+    try testing.expectError(error.WorkerInitFailed, Worker.init(a, conn, invalid, &stale));
+    try testing.expect(refusing.refused);
+    try testing.expectEqual(null, stale);
+}
+
+/// Refuses every allocation of exactly `len` bytes (a copy of a message of that length) and
+/// gives every other from `testing.allocator`.
+const RefuseLen = struct {
+    len: usize,
+    refused: bool = false,
+
+    fn allocator(r: *RefuseLen) Allocator {
+        return .{ .ptr = r, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const r: *RefuseLen = @ptrCast(@alignCast(ptr));
+        if (len == r.len) {
+            r.refused = true;
+            return null;
+        }
+        return testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
