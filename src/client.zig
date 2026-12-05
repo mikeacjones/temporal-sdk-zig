@@ -9,7 +9,13 @@
 //!
 //! Errors follow the SDK's pattern (see `temporal.failure`): `run.get` returns
 //! `error.WorkflowFailed` and the failure is read with `run.failure()`. RPC failures are
-//! logged with the server's message under the `temporal` log scope. Calls that send or
+//! logged with the server's message under the `temporal` log scope. A gRPC status the
+//! server returns that a call hands back as an error is logged at warn, as is a request the
+//! client refuses before sending it (a string field that isn't valid UTF-8): these are
+//! mostly the caller's mistakes, which the returned error already reports. Error level is
+//! kept for faults of the SDK or the server, such as a response that doesn't decode or
+//! lacks a required part, or a runtime that can't be created. NOT_FOUND and ALREADY_EXISTS,
+//! which callers handle as outcomes, aren't logged. Calls that send or
 //! receive payloads return `error.CodecFailed`, also logged, when a payload codec
 //! (`Options.codecs`) fails.
 
@@ -1561,7 +1567,7 @@ pub const Client = struct {
             },
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                c.sdkLog().print(.err, "StartWorkflowExecution failed: {f} (gRPC status {d})", .{ log_mod.escaped(s.message), s.code });
+                c.sdkLog().print(.warn, "StartWorkflowExecution failed: {f} (gRPC status {d})", .{ log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2456,7 +2462,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                logger.print(.err, what ++ " with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(query), log_mod.escaped(s.message), s.code });
+                logger.print(.warn, what ++ " with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(query), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2489,7 +2495,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.ActivityExecutionAlreadyStarted,
             error.RpcFailed => {
                 const st = status orelse return error.RpcFailed;
-                c.sdkLog().print(.err, "starting activity {f} of type \"{f}\" on task queue \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(activity_type), log_mod.escaped(options.task_queue), log_mod.escaped(st.message), st.code });
+                c.sdkLog().print(.warn, "starting activity {f} of type \"{f}\" on task queue \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(activity_type), log_mod.escaped(options.task_queue), log_mod.escaped(st.message), st.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2713,7 +2719,7 @@ pub const Client = struct {
             error.AlreadyExists => return error.NexusOperationExecutionAlreadyStarted,
             error.RpcFailed => {
                 const st = status orelse return error.RpcFailed;
-                c.sdkLog().print(.err, "starting Nexus operation {f} (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\") failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), log_mod.escaped(st.message), st.code });
+                c.sdkLog().print(.warn, "starting Nexus operation {f} (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\") failed: {f} (gRPC status {d})", .{ log_mod.escaped(id), log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), log_mod.escaped(st.message), st.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -2901,7 +2907,7 @@ pub const Client = struct {
                 // The server reports a failed query (a handler error or an unknown query
                 // type) as INVALID_ARGUMENT carrying a QueryFailedFailure detail.
                 if (s.code == 3 and s.hasDetail("temporal.api.errordetails.v1.QueryFailedFailure", arena)) return error.QueryFailed;
-                c.sdkLog().print(.err, "QueryWorkflow \"{f}\" on workflow {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(query_type), log_mod.escaped(workflow_id), log_mod.escaped(s.message), s.code });
+                c.sdkLog().print(.warn, "QueryWorkflow \"{f}\" on workflow {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(query_type), log_mod.escaped(workflow_id), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,
@@ -3052,7 +3058,7 @@ pub const Client = struct {
         var line: Io.Writer.Allocating = .init(arena);
         const err = multiOperationFailure(&line.writer, s, arena, workflow_id, update_name);
         // `multiOperationFailure` writes the line's run-time parts through `log_mod.escaped`.
-        if (err != error.OutOfMemory) logger.print(.err, "{s}", .{line.written()});
+        if (err != error.OutOfMemory) logger.print(.warn, "{s}", .{line.written()});
         return err;
     }
 
@@ -3426,7 +3432,7 @@ pub const Client = struct {
                     return if (f.status_code == 6) error.AlreadyExists else error.RpcFailed;
                 }
                 if (f.status_code == 6) return error.AlreadyExists;
-                c.sdkLog().print(.err, "{s} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(f.message), f.status_code });
+                c.sdkLog().print(.warn, "{s} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(f.message), f.status_code });
                 return error.RpcFailed;
             },
             error.InvalidOptions => return error.RpcFailed,
@@ -4833,7 +4839,7 @@ pub fn ActivityHandle(comptime T: type) type {
                         const s = status orelse return error.RpcFailed;
                         // DEADLINE_EXCEEDED: the long poll ran out of time.
                         if (s.code == 4) continue;
-                        c.sdkLog().print(.err, "waiting for the result of activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                        c.sdkLog().print(.warn, "waiting for the result of activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     },
                     else => |e| return e,
@@ -4965,7 +4971,7 @@ pub fn ActivityHandle(comptime T: type) type {
                     const s = status orelse return error.RpcFailed;
                     // FAILED_PRECONDITION: the activity is in a terminal state.
                     if (s.code == 9) return error.ActivityClosed;
-                    h.client.sdkLog().print(.err, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                    h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
                 },
                 else => |e| return e,
@@ -5117,9 +5123,9 @@ pub fn ActivityHandle(comptime T: type) type {
                     error.AlreadyExists => return error.InvalidResponse,
                     error.RpcFailed => {
                         if (status) |s| {
-                            c.sdkLog().print(.err, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(run_id), log_mod.escaped(s.message), s.code });
+                            c.sdkLog().print(.warn, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(run_id), log_mod.escaped(s.message), s.code });
                         } else {
-                            c.sdkLog().print(.err, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed", .{ log_mod.escaped(h.id), log_mod.escaped(run_id) });
+                            c.sdkLog().print(.warn, "the server accepted deleting activity {f} run {f}, but checking that its record is gone failed", .{ log_mod.escaped(h.id), log_mod.escaped(run_id) });
                         }
                         return error.RpcFailed;
                     },
@@ -5443,7 +5449,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                         const s = status orelse return error.RpcFailed;
                         // DEADLINE_EXCEEDED: the long poll ran out of time.
                         if (s.code == 4) continue;
-                        c.sdkLog().print(.err, "waiting for the result of Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                        c.sdkLog().print(.warn, "waiting for the result of Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     },
                     else => |e| return e,
@@ -5609,7 +5615,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 error.RpcFailed => {
                     const s = status orelse return error.RpcFailed;
                     if (s.code != 9) {
-                        h.client.sdkLog().print(.err, what ++ " Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                        h.client.sdkLog().print(.warn, what ++ " Nexus operation {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                         return error.RpcFailed;
                     }
                     var arena_state: std.heap.ArenaAllocator = .init(h.client.gpa);
@@ -5994,7 +6000,7 @@ pub const ScheduleIterator = struct {
             error.AlreadyExists => return error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
-                c.sdkLog().print(.err, "listing schedules with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(it.query), log_mod.escaped(s.message), s.code });
+                c.sdkLog().print(.warn, "listing schedules with the query \"{f}\" failed: {f} (gRPC status {d})", .{ log_mod.escaped(it.query), log_mod.escaped(s.message), s.code });
                 return error.RpcFailed;
             },
             else => |e| return e,

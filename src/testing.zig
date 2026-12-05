@@ -35,6 +35,7 @@ const nexus = @import("nexus.zig");
 const CancelBlockingAllocator = @import("CancelBlockingAllocator.zig");
 const io_tasks = @import("io_tasks.zig");
 const build_options = @import("build_options");
+const RecordingSink = @import("worker/test_support.zig").RecordingSink;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -6859,6 +6860,69 @@ test "client: terminate details a codec fails to encode are CodecFailed, and the
     // No details, nothing to encode: the same client terminates.
     try failing.terminateWorkflowWithOptions(run.id, "", "plain", {}, .{});
     try testing.expectError(error.WorkflowTerminated, run.get(a));
+}
+
+/// Asserts `sink` holds one record, at warn, whose message starts with `prefix`.
+fn expectOneWarning(sink: *RecordingSink, prefix: []const u8) !void {
+    sink.mutex.lockUncancelable(testing.io);
+    defer sink.mutex.unlock(testing.io);
+    try testing.expectEqual(1, sink.records.items.len);
+    const rec = sink.records.items[0];
+    try testing.expectStringStartsWith(rec.message, prefix);
+    try testing.expectEqual(log_mod.Level.warn, rec.level);
+}
+
+test "client: terminate with details over the server's message size limit is refused, logged at warn, and the workflow keeps running" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.client.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-oversized", .task_queue = "nobody-polls-this" }, .{"oversized"});
+    defer run.deinit();
+    defer env.client.terminateWorkflow(run.id, "", "test cleanup") catch {};
+
+    // Over the server's 4 MiB gRPC message limit: refused with RESOURCE_EXHAUSTED.
+    const big = try a.alloc(u8, 5 * 1024 * 1024);
+    @memset(big, 'x');
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var options = env.server.clientOptions();
+    options.logger = sink.sink();
+    var recorded = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer recorded.close();
+    try testing.expectError(error.RpcFailed, recorded.terminateWorkflowWithOptions(run.id, "", "too big", big, .{}));
+    try expectOneWarning(&sink, "TerminateWorkflowExecution failed: ");
+    // Through std.log, where an error record would fail this test.
+    try testing.expectError(error.RpcFailed, env.client.terminateWorkflowWithOptions(run.id, "", "too big", big, .{}));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, run.id, run.run_id)).status);
+}
+
+test "client: terminate with a non-UTF-8 first-execution run ID is refused before the call, logged at warn, and the workflow keeps running" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.client.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-non-utf8", .task_queue = "nobody-polls-this" }, .{"non-utf8"});
+    defer run.deinit();
+    defer env.client.terminateWorkflow(run.id, "", "test cleanup") catch {};
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var options = env.server.clientOptions();
+    options.logger = sink.sink();
+    var recorded = try client_mod.Client.connect(testing.allocator, testing.io, options);
+    defer recorded.close();
+    const bad: client_mod.TerminateOptions = .{ .first_execution_run_id = "\xff\xfe-not-utf8" };
+    try testing.expectError(error.RpcFailed, recorded.terminateWorkflowWithOptions(run.id, "", "bad run ID", {}, bad));
+    try expectOneWarning(&sink, "TerminateWorkflowExecution failed: the request's field first_execution_run_id is not valid UTF-8; no call was made");
+    // Through std.log, where an error record would fail this test.
+    try testing.expectError(error.RpcFailed, env.client.terminateWorkflowWithOptions(run.id, "", "bad run ID", {}, bad));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, run.id, run.run_id)).status);
 }
 
 test "client: reset, terminate and execution options take the interceptor chain's answers, errors and cancellation as the server's" {
