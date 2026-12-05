@@ -484,6 +484,11 @@ pub const SdkFlag = enum(u32) {
     /// registering coroutine goes on. A struct workflow's held handler runs are not covered:
     /// `releaseHandlers` still starts them to run once `run` first blocks.
     buffered_handlers_run_first = 1,
+    /// An accepted update's handler coroutine, and the handler coroutines started before it
+    /// that have not run yet, run until each first blocks before the next update is validated
+    /// and before the task's later jobs are applied. A struct workflow's held handler runs are
+    /// not covered, as for `buffered_handlers_run_first`.
+    update_handlers_run_first = 2,
 };
 
 /// Whether `flag`'s behaviour applies now: recorded for this task, or the task is not a
@@ -1866,14 +1871,12 @@ pub fn setUpdateHandler(inst: *Instance, name: []const u8, handler: UpdateHandle
         return error.UpdateContextOnStack;
     };
     try inst.update_handlers.put(inst.arena(), name, handler);
-    var i: usize = 0;
-    while (i < inst.buffered_updates.items.len) {
-        const update = inst.buffered_updates.items[i];
-        if (!std.mem.eql(u8, update.name, name)) {
-            i += 1;
-            continue;
-        }
-        _ = inst.buffered_updates.orderedRemove(i);
+    // Searched from the start each time: a handler that runs in `startUpdate` can register
+    // handlers itself, which takes their updates out of the list.
+    while (for (inst.buffered_updates.items, 0..) |update, i| {
+        if (std.mem.eql(u8, update.name, name)) break i;
+    } else null) |i| {
+        const update = inst.buffered_updates.orderedRemove(i);
         try inst.startUpdate(handler, update);
     }
 }
@@ -1916,15 +1919,19 @@ pub fn setDynamicUpdateHandler(inst: *Instance, handler: UpdateHandler, context_
         return error.UpdateContextOnStack;
     };
     inst.dynamic_update_handler = handler;
-    // A validator can't register handlers, so nothing is buffered meanwhile.
-    const buffered = inst.buffered_updates.items;
-    inst.buffered_updates = .empty;
-    for (buffered) |update| try inst.startUpdate(handler, update);
+    // Taken one at a time, with the handler looked up again: a handler that runs in
+    // `startUpdate` can register handlers itself, which take their updates out of the list.
+    while (inst.buffered_updates.items.len > 0) {
+        const update = inst.buffered_updates.orderedRemove(0);
+        try inst.startUpdate(inst.update_handlers.get(update.name) orelse inst.dynamic_update_handler.?, update);
+    }
 }
 
 /// Validates the update through the inbound interceptors, which end in decoding its
 /// arguments and running its validator: an error rejects it. Skipped on replay, where every
-/// update in history was accepted. Otherwise accepts it and spawns its handler coroutine.
+/// update in history was accepted. Otherwise accepts it, spawns its handler coroutine and
+/// runs it until it first blocks (`runAcceptedHandler`), so the next update's validator sees
+/// what that first segment changed.
 fn startUpdate(inst: *Instance, handler: UpdateHandler, update: *const Update) error{OutOfMemory}!void {
     const a = inst.arena();
     const propagated = try inst.handlerPropagated(a, update.header, "an update");
@@ -1943,7 +1950,30 @@ fn startUpdate(inst: *Instance, handler: UpdateHandler, update: *const Update) e
     inst.accepted_update = true;
     const run = try a.create(HandlerRun);
     run.* = .{ .inst = inst, .name = update.name, .kind = .{ .update = .{ .handler = handler, .update = update } }, .propagated = propagated };
+    const held = inst.holding_handlers;
     try inst.startHandler(run);
+    if (!held) inst.runAcceptedHandler(run);
+}
+
+/// Runs the just-spawned handler coroutine of an accepted update until it first blocks or
+/// returns, when `SdkFlag.update_handlers_run_first` applies. Outside any coroutine (a
+/// DoUpdate job), the ready coroutines ahead of it run first, in order: the signal handlers
+/// started earlier in the activation. Coroutines those handlers and earlier updates' handlers
+/// wake or start wait for `runUntilQuiet` (`WorkflowIo.runThrough`). Inside one (`setUpdateHandler` or
+/// `setDynamicUpdateHandler` delivering buffered updates), it runs before the registering
+/// coroutine goes on. Not by `run_validator`: on replay core sends it false, and the
+/// handler must run at the same point as it did live.
+fn runAcceptedHandler(inst: *Instance, run: *HandlerRun) void {
+    if (inst.evicting) return;
+    if (inst.sched.currentFiber() == null) {
+        // The conditions under which `activate` runs no coroutines.
+        if (inst.task_failure != null or inst.wio.start_failure != null or inst.finished) return;
+        if (!inst.hasSdkFlag(.update_handlers_run_first)) return;
+        inst.wio.runThrough(run.task);
+    } else {
+        if (!inst.hasSdkFlag(.update_handlers_run_first)) return;
+        inst.wio.runFirst(run.task);
+    }
 }
 
 /// Rejects the updates no handler was registered for while the activation's coroutines ran,
@@ -6174,7 +6204,14 @@ fn updateJob(a: Allocator, id: []const u8, name: []const u8, args: anytype, run_
 
 /// The update response in `cmd`, checking it is for update `id`.
 fn updateResponse(cmd: cmd_pb.WorkflowCommand, id: []const u8) !cmd_pb.UpdateResponse.response_union {
-    const r = cmd.variant.?.update_response;
+    // An error, not a panic, for another command: a panic would end the whole test binary.
+    const r = switch (cmd.variant.?) {
+        .update_response => |r| r,
+        else => |v| {
+            std.debug.print("expected the update response for {s}, found {s}\n", .{ id, @tagName(v) });
+            return error.TestUnexpectedResult;
+        },
+    };
     try testing.expectEqualStrings(id, r.protocol_instance_id);
     return r.response.?;
 }
@@ -6281,6 +6318,208 @@ test "update: one delivered with the start waits for the workflow function to re
     try testing.expect(try updateResponse(cmds[0], "u1") == .accepted);
     try testing.expect(try updateResponse(cmds[1], "u1") == .completed);
     try testing.expectEqual(@as(usize, 0), inst.buffered_updates.items.len);
+}
+
+// Update order within one activation (`SdkFlag.update_handlers_run_first`). `claim`'s
+// validator rejects once a claim's handler has counted itself; the handler then sleeps.
+const UpdateOrder = struct {
+    const Claim = workflow.UpdateDef("claim", fn () i64);
+    const Peek = workflow.UpdateDef("peek", fn () i64);
+    const Open = workflow.UpdateDef("open", fn () void);
+    const Mark = workflow.SignalDef("mark", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        claims: i64 = 0,
+        marks: i64 = 0,
+
+        fn create(ctx: *workflow.Context) !*State {
+            const s = try ctx.allocator().create(State);
+            s.* = .{ .ctx = ctx };
+            return s;
+        }
+        fn claim(s: *State) !i64 {
+            s.claims += 1;
+            try s.ctx.io().sleep(.fromSeconds(5), .awake);
+            return s.claims;
+        }
+        fn unclaimed(s: *State) error{AlreadyClaimed}!void {
+            if (s.claims > 0) return error.AlreadyClaimed;
+        }
+        fn peek(s: *State) i64 {
+            return s.marks;
+        }
+        fn mark(s: *State) void {
+            s.marks += 1;
+        }
+        /// Registers `claim` from inside a handler coroutine.
+        fn open(s: *State) !void {
+            try s.ctx.setUpdateHandlerWithValidator(Claim, s, State.claim, State.unclaimed);
+        }
+        fn anyUpdate(s: *State, name: []const u8, _: converter.EncodedValues) !void {
+            if (std.mem.eql(u8, name, "open")) try s.open();
+        }
+        fn never(_: *State) bool {
+            return false;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) !void {
+        const s = try State.create(ctx);
+        try ctx.setUpdateHandlerWithValidator(Claim, s, State.claim, State.unclaimed);
+        try ctx.setUpdateHandler(Peek, s, State.peek);
+        try ctx.setSignalHandler(Mark, s, State.mark);
+        try ctx.await(s, State.never);
+    }
+
+    /// `claim` is registered only by the `open` update's handler.
+    fn opened(ctx: *workflow.Context) !void {
+        const s = try State.create(ctx);
+        try ctx.setUpdateHandler(Open, s, State.open);
+        try ctx.await(s, State.never);
+    }
+
+    /// Every update goes to the dynamic handler until `open` registers `claim`.
+    fn dynamic(ctx: *workflow.Context) !void {
+        const s = try State.create(ctx);
+        try ctx.setDynamicUpdateHandler(s, State.anyUpdate);
+        try ctx.await(s, State.never);
+    }
+};
+const UpdateOrderWf = workflow.Def("UpdateOrder", UpdateOrder.run);
+const UpdateOrderOpenedWf = workflow.Def("UpdateOrderOpened", UpdateOrder.opened);
+const UpdateOrderDynamicWf = workflow.Def("UpdateOrderDynamic", UpdateOrder.dynamic);
+
+/// The response kinds and protocol IDs of `cmds`, as "id:kind" (kind `accepted`,
+/// `rejected` or `completed`), and "timer" for a `start_timer`.
+fn updateOrderOf(a: Allocator, cmds: []const cmd_pb.WorkflowCommand) ![]const []const u8 {
+    const out = try a.alloc([]const u8, cmds.len);
+    for (cmds, out) |cmd, *o| o.* = switch (cmd.variant.?) {
+        .update_response => |r| try std.fmt.allocPrint(a, "{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
+        .start_timer => "timer",
+        else => @tagName(cmd.variant.?),
+    };
+    return out;
+}
+
+fn expectUpdateOrder(a: Allocator, cmds: []const cmd_pb.WorkflowCommand, expected: []const []const u8) !void {
+    const got = try updateOrderOf(a, cmds);
+    testing.expectEqual(expected.len, got.len) catch |err| {
+        std.debug.print("got {any}\n", .{got});
+        return err;
+    };
+    for (expected, got) |e, g| try testing.expectEqualStrings(e, g);
+}
+
+/// Activates UpdateOrder's start, then two `claim` updates in one activation, as a replay
+/// when `replaying` (validators not run), with the SDK flags `flags` recorded.
+fn claimTwice(a: Allocator, inst: *Instance, replaying: bool, flags: []const u32) !done_pb.WorkflowActivationCompletion {
+    var start = try initActivation(a, "UpdateOrder", .{});
+    start.is_replaying = replaying;
+    try start.available_internal_flags.appendSlice(a, flags);
+    _ = try inst.activate(&start, a);
+    var act = try oneJob(a, try updateJob(a, "u1", "claim", .{}, !replaying));
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "u2", "claim", .{}, !replaying) });
+    act.is_replaying = replaying;
+    try act.available_internal_flags.appendSlice(a, flags);
+    return inst.activate(&act, a);
+}
+
+test "update order: an accepted update's handler runs until it blocks before the next update in the activation is validated" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, UpdateOrderWf.registered, .{});
+    defer inst.destroy();
+
+    const c = try claimTwice(a, inst, false, &.{});
+    const cmds = commandsOf(c);
+    try expectUpdateOrder(a, cmds, &.{ "u1:accepted", "timer", "u2:rejected" });
+    try testing.expectEqualStrings("AlreadyClaimed", (try updateResponse(cmds[2], "u2")).rejected.message);
+    // A new task takes the order into use and records it as flag 2.
+    try testing.expectEqualSlices(u32, &.{2}, c.status.?.successful.used_internal_flags.items);
+}
+
+test "update order: replay without SDK flag 2 keeps validating and accepting every update before any handler runs" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    {
+        // History recorded before the flag: both accepted, then both handlers' timers.
+        const inst = try create(testing.allocator, UpdateOrderWf.registered, .{});
+        defer inst.destroy();
+        const c = try claimTwice(a, inst, true, &.{});
+        try expectUpdateOrder(a, commandsOf(c), &.{ "u1:accepted", "u2:accepted", "timer", "timer" });
+        try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+    }
+    {
+        // History recorded with the flag: each handler runs right after its acceptance,
+        // although core sends run_validator false on replay.
+        const inst = try create(testing.allocator, UpdateOrderWf.registered, .{});
+        defer inst.destroy();
+        try expectUpdateOrder(a, commandsOf(try claimTwice(a, inst, true, &.{2})), &.{ "u1:accepted", "timer", "u2:accepted", "timer" });
+    }
+}
+
+test "update order: a signal handler started earlier in the activation runs before the update's handler" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, UpdateOrderWf.registered, .{});
+    defer inst.destroy();
+
+    _ = try inst.activate(&try initActivation(a, "UpdateOrder", .{}), a);
+    var act = try oneJob(a, try signalJob(a, "mark", .{}));
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "u1", "peek", .{}, true) });
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "u2", "claim", .{}, true) });
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "u3", "claim", .{}, true) });
+    const cmds = commandsOf(try inst.activate(&act, a));
+    // `peek` finishes in its first segment, so it completes before the next update's response.
+    try expectUpdateOrder(a, cmds, &.{ "u1:accepted", "u1:completed", "u2:accepted", "timer", "u3:rejected" });
+    try testing.expectEqualStrings("1", (try updateResponse(cmds[1], "u1")).completed.data);
+}
+
+test "update order: updates buffered until their handler is registered run each handler before validating the next" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, UpdateOrderWf.registered, .{});
+    defer inst.destroy();
+
+    var start = try initActivation(a, "UpdateOrder", .{});
+    try start.jobs.append(a, .{ .variant = try updateJob(a, "u1", "claim", .{}, true) });
+    try start.jobs.append(a, .{ .variant = try updateJob(a, "u2", "claim", .{}, true) });
+    try expectUpdateOrder(a, commandsOf(try inst.activate(&start, a)), &.{ "u1:accepted", "timer", "u2:rejected" });
+    try testing.expectEqual(@as(usize, 0), inst.buffered_updates.items.len);
+}
+
+test "update order: a handler that registers another update's handler while buffered updates are delivered loses none of them" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    {
+        // `claim` is buffered ahead of `open`; `open`'s handler takes it out of the list
+        // while `setUpdateHandler(Open)` is still going through it.
+        const inst = try create(testing.allocator, UpdateOrderOpenedWf.registered, .{});
+        defer inst.destroy();
+        var start = try initActivation(a, "UpdateOrderOpened", .{});
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "c1", "claim", .{}, true) });
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "o1", "open", .{}, true) });
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "o2", "open", .{}, true) });
+        try expectUpdateOrder(a, commandsOf(try inst.activate(&start, a)), &.{ "o1:accepted", "c1:accepted", "timer", "o1:completed", "o2:accepted", "o2:completed" });
+        try testing.expectEqual(@as(usize, 0), inst.buffered_updates.items.len);
+    }
+    {
+        // The dynamic handler's `open` registers `claim`, which then takes the buffered claims.
+        const inst = try create(testing.allocator, UpdateOrderDynamicWf.registered, .{});
+        defer inst.destroy();
+        var start = try initActivation(a, "UpdateOrderDynamic", .{});
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "o1", "open", .{}, true) });
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "c1", "claim", .{}, true) });
+        try start.jobs.append(a, .{ .variant = try updateJob(a, "c2", "claim", .{}, true) });
+        try expectUpdateOrder(a, commandsOf(try inst.activate(&start, a)), &.{ "o1:accepted", "c1:accepted", "timer", "c2:rejected", "o1:completed" });
+        try testing.expectEqual(@as(usize, 0), inst.buffered_updates.items.len);
+    }
 }
 
 test "update: one with no handler once the coroutines block is rejected, naming the registered updates" {
@@ -9422,9 +9661,9 @@ test "update: the validator and the handler see the current update; other corout
     try act.jobs.append(a, .{ .variant = try updateJob(a, "u-3", "who", .{@as([]const u8, "u-1")}, true) });
     try act.jobs.append(a, .{ .variant = try signalJob(a, "probe", .{}) });
     const blocked = commandsOf(try inst.activate(&act, a));
-    try testing.expect(try updateResponse(blocked[0], "u-1") == .accepted);
-    try testing.expect(try updateResponse(blocked[1], "u-2") == .accepted);
-    try testing.expectEqualStrings("WrongUpdate", (try updateResponse(blocked[2], "u-3")).rejected.message);
+    // Each handler runs to its timer before the next update is validated.
+    try expectUpdateOrder(a, blocked, &.{ "u-1:accepted", "timer", "u-2:accepted", "timer", "u-3:rejected" });
+    try testing.expectEqualStrings("WrongUpdate", (try updateResponse(blocked[4], "u-3")).rejected.message);
     try testing.expect(inst.ctx.currentUpdate() == null);
 
     var fire = try oneJob(a, .{ .fire_timer = .{ .seq = 2 } });
@@ -9975,14 +10214,15 @@ test "dynamic update: handles every update without a handler of its own, with it
     const inst = try create(testing.allocator, DynamicUpdatesWf.registered, .{});
     defer inst.destroy();
 
-    // Sent with the start, before the handlers are registered: they wait for them.
+    // Sent with the start, before the handlers are registered: they wait for them. Each
+    // accepted handler runs until it blocks or returns before the next is validated.
     var start = try initActivation(a, "DynamicUpdates", .{});
     try start.jobs.append(a, .{ .variant = try updateJob(a, "u1", "add", .{@as(i64, 4)}, true) });
     try start.jobs.append(a, .{ .variant = try updateJob(a, "u2", "set", .{@as(i64, 3)}, true) });
     try start.jobs.append(a, .{ .variant = try updateJob(a, "u3", "add", .{@as(i64, -1)}, true) });
     try start.jobs.append(a, .{ .variant = try updateJob(a, "u4", "slow", .{@as(i64, 2)}, true) });
     const first = commandsOf(try inst.activate(&start, a));
-    try testing.expectEqualStrings("u2:accepted u1:accepted u3:rejected(Negative) u4:accepted u2:completed(0) u1:completed(40)", try updateResponses(a, first));
+    try testing.expectEqualStrings("u2:accepted u2:completed(0) u1:accepted u1:completed(40) u3:rejected(Negative) u4:accepted", try updateResponses(a, first));
     try testing.expect(first[first.len - 1].variant.? == .start_timer);
     try testing.expectEqual(@as(usize, 0), inst.buffered_updates.items.len);
 
@@ -9992,7 +10232,7 @@ test "dynamic update: handles every update without a handler of its own, with it
     try later.jobs.append(a, .{ .variant = try updateJob(a, "u7", "add", .{@as([]const u8, "five")}, true) });
     try later.jobs.append(a, .{ .variant = try signalJob(a, "done", .{}) });
     const second = commandsOf(try inst.activate(&later, a));
-    try testing.expectEqualStrings("u5:accepted u6:accepted u7:rejected(InvalidPayload) u5:completed(-20) u6:rejected(Unsupported)", try updateResponses(a, second));
+    try testing.expectEqualStrings("u5:accepted u5:completed(-20) u6:accepted u6:rejected(Unsupported) u7:rejected(InvalidPayload)", try updateResponses(a, second));
 
     const last = try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a);
     try testing.expectEqualStrings("u4:completed(20)", try updateResponses(a, commandsOf(last)));
@@ -10011,7 +10251,7 @@ test "dynamic update: without a validator an argument that doesn't decode reject
     try act.jobs.append(a, .{ .variant = try updateJob(a, "u2", "add", .{@as(i64, -1)}, true) });
     try act.jobs.append(a, .{ .variant = try signalJob(a, "done", .{}) });
     const c = try inst.activate(&act, a);
-    try testing.expectEqualStrings("u1:accepted u2:accepted u1:rejected(InvalidPayload) u2:completed(-10)", try updateResponses(a, commandsOf(c)));
+    try testing.expectEqualStrings("u1:accepted u1:rejected(InvalidPayload) u2:accepted u2:completed(-10)", try updateResponses(a, commandsOf(c)));
     try testing.expectEqualStrings("\"0 u2:add=-1;\"", completedWith(c));
 }
 
@@ -14787,4 +15027,172 @@ test "a signal's next called from another signal's handler coroutine gets error.
     try testing.expectEqualStrings("\"ann,bob\"", completedWith(try inst.activate(&try oneJob(a, try signalJob(a, "approve", .{@as([]const u8, "bob")})), a)));
     try testing.expectEqual(@as(u32, 1), impl.cross_calls);
     try testing.expectEqual(@as(?anyerror, error.NotHandlerCoroutine), impl.cross_err);
+}
+
+// Update order within one activation when an accepted update's handler, in its first segment,
+// registers a handler for something already buffered: that handler runs first (`runFirst`),
+// and the registering handler must still reach its first block or return before the next
+// update is validated. `arm`'s validator rejects once a handler has armed; `claim`'s once a
+// handler has claimed.
+const NestedOrder = struct {
+    const Arm = workflow.UpdateDef("arm", fn () void);
+    const Claim = workflow.UpdateDef("claim", fn () i64);
+    const Open = workflow.UpdateDef("open", fn () void);
+    const Mark = workflow.SignalDef("mark", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        armed: bool = false,
+        claims: i64 = 0,
+        marks: i64 = 0,
+
+        fn create(ctx: *workflow.Context) !*State {
+            const s = try ctx.allocator().create(State);
+            s.* = .{ .ctx = ctx };
+            return s;
+        }
+        /// Registers `mark`'s handler, then arms and sleeps.
+        fn arm(s: *State) !void {
+            try s.ctx.setSignalHandler(Mark, s, State.mark);
+            s.armed = true;
+            try s.ctx.io().sleep(.fromSeconds(5), .awake);
+        }
+        fn unarmed(s: *State) error{AlreadyArmed}!void {
+            if (s.armed) return error.AlreadyArmed;
+        }
+        fn mark(s: *State) void {
+            s.marks += 1;
+        }
+        fn claim(s: *State) !i64 {
+            s.claims += 1;
+            try s.ctx.io().sleep(.fromSeconds(5), .awake);
+            return s.claims;
+        }
+        fn unclaimed(s: *State) error{AlreadyClaimed}!void {
+            if (s.claims > 0) return error.AlreadyClaimed;
+        }
+        /// Registers `claim` from inside a handler coroutine.
+        fn open(s: *State) !void {
+            try s.ctx.setUpdateHandlerWithValidator(Claim, s, State.claim, State.unclaimed);
+        }
+        fn never(_: *State) bool {
+            return false;
+        }
+    };
+
+    fn armed(ctx: *workflow.Context) !void {
+        const s = try State.create(ctx);
+        try ctx.setUpdateHandlerWithValidator(Arm, s, State.arm, State.unarmed);
+        try ctx.await(s, State.never);
+    }
+
+    fn opened(ctx: *workflow.Context) !void {
+        const s = try State.create(ctx);
+        try ctx.setUpdateHandler(Open, s, State.open);
+        try ctx.await(s, State.never);
+    }
+
+    /// `cmds` as "id:kind" for update responses and "timer" for a `start_timer`.
+    fn orderOf(a: Allocator, cmds: []const cmd_pb.WorkflowCommand) ![]const []const u8 {
+        const out = try a.alloc([]const u8, cmds.len);
+        for (cmds, out) |cmd, *o| o.* = switch (cmd.variant.?) {
+            .update_response => |r| try std.fmt.allocPrint(a, "{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
+            .start_timer => "timer",
+            else => @tagName(cmd.variant.?),
+        };
+        return out;
+    }
+
+    fn expectOrder(a: Allocator, cmds: []const cmd_pb.WorkflowCommand, expected: []const []const u8) !void {
+        const got = try orderOf(a, cmds);
+        const joined_got = try std.mem.join(a, " ", got);
+        const joined_expected = try std.mem.join(a, " ", expected);
+        try testing.expectEqualStrings(joined_expected, joined_got);
+    }
+};
+const NestedOrderArmedWf = workflow.Def("NestedOrderArmed", NestedOrder.armed);
+const NestedOrderOpenedWf = workflow.Def("NestedOrderOpened", NestedOrder.opened);
+
+test "update order: a handler that registers a buffered signal's handler finishes its first segment before the next update is validated" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    // `mark` is buffered; `a1`'s handler registers its handler, which runs `mark`'s handler
+    // first (`runFirst`), then arms before it blocks. `a2`'s validator must see that.
+    const inst = try create(testing.allocator, NestedOrderArmedWf.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "NestedOrderArmed", .{}), a);
+    var act = try oneJob(a, try signalJob(a, "mark", .{}));
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "a1", "arm", .{}, true) });
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "a2", "arm", .{}, true) });
+    try NestedOrder.expectOrder(a, commandsOf(try inst.activate(&act, a)), &.{ "a1:accepted", "timer", "a2:rejected" });
+}
+
+test "update order: a handler that registers a buffered update's handler finishes its first segment before the next update is validated" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    // `c1` is buffered; `o1`'s handler registers `claim`, whose handler for `c1` runs first
+    // (`runFirst`). `o1`'s and `c1`'s handlers both reach their first block or return before
+    // `c2` is validated, so `c2` sees the claim.
+    const inst = try create(testing.allocator, NestedOrderOpenedWf.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "NestedOrderOpened", .{}), a);
+    var act = try oneJob(a, try updateJob(a, "c1", "claim", .{}, true));
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "o1", "open", .{}, true) });
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "c2", "claim", .{}, true) });
+    try NestedOrder.expectOrder(a, commandsOf(try inst.activate(&act, a)), &.{ "o1:accepted", "c1:accepted", "timer", "o1:completed", "c2:rejected" });
+}
+
+// Update order within one activation when an earlier update's handler wakes a blocked
+// coroutine in its first segment: the woken coroutine queues behind and runs only once the
+// task's updates are all delivered, so it must not run before the next update's handler.
+const WokenByUpdate = struct {
+    const Release = workflow.UpdateDef("release", fn () void);
+    const Peek = workflow.UpdateDef("peek", fn () i64);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        gate: std.Io.Event = .unset,
+        seen: i64 = 0,
+
+        /// Wakes the workflow function, then blocks on a timer.
+        fn release(s: *State) !void {
+            s.gate.set(s.ctx.io());
+            try s.ctx.io().sleep(.fromSeconds(5), .awake);
+        }
+        fn peek(s: *State) i64 {
+            return s.seen;
+        }
+        fn never(_: *State) bool {
+            return false;
+        }
+    };
+
+    /// Waits on `gate`, then marks `seen`.
+    fn run(ctx: *workflow.Context) !void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setUpdateHandler(Release, s, State.release);
+        try ctx.setUpdateHandler(Peek, s, State.peek);
+        try s.gate.wait(ctx.io());
+        s.seen = 1;
+        try ctx.await(s, State.never);
+    }
+};
+const WokenByUpdateWf = workflow.Def("WokenByUpdate", WokenByUpdate.run);
+
+test "update order: a coroutine an earlier update's handler wakes does not run before the next update's handler" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, WokenByUpdateWf.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "WokenByUpdate", .{}), a);
+    var act = try oneJob(a, try updateJob(a, "r1", "release", .{}, true));
+    try act.jobs.append(a, .{ .variant = try updateJob(a, "p1", "peek", .{}, true) });
+    const cmds = commandsOf(try inst.activate(&act, a));
+    try expectUpdateOrder(a, cmds, &.{ "r1:accepted", "timer", "p1:accepted", "p1:completed" });
+    // The workflow function, woken by r1's handler, runs after p1's handler.
+    try testing.expectEqualStrings("0", (try updateResponse(cmds[3], "p1")).completed.data);
 }

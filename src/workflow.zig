@@ -200,10 +200,19 @@
 //! the update is delivered, like a query handler: it must only read state, and its error
 //! rejects the update, which then leaves no trace in history. An accepted update runs its
 //! handler in a coroutine of its own, like a signal: it may block, and its result (or error)
-//! goes back to the caller. A handler's error rejects the update the way the workflow
-//! function's error fails the workflow: with the failure described by `ctx.fail`, or the
-//! failure of the activity or child workflow whose error it returns. A signal handler's error
-//! fails the workflow the same way. Each handler keeps these details apart from the workflow
+//! goes back to the caller. When several updates arrive in one workflow task, each accepted
+//! update's handler runs until it first blocks or returns, after the signal handlers that
+//! arrived before it, before the next update's validator runs: a validator sees what earlier
+//! updates' handlers changed before their first block. Other coroutines these handlers wake or
+//! start (the workflow function waiting on an event, a coroutine started with `io.async`) run
+//! only once the task's updates are all delivered, in the order they were woken, with two
+//! exceptions. A handler that registers a handler for signals or updates already buffered runs
+//! those handlers before it goes on, as any registering coroutine does. A receive on a signal
+//! channel runs before the other ready coroutines, as it always does, so a signal delivered to
+//! a channel earlier in the task lets its waiting receive run before the update's handler. A
+//! handler's error rejects the update the way the workflow function's error fails the
+//! workflow: with the failure described by `ctx.fail`, or the failure of the activity or child
+//! workflow whose error it returns. A signal handler's error fails the workflow the same way. Each handler keeps these details apart from the workflow
 //! function's and other handlers'; a coroutine a handler starts with `io.async` shares the
 //! workflow function's. An update that arrives before its handler is registered waits
 //! until the workflow's coroutines have all blocked; if no handler was registered by then, it
@@ -229,7 +238,9 @@
 //! A struct workflow declares it as `pub const updates = .{ .set = .{ SetLimit, .check } };`
 //! (or `.{ .set = SetLimit }` without a validator). An update sent with the start
 //! (update-with-start) reaches its handler rather than being rejected as unregistered. Its
-//! validator runs on delivery, before `run` starts, so it may see `W{}`.
+//! validator runs on delivery, before `run` starts, so it may see `W{}`. The validators of all
+//! updates delivered before `run` starts run before any of their handlers, which start with
+//! `run`.
 //!
 //! A handler or validator reads which update it is running for with `ctx.currentUpdate()`.
 //! An update's ID is unique within the workflow execution, so it serves as an idempotency key:
@@ -1863,7 +1874,10 @@ pub const Context = struct {
     /// block and may use the workflow context. Its result completes the update; its error
     /// rejects the update with the error's name, without failing the workflow. Updates of
     /// this name that arrived in the current workflow task, before this call, are validated
-    /// and accepted here in arrival order; their handlers run once the caller blocks. Updates
+    /// and accepted here in arrival order, each accepted update's handler running until it
+    /// returns or first blocks before the next is validated and before this returns, so set up
+    /// the state they read before registering. When replaying a history recorded before
+    /// handlers ran at acceptance, they run once the caller blocks, as they did then. Updates
     /// with no handler (nor a dynamic one, `setDynamicUpdateHandler`) once every coroutine has
     /// blocked are rejected, so register handlers before the workflow function first blocks. An update whose arguments don't decode as
     /// the handler's parameters is rejected.
@@ -1943,7 +1957,8 @@ pub const Context = struct {
     /// converter encodes, or `void`) or an error union of it. Registering again replaces the
     /// dynamic handler for the updates delivered afterwards.
     ///
-    /// Updates buffered before this call, of any name, are accepted here in arrival order. A
+    /// Updates buffered before this call, of any name, are accepted here in arrival order,
+    /// each handler running first as in `setUpdateHandler`. A
     /// handler registered for an update's name later still takes that name's later updates.
     /// Each accepted update runs the handler in a coroutine of its own, and
     /// `ctx.currentUpdate()` names it there; results, errors, and `context` work as in

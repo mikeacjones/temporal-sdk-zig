@@ -1,0 +1,1 @@
+When several updates arrive in one workflow task, each accepted update's handler now runs until it first blocks before the next update's validator runs, so a validator sees what earlier updates' handlers changed; runs recorded before this change replay in the old order.

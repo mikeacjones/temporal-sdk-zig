@@ -744,10 +744,11 @@ const CurrentDetailsWorkflow = struct {
     fn run(ctx: *workflow.Context) ![]const u8 {
         const released = try ctx.allocator().create(bool);
         released.* = false;
+        // Before registering: an update buffered in the first task runs its handler there.
+        try ctx.setCurrentDetails("Waiting for **approval**");
         try ctx.setSignalHandler(ReleaseBlocked, released, release);
         try ctx.setUpdateHandler(Read, ctx, read);
         try ctx.setUpdateHandler(Set, ctx, set);
-        try ctx.setCurrentDetails("Waiting for **approval**");
         try ctx.await(released, isReleased);
         return "released";
     }
