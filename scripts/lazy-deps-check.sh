@@ -22,7 +22,11 @@
 # its own, because Zig 0.17.1's `zig fetch <dir>` leaves its unpacked copy in the global cache's
 # tmp/. The fresh global cache is itself a directory in Zig's tmp/ (tmp/lazy-deps-check.<pid>/),
 # removed on every exit: Zig renames what it compiles in tmp/ into o/, linked or created on
-# demand, which fails (CrossDevice) unless both are on the filesystem of Zig's global cache.
+# demand, which fails (CrossDevice) unless both are on the filesystem of Zig's global cache. So
+# Zig's global cache must be writable (a read-only shared one fails the check with a message
+# saying so). A run killed without its trap (SIGKILL) leaves its tmp/lazy-deps-check.<pid>/
+# behind, as Zig's own killed fetches and compiles leave .tmp-* entries there; the next run with
+# the same pid removes it.
 # The packages of the checkout's own package directory (ZIG_LOCAL_PKG_DIR, default zig-pkg/)
 # are linked into the fresh one under the same rule, except protobuf: when Zig's global cache
 # has no protobuf tarball, `<zig> fetch` packs the checkout's copy into the fresh global cache's
@@ -123,7 +127,10 @@ if [ -z "$pkg_dir" ]; then
   # with this pid is removed first.
   sglobal="$global/tmp/$name.$$"
   rm -rf "$sglobal"
-  mkdir -p "$sglobal/p" "$sglobal/tmp" || exit 1
+  if ! mkdir -p "$sglobal/p" "$sglobal/tmp" 2>/dev/null; then
+    echo "$name: cannot create a scratch global cache in $global/tmp: Zig's global cache $global must be writable" >&2
+    exit 1
+  fi
   for entry in "$global"/*; do
     [ -e "$entry" ] || continue
     base="${entry##*/}"

@@ -2,8 +2,9 @@
 # Tests scripts/lazy-deps-check.sh's --pkg-dir mode on made-up package directories, named by the
 # hashes build.zig.zon pins, so it changes nothing in this checkout and needs no network. It
 # also runs the full mode with a stub for zig (including a case that checks a protobuf fetch adds
-# nothing to Zig's global tmp/) and, where the checkout's zig-pkg holds protobuf and the host's
-# protoc, offline with the real Zig. Prints one line per failed case and exits 1 if any failed.
+# nothing to Zig's global tmp/, and one with a read-only global cache, skipped as root) and,
+# where the checkout's zig-pkg holds protobuf and the host's protoc, offline with the real Zig.
+# Prints one line per failed case and exits 1 if any failed.
 #
 # Usage: scripts/lazy-deps-check-test.sh
 #        ZIG=<zig> scripts/lazy-deps-check-test.sh
@@ -140,7 +141,7 @@ mkdir -p "$tmp/global-with-tmp/p" "$tmp/global-with-tmp/tmp/earlier"
 # env` then names it relatively, and links to its entries must still resolve from the scratch
 # global cache.
 rel_global=".zig-cache/$name.$$"
-trap 'rm -rf "$tmp" "${src:?}/$rel_global"' EXIT
+trap 'chmod u+w "$tmp/global-read-only" "$tmp/global-read-only/tmp" 2>/dev/null; rm -rf "$tmp" "${src:?}/$rel_global"' EXIT
 mkdir -p "$src/$rel_global/h" "$src/$rel_global/o" "$src/$rel_global/p" "$src/$rel_global/lazy-deps-check.1"
 : >"$src/$rel_global/p/$protobuf.tar.gz"
 STUB_GLOBAL="$rel_global" ZIG_LOCAL_PKG_DIR="$(pkg)" \
@@ -166,6 +167,23 @@ left="$(ls -A "$tmp/global-with-tmp/tmp")"
 if [ "$left" != earlier ]; then
   echo "$name: Zig's global tmp after a protobuf fetch: want only \"earlier\", got: $(printf '%s\n' "$left" | tr '\n' ' ')"
   failures=$((failures + 1))
+fi
+
+# A read-only global cache (a shared or mounted one): the scratch global cache lives in its tmp/,
+# so the check cannot run, and must say so in one line naming the directory rather than end on
+# mkdir's own error. Skipped as root, where the mode bits deny no write; not counted then.
+ro_global="$tmp/global-read-only"
+mkdir -p "$ro_global/p" "$ro_global/tmp"
+if [ "$(id -u)" -ne 0 ]; then
+  chmod a-w "$ro_global/tmp" "$ro_global"
+  before=$failures
+  STUB_GLOBAL="$ro_global" ZIG_LOCAL_PKG_DIR="$(pkg "$protobuf")" \
+    expect 1 "a read-only global cache" "lazy-deps-check: cannot create a scratch global cache in $ro_global/tmp: Zig's global cache $ro_global must be writable" "$tmp/stub-zig"
+  if [ "$failures" -eq "$before" ] && [ "$(wc -l <"$tmp/err$cases")" -ne 1 ]; then
+    echo "$name: a read-only global cache: want one line on stderr, got: $(cat "$tmp/err$cases")"
+    failures=$((failures + 1))
+  fi
+  chmod u+w "$ro_global" "$ro_global/tmp"
 fi
 
 # Zig's global cache on a filesystem other than the checkout's (another volume, a tmpfs /tmp):
