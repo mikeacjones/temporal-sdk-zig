@@ -8051,9 +8051,10 @@ test "client: query a workflow by a name known only at run time" {
 
 test "ActivityEnvironment hands the activity every payload of the previous attempt's heartbeat" {
     const S = struct {
-        fn resumeWork(ctx: *activity.Context) !void {
+        fn resumeWork(ctx: *activity.Context, retried: bool) !void {
             const details = ctx.encodedHeartbeatDetails();
-            if (!ctx.hasHeartbeatDetails()) return testing.expectEqual(@as(usize, 0), details.len());
+            try testing.expectEqual(retried, ctx.hasHeartbeatDetails());
+            if (!retried) return testing.expectEqual(@as(usize, 0), details.len());
             try testing.expectEqual(@as(usize, 3), details.len());
             try testing.expectEqual(@as(i64, 5), try details.get(i64, ctx.allocator(), 0));
             try testing.expectEqualStrings("cursor-9", try details.get([]const u8, ctx.allocator(), 1));
@@ -8067,10 +8068,10 @@ test "ActivityEnvironment hands the activity every payload of the previous attem
     const a = arena.allocator();
 
     var env: ActivityEnvironment = .init(testing.io);
-    try env.executeActivity(S.Resume, .{}, a);
+    try env.executeActivity(S.Resume, .{false}, a);
     const previous = try converter.toPayloads(a, .{ @as(i64, 5), @as([]const u8, "cursor-9"), true });
     env.heartbeat_details = previous.items;
-    try env.executeActivity(S.Resume, .{}, a);
+    try env.executeActivity(S.Resume, .{true}, a);
 }
 
 test "client: signal a running workflow; signaling an unknown or closed one is NotFound" {

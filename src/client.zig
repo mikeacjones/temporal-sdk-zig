@@ -2978,9 +2978,11 @@ pub const Client = struct {
 
     /// Sends the query named `query_type` with the tuple `args` to a workflow, for a caller
     /// with no `workflow.QueryDef`, and returns the handler's result undecoded: decode it
-    /// with `get(T, arena)`. The value is absent when the server returns no result payload,
-    /// as for a handler that returns nothing. The payload lives in `arena`. Otherwise
-    /// behaves as `queryWorkflow`, `error.DeadlineExceeded` included.
+    /// with `get(T, arena)`. The value is absent (`hasValue()` is false) only when the worker
+    /// sent no result payload, which workers in other languages may do. A handler that
+    /// returns nothing (void) in this SDK still answers with a `binary/null` payload: the
+    /// value is present, and `get(?T, arena)` decodes it as null. The payload lives in
+    /// `arena`. Otherwise behaves as `queryWorkflow`, `error.DeadlineExceeded` included.
     pub fn queryWorkflowByName(c: *Client, query_type: []const u8, arena: Allocator, workflow_id: []const u8, run_id: []const u8, args: anytype) QueryError!converter.EncodedValue {
         return c.queryWorkflowByNameWithOptions(query_type, arena, workflow_id, run_id, args, .{});
     }
