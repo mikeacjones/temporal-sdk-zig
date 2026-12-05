@@ -1193,7 +1193,14 @@ pub const Worker = struct {
     /// core after `w.gpa` has run out, or `run` never returns. A poll loop reports the
     /// refusal as a poll failure, which shuts the run down, so its later polls only drain
     /// the core; `freeUnpolledCore`, draining a core already shut down, polls again.
+    /// `message`, which holds `w.gpa` memory or null, is freed and set to null first, so after
+    /// the poll it holds that poll's failure text or null, never an earlier poll's: the polls
+    /// after a refusal never pass it to the bridge, which would otherwise clear it.
     fn pollCore(w: *Worker, core: bridge.Worker, poll: PollTask, message: ?*?[]u8, gpa_refused: *bool) PollError!?bridge.Worker.Polled {
+        if (message) |m| {
+            if (m.*) |text| w.gpa.free(text);
+            m.* = null;
+        }
         if (gpa_refused.*) return poll(core, std.heap.page_allocator, w.io, null);
         return poll(core, w.gpa, w.io, message) catch |err| {
             if (err == error.OutOfMemory) gpa_refused.* = true;
@@ -4604,6 +4611,54 @@ test "a poll the worker's allocator refuses is reported, and the polls after it 
     // Shut down and never polled, the core has nothing more to give: the poll returns null.
     try testing.expectEqual(null, try w.pollCore(core, bridge.Worker.pollActivityTask, null, &gpa_refused));
     try core.finalizeShutdown(testing.allocator, testing.io, null);
+}
+
+// The poll loops reuse one message slot, and a failed poll's text was written over it
+// without freeing the last one, so each failure after the first leaked the one before; a poll
+// that failed without a text of its own (its copy refused, or `w.gpa` refusing its cell) was
+// then logged with the earlier poll's text. A real core can't be made to fail a poll twice on
+// demand, so this drives `pollCore`, which owns the slot, with fake polls.
+test "pollCore leaves each failed poll's own message in the slot, or none, and leaks none" {
+    const Fake = struct {
+        // Writes over the slot without freeing it, as the bridge's writers did.
+        fn failWithText(_: bridge.Worker, gpa: Allocator, _: Io, failure: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            if (failure) |f| f.* = gpa.dupe(u8, "first") catch null;
+            return error.PollFailed;
+        }
+        fn failWithSecondText(_: bridge.Worker, gpa: Allocator, _: Io, failure: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            if (failure) |f| f.* = gpa.dupe(u8, "second") catch null;
+            return error.PollFailed;
+        }
+        // The core's message couldn't be copied.
+        fn failWithoutText(_: bridge.Worker, _: Allocator, _: Io, _: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            return error.PollFailed;
+        }
+        fn refuse(_: bridge.Worker, _: Allocator, _: Io, _: ?*?[]u8) bridge.Worker.PollError!?bridge.Worker.Polled {
+            return error.OutOfMemory;
+        }
+    };
+    var w: Worker = undefined;
+    w.gpa = testing.allocator;
+    w.io = testing.io;
+    const core: bridge.Worker = undefined;
+    var message: ?[]u8 = null;
+    defer if (message) |m| testing.allocator.free(m);
+    var gpa_refused = false;
+
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectEqualStrings("first", message.?);
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithSecondText, &message, &gpa_refused));
+    try testing.expectEqualStrings("second", message.?);
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithoutText, &message, &gpa_refused));
+    try testing.expectEqual(null, message);
+
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectError(error.OutOfMemory, w.pollCore(core, Fake.refuse, &message, &gpa_refused));
+    try testing.expect(gpa_refused);
+    try testing.expectEqual(null, message);
+    // After the refusal the polls pass no slot, so it stays empty.
+    try testing.expectError(error.PollFailed, w.pollCore(core, Fake.failWithText, &message, &gpa_refused));
+    try testing.expectEqual(null, message);
 }
 
 /// An allocator that refuses one allocation, the first once `armed` is set, and gives every other
