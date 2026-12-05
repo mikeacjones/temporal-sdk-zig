@@ -1,0 +1,1 @@
+Under `testing.ActivityEnvironment` in a Debug build on macOS, a cancel of the calling task is no longer lost while the environment extracts the propagated values from `header` with `propagators`, or encodes the arguments of `executeDynamicActivity`. Those allocations now reach the caller's allocator with cancels blocked, as the activity's own allocations and a worker's do.
