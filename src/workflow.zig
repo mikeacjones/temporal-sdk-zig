@@ -51,9 +51,9 @@
 //!
 //! Memory from `ctx.allocator()` lives as long as the workflow run stays cached on the
 //! worker. A worker can cap what one run holds (`worker.Options.workflow_memory_limit`,
-//! counting that memory and the run's coroutine stacks). Workflow code sees nothing when a run goes over it: allocations still succeed,
-//! and the workflow task fails at the end of the activation and is retried, until the limit
-//! is raised or the workflow keeps less state.
+//! counting that memory and the run's coroutine stacks). Workflow code sees nothing when a run
+//! goes over it: allocations still succeed, and the workflow task fails at the end of the
+//! activation and is retried, until the limit is raised or the workflow keeps less state.
 //!
 //! A value the workflow can't derive deterministically, such as an ID from an outside
 //! generator, is computed once with `ctx.sideEffect`, recorded in history, and read back from
@@ -96,7 +96,9 @@
 //! a pending `ActivityFuture.get` requests the activity's cancellation, a pending
 //! `ChildWorkflowFuture.get` or `started` the child workflow's, a pending
 //! `NexusOperationFuture.get` or `started` the Nexus operation's, and a pending
-//! `SignalExternalFuture.get` withdraws its signal if the server hasn't recorded it yet.
+//! `SignalExternalFuture.get` withdraws its signal if the server hasn't recorded it yet. The
+//! futures' own `cancel` (`ActivityFuture.cancel`, `SignalExternalFuture.cancel`, ...) does
+//! the same without canceling the coroutine; `get` then waits for the outcome.
 //!
 //! A workflow calls a Nexus operation through an endpoint by the operation's contract
 //! (`nexus.OperationDef` and `nexus.ServiceDef`), so its input and output are checked at
@@ -199,12 +201,20 @@
 //!     const parent = ctx.info().parent orelse return error.NoParent;
 //!     try ctx.signalExternalWorkflow(Approve, parent.workflow_id, parent.run_id, .{"child"}).get();
 //!
-//! `ctx.cancelExternalWorkflow` requests another workflow's cancellation the same way:
+//! `SignalExternalFuture.cancel` withdraws a signal the server hasn't recorded yet, and its
+//! `get` then returns `error.Canceled`; a recorded signal is delivered anyway.
+//!
+//! `ctx.cancelExternalWorkflow` requests another workflow's cancellation the same way, and
+//! `ctx.cancelExternalWorkflowWithOptions` also gives a reason, which the target's
+//! WorkflowExecutionCancelRequested event records as its cause:
 //!
 //!     ctx.cancelExternalWorkflow(other_id, "").get() catch |err| switch (err) {
 //!         error.ExternalWorkflowNotFound => {}, // it has already closed
 //!         else => return err,
 //!     };
+//!
+//! A cancellation request can't be withdrawn once made: `CancelExternalFuture.cancel` does
+//! nothing.
 //!
 //! Updates change a workflow's state and return a result to their caller. Name one with
 //! `UpdateDef` and handle it with `ctx.setUpdateHandler`, or with
@@ -814,6 +824,15 @@ pub const SleepOptions = struct {
     /// started event. Sent as a JSON string payload, through the worker's payload codecs.
     /// Empty sends none.
     summary: []const u8 = "",
+};
+
+/// Options of `Context.cancelExternalWorkflowWithOptions`. Only read during the call; strings
+/// are copied.
+pub const CancelExternalOptions = struct {
+    /// Recorded in the cause on the target's WorkflowExecutionCancelRequested event, after
+    /// the server's prefix naming the requesting run. Empty sends none. Must be valid UTF-8: otherwise `get` returns `error.InvalidOptions`
+    /// (logged).
+    reason: []const u8 = "",
 };
 
 pub const Context = struct {
@@ -1554,9 +1573,16 @@ pub const Context = struct {
     /// request's delivery. An empty `run_id` targets the workflow's latest run. The target runs
     /// in this workflow's namespace and decides what canceling means: its code sees the
     /// cancellation and may clean up, or ignore it. To cancel a child, cancel its future
-    /// instead. The IDs are copied.
+    /// instead. The IDs are copied. The request carries no reason; see
+    /// `cancelExternalWorkflowWithOptions`.
     pub fn cancelExternalWorkflow(ctx: *Context, workflow_id: []const u8, run_id: []const u8) CancelExternalFuture {
-        return ctx.instance.cancelExternalWorkflow(workflow_id, run_id);
+        return ctx.cancelExternalWorkflowWithOptions(workflow_id, run_id, .{});
+    }
+
+    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded as the cause on
+    /// the target's WorkflowExecutionCancelRequested event.
+    pub fn cancelExternalWorkflowWithOptions(ctx: *Context, workflow_id: []const u8, run_id: []const u8, options: CancelExternalOptions) CancelExternalFuture {
+        return ctx.instance.cancelExternalWorkflow(workflow_id, run_id, options);
     }
 
     /// The workflow's memo: the memo it started with, with this run's `upsertMemo` calls
@@ -2453,6 +2479,20 @@ const ExternalFuture = struct {
             },
             .canceled => return error.Canceled,
         }
+    }
+
+    /// Withdraws a signal the server hasn't recorded yet, without canceling a waiting
+    /// coroutine: `get` then waits for the withdrawal and returns `error.Canceled`. A signal
+    /// the server already recorded is delivered anyway, and `get` returns that outcome; the
+    /// server records a signal when the workflow task that sent it completes, so in practice
+    /// only a signal sent in the same task is withdrawn.
+    ///
+    /// A cancellation request (`CancelExternalFuture`) can't be withdrawn, so on it this does
+    /// nothing. Nor does it once the request resolved, was rejected before it was sent, or
+    /// was already canceled. Read-only code (a query handler or update validator) can't
+    /// cancel a signal. No interceptor sees this call.
+    pub fn cancel(f: Self) void {
+        if (f.state) |s| f.ctx.instance.cancelSignalExternal(s) else |_| {}
     }
 
     /// Why the request failed, after `get` returned `error.ExternalWorkflowNotFound` or

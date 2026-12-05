@@ -1843,3 +1843,105 @@ test "LocalVar: the same name with another type whose @typeName is equal is anot
     // arena memory after it.
     try testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xAA)), &LocalVarSameTypeName.big_read);
 }
+
+/// Fixtures for `ExternalFuture.cancel` and `Context.cancelExternalWorkflowWithOptions`.
+const ExternalCancel = struct {
+    const Approve = workflow.SignalDef("external_cancel_approve", fn (approver: []const u8) void);
+    const reason = "external_cancel: no longer needed";
+
+    const State = struct {
+        approver: ?[]const u8 = null,
+        fn approve(s: *State, approver: []const u8) void {
+            if (s.approver == null) s.approver = approver;
+        }
+        fn approved(s: *State) bool {
+            return s.approver != null;
+        }
+    };
+
+    /// Returns the first approver; canceled, returns error.Canceled.
+    fn waitForApproval(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{};
+        try ctx.setSignalHandler(Approve, s, State.approve);
+        try ctx.await(s, State.approved);
+        return s.approver.?;
+    }
+    const Target = workflow.Def("external_cancel_target", waitForApproval);
+
+    /// Signals "ann" and withdraws it before the task completes, so it is never sent; then
+    /// signals "bob". Returns "<ann's outcome> <bob's outcome>".
+    fn withdraw(ctx: *workflow.Context, workflow_id: []const u8) ![]const u8 {
+        const ann = ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"ann"});
+        ann.cancel();
+        ann.cancel(); // a second cancel changes nothing
+        const first: []const u8 = if (ann.get()) "delivered" else |err| @errorName(err);
+        try ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"bob"}).get();
+        return std.fmt.allocPrint(ctx.allocator(), "{s} delivered", .{first});
+    }
+    const Withdraw = workflow.Def("external_cancel_withdraw", withdraw);
+
+    /// Requests the cancellation of `workflow_id` with `reason`.
+    fn cancelWithReason(ctx: *workflow.Context, workflow_id: []const u8) !void {
+        const f = ctx.cancelExternalWorkflowWithOptions(workflow_id, "", .{ .reason = reason });
+        f.cancel(); // a cancellation request can't be withdrawn: this does nothing
+        try f.get();
+    }
+    const CancelWithReason = workflow.Def("external_cancel_with_reason", cancelWithReason);
+};
+
+test "workflow: SignalExternalFuture.cancel withdraws a signal not yet sent, get returns Canceled, and the run replays" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ExternalCancel.Target);
+    try env.registerWorkflow(ExternalCancel.Withdraw);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target = try env.startWorkflow(ExternalCancel.Target, .{}, .{});
+    defer target.deinit();
+    var run = try env.startWorkflow(ExternalCancel.Withdraw, .{}, .{target.id});
+    defer run.deinit();
+    try testing.expectEqualStrings("Canceled delivered", try env.getResult(ExternalCancel.Withdraw, &run, a, null));
+    // The withdrawn signal never reached the target: its first approver is "bob".
+    try testing.expectEqualStrings("bob", try env.getResult(ExternalCancel.Target, &target, a, null));
+
+    // Only "bob"'s signal is in the history, and the run replays it.
+    const history = try env.client.fetchHistory(a, run.id, run.run_id);
+    var initiated: usize = 0;
+    for (history.events.items) |event| switch (event.attributes orelse continue) {
+        .signal_external_workflow_execution_initiated_event_attributes => initiated += 1,
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), initiated);
+    var replayer: testing_ns.WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer replayer.deinit();
+    try replayer.registerWorkflow(ExternalCancel.Withdraw);
+    try replayer.replayHistory(history);
+}
+
+test "workflow: cancelExternalWorkflowWithOptions records the reason as the cause of the target's cancel request" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ExternalCancel.Target);
+    try env.registerWorkflow(ExternalCancel.CancelWithReason);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target = try env.startWorkflow(ExternalCancel.Target, .{}, .{});
+    defer target.deinit();
+    try env.executeWorkflow(ExternalCancel.CancelWithReason, .{target.id}, a, null);
+    try testing.expectError(error.WorkflowCanceled, env.getResult(ExternalCancel.Target, &target, a, null));
+
+    const history = try env.client.fetchHistory(a, target.id, target.run_id);
+    var cause: ?[]const u8 = null;
+    for (history.events.items) |event| switch (event.attributes orelse continue) {
+        .workflow_execution_cancel_requested_event_attributes => |e| cause = e.cause,
+        else => {},
+    };
+    // The server prefixes the requester: "Cancel requested by workflow with run id <id> with
+    // reason: <reason>".
+    try testing.expectStringEndsWith(cause.?, " with reason: " ++ ExternalCancel.reason);
+}

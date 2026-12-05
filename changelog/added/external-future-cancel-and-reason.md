@@ -1,0 +1,2 @@
+`SignalExternalFuture.cancel` withdraws a signal to another workflow that the server hasn't recorded yet, and `get` then returns `error.Canceled`; `CancelExternalFuture.cancel` does nothing, as a cancellation request can't be withdrawn.
+`Context.cancelExternalWorkflowWithOptions` sends `CancelExternalOptions.reason`, which the server records in the cause on the target's WorkflowExecutionCancelRequested event, after a prefix naming the requesting run; interceptors see it as `CancelExternalInput.reason`.

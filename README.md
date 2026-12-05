@@ -1212,7 +1212,9 @@ Notes:
 
 #### External workflows
 - `ctx.signalExternalWorkflow` and `ctx.cancelExternalWorkflow` signal or cancel a workflow by ID; an empty run ID targets the latest run.
-- `get` returns `error.ExternalWorkflowNotFound` for a missing or closed target, `error.ExternalWorkflowRequestFailed` when the server refuses for another reason, `error.InvalidOptions` (logged) for an empty workflow ID, and `error.Canceled` if the waiting coroutine is canceled.
+- `ctx.cancelExternalWorkflowWithOptions` also takes `workflow.CancelExternalOptions`: the server records its `reason` in the cause on the target's WorkflowExecutionCancelRequested event, after a prefix naming the requesting run.
+- `get` returns `error.ExternalWorkflowNotFound` for a missing or closed target, `error.ExternalWorkflowRequestFailed` when the server refuses for another reason, `error.InvalidOptions` (logged) for an empty workflow ID or a reason that isn't UTF-8, and `error.Canceled` if the waiting coroutine is canceled.
+- `SignalExternalFuture.cancel()` withdraws a signal the server hasn't recorded yet (in practice, one sent in the same workflow task), and `get` then returns `error.Canceled`; a recorded signal is delivered anyway. A cancellation request can't be withdrawn: `CancelExternalFuture.cancel()` does nothing.
 - The target runs in the same namespace; a child finds its parent in `ctx.info().parent`.
 
 ##### Signal-with-start from a workflow

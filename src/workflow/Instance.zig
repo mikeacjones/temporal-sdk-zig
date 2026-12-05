@@ -3071,9 +3071,9 @@ fn nexusHeadersWithPropagated(inst: *Instance, headers: []const client.NexusHead
 }
 
 /// Requests another workflow's cancellation through the outbound interceptors.
-pub fn cancelExternalWorkflow(inst: *Instance, workflow_id: []const u8, run_id: []const u8) workflow.CancelExternalFuture {
+pub fn cancelExternalWorkflow(inst: *Instance, workflow_id: []const u8, run_id: []const u8, options: workflow.CancelExternalOptions) workflow.CancelExternalFuture {
     if (inst.wio.refuse("cancelExternalWorkflow")) return .{ .ctx = &inst.ctx, .state = error.InvalidOptions };
-    return inst.outboundNext().cancelExternalWorkflow(.{ .workflow_id = workflow_id, .run_id = run_id });
+    return inst.outboundNext().cancelExternalWorkflow(.{ .workflow_id = workflow_id, .run_id = run_id, .reason = options.reason });
 }
 
 /// The state of an activity an interceptor refused: already failed with `f` (wrapped as
@@ -3624,7 +3624,7 @@ pub fn cancelChild(inst: *Instance, state: *ChildState) void {
 /// Sends RequestCancelExternalWorkflowExecution for a started child canceled under
 /// `wait_cancellation_requested`.
 fn requestChildCancel(inst: *Instance, state: *ChildState) void {
-    const ext = inst.requestCancelExternal(state.workflow_id, state.run_id.?) catch {
+    const ext = inst.requestCancelExternal(state.workflow_id, state.run_id.?, "") catch {
         inst.task_failure = "out of memory requesting child workflow cancellation";
         return;
     };
@@ -4073,10 +4073,16 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
 }
 
 /// Emits RequestCancelExternalWorkflowExecution for the workflow `workflow_id` (`run_id` empty
-/// for its latest run). The IDs are copied into the arena.
-fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8) ScheduleError!*ExternalState {
+/// for its latest run), with `reason` (empty for none). The strings are copied into the arena.
+fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8) ScheduleError!*ExternalState {
     if (workflow_id.len == 0) {
         inst.logger.warn("cancelExternalWorkflow: the target workflow ID is empty", .{});
+        return error.InvalidOptions;
+    }
+    // The command's reason is a protobuf string: invalid UTF-8 would fail encoding the whole
+    // activation's completion on every attempt.
+    if (!std.unicode.utf8ValidateSlice(reason)) {
+        inst.logger.warn("cancelExternalWorkflow: CancelExternalOptions.reason is not valid UTF-8", .{ .WorkflowID = workflow_id });
         return error.InvalidOptions;
     }
     const a = inst.arena();
@@ -4088,6 +4094,7 @@ fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []con
             .workflow_id = state.workflow_id,
             .run_id = try a.dupe(u8, run_id),
         },
+        .reason = try a.dupe(u8, reason),
     } } });
     return state;
 }
@@ -4127,6 +4134,14 @@ pub fn awaitExternal(inst: *Instance, state: *ExternalState) error{Canceled}!voi
             return err;
         };
     }
+}
+
+/// `SignalExternalFuture.cancel`: `cancelExternal`, refused in read-only code. A cancellation
+/// request has no command that withdraws it, so canceling its future does nothing.
+pub fn cancelSignalExternal(inst: *Instance, state: *ExternalState) void {
+    if (state.kind != .signal or state.outcome != null or state.cancel_requested) return;
+    if (inst.wio.refuse("SignalExternalFuture.cancel")) return;
+    inst.cancelExternal(state);
 }
 
 fn cancelExternal(inst: *Instance, state: *ExternalState) void {
@@ -4398,7 +4413,7 @@ fn rootSignalExternalWorkflow(ptr: *anyopaque, input: interceptor.SignalExternal
 
 fn rootCancelExternalWorkflow(ptr: *anyopaque, input: interceptor.CancelExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.CancelExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id) };
+    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason) };
 }
 
 fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
@@ -12829,6 +12844,55 @@ const ExternalWf = struct {
         return outcome(ctx, ctx.cancelExternalWorkflow(workflow_id, "target-run"));
     }
     const Cancel = workflow.Def("CancelOther", cancel);
+
+    /// `get`'s outcome as text: "delivered" or the error's name.
+    fn got(f: workflow.SignalExternalFuture) []const u8 {
+        return if (f.get()) "delivered" else |err| @errorName(err);
+    }
+
+    /// Signals "target", and `cancel`s the future after a one-second timer ("before", while
+    /// the signal is pending) or after it resolved ("after"). Returns `get`'s outcome after
+    /// the cancel.
+    fn cancelSignal(ctx: *workflow.Context, when: []const u8) ![]const u8 {
+        const f = ctx.signalExternalWorkflow(Approve, "target", "", .{"ann"});
+        if (std.mem.eql(u8, when, "after")) {
+            if (!std.mem.eql(u8, got(f), "delivered")) return error.NotDelivered;
+        } else {
+            try ctx.io().sleep(.fromSeconds(1), .awake);
+        }
+        f.cancel();
+        f.cancel();
+        return got(f);
+    }
+    const CancelSignal = workflow.Def("CancelSignal", cancelSignal);
+
+    /// Requests the cancellation of "target" with `reason` ("not utf-8" sends bytes that
+    /// aren't), cancels the future, and returns `get`'s outcome.
+    fn cancelRequest(ctx: *workflow.Context, reason: []const u8) ![]const u8 {
+        const sent = if (std.mem.eql(u8, reason, "not utf-8")) "bad \xff" else reason;
+        const f = ctx.cancelExternalWorkflowWithOptions("target", "", .{ .reason = sent });
+        f.cancel();
+        return got(f);
+    }
+    const CancelRequest = workflow.Def("CancelRequest", cancelRequest);
+
+    const Withdraw = workflow.QueryDef("withdraw", fn () []const u8);
+    const Pending = struct {
+        f: workflow.SignalExternalFuture,
+        fn withdraw(p: *Pending) []const u8 {
+            p.f.cancel();
+            return "withdrawn";
+        }
+    };
+
+    /// Signals "target" and answers the query "withdraw" by canceling the signal's future.
+    fn cancelInQuery(ctx: *workflow.Context) ![]const u8 {
+        const p = try ctx.allocator().create(Pending);
+        p.* = .{ .f = ctx.signalExternalWorkflow(Approve, "target", "", .{"ann"}) };
+        try ctx.setQueryHandler(Withdraw, p, Pending.withdraw);
+        return got(p.f);
+    }
+    const CancelInQuery = workflow.Def("CancelInQuery", cancelInQuery);
 };
 
 fn signalResolved(a: Allocator, seq: u32, failure: ?Failure, cause: proto.temporal.api.enums.v1.SignalExternalWorkflowExecutionFailedCause) !act_pb.WorkflowActivation {
@@ -12908,6 +12972,76 @@ test "signal external: canceling the waiting coroutine sends CancelSignalWorkflo
     const cause = .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED;
     const canceled: Failure = .{ .message = "Signal was cancelled before being sent", .failure_info = .{ .canceled_failure_info = .{} } };
     try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try signalResolved(a, 1, canceled, cause), a)).len);
+}
+
+test "signal external: cancel() on a pending signal sends CancelSignalWorkflow once, and get returns error.Canceled when it resolves; replays the same" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]bool{ false, true }) |replaying| {
+        const inst = try create(testing.allocator, ExternalWf.CancelSignal.registered, .{});
+        defer inst.destroy();
+        var init = try initActivation(a, "CancelSignal", .{@as([]const u8, "before")});
+        init.is_replaying = replaying;
+        const first = commandsOf(try inst.activate(&init, a));
+        try testing.expectEqual(@as(usize, 2), first.len);
+        try testing.expectEqual(@as(u32, 1), first[0].variant.?.signal_external_workflow_execution.seq);
+        try testing.expect(first[1].variant.? == .start_timer);
+
+        var fire = try oneJob(a, .{ .fire_timer = .{ .seq = 1 } });
+        fire.is_replaying = replaying;
+        const canceled = commandsOf(try inst.activate(&fire, a));
+        try testing.expectEqual(@as(usize, 1), canceled.len);
+        try testing.expectEqual(@as(u32, 1), canceled[0].variant.?.cancel_signal_workflow.seq);
+
+        // The core's resolution of the withdrawn signal ends `get`.
+        const failure: Failure = .{ .message = "Signal was cancelled before being sent", .failure_info = .{ .canceled_failure_info = .{} } };
+        var resolved = try signalResolved(a, 1, failure, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED);
+        resolved.is_replaying = replaying;
+        try testing.expectEqualStrings("\"Canceled\"", completedWith(try inst.activate(&resolved, a)));
+    }
+}
+
+test "signal external: cancel() on a pending signal the server recorded leaves get to return the delivery" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, ExternalWf.CancelSignal.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "CancelSignal", .{@as([]const u8, "before")}), a);
+    const canceled = commandsOf(try inst.activate(&try oneJob(a, .{ .fire_timer = .{ .seq = 1 } }), a));
+    try testing.expectEqual(@as(usize, 1), canceled.len);
+    try testing.expect(canceled[0].variant.? == .cancel_signal_workflow);
+    const done = try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a);
+    try testing.expectEqualStrings("\"delivered\"", completedWith(done));
+}
+
+test "signal external: cancel() after the signal resolved sends nothing and get still returns the delivery" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, ExternalWf.CancelSignal.registered, .{});
+    defer inst.destroy();
+    const first = commandsOf(try inst.activate(&try initActivation(a, "CancelSignal", .{@as([]const u8, "after")}), a));
+    try testing.expectEqual(@as(usize, 1), first.len);
+    const done = commandsOf(try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a));
+    try testing.expectEqual(@as(usize, 1), done.len);
+    try testing.expectEqualStrings("\"delivered\"", done[0].variant.?.complete_workflow_execution.result.?.data);
+}
+
+test "signal external: cancel() in a query handler is refused, fails the query and sends nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, ExternalWf.CancelInQuery.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "CancelInQuery", .{}), a);
+    const c = try inst.activate(&try queryActivation(a, &.{.{ "q1", "withdraw", &.{} }}), a);
+    try testing.expectEqual(@as(usize, 1), commandsOf(c).len);
+    const failed = answer(c, 0).variant.?.failed;
+    try testing.expect(std.mem.indexOf(u8, failed.message, "SignalExternalFuture.cancel") != null);
+    const done = try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a);
+    try testing.expectEqualStrings("\"delivered\"", completedWith(done));
 }
 
 test "signal external: an empty workflow ID returns error.InvalidOptions and sends nothing" {
@@ -13064,6 +13198,38 @@ test "cancel external: canceling the waiting coroutine returns error.Canceled an
     try testing.expectEqual(@as(usize, 1), cmds.len);
     try testing.expect(cmds[0].variant.? == .cancel_workflow_execution);
     try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try cancelResolved(a, 1, null, .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a)).len);
+}
+
+test "cancel external: the request carries the options' reason, and cancel() on its future sends nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, ExternalWf.CancelRequest.registered, .{});
+    defer inst.destroy();
+    const first = commandsOf(try inst.activate(&try initActivation(a, "CancelRequest", .{@as([]const u8, "no longer needed")}), a));
+    try testing.expectEqual(@as(usize, 1), first.len);
+    const cmd = first[0].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqualStrings("no longer needed", cmd.reason);
+    try testing.expectEqualStrings("target", cmd.workflow_execution.?.workflow_id);
+    const done = try inst.activate(&try cancelResolved(a, 1, null, .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a);
+    try testing.expectEqualStrings("\"delivered\"", completedWith(done));
+
+    // `cancelExternalWorkflow` sends no reason.
+    const plain = try create(testing.allocator, ExternalWf.Cancel.registered, .{});
+    defer plain.destroy();
+    const sent = commandsOf(try plain.activate(&try initActivation(a, "CancelOther", .{@as([]const u8, "target")}), a));
+    try testing.expectEqualStrings("", sent[0].variant.?.request_cancel_external_workflow_execution.reason);
+}
+
+test "cancel external: a reason that isn't UTF-8 returns error.InvalidOptions and sends nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, ExternalWf.CancelRequest.registered, .{});
+    defer inst.destroy();
+    const done = commandsOf(try inst.activate(&try initActivation(a, "CancelRequest", .{@as([]const u8, "not utf-8")}), a));
+    try testing.expectEqual(@as(usize, 1), done.len);
+    try testing.expectEqualStrings("\"InvalidOptions\"", done[0].variant.?.complete_workflow_execution.result.?.data);
 }
 
 test "cancel external: an empty workflow ID returns error.InvalidOptions and sends nothing" {
