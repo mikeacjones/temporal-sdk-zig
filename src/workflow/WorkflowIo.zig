@@ -206,6 +206,17 @@ pub fn run(w: *WorkflowIo) void {
     w.scheduler.run();
 }
 
+/// Outside any coroutine: runs the ready coroutines from the head of the queue until `last`,
+/// which must be ready, has blocked or finished (`Scheduler.runThrough`). Coroutines woken or
+/// started meanwhile are held for the next `run`, except the ones a coroutine running here
+/// hands its turn with `runFirst` (handlers it registers for buffered signals or updates). A
+/// coroutine woken to the front (`wakeFirst`, a signal channel's receive) runs next, before
+/// `last` if `last` has not had its turn. Does nothing while `evicting`.
+pub fn runThrough(w: *WorkflowIo, last: *Task) void {
+    if (w.evicting) return;
+    w.scheduler.runThrough(last.fiber);
+}
+
 /// Starts a top-level coroutine (the workflow function, a signal or update handler) that can
 /// be canceled with `cancelTask`. `func` must return `void`. The task frees itself when
 /// `func` returns, so the caller must track completion itself and never use the returned

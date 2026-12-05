@@ -1,0 +1,1 @@
+The docs of `workflow.Context.sideEffect` and `workflow.Context.mutableSideEffect` now name the source of real randomness for a side-effect function, `std.Io.Threaded.global_single_threaded.io().random`, since `ctx.io()`'s randomness is seeded and repeats on replay.

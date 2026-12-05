@@ -803,6 +803,7 @@ Workflow code runs again on replay and must make the same calls in the same orde
 - Coroutines run one at a time in FIFO order; `io.sleep` is a durable timer, `io.now` is workflow time, and `io.random` is seeded from the run.
 - File, network, and process calls and secure randomness fail on it.
 - Don't use threads, the wall clock, other randomness, unordered hash map iteration, or other I/O; use an activity or `ctx.sideEffect`.
+- To loop over a hash map, use `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries`, which return its keys or entries sorted by key (integer, enum, or `[]const u8`). The array hash maps keep insertion order and can be iterated directly.
 
 `workflow.Context.randomUuid` returns a random (version 4) UUID as text, drawn from the run's seeded randomness: a replay gets the same values in the same order, so it can name a child workflow or go in an activity's arguments.
 
@@ -994,6 +995,7 @@ Notes:
 - Signal and update handlers run in their own coroutines and may block; query handlers and validators must only read state (see below).
 - `ctx.setSignalHandlerByName` handles a signal named at run time, and `ctx.setDynamicSignalHandler` every signal without a handler.
 - Signals that arrived before their handler was registered, such as one sent with the start, are buffered. Registering the handler (`setSignalHandler`, its by-name and dynamic forms, or `signalChannel`) runs their handlers in arrival order, each until it returns or first blocks, before the call returns, so the workflow cannot complete without having seen them. A struct workflow's declared handlers take the first task's signals and updates once `run` first blocks, as before: that timing is unchanged, so a struct workflow's `run` that returns without blocking can finish before those handlers run. A run whose history was recorded before handlers ran at registration keeps that history's timing when it is replayed.
+- Updates are validated and accepted in arrival order, and each accepted update's handler runs until it returns or first blocks before the next update's validator runs, so a validator sees what earlier updates' handlers changed. Updates buffered before their handler was registered are taken at registration the same way, before the call returns, so set up the state a handler reads before registering it. A struct workflow's updates delivered before `run` are all validated before their handlers start with `run`, and a run whose history was recorded before this order replays in the old one.
 - A handler can carry a description, which Temporal's UI shows from the answer to the `__temporal_workflow_metadata` query: `.description` in `QueryHandlerOptions` (`ctx.setQueryHandlerWithOptions`) or `HandlerOptions` (`setSignalHandlerWithOptions`, `setUpdateHandlerWithOptions`), or in a struct workflow's entry, such as `.{ GuestCount, .{ .description = "Guests so far" } }`. See [Stack trace and metadata queries](#stack-trace-and-metadata-queries).
 
 `ctx.setDynamicQueryHandler(context, handler)` answers every query that has no handler of its own. The handler gets the query type and the arguments still encoded (`converter.EncodedValues`), like a dynamic signal handler, and returns the answer:
@@ -1210,7 +1212,9 @@ Notes:
 
 #### External workflows
 - `ctx.signalExternalWorkflow` and `ctx.cancelExternalWorkflow` signal or cancel a workflow by ID; an empty run ID targets the latest run.
-- `get` returns `error.ExternalWorkflowNotFound` for a missing or closed target, `error.ExternalWorkflowRequestFailed` when the server refuses for another reason, `error.InvalidOptions` (logged) for an empty workflow ID, and `error.Canceled` if the waiting coroutine is canceled.
+- `ctx.cancelExternalWorkflowWithOptions` also takes `workflow.CancelExternalOptions`: the server records its `reason` in the cause on the target's WorkflowExecutionCancelRequested event, after a prefix naming the requesting run.
+- `get` returns `error.ExternalWorkflowNotFound` for a missing or closed target, `error.ExternalWorkflowRequestFailed` when the server refuses for another reason, `error.InvalidOptions` (logged) for an empty workflow ID or a reason that isn't UTF-8, and `error.Canceled` if the waiting coroutine is canceled.
+- `SignalExternalFuture.cancel()` withdraws a signal the server hasn't recorded yet (in practice, one sent in the same workflow task), and `get` then returns `error.Canceled`; a recorded signal is delivered anyway. A cancellation request can't be withdrawn: `CancelExternalFuture.cancel()` does nothing.
 - The target runs in the same namespace; a child finds its parent in `ctx.info().parent`.
 
 ##### Signal-with-start from a workflow
@@ -1839,7 +1843,8 @@ A dynamic activity, `fn (*Context, converter.EncodedValues) !Result` wrapped in 
 Notes:
 - A registered `Def` always wins; a second dynamic activity returns `error.AlreadyRegistered`.
 - Decode arguments with `args.get(T, allocator, index)` or `args.decode(Tuple, allocator)`. Past the last argument, `get` returns null for an optional `T` and `error.WrongArgumentCount` for any other type, and `decode` does the same for each missing field. A payload that doesn't decode as its type returns `fromPayload`'s errors: `error.InvalidPayload` or `error.UnknownEncoding` (see [Payloads](#payloads)).
-- A method form is registered with `registerDynamicActivityWith`; `activity.defs` skips methods of that shape. `testing.ActivityEnvironment` can't run a dynamic activity.
+- A method form is registered with `registerDynamicActivityWith`; `activity.defs` skips methods of that shape.
+- `testing.ActivityEnvironment.executeDynamicActivity` runs one in a test as the type it names (see [Activity environment](#activity-environment)).
 
 ### Workers
 
@@ -2334,7 +2339,7 @@ Notes:
 - A plain error becomes an application failure whose message and type are the error's name. An earlier `ctx.fail` replaces that failure, whatever the error, only for the code it was called in: one in the workflow function, or in a coroutine that it or a handler starts, applies to the error the workflow function returns; one in a signal handler applies to that handler's error when the error fails the workflow; one in an activity attempt applies to the error that attempt returns. An update handler uses its `ctx.fail` failure only when it returns `error.ApplicationFailure`; any other error rejects the update with the error's name. In a workflow, `error.Canceled` cancels it and `error.OutOfMemory` fails the workflow task for a retry; in an activity, `error.Canceled` after a cancel reports it canceled.
 - `ctx.fail` takes a `failure.Application` (`type`, `non_retryable`, `details`, `category`, `next_retry_delay`, `cause`) and returns `error.ApplicationFailure`.
 - On the client, `run.failure()` reads the failure after `error.WorkflowFailed`; it borrows the arena passed to `get`.
-- A workflow that returns `error.ActivityFailed` (or a child, external, or session error) fails with the last failure a `get` returned; `failure.rootCause` then reaches the original one. The last failure is kept per signal or update handler run, and once for the workflow function and every coroutine it or a handler starts, so a failed `get` in a sibling coroutine, or a cleanup activity that fails after it, can replace it. Return the error as soon as `get` gives it, or choose the failure with `ctx.failWith`.
+- A workflow that returns `error.ActivityFailed` (or a child, external, or session error) fails with the last failure a `get` returned; `failure.rootCause` then reaches the original one. The last failure is kept per signal or update handler run, and once for the workflow function and every coroutine it or a handler starts, so a failed `get` in a sibling coroutine, or a cleanup activity that fails after it, can replace it. A handler or the workflow function that returns such an error without a failed `get` of its own, for example an update handler returning a result the workflow function awaited and stored, carries the failure of the run's most recent failed `get` in any coroutine, as an update rejection, query failure or workflow failure. Return the error as soon as `get` gives it, or choose the failure with `ctx.failWith`.
 - `failWith` reports `f` as given: its kind (here an activity failure), message, details, and cause chain. `f` is copied, but what it points to is read after the function returns, so it must live as long as the run; a failure read from a future does, as does one built in `ctx.allocator()`.
 - Call `failWith` only for the future's failure error. A `get` can return `error.Canceled` while `failure()` already holds the activity's failure (it failed as the workflow was canceled); returning `failWith`'s error there would fail a workflow that should be canceled.
 - `ctx.fail` and `ctx.failWith` share one slot and follow the same rules: the later call wins, and once recorded it is reported for the error the code returns, so call it on the path that returns. In an update handler, returning its `error.ApplicationFailure` rejects the update with `f`; in a signal handler it fails the workflow with `f`.
@@ -2706,8 +2711,9 @@ test "testing: an activity on its own" {
 Notes:
 
 - The result comes from the arena passed in; the failure a `ctx.fail` call describes isn't exposed.
-- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` (such as a [`LogRecorder`](#log-recorder)'s sink) to control what the activity sees; `info.activity_type` is always the activity's name. Its timeouts and `retry_policy` start out null and its `priority` zero.
+- Set `info`, `heartbeat_details`, `on_heartbeat`, `client`, `metrics`, and `logger` (such as a [`LogRecorder`](#log-recorder)'s sink) to control what the activity sees; `info.activity_type` is always the activity's name, or the type a dynamic call names. Its timeouts and `retry_policy` start out null and its `priority` zero.
 - Set `header` (built with `converter.HeaderWriter`) to give the activity the header it was "scheduled with", which `ctx.headers()` returns, and `propagators` to extract values from it before each call, as a worker runs its client's propagators: what they extract is `ctx.propagated()`. A field that doesn't decode is logged at warn and skipped, as on a worker; a propagator that runs out of memory makes the call return `error.OutOfMemory` before the activity runs. Both are borrowed.
+- `executeDynamicActivity(AnyActivity, "charge", .{ order_id, amount }, arena)` runs a dynamic activity (`activity.DynamicDef`) as the activity type `"charge"`, which `ctx.info().activity_type` returns. It encodes the argument tuple as a worker's caller would, with the converter context `ctx.converterContext()` returns, and hands the payloads over as `converter.EncodedValues`; the typed result comes from the arena. `executeDynamicActivityWith` takes the receiver of a method form. Heartbeats, `cancel` and `stopWorker` work as for `executeActivity`.
 - `executeActivity` takes the environment by pointer (`var env`) and runs the activity on a task of its own while it waits; canceling the calling task cancels the activity, without a `cancelReason`.
 
 `cancel(reason)` cancels the running activity as a worker does, and `stopWorker()` fires the worker-stop signal:

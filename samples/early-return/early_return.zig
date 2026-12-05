@@ -63,8 +63,8 @@ pub const CompleteTransaction = activity.Def("CompleteTransaction", completeTran
 /// outlives the handler's coroutine.
 const State = struct {
     ctx: *workflow.Context,
-    /// Set once initialization has resolved.
-    init: ?workflow.ActivityFuture(Transaction) = null,
+    /// Initialization's result, set once it has resolved.
+    init: ?workflow.ActivityError!Transaction = null,
 
     fn initDone(s: *State) bool {
         return s.init != null;
@@ -72,9 +72,10 @@ const State = struct {
 
     fn earlyReturn(s: *State) !Transaction {
         try s.ctx.await(s, initDone);
-        // The future has resolved, so `get` doesn't block. Its error rejects the update with
-        // the initialization's failure.
-        return s.init.?.get();
+        // The workflow function awaited the future, but its error still rejects the update
+        // with the initialization's failure: the most recent failure any coroutine's `get`
+        // returned.
+        return s.init.?;
     }
 };
 
@@ -88,7 +89,7 @@ fn transactionWorkflow(ctx: *workflow.Context, request: TransactionRequest) !Tra
     // short timeout keeps the update's caller from waiting long.
     const init = ctx.executeLocalActivity(Init, .{ .schedule_to_close_timeout = .fromSeconds(5) }, .{request});
     const initialized = init.get();
-    state.init = init;
+    state.init = initialized;
 
     // Phase 2: complete or cancel the transaction while the update returns its result.
     const options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(30) };

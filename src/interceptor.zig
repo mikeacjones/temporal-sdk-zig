@@ -285,6 +285,8 @@ pub const SignalWithStartInput = struct {
 pub const CancelExternalInput = struct {
     workflow_id: []const u8,
     run_id: []const u8,
+    /// `CancelExternalOptions.reason`; an interceptor may change it.
+    reason: []const u8 = "",
 };
 
 /// The next run the workflow continues as, from `continueAsNew` or `continueAsNewByName`; as

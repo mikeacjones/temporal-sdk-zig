@@ -313,8 +313,9 @@ fn processRecord(ctx: *workflow.Context, record: SingleRecord) !void {
 }
 
 /// Random on purpose: `ctx.sideEffect` records the value, so a replay reads it from history
-/// instead of calling this. The workflow's own `io` draws seeded, replayable randomness, so
-/// this takes the process-wide one.
+/// instead of calling this. `ctx.io()`'s randomness is seeded and draws the same values again
+/// on replay, so this takes real randomness from the process, as `Context.sideEffect`'s docs
+/// recommend: `std.Io.Threaded.global_single_threaded.io().random`.
 fn randomDelaySeconds(_: void) u32 {
     var bytes: [4]u8 = undefined;
     std.Io.Threaded.global_single_threaded.io().random(&bytes);

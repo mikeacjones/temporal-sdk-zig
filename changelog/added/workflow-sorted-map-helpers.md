@@ -1,0 +1,1 @@
+`workflow.sortedKeys` and `workflow.sortedEntries` return the keys or entries of a `std.HashMap`, `std.AutoHashMap`, `std.StringHashMap`, their `Unmanaged` forms or an array hash map sorted by key (integer, enum or `[]const u8`), so workflow code can loop over a map in the same order on every replay.

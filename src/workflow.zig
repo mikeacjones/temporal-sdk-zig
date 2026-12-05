@@ -41,12 +41,19 @@
 //!
 //! Workflow code must be deterministic: it is replayed from history. Use `ctx.io()` for
 //! concurrency, timers (`io.sleep`), time (`io.now`), and randomness; everything on it is
-//! recorded or derived from history. Memory from `ctx.allocator()` lives as long as the
-//! workflow run stays cached on the worker. A worker can cap what one run holds
-//! (`worker.Options.workflow_memory_limit`, counting that memory and the run's coroutine
-//! stacks). Workflow code sees nothing when a run goes over it: allocations still succeed,
-//! and the workflow task fails at the end of the activation and is retried, until the limit
-//! is raised or the workflow keeps less state.
+//! recorded or derived from history. Don't iterate an unordered map (`std.HashMap`,
+//! `std.AutoHashMap`, `std.StringHashMap` or their `Unmanaged` forms): its order depends on
+//! hashing and on earlier inserts and removals, and can differ on replay. Loop over
+//! `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries(...)` instead,
+//! which sort by key (integers, enums, or `[]const u8`). The array hash maps
+//! (`std.AutoArrayHashMapUnmanaged` and the others) keep insertion order, so iterating one
+//! is deterministic when its inserts and removals are.
+//!
+//! Memory from `ctx.allocator()` lives as long as the workflow run stays cached on the
+//! worker. A worker can cap what one run holds (`worker.Options.workflow_memory_limit`,
+//! counting that memory and the run's coroutine stacks). Workflow code sees nothing when a run
+//! goes over it: allocations still succeed, and the workflow task fails at the end of the
+//! activation and is retried, until the limit is raised or the workflow keeps less state.
 //!
 //! A value the workflow can't derive deterministically, such as an ID from an outside
 //! generator, is computed once with `ctx.sideEffect`, recorded in history, and read back from
@@ -56,6 +63,11 @@
 //!         return order_ids.next();
 //!     }
 //!     const order_id = try ctx.sideEffect(u64, {}, newOrderId);
+//!
+//! `ctx.io()`'s randomness is seeded, so it draws the same values again on replay. A
+//! side-effect function that wants real randomness takes it from the process instead, with
+//! `std.Io.Threaded.global_single_threaded.io().random(&bytes)`; the recorded value is what
+//! a replay reads back.
 //!
 //! A value read often that changes rarely uses `ctx.mutableSideEffect` instead, which records
 //! a new value only when it differs from the last one recorded.
@@ -84,7 +96,9 @@
 //! a pending `ActivityFuture.get` requests the activity's cancellation, a pending
 //! `ChildWorkflowFuture.get` or `started` the child workflow's, a pending
 //! `NexusOperationFuture.get` or `started` the Nexus operation's, and a pending
-//! `SignalExternalFuture.get` withdraws its signal if the server hasn't recorded it yet.
+//! `SignalExternalFuture.get` withdraws its signal if the server hasn't recorded it yet. The
+//! futures' own `cancel` (`ActivityFuture.cancel`, `SignalExternalFuture.cancel`, ...) does
+//! the same without canceling the coroutine; `get` then waits for the outcome.
 //!
 //! A workflow calls a Nexus operation through an endpoint by the operation's contract
 //! (`nexus.OperationDef` and `nexus.ServiceDef`), so its input and output are checked at
@@ -187,12 +201,20 @@
 //!     const parent = ctx.info().parent orelse return error.NoParent;
 //!     try ctx.signalExternalWorkflow(Approve, parent.workflow_id, parent.run_id, .{"child"}).get();
 //!
-//! `ctx.cancelExternalWorkflow` requests another workflow's cancellation the same way:
+//! `SignalExternalFuture.cancel` withdraws a signal the server hasn't recorded yet, and its
+//! `get` then returns `error.Canceled`; a recorded signal is delivered anyway.
+//!
+//! `ctx.cancelExternalWorkflow` requests another workflow's cancellation the same way, and
+//! `ctx.cancelExternalWorkflowWithOptions` also gives a reason, which the target's
+//! WorkflowExecutionCancelRequested event records as its cause:
 //!
 //!     ctx.cancelExternalWorkflow(other_id, "").get() catch |err| switch (err) {
 //!         error.ExternalWorkflowNotFound => {}, // it has already closed
 //!         else => return err,
 //!     };
+//!
+//! A cancellation request can't be withdrawn once made: `CancelExternalFuture.cancel` does
+//! nothing.
 //!
 //! Updates change a workflow's state and return a result to their caller. Name one with
 //! `UpdateDef` and handle it with `ctx.setUpdateHandler`, or with
@@ -200,14 +222,29 @@
 //! the update is delivered, like a query handler: it must only read state, and its error
 //! rejects the update, which then leaves no trace in history. An accepted update runs its
 //! handler in a coroutine of its own, like a signal: it may block, and its result (or error)
-//! goes back to the caller. A handler's error rejects the update the way the workflow
-//! function's error fails the workflow: with the failure described by `ctx.fail`, or the
-//! failure of the activity or child workflow whose error it returns. A signal handler's error
-//! fails the workflow the same way. Each handler keeps these details apart from the workflow
-//! function's and other handlers'; a coroutine a handler starts with `io.async` shares the
-//! workflow function's. An update that arrives before its handler is registered waits
-//! until the workflow's coroutines have all blocked; if no handler was registered by then, it
-//! is rejected:
+//! goes back to the caller. When several updates arrive in one workflow task, each accepted
+//! update's handler runs until it first blocks or returns, after the signal handlers that
+//! arrived before it, before the next update's validator runs: a validator sees what earlier
+//! updates' handlers changed before their first block. Other coroutines these handlers wake or
+//! start (the workflow function waiting on an event, a coroutine started with `io.async`) run
+//! only once the task's updates are all delivered, in the order they were woken, with two
+//! exceptions. A handler that registers a handler for signals or updates already buffered runs
+//! those handlers before it goes on, as any registering coroutine does. A receive on a signal
+//! channel runs before the other ready coroutines, as it always does, so a signal delivered to
+//! a channel earlier in the task lets its waiting receive run before the update's handler. A
+//! handler's error rejects the update the way the workflow function's error fails the workflow:
+//! with the failure described by `ctx.fail` or `ctx.failWith`, or, for a future's error
+//! (`error.ActivityFailed`, `error.ChildWorkflowFailed`, `error.NexusOperationFailed` and the
+//! like), the failure of the future whose `get` last failed in the same coroutine. A signal
+//! handler's error fails the workflow the same way. Each handler keeps these details apart from
+//! the workflow function's and other handlers'; a coroutine a handler starts with `io.async`
+//! shares the workflow function's. Zig errors carry no payload, so when the coroutine returning
+//! a future's error never awaited a failed future itself, for example because the workflow
+//! function awaited it and stored the result, the error carries the failure of the run's most
+//! recent failed `get` in any coroutine, even if `get` calls that succeeded came after it. To
+//! return a particular future's failure, call `ctx.failWith(future.failure().?)`. An update
+//! that arrives before its handler is registered waits until the workflow's coroutines have all
+//! blocked; if no handler was registered by then, it is rejected:
 //!
 //!     pub const SetLimit = temporal.workflow.UpdateDef("set_limit", fn (limit: u32) u32);
 //!
@@ -229,7 +266,9 @@
 //! A struct workflow declares it as `pub const updates = .{ .set = .{ SetLimit, .check } };`
 //! (or `.{ .set = SetLimit }` without a validator). An update sent with the start
 //! (update-with-start) reaches its handler rather than being rejected as unregistered. Its
-//! validator runs on delivery, before `run` starts, so it may see `W{}`.
+//! validator runs on delivery, before `run` starts, so it may see `W{}`. The validators of all
+//! updates delivered before `run` starts run before any of their handlers, which start with
+//! `run`.
 //!
 //! A handler or validator reads which update it is running for with `ctx.currentUpdate()`.
 //! An update's ID is unique within the workflow execution, so it serves as an idempotency key:
@@ -300,6 +339,13 @@ const Instance = @import("workflow/Instance.zig");
 const WorkflowIo = @import("workflow/WorkflowIo.zig");
 const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
+
+/// The keys of a hash map, sorted ascending, in a slice from the given allocator: iterate
+/// these instead of the map, whose order can differ on replay. See `workflow/sorted_map.zig`.
+pub const sortedKeys = @import("workflow/sorted_map.zig").sortedKeys;
+/// The entries of a hash map as `KV` copies, sorted ascending by key, in a slice from the
+/// given allocator. See `sortedKeys`.
+pub const sortedEntries = @import("workflow/sorted_map.zig").sortedEntries;
 
 /// A run of a workflow: its namespace, workflow ID, and run ID.
 pub const WorkflowExecution = struct {
@@ -786,6 +832,15 @@ pub const SleepOptions = struct {
     summary: []const u8 = "",
 };
 
+/// Options of `Context.cancelExternalWorkflowWithOptions`. Only read during the call; strings
+/// are copied.
+pub const CancelExternalOptions = struct {
+    /// Recorded in the cause on the target's WorkflowExecutionCancelRequested event, after
+    /// the server's prefix naming the requesting run. Empty sends none. Must be valid UTF-8: otherwise `get` returns `error.InvalidOptions`
+    /// (logged).
+    reason: []const u8 = "",
+};
+
 pub const Context = struct {
     instance: *Instance,
     /// Set by `fail` or `failWith` in the workflow function (or a coroutine it started) and
@@ -1201,6 +1256,18 @@ pub const Context = struct {
     /// not an error union: a call that failed the first time and was skipped on replay would
     /// change the workflow's commands. Return failures as values (an optional or a union).
     ///
+    /// For real randomness, `func` must not use `ctx.io().random`: that randomness is seeded
+    /// and draws the same values again on replay. Take it from the process with
+    /// `std.Io.Threaded.global_single_threaded.io().random`; the value is recorded, so a
+    /// replay returns it without calling `func`:
+    ///
+    ///     fn randomDelaySeconds(_: void) u32 {
+    ///         var bytes: [4]u8 = undefined;
+    ///         std.Io.Threaded.global_single_threaded.io().random(&bytes);
+    ///         return std.mem.readInt(u32, &bytes, .little) % 10;
+    ///     }
+    ///     const delay = try ctx.sideEffect(u32, {}, randomDelaySeconds);
+    ///
     /// For a value that is read often and changes rarely, use `mutableSideEffect`, which
     /// records a new value only when it differs from the last one recorded.
     pub fn sideEffect(ctx: *Context, comptime T: type, context: anytype, comptime func: fn (@TypeOf(context)) T) SideEffectError!T {
@@ -1238,6 +1305,15 @@ pub const Context = struct {
     /// and must not block or touch the workflow context. `std.meta.eql` compares slices by
     /// pointer, so it is no use for a `T` holding slices. `func` follows `sideEffect`'s
     /// rules: quick, no blocking, no context use, and it returns `T`, not an error union.
+    /// Real randomness in `func` also comes from the process, as for `sideEffect`, never
+    /// from `ctx.io().random`, which is seeded and draws the same values again on replay:
+    ///
+    ///     fn sampleRate(_: void) u8 {
+    ///         var byte: [1]u8 = undefined;
+    ///         std.Io.Threaded.global_single_threaded.io().random(&byte);
+    ///         return byte[0] % 100;
+    ///     }
+    ///     const rate = try ctx.mutableSideEffect(u8, "sample-rate", {}, sampleRate, eqlU8);
     ///
     /// A call waits for any recording of `id` in flight, and for its own when the value
     /// changed, so other coroutines may run during it. A changed value adds a patch marker
@@ -1503,9 +1579,16 @@ pub const Context = struct {
     /// request's delivery. An empty `run_id` targets the workflow's latest run. The target runs
     /// in this workflow's namespace and decides what canceling means: its code sees the
     /// cancellation and may clean up, or ignore it. To cancel a child, cancel its future
-    /// instead. The IDs are copied.
+    /// instead. The IDs are copied. The request carries no reason; see
+    /// `cancelExternalWorkflowWithOptions`.
     pub fn cancelExternalWorkflow(ctx: *Context, workflow_id: []const u8, run_id: []const u8) CancelExternalFuture {
-        return ctx.instance.cancelExternalWorkflow(workflow_id, run_id);
+        return ctx.cancelExternalWorkflowWithOptions(workflow_id, run_id, .{});
+    }
+
+    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded as the cause on
+    /// the target's WorkflowExecutionCancelRequested event.
+    pub fn cancelExternalWorkflowWithOptions(ctx: *Context, workflow_id: []const u8, run_id: []const u8, options: CancelExternalOptions) CancelExternalFuture {
+        return ctx.instance.cancelExternalWorkflow(workflow_id, run_id, options);
     }
 
     /// The workflow's memo: the memo it started with, with this run's `upsertMemo` calls
@@ -1863,7 +1946,10 @@ pub const Context = struct {
     /// block and may use the workflow context. Its result completes the update; its error
     /// rejects the update with the error's name, without failing the workflow. Updates of
     /// this name that arrived in the current workflow task, before this call, are validated
-    /// and accepted here in arrival order; their handlers run once the caller blocks. Updates
+    /// and accepted here in arrival order, each accepted update's handler running until it
+    /// returns or first blocks before the next is validated and before this returns, so set up
+    /// the state they read before registering. When replaying a history recorded before
+    /// handlers ran at acceptance, they run once the caller blocks, as they did then. Updates
     /// with no handler (nor a dynamic one, `setDynamicUpdateHandler`) once every coroutine has
     /// blocked are rejected, so register handlers before the workflow function first blocks. An update whose arguments don't decode as
     /// the handler's parameters is rejected.
@@ -1943,7 +2029,8 @@ pub const Context = struct {
     /// converter encodes, or `void`) or an error union of it. Registering again replaces the
     /// dynamic handler for the updates delivered afterwards.
     ///
-    /// Updates buffered before this call, of any name, are accepted here in arrival order. A
+    /// Updates buffered before this call, of any name, are accepted here in arrival order,
+    /// each handler running first as in `setUpdateHandler`. A
     /// handler registered for an update's name later still takes that name's later updates.
     /// Each accepted update runs the handler in a coroutine of its own, and
     /// `ctx.currentUpdate()` names it there; results, errors, and `context` work as in
@@ -2398,6 +2485,20 @@ const ExternalFuture = struct {
             },
             .canceled => return error.Canceled,
         }
+    }
+
+    /// Withdraws a signal the server hasn't recorded yet, without canceling a waiting
+    /// coroutine: `get` then waits for the withdrawal and returns `error.Canceled`. A signal
+    /// the server already recorded is delivered anyway, and `get` returns that outcome; the
+    /// server records a signal when the workflow task that sent it completes, so in practice
+    /// only a signal sent in the same task is withdrawn.
+    ///
+    /// A cancellation request (`CancelExternalFuture`) can't be withdrawn, so on it this does
+    /// nothing. Nor does it once the request resolved, was rejected before it was sent, or
+    /// was already canceled. Read-only code (a query handler or update validator) can't
+    /// cancel a signal. No interceptor sees this call.
+    pub fn cancel(f: Self) void {
+        if (f.state) |s| f.ctx.instance.cancelSignalExternal(s) else |_| {}
     }
 
     /// Why the request failed, after `get` returned `error.ExternalWorkflowNotFound` or
