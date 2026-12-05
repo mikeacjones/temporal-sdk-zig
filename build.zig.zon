@@ -104,6 +104,7 @@
         "LICENSE",
         "CORE_VERSION",
         "deps/protos.zig",
+        "build/memory.zig",
         "deps/Cargo.toml",
         "deps/Cargo.lock",
         "deps/rust-toolchain.toml",
