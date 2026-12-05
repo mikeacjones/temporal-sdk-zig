@@ -227,6 +227,11 @@ evicting: bool = false,
 task_failure: ?[]const u8 = null,
 /// The application failure type of `task_failure`.
 task_failure_type: []const u8 = "UnsupportedJob",
+/// The failure the most recent failed future `get` recorded in any coroutine outside a
+/// read-only section: what a returned error carries when the coroutine returning it didn't
+/// await the future itself (`failureFor`). A successful `get` leaves it; a side effect that
+/// fails without a failure of its own (`setLastFailure(null)`) clears it. Arena memory.
+recent_failure: ?*const Failure = null,
 /// Whether `failCoroutineStart` has logged `wio.start_failure`, which it does once per run.
 logged_start_failure: bool = false,
 /// Query handlers by query type, in registration order (the order an unknown query's failure
@@ -1301,7 +1306,7 @@ fn answerQuery(inst: *Instance, q: *const act_pb.QueryWorkflow, out: Allocator) 
     if (section.io.refused) |call| return .{ .query_id = q.query_id, .variant = .{ .failed = try readOnlyFailure(out, "query handler", q.query_type, call) } };
     const response = result catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err != error.QueryNotRegistered) return .{ .query_id = q.query_id, .variant = .{ .failed = try inst.sendFailure(out, &inst.converter_context, err, try section.failureOf(out, err)) } };
+        if (err != error.QueryNotRegistered) return .{ .query_id = q.query_id, .variant = .{ .failed = try inst.sendFailure(out, &inst.converter_context, err, try section.failureOf(inst, out, err)) } };
         const names = try std.mem.join(out, ", ", inst.queries.keys());
         return .{ .query_id = q.query_id, .variant = .{ .failed = try failure_mod.application(out, .{
             .message = try std.fmt.allocPrint(out, "query type \"{s}\" is not registered on workflow \"{s}\"; registered query types: [{s}]", .{ q.query_type, inst.info.workflow_type, names }),
@@ -1348,11 +1353,11 @@ const ReadOnlySection = struct {
 
     /// The failure that describes the handler's or validator's error `err`: the one it chose
     /// with `ctx.fail` or `ctx.failWith`, or that of the future whose error it returned, as
-    /// for an update handler's error. Memory from `a`.
-    fn failureOf(r: *const ReadOnlySection, a: Allocator, err: anyerror) error{OutOfMemory}!Failure {
+    /// for an update handler's error (`Instance.failureFor`). Memory from `a`.
+    fn failureOf(r: *const ReadOnlySection, inst: *const Instance, a: Allocator, err: anyerror) error{OutOfMemory}!Failure {
         switch (err) {
             error.ApplicationFailure => if (r.pending_failure) |p| return p.resolve(a, ""),
-            error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (r.last_failure) |f| return f.*,
+            error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (inst.failureFor(r.last_failure)) |f| return f.*,
             else => {},
         }
         return failure_mod.fromError(a, err);
@@ -1943,7 +1948,7 @@ fn startUpdate(inst: *Instance, handler: UpdateHandler, update: *const Update) e
         if (section.io.refused) |call| return inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .rejected = try readOnlyFailure(a, "update validator", update.name, call) });
         result catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .rejected = try inst.sendFailure(a, update.responseContext(inst), err, try section.failureOf(a, err)) }),
+            else => return inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .rejected = try inst.sendFailure(a, update.responseContext(inst), err, try section.failureOf(inst, a, err)) }),
         };
     }
     try inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .accepted = .{} });
@@ -2076,11 +2081,11 @@ fn handlerMain(inst: *Instance, run: *HandlerRun) void {
                     return;
                 }
                 if (inst.failure_stack_traces) run.trace = failure_mod.captureTrace(a, @errorReturnTrace()) catch &.{};
-                const rejected = updateFailure(a, run, err) catch {
+                const rejected = inst.updateFailure(a, run, err) catch {
                     inst.task_failure = "out of memory rejecting an update whose handler failed";
                     return;
                 };
-                const addresses: []const usize = if (builtFromError(run, err)) run.trace else &.{};
+                const addresses: []const usize = if (inst.builtFromError(run, err)) run.trace else &.{};
                 if (addresses.len > 0 or inst.failure_converter != null) inst.update_traces.append(a, .{ .protocol_instance_id = u.update.protocol_instance_id, .addresses = addresses, .err = err, .context = u.update.responseContext(inst) }) catch {
                     inst.task_failure = "out of memory rejecting an update whose handler failed";
                     return;
@@ -2095,11 +2100,12 @@ fn handlerMain(inst: *Instance, run: *HandlerRun) void {
 }
 
 /// An update handler's error as its rejection: the failure it chose with `ctx.fail` or
-/// `ctx.failWith`, or the failure of the activity or child workflow whose error it returned.
-fn updateFailure(a: Allocator, run: *const HandlerRun, err: anyerror) error{OutOfMemory}!Failure {
+/// `ctx.failWith`, or the failure of the activity or child workflow whose error it returned
+/// (`failureFor`).
+fn updateFailure(inst: *const Instance, a: Allocator, run: *const HandlerRun, err: anyerror) error{OutOfMemory}!Failure {
     switch (err) {
         error.ApplicationFailure => if (run.pending_failure) |p| return p.resolve(a, ""),
-        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (run.last_failure) |f| return f.*,
+        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (inst.failureFor(run.last_failure)) |f| return f.*,
         else => {},
     }
     return failure_mod.fromError(a, err);
@@ -2107,10 +2113,10 @@ fn updateFailure(a: Allocator, run: *const HandlerRun, err: anyerror) error{OutO
 
 /// Whether `updateFailure` builds the rejection from `err` (its name, or `ctx.fail`), as
 /// opposed to passing on a failure unchanged.
-fn builtFromError(run: *const HandlerRun, err: anyerror) bool {
+fn builtFromError(inst: *const Instance, run: *const HandlerRun, err: anyerror) bool {
     switch (err) {
         error.ApplicationFailure => if (run.pending_failure) |p| return p == .application,
-        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (run.last_failure != null) return false,
+        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (inst.failureFor(run.last_failure) != null) return false,
         else => {},
     }
     return true;
@@ -2206,11 +2212,25 @@ pub fn setPendingFailure(inst: *Instance, a: PendingFailure) void {
 }
 
 /// Records the failure a future's `get` returned for the running coroutine, as
-/// `setPendingFailure` does. `f` must live as long as the run (arena memory).
+/// `setPendingFailure` does, and outside a read-only section also as the run's
+/// `recent_failure`. Null, which a side effect that fails without a failure of its own
+/// passes, clears both; a successful `get` doesn't call this. `f` must live as long as the
+/// run (arena memory).
 pub fn setLastFailure(inst: *Instance, f: ?*const Failure) void {
     if (inst.readOnly()) |r| {
         r.last_failure = f;
-    } else if (inst.currentHandler()) |run| run.last_failure = f else inst.ctx.last_failure = f;
+        return;
+    }
+    inst.recent_failure = f;
+    if (inst.currentHandler()) |run| run.last_failure = f else inst.ctx.last_failure = f;
+}
+
+/// The failure a returned future error carries: the returning coroutine's own record `own`,
+/// else the one the run's most recent failed `get` recorded in any coroutine. Zig errors
+/// carry no payload, so an error the coroutine got from another one (the workflow function
+/// awaited the future and stored its result) is matched with the latest failure.
+fn failureFor(inst: *const Instance, own: ?*const Failure) ?*const Failure {
+    return own orelse inst.recent_failure;
 }
 
 fn removeHandler(inst: *Instance, run: *HandlerRun) void {
@@ -2530,7 +2550,7 @@ fn builtWorkflowFailure(inst: *Instance, out: Allocator, err: anyerror) !Failure
         .{ inst.ctx.pending_failure, inst.ctx.last_failure, inst.root_trace };
     if (pending) |p| return p.resolve(a, try inst.failureTraceText(out, addresses));
     switch (err) {
-        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (last) |f| return f.*,
+        error.ActivityFailed, error.SideEffectFailed, error.ChildWorkflowFailed, error.ChildWorkflowAlreadyStarted, error.ChildWorkflowInvalidVersioningOverride, error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed, error.SessionCreationFailed, error.NexusOperationFailed => if (inst.failureFor(last)) |f| return f.*,
         // Only the workflow function's return of ctx.continueAsNew's error continues as new.
         error.ContinueAsNew => return failure_mod.application(a, .{
             .message = if (inst.continue_as_new == null)

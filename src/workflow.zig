@@ -232,13 +232,19 @@
 //! those handlers before it goes on, as any registering coroutine does. A receive on a signal
 //! channel runs before the other ready coroutines, as it always does, so a signal delivered to
 //! a channel earlier in the task lets its waiting receive run before the update's handler. A
-//! handler's error rejects the update the way the workflow function's error fails the
-//! workflow: with the failure described by `ctx.fail`, or the failure of the activity or child
-//! workflow whose error it returns. A signal handler's error fails the workflow the same way. Each handler keeps these details apart from the workflow
-//! function's and other handlers'; a coroutine a handler starts with `io.async` shares the
-//! workflow function's. An update that arrives before its handler is registered waits
-//! until the workflow's coroutines have all blocked; if no handler was registered by then, it
-//! is rejected:
+//! handler's error rejects the update the way the workflow function's error fails the workflow:
+//! with the failure described by `ctx.fail` or `ctx.failWith`, or, for a future's error
+//! (`error.ActivityFailed`, `error.ChildWorkflowFailed`, `error.NexusOperationFailed` and the
+//! like), the failure of the future whose `get` last failed in the same coroutine. A signal
+//! handler's error fails the workflow the same way. Each handler keeps these details apart from
+//! the workflow function's and other handlers'; a coroutine a handler starts with `io.async`
+//! shares the workflow function's. Zig errors carry no payload, so when the coroutine returning
+//! a future's error never awaited a failed future itself, for example because the workflow
+//! function awaited it and stored the result, the error carries the failure of the run's most
+//! recent failed `get` in any coroutine, even if `get` calls that succeeded came after it. To
+//! return a particular future's failure, call `ctx.failWith(future.failure().?)`. An update
+//! that arrives before its handler is registered waits until the workflow's coroutines have all
+//! blocked; if no handler was registered by then, it is rejected:
 //!
 //!     pub const SetLimit = temporal.workflow.UpdateDef("set_limit", fn (limit: u32) u32);
 //!

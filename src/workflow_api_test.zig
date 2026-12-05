@@ -4,6 +4,7 @@ const std = @import("std");
 const workflow = @import("workflow.zig");
 const activity = @import("activity.zig");
 const converter = @import("converter.zig");
+const failure_mod = @import("failure.zig");
 const interceptor = @import("interceptor.zig");
 const testing_ns = @import("testing.zig");
 const log = @import("log.zig");
@@ -1449,6 +1450,75 @@ test "WorkflowReplayer replays mutableSideEffect histories without calling its f
 }
 
 // ---------------------------------------------------------------- workflow-local variables
+
+/// The workflow function awaits an activity that fails and stores its result; the update
+/// handler returns that stored error without awaiting the future itself.
+const StoredActivityError = struct {
+    const Decline = activity.Def("stored_error_decline", struct {
+        fn decline(ctx: *activity.Context) !void {
+            return ctx.fail(.{ .message = "card declined", .type = "Declined", .non_retryable = true });
+        }
+    }.decline);
+    const Read = workflow.UpdateDef("stored_error_read", fn () void);
+    const Finish = workflow.SignalDef("stored_error_finish", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        result: ?workflow.ActivityError!void = null,
+        done: bool = false,
+
+        fn hasResult(s: *State) bool {
+            return s.result != null;
+        }
+        fn read(s: *State) !void {
+            try s.ctx.await(s, hasResult);
+            return s.result.?;
+        }
+        fn finish(s: *State) void {
+            s.done = true;
+        }
+        fn isDone(s: *State) bool {
+            return s.done;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) !void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setUpdateHandler(Read, s, State.read);
+        try ctx.setSignalHandler(Finish, s, State.finish);
+        s.result = ctx.executeActivity(Decline, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
+        try ctx.await(s, State.isDone);
+    }
+    const Def = workflow.Def("stored_error_workflow", run);
+};
+
+test "workflow: an update handler returning an activity error the workflow function awaited is rejected with that activity's failure" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(StoredActivityError.Def);
+    try env.registerActivity(StoredActivityError.Decline);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(StoredActivityError.Def, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+
+    var why: ?failure_mod.Failure = null;
+    try testing.expectError(error.UpdateFailed, env.updateWorkflow(StoredActivityError.Read, a, run.id, .{}, &why));
+    // The activity's failure, not a bare "ActivityFailed": its activity failure info, with
+    // the activity's own failure as the cause.
+    try testing.expect(why.?.failure_info.? == .activity_failure_info);
+    try testing.expect(!std.mem.eql(u8, why.?.message, "ActivityFailed"));
+    const cause = why.?.cause.?;
+    try testing.expectEqualStrings("card declined", cause.message);
+    try testing.expectEqualStrings("Declined", cause.failure_info.?.application_failure_info.type);
+
+    try env.signalWorkflow(StoredActivityError.Finish, run.id, .{});
+    // The result also replays the history.
+    try env.getResult(StoredActivityError.Def, &run, a, null);
+}
 
 const Instance = @import("workflow/Instance.zig");
 const proto = @import("proto.zig");
