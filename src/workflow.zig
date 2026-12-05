@@ -57,6 +57,11 @@
 //!     }
 //!     const order_id = try ctx.sideEffect(u64, {}, newOrderId);
 //!
+//! `ctx.io()`'s randomness is seeded, so it draws the same values again on replay. A
+//! side-effect function that wants real randomness takes it from the process instead, with
+//! `std.Io.Threaded.global_single_threaded.io().random(&bytes)`; the recorded value is what
+//! a replay reads back.
+//!
 //! A value read often that changes rarely uses `ctx.mutableSideEffect` instead, which records
 //! a new value only when it differs from the last one recorded.
 //!
@@ -1212,6 +1217,18 @@ pub const Context = struct {
     /// not an error union: a call that failed the first time and was skipped on replay would
     /// change the workflow's commands. Return failures as values (an optional or a union).
     ///
+    /// For real randomness, `func` must not use `ctx.io().random`: that randomness is seeded
+    /// and draws the same values again on replay. Take it from the process with
+    /// `std.Io.Threaded.global_single_threaded.io().random`; the value is recorded, so a
+    /// replay returns it without calling `func`:
+    ///
+    ///     fn randomDelaySeconds(_: void) u32 {
+    ///         var bytes: [4]u8 = undefined;
+    ///         std.Io.Threaded.global_single_threaded.io().random(&bytes);
+    ///         return std.mem.readInt(u32, &bytes, .little) % 10;
+    ///     }
+    ///     const delay = try ctx.sideEffect(u32, {}, randomDelaySeconds);
+    ///
     /// For a value that is read often and changes rarely, use `mutableSideEffect`, which
     /// records a new value only when it differs from the last one recorded.
     pub fn sideEffect(ctx: *Context, comptime T: type, context: anytype, comptime func: fn (@TypeOf(context)) T) SideEffectError!T {
@@ -1249,6 +1266,15 @@ pub const Context = struct {
     /// and must not block or touch the workflow context. `std.meta.eql` compares slices by
     /// pointer, so it is no use for a `T` holding slices. `func` follows `sideEffect`'s
     /// rules: quick, no blocking, no context use, and it returns `T`, not an error union.
+    /// Real randomness in `func` also comes from the process, as for `sideEffect`, never
+    /// from `ctx.io().random`, which is seeded and draws the same values again on replay:
+    ///
+    ///     fn sampleRate(_: void) u8 {
+    ///         var byte: [1]u8 = undefined;
+    ///         std.Io.Threaded.global_single_threaded.io().random(&byte);
+    ///         return byte[0] % 100;
+    ///     }
+    ///     const rate = try ctx.mutableSideEffect(u8, "sample-rate", {}, sampleRate, eqlU8);
     ///
     /// A call waits for any recording of `id` in flight, and for its own when the value
     /// changed, so other coroutines may run during it. A changed value adds a patch marker
