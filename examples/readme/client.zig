@@ -311,7 +311,15 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     }
     // A memo value of any type, as JSON text.
     for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
+    // A search attribute of any type, printed as text.
+    for (description.search_attributes.fields) |field| {
+        const value = try description.search_attributes.value(arena, field.name);
+        std.log.info("search attribute {s} = {f}", .{ field.name, value.? });
+    }
 
+    // Visibility lags a moment behind the start: wait until a query sees the run.
+    const this_run = try std.fmt.allocPrint(arena, "WorkflowId = '{s}'", .{run.id});
+    try client.waitForWorkflowCount(this_run, 1, .fromSeconds(10));
     var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
     defer it.deinit();
     while (try it.next(arena)) |info| std.log.info("running: {s}", .{info.workflow_id});

@@ -2585,6 +2585,16 @@ pub const Client = struct {
         };
     }
 
+    /// Waits until `countWorkflows(query)` reports exactly `want`: visibility catches up with
+    /// starts, closes and upserts a moment later. Counts at least once, then every 100 ms on
+    /// the client's `Io` (awake clock), and returns `error.Timeout` once a count differed after
+    /// `timeout` has passed. A count's error is returned at once, so an invalid query fails
+    /// fast (`error.RpcFailed`, logged). Logs nothing on timeout. A count under way at the
+    /// deadline runs to its end, bounded by `Options.rpc_timeout`.
+    pub fn waitForWorkflowCount(c: *Client, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        return c.waitForCount(countWorkflows, query, want, timeout);
+    }
+
     /// The number of workflow executions matching the visibility `query`, and, when the query
     /// ends in a GROUP BY clause (such as `GROUP BY ExecutionStatus`), the count of each group.
     /// Eventually consistent, like `listWorkflows`. The result and all its memory come from
@@ -2805,6 +2815,24 @@ pub const Client = struct {
             c.sdkLog().print(.err, "CountActivityExecutions for query \"{f}\" returned the count {d}", .{ log_mod.escaped(query), response.count });
             return error.InvalidResponse;
         };
+    }
+
+    /// `waitForWorkflowCount` for `countActivities`: waits until exactly `want` activities
+    /// started with `executeActivity` match the visibility `query`.
+    pub fn waitForActivityCount(c: *Client, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        return c.waitForCount(countActivities, query, want, timeout);
+    }
+
+    const count_wait_interval: Duration = .fromMilliseconds(100);
+
+    fn waitForCount(c: *Client, comptime count: fn (*Client, []const u8) ListError!u64, query: []const u8, want: u64, timeout: Duration) WaitForCountError!void {
+        const start = Io.Clock.awake.now(c.io);
+        while (try count(c, query) != want) {
+            const elapsed = start.durationTo(Io.Clock.awake.now(c.io));
+            if (elapsed.nanoseconds >= timeout.nanoseconds) return error.Timeout;
+            const left: Duration = .{ .nanoseconds = timeout.nanoseconds - elapsed.nanoseconds };
+            try c.io.sleep(if (left.nanoseconds < count_wait_interval.nanoseconds) left else count_wait_interval, .awake);
+        }
     }
 
     /// Experimental: starts `Operation` (a `nexus.OperationDef`) of `NexusService` (a
@@ -4713,6 +4741,8 @@ pub const ListError = error{
     NotFound,
     InvalidResponse,
 };
+
+pub const WaitForCountError = ListError || error{Timeout};
 
 pub const ListWorkflowsOptions = struct {
     /// Executions per page; 0 uses the server's default.

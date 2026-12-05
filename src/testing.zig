@@ -8664,8 +8664,13 @@ test "Wait sleeps its interval between tries and expires wait_limit after it beg
 /// Polls `countWorkflows(query)` until it reports `want`, for at most `wait_limit`:
 /// visibility catches up with starts and upserts a moment later.
 fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-    const wait: Wait = .begin(.fromMilliseconds(100));
-    while (try c.countWorkflows(query) != want) try wait.again("countWorkflows(\"{s}\") to reach {d}", .{ query, want });
+    c.waitForWorkflowCount(query, want, wait_limit) catch |err| switch (err) {
+        error.Timeout => {
+            log.err("timed out after {d} s waiting for countWorkflows(\"{s}\") to reach {d}", .{ wait_limit.toSeconds(), query, want });
+            return error.TestUnexpectedResult;
+        },
+        else => |e| return e,
+    };
 }
 
 test "client: list, count and group-count workflows by a visibility query on search attributes, a page at a time" {
@@ -8756,6 +8761,47 @@ test "client: list, count and group-count workflows by a visibility query on sea
     var none = try env.client.listWorkflows("CustomKeywordListField = 'no-such-tag'", .{});
     defer none.deinit();
     try testing.expect(try none.next(a) == null);
+}
+
+test "client: waitForWorkflowCount waits for visibility, times out on a count that never comes, and fails fast on a bad query" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+
+    const tagged = try std.fmt.allocPrint(a, "CustomKeywordListField = '{s}'", .{env.task_queue});
+    // Already true: one count, no wait, even with no time at all.
+    try c.waitForWorkflowCount(tagged, 0, .zero);
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 1, .zero));
+
+    for ([_][]const u8{ "counted-1", "counted-2" }) |id| {
+        var idle = try c.executeWorkflow(Fixtures.Hello, .{
+            .id = id,
+            .task_queue = "nobody-polls-this",
+            .search_attributes = &.{Fixtures.tags.set(&.{env.task_queue})},
+        }, .{"x"});
+        idle.deinit();
+    }
+    try c.waitForWorkflowCount(tagged, 2, wait_limit);
+    try testing.expectEqual(@as(u64, 2), try c.countWorkflows(tagged));
+
+    // A count that never comes: the wait gives up once the timeout has passed, not before.
+    const short: Io.Duration = .fromMilliseconds(300);
+    var started = Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 3, short));
+    var took = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(took.nanoseconds >= short.nanoseconds);
+    try testing.expect(took.nanoseconds < wait_limit.nanoseconds);
+    // Exactly `want`: more matches than wanted is not a match.
+    try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 1, short));
+
+    // The server refuses the query: returned at once (and logged), not retried until the timeout.
+    started = Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.RpcFailed, c.waitForWorkflowCount("NoSuchAttribute = 'x'", 0, wait_limit));
+    took = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(took.nanoseconds < wait_limit.nanoseconds / 2);
 }
 
 const ScheduleFixtures = struct {
@@ -9390,8 +9436,13 @@ const StandaloneFixtures = struct {
     }
 
     fn waitForCount(c: *client_mod.Client, query: []const u8, want: u64) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (try c.countActivities(query) != want) try wait.again("countActivities(\"{s}\") to reach {d}", .{ query, want });
+        c.waitForActivityCount(query, want, wait_limit) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for countActivities(\"{s}\") to reach {d}", .{ wait_limit.toSeconds(), query, want });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 };
 
@@ -9467,6 +9518,7 @@ test "client: standalone activities run without a workflow; get, describe, cance
 
     const query = try std.fmt.allocPrint(a, "TaskQueue = '{s}'", .{env.task_queue});
     try StandaloneFixtures.waitForCount(c, query, 4);
+    try testing.expectError(error.Timeout, c.waitForActivityCount(query, 5, .fromMilliseconds(200)));
     const charges = try std.fmt.allocPrint(a, "{s} AND ActivityType = 'Charge' AND ExecutionStatus = 'Completed'", .{query});
     try testing.expectEqual(@as(u64, 1), try c.countActivities(charges));
     var it = try c.listActivities(query, .{ .page_size = 3 });

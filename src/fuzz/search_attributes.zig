@@ -8,8 +8,10 @@
 //!   - a slice into a 256-byte buffer, the payload's data.
 //!
 //! The view `View.fromProto` makes holds each name once, in order. Every name in it reads
-//! with `View.get` as each key type, giving a value or an error of `DecodeError`. A name not
-//! in it reads as null. `View.fromProto` of `View.toProto` gives an equal view.
+//! with `View.get` as each key type, giving a value or an error of `DecodeError`. It reads
+//! with `View.value` as a value or an error of `DecodeError`; a value formats with `{f}`
+//! without error, and `View.get` with the key of the value's type gives that value too. A
+//! name not in it reads as null. `View.fromProto` of `View.toProto` gives an equal view.
 
 const std = @import("std");
 const sa = @import("../search_attributes.zig");
@@ -48,9 +50,11 @@ pub fn testOne(_: void, smith: *std.testing.Smith) anyerror!void {
         inline for (@typeInfo(sa.ValueType).@"enum".field_names) |type_name| {
             try readSet(@field(sa.ValueType, type_name), view, a, field.name);
         }
+        try readUntyped(view, a, field.name);
     }
     const missing = "a name longer than any drawn";
     if (try view.get(a, sa.key(.keyword, missing)) != null) return error.MissingAttributeRead;
+    if (try view.value(a, missing) != null) return error.MissingAttributeRead;
 
     const again = try sa.View.fromProto(a, try view.toProto(a));
     try std.testing.expectEqualDeep(view, again);
@@ -63,6 +67,26 @@ fn readSet(comptime value_type: sa.ValueType, view: sa.View, a: std.mem.Allocato
         error.OutOfMemory, error.InvalidPayload, error.UnknownEncoding => return,
     };
     if (value == null) return error.SetAttributeReadAsNull;
+}
+
+/// Reads the set attribute `name` whatever its type, and formats what it reads.
+fn readUntyped(view: sa.View, a: std.mem.Allocator, name: []const u8) !void {
+    const result: sa.DecodeError!?sa.Value = view.value(a, name);
+    const value = (result catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidPayload, error.UnknownEncoding => return,
+    }) orelse return error.SetAttributeReadAsNull;
+    var buf: [64]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&buf);
+    try discarding.writer.print("{f}", .{value});
+    switch (value) {
+        inline else => |inner, tag| {
+            const typed = (try view.get(a, sa.key(tag, name))) orelse return error.SetAttributeReadAsNull;
+            // Bitwise for a double, so a NaN equals itself.
+            if (tag == .double) {
+                if (@as(u64, @bitCast(inner)) != @as(u64, @bitCast(typed))) return error.UntypedReadDiffers;
+            } else try std.testing.expectEqualDeep(inner, typed);
+        },
+    }
 }
 
 fn draw(smith: *std.testing.Smith, b: *Buffers) SearchAttributes.IndexedFieldsEntry {

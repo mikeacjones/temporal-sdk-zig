@@ -519,7 +519,15 @@ for (description.pending_activities) |pending| {
 }
 // A memo value of any type, as JSON text.
 for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
+// A search attribute of any type, printed as text.
+for (description.search_attributes.fields) |field| {
+    const value = try description.search_attributes.value(arena, field.name);
+    std.log.info("search attribute {s} = {f}", .{ field.name, value.? });
+}
 
+// Visibility lags a moment behind the start: wait until a query sees the run.
+const this_run = try std.fmt.allocPrint(arena, "WorkflowId = '{s}'", .{run.id});
+try client.waitForWorkflowCount(this_run, 1, .fromSeconds(10));
 var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
 defer it.deinit();
 while (try it.next(arena)) |info| std.log.info("running: {s}", .{info.workflow_id});
@@ -536,7 +544,8 @@ Notes:
 - Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response. A listed workflow's `raw` is the server's record of that execution, copied only when `ListWorkflowsOptions.keep_raw` is set; otherwise it is null and `next` copies just the lifted fields.
 - `pending_activities` lists the run's activities that haven't closed, in the server's order, as `client.PendingActivity`: the activity ID and type, its `state` (`client.PendingActivityState`, open like the statuses: `scheduled`, `started`, `cancel_requested`, `paused`, `pause_requested`), the current `attempt` (from 1), `last_heartbeat_time` (null before the first heartbeat), `last_failure_message` (null while no attempt has failed), and `raw`, the server's full record with the heartbeat details, timeouts and pause info.
 - Decode a memo value of a known type with `memoValue`. `converter.Field.jsonAlloc` (or `converter.payloadJsonAlloc` for a bare payload) shows a value whose type isn't known as JSON text: a JSON payload as stored, `null` for a null one, and anything else, such as binary data or a payload a codec left encoded, as `{"encoding":"...","data":"<base64>"}`. It fails only with `error.OutOfMemory`.
-- Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason.
+- Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason. `Client.waitForWorkflowCount(query, want, timeout)` waits until the query counts exactly `want` workflows: it counts at least once, then every 100 ms, and returns `error.Timeout` once a count differed after `timeout` has passed. A count's error, such as an invalid query, is returned at once. `Client.waitForActivityCount` does the same for standalone activities.
+- `search_attributes.View.value(arena, name)` reads a search attribute whatever its type, as a `search_attributes.Value` chosen by the payload's `type` metadata, or null if it isn't set; print it with `{f}`. `search_attributes.decodeValue` does the same for a bare payload. See [Side effects, memo, and search attributes](#side-effects-memo-and-search-attributes) for the output format.
 - `countWorkflowsGrouped` returns a `client.WorkflowCount`: the total and, for a query ending in `GROUP BY`, one `Group` per distinct value with its `count` and one payload per GROUP BY column in `values`. Without GROUP BY, `groups` is empty.
 - A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.
@@ -1408,6 +1417,7 @@ Notes:
 - The `sideEffect` function doesn't run on replay; it must not block or use the context, and returns a value, not an error.
 - A null or empty value in `ctx.upsertMemo` removes the key; `memoValue` returns null for a missing key.
 - An unregistered search attribute fails the workflow task until it exists; `error.InvalidSearchAttribute` means an unindexable value.
+- Read a value of a known type with `searchAttributes().get(arena, key)`, and one of any type with `value(arena, name)`, which gives a `search_attributes.Value` tagged by the payload's `type` metadata. A payload without that metadata is `error.InvalidPayload`. `{f}` prints a `Value` for a log: strings unquoted, numbers in decimal, `true` or `false`, a datetime in RFC 3339 UTC, and a keyword list as `[a, b]` with unquoted elements.
 
 `workflow.Context.mutableSideEffect` reads a value that is read often and changes rarely, keyed by an ID, and records it only when your comparison says it differs from the last value recorded for that ID.
 

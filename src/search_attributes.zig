@@ -90,6 +90,30 @@ pub const Value = union(ValueType) {
     bool: bool,
     datetime: converter.Time,
     keyword_list: []const []const u8,
+
+    /// For `{f}`: a string as it is, without quotes; an int in decimal; a double as `{d}`
+    /// prints it; `true` or `false`; a datetime in RFC 3339 UTC (`converter.Time.format`); a
+    /// keyword list as `[a, b]`, its elements unquoted. Allocates nothing.
+    pub fn format(self: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .keyword, .text => |s| try w.writeAll(s),
+            .int => |n| try w.print("{d}", .{n}),
+            .double => |d| try w.print("{d}", .{d}),
+            .bool => |b| try w.writeAll(if (b) "true" else "false"),
+            .datetime => |t| {
+                var buf: [converter.Time.max_len]u8 = undefined;
+                try w.writeAll(t.format(&buf));
+            },
+            .keyword_list => |list| {
+                try w.writeByte('[');
+                for (list, 0..) |item, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try w.writeAll(item);
+                }
+                try w.writeByte(']');
+            },
+        }
+    }
 };
 
 /// One change to a workflow's search attributes, made with `Key.set` or `Key.unset`. Borrows
@@ -199,6 +223,29 @@ pub const DecodeError = error{
     UnknownEncoding,
 };
 
+/// The value in `p`, typed by its `type` metadata, whatever that type is. Strings and lists
+/// are decoded into `arena`, as `View.get` decodes them. A payload without `type` metadata,
+/// with one naming a type `ValueType.fromMetadata` doesn't know or with two that disagree,
+/// or whose data doesn't decode as that type, is `error.InvalidPayload`.
+pub fn decodeValue(arena: Allocator, p: converter.Payload) DecodeError!Value {
+    var found: ?ValueType = null;
+    for (p.metadata.items) |entry| {
+        if (!std.mem.eql(u8, entry.key, type_metadata_key)) continue;
+        const t = ValueType.fromMetadata(entry.value) orelse return error.InvalidPayload;
+        if (found != null and found.? != t) return error.InvalidPayload;
+        found = t;
+    }
+    switch (found orelse return error.InvalidPayload) {
+        inline else => |t| {
+            const inner = converter.fromPayload(t.Type(), arena, p) catch |err| return switch (err) {
+                error.WrongArgumentCount => error.InvalidPayload,
+                else => |e| e,
+            };
+            return @unionInit(Value, @tagName(t), inner);
+        },
+    }
+}
+
 /// A read-only set of search attributes sorted by name, as a workflow or a description sees
 /// them. Read values with `get`; `fields` holds the raw payloads.
 pub const View = struct {
@@ -263,6 +310,13 @@ pub const View = struct {
             error.WrongArgumentCount => error.InvalidPayload,
             else => |e| e,
         };
+    }
+
+    /// The value of attribute `name` whatever its type, or null if it isn't set: see
+    /// `decodeValue`. Print it with `{f}`.
+    pub fn value(v: View, arena: Allocator, name: []const u8) DecodeError!?Value {
+        const p = v.payload(name) orelse return null;
+        return try decodeValue(arena, p);
     }
 
     /// Copies the view and its payloads into `arena`.
@@ -364,6 +418,103 @@ test "every type encodes as typed JSON and decodes back through its key" {
     try testing.expectEqual(@as(usize, 2), list.len);
     try testing.expectEqualStrings("blue", list[1]);
     try testing.expectEqual(@as(?i64, null), try view.get(a, key(.int, "Missing")));
+}
+
+fn expectFormatted(want: []const u8, v: Value) !void {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(want, try std.fmt.bufPrint(&buf, "{f}", .{v}));
+}
+
+test "every type reads back without its key by its type metadata, and formats for a log" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const when = try converter.Time.parse("2024-02-29T12:30:00.5+01:00");
+
+    const view = try View.fromProto(a, try toProto(a, &.{
+        key(.keyword, "Keyword").set("order-1"),
+        key(.text, "Text").set("a long description"),
+        key(.int, "Int").set(-42),
+        key(.double, "Double").set(2.5),
+        key(.bool, "Bool").set(false),
+        key(.datetime, "Datetime").set(when),
+        key(.keyword_list, "KeywordList").set(&.{ "red", "blue" }),
+        key(.keyword_list, "One").set(&.{"only"}),
+    }, .start));
+
+    const kw = (try view.value(a, "Keyword")).?;
+    try testing.expectEqualStrings("order-1", kw.keyword);
+    try expectFormatted("order-1", kw);
+    const txt = (try view.value(a, "Text")).?;
+    try testing.expectEqualStrings("a long description", txt.text);
+    try expectFormatted("a long description", txt);
+    const n = (try view.value(a, "Int")).?;
+    try testing.expectEqual(@as(i64, -42), n.int);
+    try expectFormatted("-42", n);
+    const d = (try view.value(a, "Double")).?;
+    try testing.expectEqual(@as(f64, 2.5), d.double);
+    try expectFormatted("2.5", d);
+    const b = (try view.value(a, "Bool")).?;
+    try testing.expectEqual(false, b.bool);
+    try expectFormatted("false", b);
+    try expectFormatted("true", .{ .bool = true });
+    const dt = (try view.value(a, "Datetime")).?;
+    try testing.expectEqual(when, dt.datetime);
+    try expectFormatted("2024-02-29T11:30:00.5Z", dt);
+    const kl = (try view.value(a, "KeywordList")).?;
+    try testing.expectEqual(@as(usize, 2), kl.keyword_list.len);
+    try testing.expectEqualStrings("blue", kl.keyword_list[1]);
+    try expectFormatted("[red, blue]", kl);
+    try expectFormatted("[only]", (try view.value(a, "One")).?);
+    try expectFormatted("[]", .{ .keyword_list = &.{} });
+    try expectFormatted("", .{ .keyword = "" });
+    try expectFormatted("-0.1", .{ .double = -0.1 });
+
+    try testing.expectEqual(@as(?Value, null), try view.value(a, "Missing"));
+}
+
+test "decodeValue: the server's enum names; missing, unknown or conflicting type metadata; data of another type" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var screaming = try converter.toPayload(a, @as([]const []const u8, &.{"x"}));
+    try screaming.metadata.append(a, .{ .key = "type", .value = "INDEXED_VALUE_TYPE_KEYWORD_LIST" });
+    try testing.expectEqualStrings("x", (try decodeValue(a, screaming)).keyword_list[0]);
+
+    try testing.expectError(error.InvalidPayload, decodeValue(a, try converter.toPayload(a, @as(i64, 8))));
+
+    var bogus = try converter.toPayload(a, @as(i64, 1));
+    try bogus.metadata.append(a, .{ .key = "type", .value = "Decimal" });
+    try testing.expectError(error.InvalidPayload, decodeValue(a, bogus));
+
+    var twice = try encodeValue(a, "N", .{ .int = 1 });
+    try twice.metadata.append(a, .{ .key = "type", .value = "Keyword" });
+    try testing.expectError(error.InvalidPayload, decodeValue(a, twice));
+    var agreeing = try encodeValue(a, "N", .{ .int = 1 });
+    try agreeing.metadata.append(a, .{ .key = "type", .value = "INDEXED_VALUE_TYPE_INT" });
+    try testing.expectEqual(@as(i64, 1), (try decodeValue(a, agreeing)).int);
+
+    var words = try converter.toPayload(a, @as([]const u8, "words"));
+    try words.metadata.append(a, .{ .key = "type", .value = "Int" });
+    try testing.expectError(error.InvalidPayload, decodeValue(a, words));
+    var bad_time = try converter.toPayload(a, @as([]const u8, "yesterday"));
+    try bad_time.metadata.append(a, .{ .key = "type", .value = "Datetime" });
+    try testing.expectError(error.InvalidPayload, decodeValue(a, bad_time));
+    var nothing = try converter.toPayload(a, null);
+    try nothing.metadata.append(a, .{ .key = "type", .value = "Bool" });
+    try testing.expectError(error.InvalidPayload, decodeValue(a, nothing));
+
+    var raw: converter.Payload = .{ .data = "1" };
+    try raw.metadata.append(a, .{ .key = "type", .value = "Int" });
+    try testing.expectError(error.UnknownEncoding, decodeValue(a, raw));
+
+    // Through a view: an entry the server sent without metadata fails only for `value`.
+    var server: common.SearchAttributes = .{};
+    try server.indexed_fields.append(a, .{ .key = "Untyped", .value = try converter.toPayload(a, @as(i64, 8)) });
+    const view = try View.fromProto(a, server);
+    try testing.expectEqual(@as(?i64, 8), try view.get(a, key(.int, "Untyped")));
+    try testing.expectError(error.InvalidPayload, view.value(a, "Untyped"));
 }
 
 test "unset is a typeless null for an upsert and left out of a start" {
