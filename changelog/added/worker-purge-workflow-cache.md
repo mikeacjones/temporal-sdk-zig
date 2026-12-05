@@ -1,0 +1,1 @@
+`Worker.purgeWorkflowCache` asks a running worker to evict every workflow run it has cached and returns how many it asked for; each run's next workflow task replays it from its history. `worker.Options.max_cached_workflows` now documents that each worker has its own cache, with no process-wide size.

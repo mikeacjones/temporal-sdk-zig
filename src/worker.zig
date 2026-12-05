@@ -67,6 +67,9 @@ pub const Options = struct {
     /// How many workflow runs the worker keeps in memory between workflow tasks. Over the
     /// limit, the least recently used run is evicted, and replayed from its history when its
     /// next task arrives. 0 disables the cache: every task replays its run from the start.
+    /// The cache belongs to this worker: each `Worker` has its own, and there is no
+    /// process-wide size, so code that sets one size for every worker sets this option on each.
+    /// `Worker.purgeWorkflowCache` empties the cache of a running worker.
     max_cached_workflows: u32 = 1000,
     /// How many workflow activations the worker processes at once, each on its own thread,
     /// for different runs.
@@ -402,9 +405,10 @@ pub const Worker = struct {
     nexus_services: std.StringHashMapUnmanaged(nexus.Registered) = .empty,
     /// The core workers while `run` is active, for `stop` on other threads: the task queue's,
     /// then with sessions, the session queue's and the host queue's.
-    /// Guards `core_ptrs`, `stop_requested`, `fatal`, `fatal_message` and the start outcome
-    /// (`run_generation`, `started_generation`, `start_failed`), which `stop` (any thread), the
-    /// poll loops, `waitUntilRunning` and `run` share.
+    /// Guards `core_ptrs`, `stop_requested`, `fatal`, `fatal_message`, `activity_runner`,
+    /// `workflow_cache` and the start outcome (`run_generation`, `started_generation`,
+    /// `start_failed`), which `stop` and `purgeWorkflowCache` (any thread), the poll loops,
+    /// `waitUntilRunning` and `run` share. Taken before `WorkflowRunner.mutex`, never after.
     stop_mutex: Io.Mutex = .init,
     core_ptrs: [3]?*bridge.c.TemporalCoreWorker = @splat(null),
     /// Set by `stop` only, and never cleared: a Worker the user stopped stays stopped.
@@ -412,6 +416,9 @@ pub const Worker = struct {
     /// The current run's activity runner, so `stop` can tell its activities the worker is
     /// stopping (`activity.Context.isWorkerStopping`). Guarded by `stop_mutex`.
     activity_runner: ?*ActivityRunner = null,
+    /// The current run's workflow runner and its core worker, while the workflow poll loop is
+    /// active, for `purgeWorkflowCache`. Guarded by `stop_mutex`.
+    workflow_cache: ?WorkflowCache = null,
     /// Set before `activity_runner` is told, by `stop`, by a poll failure (`shutDownRun`) and
     /// by a poll loop that couldn't start (`startFailed`); an activity starting later reads it,
     /// and so does `run` while its client makes its first connection. `run` resets it to
@@ -1316,6 +1323,24 @@ pub const Worker = struct {
         return w.fatal_message;
     }
 
+    /// Asks the core to evict every workflow run this worker has cached, and returns how many
+    /// runs it asked for. Each run is removed from the cache after its in-flight workflow task,
+    /// if one is being processed, and its next workflow task replays it from its history.
+    ///
+    /// Evictions are asynchronous: the call returns before the runs are gone. A run that
+    /// becomes cached after the call is not affected. Returns 0 when the worker is not
+    /// running, has no registered workflows, or its cache is empty. Allocates nothing.
+    /// Safe to call from any thread, before, during or after `run`; do not call it from
+    /// workflow code.
+    pub fn purgeWorkflowCache(w: *Worker) usize {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        // Held across the requests: `workflowLoop` clears the field under this mutex before
+        // its runner and core are freed.
+        const cache = w.workflow_cache orelse return 0;
+        return cache.runner.requestEvictionOfAll(cache.core, w.io);
+    }
+
     const PollKind = enum { workflow, activity, nexus };
 
     /// Reports a failed poll from a poll loop: the core has already retried what it considers
@@ -1381,6 +1406,9 @@ pub const Worker = struct {
 
 // ---------------------------------------------------------------- workflows
 
+/// What `Worker.workflow_cache` publishes while the workflow poll loop runs.
+const WorkflowCache = struct { runner: *WorkflowRunner, core: bridge.Worker };
+
 fn workflowLoop(w: *Worker, core: bridge.Worker) void {
     var runner: WorkflowRunner = .{
         .gpa = w.gpa,
@@ -1404,6 +1432,18 @@ fn workflowLoop(w: *Worker, core: bridge.Worker) void {
         .send_versioning_behavior = if (w.options.deployment) |d| d.use_worker_versioning else false,
     };
     defer runner.deinit();
+    {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        w.workflow_cache = .{ .runner = &runner, .core = core };
+    }
+    // Runs before `runner.deinit` and before this loop returns (`run` frees the core only
+    // after that), so `purgeWorkflowCache` never reaches a freed runner or core.
+    defer {
+        w.stop_mutex.lockUncancelable(w.io);
+        defer w.stop_mutex.unlock(w.io);
+        w.workflow_cache = null;
+    }
     var message: ?[]u8 = null;
     defer if (message) |m| w.gpa.free(m);
 
@@ -1549,6 +1589,18 @@ pub const WorkflowRunner = struct {
         var it = r.runs.iterator();
         while (it.next()) |kv| r.destroyRun(kv.key_ptr.*, kv.value_ptr.*);
         r.runs.deinit(r.gpa);
+    }
+
+    /// Asks `core` to evict every run in the cache, and returns how many it asked for. The
+    /// core copies each run ID and only queues the request, so this allocates nothing and
+    /// doesn't wait for the evictions, which arrive as activations. `core` must poll workflow
+    /// tasks. Safe to call from any thread while the runner is alive.
+    pub fn requestEvictionOfAll(r: *WorkflowRunner, core: bridge.Worker, io: Io) usize {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        var it = r.runs.keyIterator();
+        while (it.next()) |key| core.requestWorkflowEviction(key.*);
+        return r.runs.count();
     }
 
     fn destroyRun(r: *WorkflowRunner, key: []const u8, run: CachedRun) void {
@@ -7307,6 +7359,83 @@ test "a full cache evicts a waiting run, which replays when signaled" {
     try client.signalWorkflow(CacheTest.Release, "cache-full-2", second.run_id, .{});
     try testing.expectEqualStrings("first", try first.get(arena.allocator()));
     try testing.expectEqualStrings("second", try second.get(arena.allocator()));
+}
+
+/// A workflow that counts how often its function is entered (a new instance, or a replay of
+/// the run from its history) and returns its name once released. Test-only global state.
+const PurgeTest = struct {
+    var entries: std.atomic.Value(usize) = .init(0);
+
+    fn countedWait(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        _ = entries.fetchAdd(1, .acq_rel);
+        return CacheTest.waitForRelease(ctx, name);
+    }
+    const CountedWait = workflow.Def("CountedWait", countedWait);
+
+    /// Waits until the run's history has a completed workflow task: its first task is done,
+    /// and the run is in the worker's cache.
+    fn waitForFirstTask(c: *client_mod.Client, id: []const u8, run_id: []const u8) !void {
+        const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+        while (true) {
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const history = try c.fetchHistory(scratch.allocator(), id, run_id);
+            for (history.events.items) |event| switch (event.attributes orelse continue) {
+                .workflow_task_completed_event_attributes => return,
+                else => {},
+            };
+            if (deadline.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+    }
+};
+
+test "purgeWorkflowCache evicts a waiting run, which replays from history when signaled" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var w = try Worker.init(testing.allocator, testing.io, &client, "purge-cache", .{ .logger = sink.sink() });
+    defer w.deinit();
+    try w.registerWorkflow(PurgeTest.CountedWait);
+    // Not running yet: nothing is cached.
+    try testing.expectEqual(0, w.purgeWorkflowCache());
+    PurgeTest.entries.store(0, .release);
+    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+    var stopped = false;
+    defer if (!stopped) {
+        w.stop();
+        running.await(testing.io) catch {};
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var run = try client.executeWorkflow(PurgeTest.CountedWait, .{ .id = "purge-cache-1", .task_queue = "purge-cache" }, .{"purged"});
+    defer run.deinit();
+    defer client.terminateWorkflow("purge-cache-1", run.run_id, "test done") catch {};
+    try PurgeTest.waitForFirstTask(&client, "purge-cache-1", run.run_id);
+    try testing.expectEqual(1, PurgeTest.entries.load(.acquire));
+
+    try testing.expectEqual(1, w.purgeWorkflowCache());
+    try sink.waitFor("workflow run evicted from the cache", &.{ .{ .key = "run_id", .value = run.run_id }, .{ .key = "reason", .value = "LANG_REQUESTED" } }, .fromSeconds(30));
+    // Evicted: nothing left to purge.
+    try testing.expectEqual(0, w.purgeWorkflowCache());
+
+    // The signal's task rebuilds the run from its history: the workflow function runs again.
+    try client.signalWorkflow(CacheTest.Release, "purge-cache-1", run.run_id, .{});
+    try testing.expectEqualStrings("purged", try run.get(arena.allocator()));
+    try testing.expectEqual(2, PurgeTest.entries.load(.acquire));
+
+    // Stopped: the loop has unpublished its runner.
+    w.stop();
+    stopped = true;
+    try running.await(testing.io);
+    try testing.expectEqual(0, w.purgeWorkflowCache());
 }
 
 // The cache holds one run, not none: with max_cached_workflows = 0 the core requests a
