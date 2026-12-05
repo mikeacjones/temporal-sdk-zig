@@ -236,6 +236,7 @@ pub const BuildWorker = struct {
 };
 
 const poll_interval: Io.Duration = .fromMilliseconds(100);
+const version_ready_timeout: Io.Duration = .fromSeconds(60);
 
 /// Waits until workers of `build` poll both of the task queue's kinds of tasks, makes `build`
 /// the deployment's current version, and waits until the routing change has reached the
@@ -248,21 +249,7 @@ pub fn waitForWorkerAndMakeCurrent(gpa: Allocator, io: Io, client: *temporal.cli
 
     // The server refuses a current version whose workers don't poll every task queue the
     // previous one's did.
-    while (true) : (try io.sleep(poll_interval, .awake)) {
-        _ = arena.reset(.retain_capacity);
-        const version = deployment.describeVersion(arena.allocator(), build.id()) catch |err| switch (err) {
-            error.NotFound => continue,
-            else => return err,
-        };
-        var workflows = false;
-        var activities = false;
-        for (version.task_queues) |q| {
-            if (!std.mem.eql(u8, q.name, task_queue)) continue;
-            workflows = workflows or q.type == .workflow;
-            activities = activities or q.type == .activity;
-        }
-        if (workflows and activities) break;
-    }
+    try deployment.waitForVersionReady(build.id(), .{ .task_queue = task_queue, .timeout = version_ready_timeout });
 
     _ = try deployment.setCurrentVersion(arena.allocator(), build.id(), .{});
     while ((try deployment.describe(arena.allocator())).routing_update == .in_progress) {
@@ -287,8 +274,6 @@ pub fn advanceWorkflows(client: *temporal.client.Client, auto_upgrading: *const 
 /// to. Null before a versioned worker has run one. Memory from `arena`.
 pub fn runBuildId(client: *temporal.client.Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8) !?[]const u8 {
     const d = try client.describeWorkflow(arena, workflow_id, run_id);
-    const info = d.raw.workflow_execution_info orelse return null;
-    const versioning = info.versioning_info orelse return null;
-    const version = versioning.deployment_version orelse return null;
+    const version = d.deployment_version orelse return null;
     return version.build_id;
 }

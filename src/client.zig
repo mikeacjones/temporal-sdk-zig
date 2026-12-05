@@ -2523,9 +2523,13 @@ pub const Client = struct {
         const lifted = try executionInfo(arena, info);
         var d: WorkflowDescription = undefined;
         inline for (@typeInfo(WorkflowDescription).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities")) continue;
+            if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities") or
+                std.mem.eql(u8, name, "versioning_behavior") or std.mem.eql(u8, name, "deployment_version")) continue;
             @field(d, name) = @field(lifted, name);
         }
+        const versioning = info.versioning_info orelse proto.temporal.api.workflow.v1.WorkflowExecutionVersioningInfo{};
+        d.versioning_behavior = std.enums.fromInt(workflow.VersioningBehavior, @backingInt(versioning.behavior)) orelse .unspecified;
+        d.deployment_version = deployment.Version.fromProto(versioning.deployment_version);
         const pending = try arena.alloc(PendingActivity, response.pending_activities.items.len);
         for (response.pending_activities.items, pending) |activity_info, *out| out.* = .fromProto(activity_info);
         d.pending_activities = pending;
@@ -6184,6 +6188,11 @@ pub const WorkerDeploymentError = error{
     InvalidResponse,
 };
 
+pub const WaitForVersionError = WorkerDeploymentError || error{
+    /// `VersionReadyOptions.timeout` passed and the version was still not ready.
+    Timeout,
+};
+
 pub const ListWorkerDeploymentsOptions = struct {
     /// Deployments per page; 0 lets the server choose.
     page_size: u31 = 0,
@@ -6314,6 +6323,52 @@ pub const WorkerDeploymentHandle = struct {
         }, arena, build_id);
         const info = response.worker_deployment_version_info orelse return error.InvalidResponse;
         return deployment.VersionDescription.fromProto(arena, info);
+    }
+
+    /// Waits until version `build_id` is ready: the deployment lists it and, when
+    /// `options.task_queue` is not empty, its workers poll that task queue for every kind of
+    /// task in `options.types`, as `setCurrentVersion` requires of a new current version.
+    /// Polls every 100 ms on the client's `Io` (awake clock), at least once, and returns
+    /// `error.Timeout` once a poll found the version not ready after `options.timeout` has
+    /// passed. A deployment or version the server doesn't know yet counts as not ready. Changes
+    /// nothing on the server.
+    pub fn waitForVersionReady(h: *const WorkerDeploymentHandle, build_id: []const u8, options: deployment.VersionReadyOptions) WaitForVersionError!void {
+        const c = h.client;
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const start = Io.Clock.awake.now(c.io);
+        while (true) {
+            _ = arena_state.reset(.retain_capacity);
+            if (try h.versionReady(arena_state.allocator(), build_id, options)) return;
+            const elapsed = start.durationTo(Io.Clock.awake.now(c.io));
+            if (elapsed.nanoseconds >= options.timeout.nanoseconds) return error.Timeout;
+            const left: Duration = .{ .nanoseconds = options.timeout.nanoseconds - elapsed.nanoseconds };
+            try c.io.sleep(if (left.nanoseconds < version_ready_interval.nanoseconds) left else version_ready_interval, .awake);
+        }
+    }
+
+    const version_ready_interval: Duration = .fromMilliseconds(100);
+
+    fn versionReady(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: []const u8, options: deployment.VersionReadyOptions) WorkerDeploymentError!bool {
+        const d = h.describe(arena) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => |e| return e,
+        };
+        for (d.versions) |v| {
+            if (std.mem.eql(u8, v.version.build_id, build_id)) break;
+        } else return false;
+        if (options.task_queue.len == 0) return true;
+        // The version can be missing for a moment after the deployment lists it.
+        const version = h.describeVersion(arena, build_id) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => |e| return e,
+        };
+        for (options.types) |t| {
+            for (version.task_queues) |q| {
+                if (q.type == t and std.mem.eql(u8, q.name, options.task_queue)) break;
+            } else return false;
+        }
+        return true;
     }
 
     /// Deletes version `build_id`. The server refuses (`error.RpcFailed`, logged) while
@@ -6713,8 +6768,14 @@ pub const WorkflowDescription = struct {
     search_attributes: search_attributes.View,
     /// The run's activities that haven't closed, in the server's order.
     pending_activities: []const PendingActivity,
+    /// The behavior the run's latest workflow task reported; `.unspecified` before a
+    /// versioned worker ran one, and for a behavior this SDK has no name for.
+    versioning_behavior: workflow.VersioningBehavior,
+    /// The Worker Deployment Version that ran the latest workflow task; null before a
+    /// versioned worker ran one.
+    deployment_version: ?deployment.Version,
     /// The full server response, for anything not lifted into the fields above (children,
-    /// pending Nexus operations, versioning info, ...).
+    /// pending Nexus operations, versioning overrides and transitions, ...).
     raw: wfs.DescribeWorkflowExecutionResponse,
 
     /// Decodes the memo value called `name` as `T`, or returns null if the memo has no such

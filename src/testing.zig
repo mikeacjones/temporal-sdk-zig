@@ -5068,37 +5068,26 @@ const VersionFixtures = struct {
     /// Waits until the server knows version `build_id` of `h`'s deployment: its worker
     /// has polled.
     fn awaitVersion(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (true) {
-            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena.deinit();
-            const d = h.describe(arena.allocator()) catch |err| switch (err) {
-                error.NotFound => null,
-                else => return err,
-            };
-            if (d) |desc| for (desc.versions) |v| if (std.mem.eql(u8, v.version.build_id, build_id)) return;
-            try wait.again("version {s} of deployment {s} to be listed", .{ build_id, h.name });
-        }
+        h.waitForVersionReady(build_id, .{ .timeout = wait_limit }) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for version {s} of deployment {s} to be listed", .{ wait_limit.toSeconds(), build_id, h.name });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 
     /// Waits until version `build_id` of `h`'s deployment has polled `task_queue` for
     /// workflow tasks. That is necessary for the server to pin a workflow to the version on
     /// `task_queue`, not sufficient: see `awaitPinnable`.
     fn awaitPolled(h: *const client_mod.WorkerDeploymentHandle, build_id: []const u8, task_queue: []const u8) !void {
-        const wait: Wait = .begin(.fromMilliseconds(100));
-        while (true) {
-            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer scratch.deinit();
-            // The version can be missing for a moment after the deployment lists it.
-            const version = h.describeVersion(scratch.allocator(), build_id) catch |err| switch (err) {
-                error.NotFound => null,
-                else => return err,
-            };
-            if (version) |v| for (v.task_queues) |q| {
-                if (q.type == .workflow and std.mem.eql(u8, q.name, task_queue)) return;
-            };
-            try wait.again("version {s} of deployment {s} to poll task queue {s} for workflow tasks", .{ build_id, h.name, task_queue });
-        }
+        h.waitForVersionReady(build_id, .{ .task_queue = task_queue, .types = &.{.workflow}, .timeout = wait_limit }) catch |err| switch (err) {
+            error.Timeout => {
+                log.err("timed out after {d} s waiting for version {s} of deployment {s} to poll task queue {s} for workflow tasks", .{ wait_limit.toSeconds(), build_id, h.name, task_queue });
+                return error.TestUnexpectedResult;
+            },
+            else => |e| return e,
+        };
     }
 
     /// Waits until the server accepts a workflow pinned to `version` on `task_queue`.
@@ -5161,6 +5150,55 @@ test "a worker that only reports its deployment version runs workflows that see 
     try testing.expectEqualStrings("reporting.b1", try run.get(arena.allocator()));
     try env.registerWorkflow(VersionFixtures.WhoRuns);
     try env.replayRun(run.id, run.run_id);
+}
+
+test "worker deployment: waitForVersionReady waits for the version's pollers before setCurrentVersion; describe reports each run's version and behavior" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+    const task_queue = "version-ready";
+    var rollout = try c.workerDeployment("rollout");
+    defer rollout.deinit();
+
+    // The deployment doesn't exist yet: that is "not ready", not `error.NotFound`.
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .timeout = .fromMilliseconds(200) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .timeout = .zero }));
+
+    var v1: VersionFixtures.VersionWorker = undefined;
+    try v1.start(c, task_queue, "v1");
+    defer v1.stop();
+    try rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .types = &.{.workflow}, .timeout = wait_limit });
+    // The worker registers no activities, so it never polls for activity tasks.
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = task_queue, .timeout = .fromMilliseconds(300) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = "version-ready-other", .types = &.{.workflow}, .timeout = .fromMilliseconds(200) }));
+    try testing.expectError(error.Timeout, rollout.waitForVersionReady("v9", .{ .timeout = .fromMilliseconds(200) }));
+    _ = try rollout.setCurrentVersion(a, "v1", .{});
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+
+    var pinned = try c.executeWorkflow(VersionFixtures.PinnedRollout, .{ .task_queue = task_queue }, .{});
+    defer pinned.deinit();
+    var auto = try c.executeWorkflow(VersionFixtures.AutoRollout, .{ .task_queue = task_queue }, .{});
+    defer auto.deinit();
+    // A query is answered once the first workflow task has run.
+    try testing.expectEqualStrings("v1", try c.queryWorkflow(VersionFixtures.StartedOn, a, pinned.id, "", .{}));
+    try testing.expectEqualStrings("v1", try c.queryWorkflow(VersionFixtures.StartedOn, a, auto.id, "", .{}));
+
+    const pinned_d = try c.describeWorkflow(a, pinned.id, "");
+    try testing.expectEqual(workflow.VersioningBehavior.pinned, pinned_d.versioning_behavior);
+    try testing.expectEqualStrings("rollout", pinned_d.deployment_version.?.deployment_name);
+    try testing.expectEqualStrings("v1", pinned_d.deployment_version.?.build_id);
+    const auto_d = try c.describeWorkflow(a, auto.id, "");
+    try testing.expectEqual(workflow.VersioningBehavior.auto_upgrade, auto_d.versioning_behavior);
+    try testing.expectEqualStrings("rollout", auto_d.deployment_version.?.deployment_name);
+    try testing.expectEqualStrings("v1", auto_d.deployment_version.?.build_id);
+
+    try c.signalWorkflow(VersionFixtures.Release, pinned.id, "", .{});
+    try c.signalWorkflow(VersionFixtures.Release, auto.id, "", .{});
+    try testing.expectEqualStrings("v1->v1", try pinned.get(a));
+    try testing.expectEqualStrings("v1->v1", try auto.get(a));
 }
 
 test "worker deployment: a pinned run that continues as new with auto_upgrade runs its first workflow task on the current version" {
@@ -7745,6 +7783,9 @@ test "client: describe reads status and the memo set at start, while running and
     try testing.expectEqualStrings("nightly import", (try done.memoValue([]const u8, a, "description")).?);
     try testing.expectEqualStrings("data", (try done.memoValue(Owner, a, "owner")).?.team);
     try testing.expect(done.raw.workflow_execution_info != null);
+    // An unversioned worker ran it.
+    try testing.expectEqual(workflow.VersioningBehavior.unspecified, done.versioning_behavior);
+    try testing.expectEqual(@as(?deployment_mod.Version, null), done.deployment_version);
 
     try testing.expectError(error.NotFound, env.client.describeWorkflow(a, "no-such-workflow", ""));
 }
