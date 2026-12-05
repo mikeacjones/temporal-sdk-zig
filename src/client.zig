@@ -2196,27 +2196,46 @@ pub const Client = struct {
             .task_token = task_token,
             .failure = try c.sentFailure(a, &c.completionContext(null, options.nexus_context), try failure_mod.application(a, f)),
             .identity = c.identity,
+            .last_heartbeat_details = try lastHeartbeatPayloads(a, options.last_heartbeat_details),
         }, a, .{ .nexus = options.nexus_context });
     }
 
-    /// `failActivity` for the activity `id`.
+    /// `failActivity` for the activity `id`. `failActivityByIdWithOptions` with `.{}`.
     pub fn failActivityById(c: *Client, id: ActivityId, f: failure_mod.Application) ActivityCompletionError!void {
+        return c.failActivityByIdWithOptions(id, f, .{});
+    }
+
+    /// Experimental: `failActivityById`, converting as `options` says.
+    /// `options.nexus_context`, when set, is used in place of `id.nexus_context`.
+    pub fn failActivityByIdWithOptions(c: *Client, id: ActivityId, f: failure_mod.Application, options: ActivityCompletionOptions) ActivityCompletionError!void {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const nexus = options.nexus_context orelse id.nexus_context;
         _ = try c.activityRpc(wfs.RespondActivityTaskFailedByIdResponse, "RespondActivityTaskFailedById", wfs.RespondActivityTaskFailedByIdRequest{
             .namespace = c.namespace,
             .workflow_id = id.workflow_id,
             .run_id = id.run_id,
             .activity_id = id.activity_id,
-            .failure = try c.sentFailure(a, &c.completionContext(id, id.nexus_context), try failure_mod.application(a, f)),
+            .failure = try c.sentFailure(a, &c.completionContext(id, nexus), try failure_mod.application(a, f)),
             .identity = c.identity,
-        }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
+            .last_heartbeat_details = try lastHeartbeatPayloads(a, options.last_heartbeat_details),
+        }, a, .{ .nexus = nexus, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
+    }
+
+    /// `ActivityCompletionOptions.last_heartbeat_details` as the request's field: null when
+    /// empty, so the server keeps the last recorded heartbeat's. The list is in `a`; the
+    /// payloads stay borrowed.
+    fn lastHeartbeatPayloads(a: Allocator, details: []const converter.Payload) error{OutOfMemory}!?proto.temporal.api.common.v1.Payloads {
+        if (details.len == 0) return null;
+        var payloads: proto.temporal.api.common.v1.Payloads = .{};
+        try payloads.payloads.appendSlice(a, details);
+        return payloads;
     }
 
     /// Reports that an activity that returned `ctx.completeAsync()` was canceled, with
     /// `details` (any value the converter encodes, or `{}` for none). Call it after
-    /// `recordActivityHeartbeat` returns true. Returns `error.NotFound` when the activity is
+    /// `recordActivityHeartbeat` returns a result with `cancel_requested` set. Returns `error.NotFound` when the activity is
     /// no longer waiting. `reportActivityCancellationWithOptions` with `.{}`.
     pub fn reportActivityCancellation(c: *Client, task_token: []const u8, details: anytype) ActivityCompletionError!void {
         return c.reportActivityCancellationWithOptions(task_token, details, .{});
@@ -2252,16 +2271,17 @@ pub const Client = struct {
 
     /// Heartbeats an activity that returned `ctx.completeAsync()`, with progress `details`
     /// (any value the converter encodes, or `{}` for none), which a retry reads with
-    /// `ctx.heartbeatDetails`. Returns true when cancellation of the activity has been
-    /// requested: finish it with `reportActivityCancellation` (or complete or fail it). Not
-    /// throttled: each call is a request to the server. Returns `error.NotFound` when the
-    /// activity is no longer waiting. `recordActivityHeartbeatWithOptions` with `.{}`.
-    pub fn recordActivityHeartbeat(c: *Client, task_token: []const u8, details: anytype) ActivityCompletionError!bool {
+    /// `ctx.heartbeatDetails`. Returns what the server answered: whether cancellation of the
+    /// activity has been requested, and whether it was paused or reset (see
+    /// `ActivityHeartbeatResult`). Not throttled: each call is a request to the server.
+    /// Returns `error.NotFound` when the activity is no longer waiting.
+    /// `recordActivityHeartbeatWithOptions` with `.{}`.
+    pub fn recordActivityHeartbeat(c: *Client, task_token: []const u8, details: anytype) ActivityCompletionError!ActivityHeartbeatResult {
         return c.recordActivityHeartbeatWithOptions(task_token, details, .{});
     }
 
     /// Experimental: `recordActivityHeartbeat`, converting as `options` says.
-    pub fn recordActivityHeartbeatWithOptions(c: *Client, task_token: []const u8, details: anytype, options: ActivityCompletionOptions) ActivityCompletionError!bool {
+    pub fn recordActivityHeartbeatWithOptions(c: *Client, task_token: []const u8, details: anytype, options: ActivityCompletionOptions) ActivityCompletionError!ActivityHeartbeatResult {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2271,11 +2291,11 @@ pub const Client = struct {
             .details = try detailPayloads(a, &c.completionContext(null, options.nexus_context), details),
             .identity = c.identity,
         }, a, .{ .nexus = options.nexus_context });
-        return response.cancel_requested;
+        return .{ .cancel_requested = response.cancel_requested, .paused = response.activity_paused, .reset = response.activity_reset };
     }
 
     /// `recordActivityHeartbeat` for the activity `id`.
-    pub fn recordActivityHeartbeatById(c: *Client, id: ActivityId, details: anytype) ActivityCompletionError!bool {
+    pub fn recordActivityHeartbeatById(c: *Client, id: ActivityId, details: anytype) ActivityCompletionError!ActivityHeartbeatResult {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2287,7 +2307,7 @@ pub const Client = struct {
             .details = try detailPayloads(a, &c.completionContext(id, id.nexus_context), details),
             .identity = c.identity,
         }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
-        return response.cancel_requested;
+        return .{ .cancel_requested = response.cancel_requested, .paused = response.activity_paused, .reset = response.activity_reset };
     }
 
     /// The converter context of an activity completion or heartbeat: `nexus` alone with the
@@ -4200,6 +4220,27 @@ pub const ActivityCompletionOptions = struct {
     /// converts its result, failure and heartbeat details; null converts as the calls
     /// without options do. Read during the call.
     nexus_context: ?converter.NexusContext = null,
+    /// For `failActivityWithOptions` and `failActivityByIdWithOptions`: the heartbeat details
+    /// the next attempt reads with `ctx.heartbeatDetails`, replacing those of the last
+    /// recorded heartbeat. Already-converted payloads, for example
+    /// `(try converter.toPayloads(arena, .{progress})).items`; the client's codecs encode
+    /// them with the call's context. Empty sends none, and the server keeps the last
+    /// recorded heartbeat's. Borrowed for the call. The other `...WithOptions` calls ignore
+    /// it.
+    last_heartbeat_details: []const converter.Payload = &.{},
+};
+
+/// What the server answered a heartbeat of an asynchronously completed activity. More than
+/// one flag may be set.
+pub const ActivityHeartbeatResult = struct {
+    /// Cancellation of the activity has been requested: finish it with
+    /// `reportActivityCancellation` (or complete or fail it).
+    cancel_requested: bool = false,
+    /// The activity is paused: stop working on the attempt; the next attempt runs once it
+    /// is unpaused.
+    paused: bool = false,
+    /// The activity was reset: stop working on the attempt; it runs again.
+    reset: bool = false,
 };
 
 pub const ActivityCompletionError = error{

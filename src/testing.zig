@@ -9966,6 +9966,12 @@ const AsyncFixtures = struct {
         activity_id = "";
     }
 
+    /// Waits, for at most `wait_limit`, until an attempt has handed off its task token.
+    fn waitStarted() !void {
+        const wait: Wait = .begin(.fromMilliseconds(20));
+        while (!started.isSet()) try wait.again("the async activity to hand off its task token", .{});
+    }
+
     fn keep(buf: []u8, value: []const u8) error{ValueTooLong}![]const u8 {
         if (value.len > buf.len) return error.ValueTooLong;
         @memcpy(buf[0..value.len], value);
@@ -10001,6 +10007,23 @@ const AsyncFixtures = struct {
     }
     const Approve = workflow.Def("Approve", approve);
 
+    /// On its first attempt, hands off its task token as `awaitApproval` does; a retry
+    /// returns the heartbeat details the first attempt left, as text.
+    fn resumeApproval(ctx: *activity.Context) ![]const u8 {
+        if (ctx.info().attempt == 1) return awaitApproval(ctx);
+        return ctx.heartbeatDetails([]const u8);
+    }
+    const ResumeApproval = activity.Def("ResumeApproval", resumeApproval);
+
+    /// Runs `ResumeApproval` with one retry and returns what the retry read.
+    fn approveOnRetry(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(ResumeApproval, .{
+            .start_to_close_timeout = .fromSeconds(60),
+            .retry_policy = .{ .maximum_attempts = 2, .initial_interval = .fromMilliseconds(10) },
+        }, .{}).get();
+    }
+    const ApproveOnRetry = workflow.Def("ApproveOnRetry", approveOnRetry);
+
     fn approveLocally(ctx: *workflow.Context) ![]const u8 {
         const approval = ctx.executeLocalActivity(AwaitApproval, .{ .start_to_close_timeout = .fromSeconds(60) }, .{});
         return approval.get() catch |err| switch (err) {
@@ -10016,7 +10039,9 @@ const AsyncFixtures = struct {
         errdefer env.deinit();
         try env.registerWorkflow(Approve);
         try env.registerWorkflow(ApproveLocally);
+        try env.registerWorkflow(ApproveOnRetry);
         try env.registerActivity(AwaitApproval);
+        try env.registerActivity(ResumeApproval);
         return env;
     }
 };
@@ -10100,18 +10125,81 @@ test "client: heartbeating an async activity reports its cancellation once the w
     try AsyncFixtures.started.wait(testing.io);
     const token = AsyncFixtures.token;
     const id: client_mod.ActivityId = .{ .workflow_id = run.id, .run_id = run.run_id, .activity_id = AsyncFixtures.activity_id };
-    try testing.expect(!try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
-    try testing.expect(!try env.client.recordActivityHeartbeatById(id, {}));
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeatById(id, {}));
 
     // Canceling the run cancels the activity, and the workflow waits for it to report.
     try env.client.cancelWorkflow(run.id, run.run_id, "testing async activity cancellation");
     const wait: Wait = .begin(.fromMilliseconds(20));
-    while (!try env.client.recordActivityHeartbeat(token, @as(u32, 2))) try wait.again("a heartbeat to report activity {s} of workflow {s} canceled", .{ id.activity_id, run.id });
-    try testing.expect(try env.client.recordActivityHeartbeatById(id, {}));
+    while (!(try env.client.recordActivityHeartbeat(token, @as(u32, 2))).cancel_requested) try wait.again("a heartbeat to report activity {s} of workflow {s} canceled", .{ id.activity_id, run.id });
+    try testing.expect((try env.client.recordActivityHeartbeatById(id, {})).cancel_requested);
     try env.client.reportActivityCancellationById(id, @as([]const u8, "stopped at step 2"));
     try testing.expectError(error.WorkflowCanceled, env.getResult(AsyncFixtures.Approve, &run, a, null));
     try testing.expectError(error.NotFound, env.client.reportActivityCancellation(token, {}));
     try testing.expectError(error.NotFound, env.client.recordActivityHeartbeat(token, {}));
+}
+
+test "client: failing an async activity with last heartbeat details hands them to the retry" {
+    const env = try AsyncFixtures.start();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // By task token: the details given with the failure replace the last heartbeat's.
+    var by_token = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer by_token.deinit();
+    try AsyncFixtures.waitStarted();
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(AsyncFixtures.token, @as([]const u8, "from the heartbeat")));
+    const from_token = try converter.toPayloads(a, .{@as([]const u8, "from the failure by token")});
+    try env.client.failActivityWithOptions(AsyncFixtures.token, .{ .message = "try again" }, .{ .last_heartbeat_details = from_token.items });
+    try testing.expectEqualStrings("from the failure by token", try env.getResult(AsyncFixtures.ApproveOnRetry, &by_token, a, null));
+
+    // By ID.
+    AsyncFixtures.reset();
+    var by_id = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer by_id.deinit();
+    try AsyncFixtures.waitStarted();
+    const id: client_mod.ActivityId = .{ .workflow_id = by_id.id, .run_id = by_id.run_id, .activity_id = AsyncFixtures.activity_id };
+    _ = try env.client.recordActivityHeartbeatById(id, @as([]const u8, "from the heartbeat"));
+    const from_id = try converter.toPayloads(a, .{@as([]const u8, "from the failure by ID")});
+    try env.client.failActivityByIdWithOptions(id, .{ .message = "try again" }, .{ .last_heartbeat_details = from_id.items });
+    try testing.expectEqualStrings("from the failure by ID", try env.getResult(AsyncFixtures.ApproveOnRetry, &by_id, a, null));
+
+    // Without details, the retry reads the last recorded heartbeat's.
+    AsyncFixtures.reset();
+    var kept = try env.startWorkflow(AsyncFixtures.ApproveOnRetry, .{ .task_queue = "" }, .{});
+    defer kept.deinit();
+    try AsyncFixtures.waitStarted();
+    _ = try env.client.recordActivityHeartbeat(AsyncFixtures.token, @as([]const u8, "from the heartbeat"));
+    try env.client.failActivityWithOptions(AsyncFixtures.token, .{ .message = "try again" }, .{});
+    try testing.expectEqualStrings("from the heartbeat", try env.getResult(AsyncFixtures.ApproveOnRetry, &kept, a, null));
+}
+
+test "client: heartbeating a paused async standalone activity reports it paused" {
+    StandaloneFixtures.reset();
+    AsyncFixtures.reset();
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
+    defer StandaloneFixtures.stop(env);
+    try env.registerActivity(AsyncFixtures.AwaitApproval);
+    try env.startWorker();
+    var handle = try env.client.executeActivity(AsyncFixtures.AwaitApproval, .{ .id = "await-approval", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60) }, .{});
+    defer handle.deinit();
+    errdefer handle.terminate("test failed") catch {};
+    try AsyncFixtures.waitStarted();
+    const token = AsyncFixtures.token;
+    try testing.expectEqual(client_mod.ActivityHeartbeatResult{}, try env.client.recordActivityHeartbeat(token, @as(u32, 1)));
+
+    try handle.pause("maintenance");
+    const wait: Wait = .begin(.fromMilliseconds(20));
+    while (true) {
+        const result = try env.client.recordActivityHeartbeat(token, @as(u32, 2));
+        try testing.expect(!result.cancel_requested);
+        try testing.expect(!result.reset);
+        if (result.paused) break;
+        try wait.again("a heartbeat to report activity {s} paused", .{AsyncFixtures.activity_id});
+    }
+    try handle.terminate("done");
 }
 
 const DynamicFixtures = struct {

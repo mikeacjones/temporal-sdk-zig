@@ -1,0 +1,1 @@
+**Experimental**: `client.ActivityCompletionOptions.last_heartbeat_details` gives `Client.failActivityWithOptions` and the new `Client.failActivityByIdWithOptions` heartbeat details for the next attempt to read with `ctx.heartbeatDetails`, in place of the last recorded heartbeat's.

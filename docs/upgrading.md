@@ -4,4 +4,41 @@ This guide shows how to move code to a release that has breaking changes. Each s
 
 When upgrading across several releases, apply the sections from the oldest to the newest. Each release supports one Zig version and one sdk-core release; the first line of each release's section in CHANGELOG.md names them. [docs/releasing.md](releasing.md#breaking-changes) defines what counts as a breaking change, and how deprecated declarations are kept for at least one minor release before they are removed.
 
-No release has breaking changes yet.
+## Upgrading to the next release
+
+This section collects the breaking changes not yet released; preparing the release renames it to the release's version.
+
+### Heartbeats of asynchronously completed activities return `ActivityHeartbeatResult`
+
+`Client.recordActivityHeartbeat`, `recordActivityHeartbeatWithOptions` and `recordActivityHeartbeatById` return a `client.ActivityHeartbeatResult` instead of a `bool`. Its `cancel_requested` is the old `bool`; `paused` and `reset` say that the activity was paused or reset. Neither ends the attempt: the server still accepts its result, and until something completes, fails or cancels it, the attempt stays open (until its start-to-close timeout) and the server schedules no new one. To give the attempt up, as an activity on a worker does when it is paused, fail it with a retryable failure; like the worker's `ActivityPause` failure, that counts against the retry policy.
+
+Before:
+
+```zig
+while (working) {
+    if (try client.recordActivityHeartbeat(token, progress)) {
+        try client.reportActivityCancellation(token, {});
+        return;
+    }
+    // ... do the next piece of work
+}
+```
+
+After:
+
+```zig
+while (working) {
+    const beat = try client.recordActivityHeartbeat(token, progress);
+    if (beat.cancel_requested) {
+        try client.reportActivityCancellation(token, {});
+        return;
+    }
+    // Paused or reset: give the attempt up by failing it, so the server can run the next
+    // one (once the activity is unpaused) without waiting for its timeout.
+    if (beat.paused or beat.reset) {
+        try client.failActivity(token, .{ .message = "paused or reset" });
+        return;
+    }
+    // ... do the next piece of work
+}
+```

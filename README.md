@@ -651,7 +651,7 @@ pub fn finishGreeting(client: *temporal.client.Client, task_token: []const u8) !
 ```
 Notes:
 - Copy `ctx.info().task_token`: it is freed with the activity's other memory.
-- `failActivity`, `recordActivityHeartbeat` (true once cancellation is requested), and `reportActivityCancellation` cover the other outcomes; each has a `ById` variant taking `client.ActivityId`. Copy the workflow type and activity type into its `workflow_type` and `activity_type` from `ctx.info()` along with the IDs: a codec or converter that depends on the context needs them to match the worker's.
+- `failActivity`, `recordActivityHeartbeat` (its `ActivityHeartbeatResult` says whether cancellation was requested or the activity was paused or reset), and `reportActivityCancellation` cover the other outcomes; each has a `ById` variant taking `client.ActivityId`. Copy the workflow type and activity type into its `workflow_type` and `activity_type` from `ctx.info()` along with the IDs: a codec or converter that depends on the context needs them to match the worker's.
 - Each call returns `error.NotFound` once the activity is no longer waiting. Local activities can't complete asynchronously.
 
 #### Worker deployments
@@ -1804,7 +1804,8 @@ fn approve(client: *temporal.client.Client, token: []const u8) !void {
 
 Notes:
 - `completeAsync` returns `error.CompleteAsync`, so `errdefer`s still in scope run; do the hand-off in an inner block.
-- Finish with `Client.completeActivity`, `failActivity`, or `reportActivityCancellation` (by token, or `*ById`), and heartbeat with `recordActivityHeartbeat`, which returns true once cancellation is requested. All return `error.NotFound` once the activity is no longer waiting.
+- Finish with `Client.completeActivity`, `failActivity`, or `reportActivityCancellation` (by token, or `*ById`), and heartbeat with `recordActivityHeartbeat`, whose `ActivityHeartbeatResult` sets `cancel_requested` once cancellation is requested, and `paused` or `reset` once the activity was paused or reset: neither ends the attempt, and the server still accepts its result, so to give it up, fail it (`failActivity` with a retryable failure, which counts against the retry policy as the worker's `ActivityPause` failure does) rather than abandoning it, which leaves it open until its start-to-close timeout. All return `error.NotFound` once the activity is no longer waiting.
+- Experimental: `failActivityWithOptions` and `failActivityByIdWithOptions` take `ActivityCompletionOptions.last_heartbeat_details`, already-converted payloads (`(try converter.toPayloads(arena, .{progress})).items`) that the next attempt reads with `ctx.heartbeatDetails` in place of the last recorded heartbeat's.
 - The `*ById` calls take the workflow type and activity type in `client.ActivityId` (`workflow_type`, `activity_type`), for the converter context only. A context-sensitive codec or converter needs them: copy them from `ctx.info()` with the IDs. Left empty, the context's types are empty and won't match the worker's.
 - Experimental: an activity a Nexus handler started has `info().nexus_context` set (see [Payload codecs](#payload-codecs)). Hand a copy of it with the token, and pass it to `completeActivityWithOptions`, `failActivityWithOptions`, `reportActivityCancellationWithOptions` or `recordActivityHeartbeatWithOptions` as `ActivityCompletionOptions.nexus_context`, or as `ActivityId.nexus_context` to the `*ById` calls, so those payloads are converted with the caller's context as the worker would.
 - A local activity that returns `completeAsync` fails with the non-retryable type `LocalActivityCompleteAsync`.
