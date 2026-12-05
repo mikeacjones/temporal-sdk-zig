@@ -236,6 +236,8 @@ The SDK's public API is the `temporal` module: `temporal.client`, `temporal.work
 
 `temporal.client.Client` connects to one server and namespace. It starts and manages workflows, schedules, and standalone activities, and completes activities from outside a worker. Every handle it returns owns its IDs: free it with `deinit`.
 
+One client may be used from several threads at once: by the workers built on it, by their activities and Nexus handlers (`ctx.client()`), and by application threads. Every call that talks to the server (start, signal, query, update, describe, list and count, cancel, terminate and reset, history, schedules, worker deployments, standalone activities and Nexus operations, asynchronous activity completion and heartbeats, `checkHealth`, `callService`), and `reconnect`, `updateApiKey`, `updateHeaders`, `metrics`, `forNamespace` and `withRpcOptions`, is safe to make concurrently: each call allocates its own scratch memory and the connection is thread-safe. `close` is the exception: no call may be running on the client when it is closed, and it must not race `reconnect`. The handles and iterators a call returns are used by one thread at a time unless their own documentation says otherwise, and the arena passed to a call is the caller's and is not locked.
+
 #### Connecting
 
 `Client.connect` takes `client.Options`: address, namespace, TLS, API key, headers, retry policy, codecs, interceptors, and more. `client.loadOptions` reads them from a config file profile and the environment; `client.loadDefaultOptions` uses the default profile.
@@ -501,7 +503,7 @@ pub fn updateThenWait(client: *temporal.client.Client, arena: Allocator) ![]cons
 
 #### Describing, listing, cancelling, and terminating
 
-`Client.describeWorkflow` reports a run's status and times, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
+`Client.describeWorkflow` reports a run's status, times, memo, search attributes and pending activities, and `Client.fetchHistory` reads its events. `Client.listWorkflows` and `Client.countWorkflows` take a visibility query. `Client.cancelWorkflow` asks a workflow to stop, and `Client.terminateWorkflow` stops it with no cleanup.
 
 <!-- example: client-manage -->
 ```zig
@@ -510,6 +512,11 @@ defer run.deinit();
 const description = try client.describeWorkflow(arena, run.id, run.run_id);
 const history = try client.fetchHistory(arena, run.id, run.run_id);
 std.log.info("{s}, {d} events", .{ description.status.name(), history.events.items.len });
+for (description.pending_activities) |pending| {
+    std.log.info("activity {s} ({s}): {s}, attempt {d}", .{ pending.activity_id, pending.activity_type, pending.state.name(), pending.attempt });
+}
+// A memo value of any type, as JSON text.
+for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
 
 var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
 defer it.deinit();
@@ -520,6 +527,8 @@ try client.cancelWorkflow(run.id, run.run_id, "no longer needed");
 ```
 Notes:
 - Results are allocated from the arena passed in. The status enums are open, so a newer server's status may have no tag: print one with `status.name()`, which gives `"unknown"` for such a value, not with `{t}` or `@tagName`. A description's `raw` is the full server response, and a listed workflow's `raw` is the server's record of that execution.
+- `pending_activities` lists the run's activities that haven't closed, in the server's order, as `client.PendingActivity`: the activity ID and type, its `state` (`client.PendingActivityState`, open like the statuses: `scheduled`, `started`, `cancel_requested`, `paused`, `pause_requested`), the current `attempt` (from 1), `last_heartbeat_time` (null before the first heartbeat), `last_failure_message` (null while no attempt has failed), and `raw`, the server's full record with the heartbeat details, timeouts and pause info.
+- Decode a memo value of a known type with `memoValue`. `converter.Field.jsonAlloc` (or `converter.payloadJsonAlloc` for a bare payload) shows a value whose type isn't known as JSON text: a JSON payload as stored, `null` for a null one, and anything else, such as binary data or a payload a codec left encoded, as `{"encoding":"...","data":"<base64>"}`. It fails only with `error.OutOfMemory`.
 - Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason.
 - A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.

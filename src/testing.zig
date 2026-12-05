@@ -10066,6 +10066,69 @@ test "an activity that completes async stays started on the server; a local one 
     try testing.expectEqualStrings("LocalActivityCompleteAsync", try env.executeWorkflow(AsyncFixtures.ApproveLocally, .{}, a, null));
 }
 
+const PendingActivityFixtures = struct {
+    var started: Io.Event = .unset;
+    var token_buf: [1024]u8 = undefined;
+    var token: []const u8 = "";
+
+    /// Fails its first attempt; the second hands its task token to the test and stays open
+    /// for the client to complete.
+    fn failThenAwait(ctx: *activity.Context) ![]const u8 {
+        if (ctx.info().attempt == 1) return ctx.fail(.{ .message = "first attempt fails", .type = "Flaky" });
+        token = try AsyncFixtures.keep(&token_buf, ctx.info().task_token);
+        started.set(ctx.io());
+        return ctx.completeAsync();
+    }
+    const FailThenAwait = activity.Def("FailThenAwait", failThenAwait);
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(FailThenAwait, .{
+            .activity_id = "pending-activity",
+            .start_to_close_timeout = .fromSeconds(60),
+            .retry_policy = .{ .initial_interval = .fromMilliseconds(100), .backoff_coefficient = 1, .maximum_attempts = 3 },
+        }, .{}).get();
+    }
+    const Run = workflow.Def("DescribePendingActivity", run);
+};
+
+test "client: describeWorkflow lists a running activity with its attempt, heartbeat and last failure" {
+    PendingActivityFixtures.started = .unset;
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(PendingActivityFixtures.Run);
+    try env.registerActivity(PendingActivityFixtures.FailThenAwait);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(PendingActivityFixtures.Run, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try PendingActivityFixtures.started.wait(testing.io);
+
+    const before = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(1, before.pending_activities.len);
+    try testing.expectEqual(null, before.pending_activities[0].last_heartbeat_time);
+
+    _ = try env.client.recordActivityHeartbeat(PendingActivityFixtures.token, @as([]const u8, "halfway"));
+    const description = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(1, description.pending_activities.len);
+    const pending = description.pending_activities[0];
+    try testing.expectEqualStrings("pending-activity", pending.activity_id);
+    try testing.expectEqualStrings("FailThenAwait", pending.activity_type);
+    try testing.expectEqual(client_mod.PendingActivityState.started, pending.state);
+    try testing.expectEqualStrings("started", pending.state.name());
+    try testing.expectEqual(@as(i32, 2), pending.attempt);
+    try testing.expect(pending.last_heartbeat_time != null);
+    try testing.expectEqualStrings("first attempt fails", pending.last_failure_message.?);
+    const details = pending.raw.heartbeat_details.?.payloads.items;
+    try testing.expectEqualStrings("halfway", try converter.fromPayload([]const u8, a, details[0]));
+
+    try env.client.completeActivity(PendingActivityFixtures.token, @as([]const u8, "done"));
+    try testing.expectEqualStrings("done", try env.getResult(PendingActivityFixtures.Run, &run, a, null));
+    const closed = try env.client.describeWorkflow(a, run.id, run.run_id);
+    try testing.expectEqual(0, closed.pending_activities.len);
+}
+
 test "client: complete an async activity by task token or by ID; completing it again is NotFound" {
     const env = try AsyncFixtures.start();
     defer env.deinit();

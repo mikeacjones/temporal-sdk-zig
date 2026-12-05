@@ -306,6 +306,11 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     const description = try client.describeWorkflow(arena, run.id, run.run_id);
     const history = try client.fetchHistory(arena, run.id, run.run_id);
     std.log.info("{s}, {d} events", .{ description.status.name(), history.events.items.len });
+    for (description.pending_activities) |pending| {
+        std.log.info("activity {s} ({s}): {s}, attempt {d}", .{ pending.activity_id, pending.activity_type, pending.state.name(), pending.attempt });
+    }
+    // A memo value of any type, as JSON text.
+    for (description.memo) |field| std.log.info("memo {s} = {s}", .{ field.name, try field.jsonAlloc(arena) });
 
     var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
     defer it.deinit();

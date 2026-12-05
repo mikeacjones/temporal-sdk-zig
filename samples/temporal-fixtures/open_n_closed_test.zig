@@ -45,8 +45,8 @@ test "a run kept open stays open when its worker stops during the activity" {
     defer run.deinit();
     for (0..600) |_| {
         const d = try env.client.describeWorkflow(a, run.id, run.run_id);
-        const pending = d.raw.pending_activities.items;
-        if (pending.len == 1 and pending[0].state == .PENDING_ACTIVITY_STATE_STARTED) break;
+        const pending = d.pending_activities;
+        if (pending.len == 1 and pending[0].state == .started) break;
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     } else return error.ActivityNeverStarted;
 

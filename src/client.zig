@@ -709,6 +709,21 @@ const Shared = struct {
     }
 };
 
+/// A connection to a Temporal server for one namespace: create it with `connect` or `init`.
+///
+/// One `Client` may be used from several threads at once: by the workers built on it, by
+/// their activities and Nexus handlers (`ctx.client()`), and by application threads. Every
+/// call that talks to the server (start, signal, query, update, describe, list and count,
+/// cancel, terminate and reset, history, schedules, worker deployments, standalone
+/// activities and Nexus operations, asynchronous activity completion and heartbeats,
+/// `checkHealth`, `callService`), and `reconnect`, `updateApiKey`, `updateHeaders`,
+/// `metrics`, `forNamespace` and `withRpcOptions`, is safe to make concurrently: each call
+/// allocates its own scratch memory, the client's own fields change only in `init`,
+/// `connect` and `close`, the shared connection state is behind a mutex, and the connection
+/// itself is thread-safe. `close` is the exception: no call may be running on the client,
+/// or on a view of it, when it is closed, and it must not race `reconnect`. The handles and
+/// iterators a call returns are used by one thread at a time unless their own doc comment
+/// says otherwise, and the arena passed to a call is the caller's and is not locked.
 pub const Client = struct {
     gpa: Allocator,
     io: Io,
@@ -2401,9 +2416,9 @@ pub const Client = struct {
         return .{ .client = c, .workflow_id = id, .run_id = try c.gpa.dupe(u8, run_id), .options = options, .page = .init(c.gpa), .contexts = .{ .gpa = c.gpa } };
     }
 
-    /// Describes a workflow run: its status, type, times, memo and search attributes. An
-    /// empty `run_id` describes the latest run. Returns `error.NotFound` if no such workflow
-    /// exists. The description and all its memory come from `arena`. Experimental: the
+    /// Describes a workflow run: its status, type, times, memo, search attributes and
+    /// pending activities. An empty `run_id` describes the latest run. Returns
+    /// `error.NotFound` if no such workflow exists. The description and all its memory come from `arena`. Experimental: the
     /// codecs decode each pending Nexus operation's last attempt failures
     /// (`raw.pending_nexus_operations`) with that operation's Nexus context, except an
     /// operation on the system endpoint, as history reads decode the operation's events.
@@ -2422,9 +2437,12 @@ pub const Client = struct {
         const lifted = try executionInfo(arena, info);
         var d: WorkflowDescription = undefined;
         inline for (@typeInfo(WorkflowDescription).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "raw")) continue;
+            if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities")) continue;
             @field(d, name) = @field(lifted, name);
         }
+        const pending = try arena.alloc(PendingActivity, response.pending_activities.items.len);
+        for (response.pending_activities.items, pending) |activity_info, *out| out.* = .fromProto(activity_info);
+        d.pending_activities = pending;
         d.raw = response;
         return d;
     }
@@ -6606,14 +6624,63 @@ pub const WorkflowDescription = struct {
     memo: []const converter.Field,
     /// Read a value with `search_attributes.get(arena, key)`.
     search_attributes: search_attributes.View,
-    /// The full server response, for anything not lifted into the fields above (pending
-    /// activities, children, versioning info, ...).
+    /// The run's activities that haven't closed, in the server's order.
+    pending_activities: []const PendingActivity,
+    /// The full server response, for anything not lifted into the fields above (children,
+    /// pending Nexus operations, versioning info, ...).
     raw: wfs.DescribeWorkflowExecutionResponse,
 
     /// Decodes the memo value called `name` as `T`, or returns null if the memo has no such
     /// value. Memory comes from `arena`.
     pub fn memoValue(d: *const WorkflowDescription, comptime T: type, arena: Allocator, name: []const u8) converter.DecodeError!?T {
         return converter.fieldValue(T, arena, d.memo, name);
+    }
+};
+
+/// Where a workflow's pending activity is. Values match the server's; open, like the
+/// execution status enums.
+pub const PendingActivityState = enum(i32) {
+    unspecified = 0,
+    scheduled = 1,
+    started = 2,
+    cancel_requested = 3,
+    paused = 4,
+    pause_requested = 5,
+    _,
+
+    /// The state's name, such as "started", or "unknown" for a value this SDK doesn't name
+    /// (one a newer server added). The returned slice is static.
+    pub fn name(self: PendingActivityState) []const u8 {
+        return std.enums.tagName(PendingActivityState, self) orelse "unknown";
+    }
+};
+
+/// An activity a workflow run has scheduled that hasn't closed, from
+/// `Client.describeWorkflow`. Slices borrow the arena passed to it.
+pub const PendingActivity = struct {
+    activity_id: []const u8,
+    /// The activity type's name; empty if the server sent none.
+    activity_type: []const u8,
+    state: PendingActivityState,
+    /// The current attempt, from 1.
+    attempt: i32,
+    /// Null before the first heartbeat.
+    last_heartbeat_time: ?Io.Timestamp,
+    /// The message of the last attempt's failure; null when no attempt has failed.
+    last_failure_message: ?[]const u8,
+    /// The server's full record (heartbeat details, timeouts, pause info, ...).
+    raw: proto.temporal.api.workflow.v1.PendingActivityInfo,
+
+    fn fromProto(info: proto.temporal.api.workflow.v1.PendingActivityInfo) PendingActivity {
+        return .{
+            .activity_id = info.activity_id,
+            .activity_type = if (info.activity_type) |t| t.name else "",
+            .state = @fromBackingInt(@backingInt(info.state)),
+            .attempt = info.attempt,
+            .last_heartbeat_time = proto_time.timestampFromProto(info.last_heartbeat_time),
+            .last_failure_message = if (info.last_failure) |f| f.message else null,
+            .raw = info,
+        };
     }
 };
 
@@ -7452,6 +7519,20 @@ test "workflow execution statuses match the server's values" {
     }
 }
 
+test "pending activity states match the server's values" {
+    const info = @typeInfo(PendingActivityState).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        const upper = comptime blk: {
+            var buf: [name.len]u8 = undefined;
+            _ = std.ascii.upperString(&buf, name);
+            break :blk buf;
+        };
+        const server = @field(enums.PendingActivityState, "PENDING_ACTIVITY_STATE_" ++ upper);
+        try std.testing.expectEqual(value, @backingInt(server));
+    }
+    try std.testing.expectEqual(@typeInfo(enums.PendingActivityState).@"enum".field_names.len, info.field_names.len);
+}
+
 test "activity execution statuses match the server's values" {
     const info = @typeInfo(ActivityExecutionStatus).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
@@ -7466,7 +7547,7 @@ test "activity execution statuses match the server's values" {
 }
 
 test "execution status names are the tag names, and \"unknown\" for an unnamed value" {
-    inline for (.{ ActivityExecutionStatus, WorkflowExecutionStatus, NexusOperationExecutionStatus }) |Status| {
+    inline for (.{ ActivityExecutionStatus, WorkflowExecutionStatus, NexusOperationExecutionStatus, PendingActivityState }) |Status| {
         const info = @typeInfo(Status).@"enum";
         inline for (info.field_names) |field_name| {
             try std.testing.expectEqualStrings(field_name, @field(Status, field_name).name());

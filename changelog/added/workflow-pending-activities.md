@@ -1,0 +1,2 @@
+`client.WorkflowDescription.pending_activities` lists the activities a run has scheduled that have not closed, as `client.PendingActivity` with the activity ID and type, its `client.PendingActivityState`, the attempt, the last heartbeat time, the last failure message and the server's full record, so `Client.describeWorkflow` callers no longer read `raw.pending_activities`.
+`client.Client` documents which calls are safe to make from several threads at once: one client may be shared by its workers, their activities and application threads, except for `close`.
