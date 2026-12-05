@@ -803,6 +803,7 @@ Workflow code runs again on replay and must make the same calls in the same orde
 - Coroutines run one at a time in FIFO order; `io.sleep` is a durable timer, `io.now` is workflow time, and `io.random` is seeded from the run.
 - File, network, and process calls and secure randomness fail on it.
 - Don't use threads, the wall clock, other randomness, unordered hash map iteration, or other I/O; use an activity or `ctx.sideEffect`.
+- To loop over a hash map, use `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries`, which return its keys or entries sorted by key (integer, enum, or `[]const u8`). The array hash maps keep insertion order and can be iterated directly.
 
 `workflow.Context.randomUuid` returns a random (version 4) UUID as text, drawn from the run's seeded randomness: a replay gets the same values in the same order, so it can name a child workflow or go in an activity's arguments.
 

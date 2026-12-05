@@ -41,10 +41,17 @@
 //!
 //! Workflow code must be deterministic: it is replayed from history. Use `ctx.io()` for
 //! concurrency, timers (`io.sleep`), time (`io.now`), and randomness; everything on it is
-//! recorded or derived from history. Memory from `ctx.allocator()` lives as long as the
-//! workflow run stays cached on the worker. A worker can cap what one run holds
-//! (`worker.Options.workflow_memory_limit`, counting that memory and the run's coroutine
-//! stacks). Workflow code sees nothing when a run goes over it: allocations still succeed,
+//! recorded or derived from history. Don't iterate an unordered map (`std.HashMap`,
+//! `std.AutoHashMap`, `std.StringHashMap` or their `Unmanaged` forms): its order depends on
+//! hashing and on earlier inserts and removals, and can differ on replay. Loop over
+//! `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries(...)` instead,
+//! which sort by key (integers, enums, or `[]const u8`). The array hash maps
+//! (`std.AutoArrayHashMapUnmanaged` and the others) keep insertion order, so iterating one
+//! is deterministic when its inserts and removals are.
+//!
+//! Memory from `ctx.allocator()` lives as long as the workflow run stays cached on the
+//! worker. A worker can cap what one run holds (`worker.Options.workflow_memory_limit`,
+//! counting that memory and the run's coroutine stacks). Workflow code sees nothing when a run goes over it: allocations still succeed,
 //! and the workflow task fails at the end of the activation and is retried, until the limit
 //! is raised or the workflow keeps less state.
 //!
@@ -316,6 +323,13 @@ const Instance = @import("workflow/Instance.zig");
 const WorkflowIo = @import("workflow/WorkflowIo.zig");
 const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
+
+/// The keys of a hash map, sorted ascending, in a slice from the given allocator: iterate
+/// these instead of the map, whose order can differ on replay. See `workflow/sorted_map.zig`.
+pub const sortedKeys = @import("workflow/sorted_map.zig").sortedKeys;
+/// The entries of a hash map as `KV` copies, sorted ascending by key, in a slice from the
+/// given allocator. See `sortedKeys`.
+pub const sortedEntries = @import("workflow/sorted_map.zig").sortedEntries;
 
 /// A run of a workflow: its namespace, workflow ID, and run ID.
 pub const WorkflowExecution = struct {
