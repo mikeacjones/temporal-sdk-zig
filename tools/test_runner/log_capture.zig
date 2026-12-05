@@ -22,6 +22,15 @@
 //! wait is not. A crash writes with raw `write(2, ...)` and never through std's locked writer,
 //! whose state the interrupted thread may own.
 //!
+//! Each record is formatted through a `record_buffer_len`-byte buffer on `record`'s stack, as
+//! std.debug.print formats through its own, so a format method may use `writableArray` and
+//! `writableSlice`. The buffer goes to the ring, under the lock, when the record ends and before a
+//! record nested in its formatting starts, so the nested record lands after what its outer one
+//! wrote. A crash on the formatting thread appends that thread's buffer first. The limit: the
+//! bytes of a record still being formatted (at most `record_buffer_len`) live on that thread's
+//! stack, so the hang watchdog and a crash on another thread do not see them. Complete records are
+//! always in the ring.
+//!
 //! Direct writes to stderr (std.debug.print, sdk-core's own output) are not buffered.
 
 const builtin = @import("builtin");
@@ -122,6 +131,13 @@ var crashed: std.atomic.Value(bool) = .init(false);
 /// The ring's lock, and whether this thread holds it.
 var locked: std.atomic.Value(bool) = .init(false);
 threadlocal var holding: bool = false;
+/// The writer of the record this thread is formatting now (the innermost one), or null. Only
+/// the owning thread reads or writes it; it points into `record`'s stack frame.
+threadlocal var active: ?*Io.Writer = null;
+
+/// The size of one record's stack buffer. It equals std.debug.print's buffer, so a format method
+/// may ask `writableArray`/`writableSlice` for up to 64 bytes, as on the uncaptured path.
+const record_buffer_len: usize = 64;
 
 fn io() Io {
     return Io.Threaded.global_single_threaded.io();
@@ -191,8 +207,16 @@ pub fn record(comptime format: []const u8, args: anytype) void {
         if (!nested) lock();
         const captured = capturing.load(.acquire);
         if (captured) {
-            var w: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} };
+            var buffer: [record_buffer_len]u8 = undefined;
+            var w: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &buffer };
+            // The outer record's buffered bytes go to the ring before this one's.
+            const outer = active;
+            if (outer) |o| appendBuffered(o);
+            active = &w;
             w.print(format, args) catch {};
+            // The record's end, still under the lock.
+            appendBuffered(&w);
+            active = outer;
         }
         if (!nested) unlock();
         if (captured) return;
@@ -200,9 +224,11 @@ pub fn record(comptime format: []const u8, args: anytype) void {
     std.debug.print(format, args);
 }
 
-/// The ring's writer: unbuffered, so a nested record lands after what its outer one wrote.
+/// The ring's writer: appends the buffered bytes, then `data`, and returns the count taken from
+/// `data`. A nested record appends its outer writer's buffered bytes before its own (`record`),
+/// so it lands after what its outer one wrote.
 fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-    _ = w;
+    appendBuffered(w);
     var written: usize = 0;
     for (data[0 .. data.len - 1]) |bytes| {
         ring.append(bytes);
@@ -211,6 +237,13 @@ fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!
     const pattern = data[data.len - 1];
     for (0..splat) |_| ring.append(pattern);
     return written + pattern.len * splat;
+}
+
+/// Appends `w`'s buffered bytes to the ring and empties its buffer. No vtable call, so it is safe
+/// on the crash path; the caller holds the ring's lock (or a crash gave up waiting for it).
+fn appendBuffered(w: *Io.Writer) void {
+    ring.append(w.buffer[0..@min(w.end, w.buffer.len)]);
+    w.end = 0;
 }
 
 /// Writes the drain's parts through `write` and empties the ring. The caller holds the ring's
@@ -266,6 +299,8 @@ pub fn flushOnCrash() void {
     // A thread that crashes inside a record already holds the ring's lock.
     const got = holding or lockWithin();
     defer if (got) unlock();
+    // A thread inside a record holds the ring's lock; its record's bytes so far go first.
+    if (active) |w| appendBuffered(w);
     const debug_io = std.Options.debug_io;
     const prev = debug_io.swapCancelProtection(.blocked);
     defer _ = debug_io.swapCancelProtection(prev);
@@ -454,4 +489,54 @@ test "end discards and turns capture off" {
     drained_len = 0;
     flushTo(collect);
     try testing.expectEqual(@as(usize, 0), drained_len);
+}
+
+test "a format method that asks for writableArray is captured" {
+    const Array = struct {
+        pub fn format(_: @This(), w: *Io.Writer) Io.Writer.Error!void {
+            (try w.writableArray(4)).* = "abcd".*;
+        }
+    };
+    const Slice = struct {
+        pub fn format(_: @This(), w: *Io.Writer) Io.Writer.Error!void {
+            @memcpy(try w.writableSlice(4), "wxyz");
+        }
+    };
+    begin();
+    defer end();
+    record("custom {f}\n", .{Array{}});
+    drained_len = 0;
+    flushTo(collect);
+    try testing.expectEqualStrings("custom abcd\n", drained[0..drained_len]);
+    record("custom {f}\n", .{Slice{}});
+    drained_len = 0;
+    flushTo(collect);
+    try testing.expectEqualStrings("custom wxyz\n", drained[0..drained_len]);
+}
+
+test "a nested record lands after the bytes its outer record has buffered" {
+    const Outer = struct {
+        pub fn format(_: @This(), w: *Io.Writer) Io.Writer.Error!void {
+            try w.writeAll("<");
+            record("inner\n", .{});
+            try w.writeAll(">");
+        }
+    };
+    begin();
+    defer end();
+    record("outer {f}\n", .{Outer{}});
+    drained_len = 0;
+    flushTo(collect);
+    try testing.expectEqualStrings("outer <inner\n>\n", drained[0..drained_len]);
+    try testing.expect(active == null);
+}
+
+test "a record longer than its buffer is captured whole" {
+    const long = "0123456789012345678901234567890123456789012345678901234567890123456789";
+    begin();
+    defer end();
+    record("{s: >100}|{s}\n", .{ "ab", long });
+    drained_len = 0;
+    flushTo(collect);
+    try testing.expectEqualStrings("                                                                                                  ab|" ++ long ++ "\n", drained[0..drained_len]);
 }
