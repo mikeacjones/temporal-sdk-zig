@@ -669,8 +669,25 @@ Notes:
 
 A Worker Deployment is a named set of workers that roll out workflow code a version at a time; a worker joins one with `worker.Options.deployment`.
 
+`Client.describeTaskQueue` shows a task queue as the server sees it: for each kind of task, the workers that polled it lately with their Worker Deployment Version, the backlog when `report_stats` is set, and the routing the queue's deployment applies.
+
+<!-- example: client-describe-task-queue -->
+```zig
+// Who polls the task queue, how far behind it is, and where its deployment routes it.
+// One call per type, workflow and activity by default.
+const d = try client.describeTaskQueue(arena, "greetings", .{ .report_stats = true });
+for (d.types) |t| {
+    for (t.pollers) |p| std.log.info("{t} poller {s}, build {s}", .{
+        t.type, p.identity, if (p.deployment_version) |v| v.build_id else "unversioned",
+    });
+    if (t.stats) |s| std.log.info("{t} backlog: {d} tasks, oldest {d} ms", .{ t.type, s.approximate_backlog_count, s.approximate_backlog_age.toMilliseconds() });
+}
+if (d.versioning_info) |v| std.log.info("current version: {s}", .{if (v.current) |c| c.build_id else "unversioned"});
+```
+
 Notes:
 - `Client.workerDeployment(name)` returns a `client.WorkerDeploymentHandle` without a call. `describe`, `setCurrentVersion`, `setRampingVersion`, and the version methods manage routing. A routing change describes the deployment first, so its `RoutingChange.previous` is the routing from before the call even when the call was sent twice and the server answered the second with the version the first had set.
+- `Client.describeTaskQueue(arena, name, options)` makes one DescribeTaskQueue call per entry of `DescribeTaskQueueOptions.task_queue_types` (workflow and activity by default) and returns a `client.TaskQueueDescription` with one `TypeInfo` per type, in that order: its `pollers` (identity, last access time, rate, and `deployment_version`, null for an unversioned worker), its `stats` (approximate backlog count and age, add and dispatch rates; null unless `report_stats`), its `versioning_info` (`current` and `ramping` version, `ramping_percentage`, `update_time`) and the server's `raw` response. `TaskQueueDescription.versioning_info` is the first type's routing; the types can differ for a moment after a routing change. A task queue no worker has polled is described with no pollers. An empty name or type list, or an `.unspecified` type, is `error.InvalidOptions`, logged; the first refused call fails the whole call with `error.RpcFailed`, logged. The backlog's growth rate is `tasks_add_rate - tasks_dispatch_rate`.
 - `Client.listWorkerDeployments` lists them, and `StartWorkflowOptions.versioning_override` pins one workflow to a version. The server's refusals are `error.RpcFailed`, logged.
 - `WorkerDeploymentHandle.waitForVersionReady(build_id, .{ .task_queue = ..., .timeout = ... })` waits until the deployment lists the version and its workers poll the task queue for each kind of task in `VersionReadyOptions.types` (workflow and activity by default), which `setCurrentVersion` requires of a new current version. It polls every 100 ms, at least once, and returns `error.Timeout` once `timeout` has passed; a deployment or version the server doesn't know yet counts as not ready. An empty `task_queue` waits only for the deployment to list the version.
 - `WorkflowDescription.deployment_version` and `versioning_behavior` (from `Client.describeWorkflow`) report the version that ran the run's latest workflow task and the behavior that task reported: null and `.unspecified` before a versioned worker ran one.

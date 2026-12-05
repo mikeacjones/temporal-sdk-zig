@@ -398,6 +398,22 @@ pub fn overrideVersioning(client: *temporal.client.Client, arena: Allocator, wor
     // end-example
 }
 
+pub fn describeGreetingsQueue(client: *temporal.client.Client, arena: Allocator) !temporal.client.TaskQueueDescription {
+    // example: client-describe-task-queue
+    // Who polls the task queue, how far behind it is, and where its deployment routes it.
+    // One call per type, workflow and activity by default.
+    const d = try client.describeTaskQueue(arena, "greetings", .{ .report_stats = true });
+    for (d.types) |t| {
+        for (t.pollers) |p| std.log.info("{t} poller {s}, build {s}", .{
+            t.type, p.identity, if (p.deployment_version) |v| v.build_id else "unversioned",
+        });
+        if (t.stats) |s| std.log.info("{t} backlog: {d} tasks, oldest {d} ms", .{ t.type, s.approximate_backlog_count, s.approximate_backlog_age.toMilliseconds() });
+    }
+    if (d.versioning_info) |v| std.log.info("current version: {s}", .{if (v.current) |c| c.build_id else "unversioned"});
+    // end-example
+    return d;
+}
+
 pub fn resetBefore(client: *temporal.client.Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, before: Io.Timestamp) ![]const u8 {
     // example: client-reset-point
     // Reset to the last workflow task that completed at or before `before`, such as the
@@ -758,6 +774,10 @@ test "client: examples against a dev server" {
     try std.testing.expectEqualStrings("Hey, Mo!", try slow.get(arena));
 
     try manageWorkflows(&client, arena);
+    const described = try describeGreetingsQueue(&client, arena);
+    try std.testing.expectEqual(2, described.types.len);
+    // The workflows above ran on this worker, so it has polled for workflow tasks.
+    try std.testing.expect(described.typeInfo(.workflow).?.pollers.len > 0);
 
     var greeter = try client.executeWorkflow(GreeterWorkflow, .{ .id = "greeter-reset", .task_queue = "greetings" }, .{"Ada"});
     defer greeter.deinit();

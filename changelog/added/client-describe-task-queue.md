@@ -1,0 +1,1 @@
+`Client.describeTaskQueue` describes a task queue per kind of task: the workers polling it with their Worker Deployment Version, its backlog with `report_stats`, and the routing its deployment applies, as a `client.TaskQueueDescription`; `deployment.Version.fromProto` is now public.

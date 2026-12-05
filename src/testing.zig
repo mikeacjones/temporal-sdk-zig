@@ -5248,6 +5248,93 @@ test "worker deployment: a pinned run that continues as new with auto_upgrade ru
     try env.replayRun(staying.id, first_staying_run);
 }
 
+test "worker deployment: describeTaskQueue lists a versioned worker's pollers and the routing its deployment set" {
+    const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+    const task_queue = "describe-task-queue";
+    const identity = "describe-task-queue-worker";
+    var rollout = try c.workerDeployment("rollout");
+    defer rollout.deinit();
+
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, "", .{}));
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{} }));
+    try testing.expectError(error.InvalidOptions, c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{ .workflow, .unspecified } }));
+
+    var w = try worker_mod.Worker.init(testing.allocator, testing.io, c, task_queue, .{
+        .identity = identity,
+        .deployment = .{ .deployment_name = "rollout", .build_id = "v1" },
+    });
+    defer w.deinit();
+    try w.registerWorkflow(VersionFixtures.WhoRuns);
+    try w.registerActivity(Fixtures.Greet);
+    var running = try w.runInBackground();
+    defer {
+        w.stop();
+        running.await(testing.io) catch {};
+    }
+    try VersionFixtures.awaitVersion(&rollout, "v1");
+    try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
+    _ = try rollout.setCurrentVersion(a, "v1", .{});
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+
+    const wait: Wait = .begin(.fromMilliseconds(100));
+    while (true) {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const d = try c.describeTaskQueue(scratch.allocator(), task_queue, .{ .report_stats = true });
+        try testing.expectEqual(@as(usize, 2), d.types.len);
+        try testing.expectEqual(deployment_mod.TaskQueueType.workflow, d.types[0].type);
+        try testing.expectEqual(deployment_mod.TaskQueueType.activity, d.types[1].type);
+        if (describedAsSet(d, identity)) {
+            for (d.types) |t| {
+                try testing.expect(t.stats != null);
+                try testing.expect(t.versioning_info.?.update_time != null);
+            }
+            const routing = d.versioning_info.?;
+            try testing.expectEqualStrings("rollout", routing.current.?.deployment_name);
+            try testing.expectEqual(@as(?deployment_mod.Version, null), routing.ramping);
+            try testing.expectEqual(@as(f32, 0), routing.ramping_percentage);
+            break;
+        }
+        try wait.again("task queue {s} to list worker {s} of version v1 polling both types, and v1 as current", .{ task_queue, identity });
+    }
+
+    // Asking for one type sends one call and reports that type alone; without the reports
+    // the lifted fields stay empty while `raw` keeps the server's pollers.
+    const only = try c.describeTaskQueue(a, task_queue, .{ .task_queue_types = &.{.activity}, .report_pollers = false });
+    try testing.expectEqual(@as(usize, 1), only.types.len);
+    try testing.expectEqual(@as(usize, 0), only.types[0].pollers.len);
+    try testing.expect(only.types[0].raw.pollers.items.len > 0);
+    try testing.expectEqual(@as(?client_mod.TaskQueueDescription.Stats, null), only.types[0].stats);
+    try testing.expect(only.typeInfo(.workflow) == null);
+    try testing.expectEqualStrings("v1", only.versioning_info.?.current.?.build_id);
+
+    // A task queue no worker has polled is described, not refused.
+    const empty = try c.describeTaskQueue(a, "describe-task-queue-unpolled", .{});
+    for (empty.types) |t| try testing.expectEqual(@as(usize, 0), t.pollers.len);
+}
+
+/// Whether every type of `d` lists a poller `identity` of version rollout.v1, with v1 as
+/// the current version.
+fn describedAsSet(d: client_mod.TaskQueueDescription, identity: []const u8) bool {
+    for (d.types) |t| {
+        const routing = t.versioning_info orelse return false;
+        const current = routing.current orelse return false;
+        if (!std.mem.eql(u8, current.build_id, "v1")) return false;
+        const polled = for (t.pollers) |p| {
+            if (!std.mem.eql(u8, p.identity, identity)) continue;
+            const v = p.deployment_version orelse continue;
+            if (std.mem.eql(u8, v.deployment_name, "rollout") and std.mem.eql(u8, v.build_id, "v1")) break true;
+        } else false;
+        if (!polled) return false;
+    }
+    return true;
+}
+
 test "worker deployment: a child started with a pinned override runs on that version while its parent runs on another" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();

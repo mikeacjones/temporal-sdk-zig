@@ -2958,6 +2958,53 @@ pub const Client = struct {
         return .{ .client = c, .page_size = options.page_size, .page = .init(c.gpa) };
     }
 
+    /// Describes task queue `name`: for each kind of task in `options.task_queue_types`, the
+    /// workers that polled it lately, its backlog when `report_stats`, and the Worker
+    /// Deployment routing the server applies to it. Makes one DescribeTaskQueue call per
+    /// kind, in order; the first that fails fails the whole call. A task queue nobody has
+    /// polled is described with no pollers, not as an error. All memory comes from `arena`.
+    /// Returns `error.InvalidOptions`, logged, for an empty `name` or `task_queue_types` or
+    /// an `.unspecified` type, and `error.NotFound` when the namespace doesn't exist.
+    pub fn describeTaskQueue(c: *Client, arena: Allocator, name: []const u8, options: DescribeTaskQueueOptions) DescribeTaskQueueError!TaskQueueDescription {
+        if (name.len == 0) {
+            c.sdkLog().print(.warn, "describeTaskQueue: the task queue name is empty; no call was made", .{});
+            return error.InvalidOptions;
+        }
+        if (options.task_queue_types.len == 0) {
+            c.sdkLog().print(.warn, "describeTaskQueue for task queue {f}: DescribeTaskQueueOptions.task_queue_types is empty; name at least one type; no call was made", .{log_mod.escaped(name)});
+            return error.InvalidOptions;
+        }
+        for (options.task_queue_types, 0..) |t, i| if (t == .unspecified) {
+            c.sdkLog().print(.warn, "describeTaskQueue for task queue {f}: DescribeTaskQueueOptions.task_queue_types[{d}] is .unspecified; use .workflow, .activity or .nexus; no call was made", .{ log_mod.escaped(name), i });
+            return error.InvalidOptions;
+        };
+        const types = try arena.alloc(TaskQueueDescription.TypeInfo, options.task_queue_types.len);
+        for (options.task_queue_types, types) |t, *out| {
+            var status: ?RpcStatus = null;
+            const response = c.rpcWithStatus(wfs.DescribeTaskQueueResponse, "DescribeTaskQueue", wfs.DescribeTaskQueueRequest{
+                .namespace = c.namespace,
+                .task_queue = .{ .name = name, .kind = .TASK_QUEUE_KIND_NORMAL },
+                .task_queue_type = switch (t) {
+                    .unspecified => unreachable,
+                    .workflow => .TASK_QUEUE_TYPE_WORKFLOW,
+                    .activity => .TASK_QUEUE_TYPE_ACTIVITY,
+                    .nexus => .TASK_QUEUE_TYPE_NEXUS,
+                },
+                .report_stats = options.report_stats,
+            }, arena, &status) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                error.RpcFailed => {
+                    const s = status orelse return error.RpcFailed;
+                    c.sdkLog().print(.warn, "DescribeTaskQueue for task queue {f}, type {t} failed: {f} (gRPC status {d})", .{ log_mod.escaped(name), t, log_mod.escaped(s.message), s.code });
+                    return error.RpcFailed;
+                },
+                else => |e| return e,
+            };
+            out.* = try .fromProto(arena, t, response, options);
+        }
+        return .{ .types = types, .versioning_info = types[0].versioning_info };
+    }
+
     /// Sends `Query` (a `workflow.QueryDef`) with `args` to a workflow and returns the
     /// handler's result, decoded into `arena`. An empty `run_id` queries the latest run. A
     /// closed workflow still answers: the server has a worker replay its history. The server
@@ -6198,6 +6245,100 @@ pub const ListWorkerDeploymentsOptions = struct {
     page_size: u31 = 0,
 };
 
+pub const DescribeTaskQueueOptions = struct {
+    /// The kinds of task to report, in the order `TaskQueueDescription.types` lists them.
+    task_queue_types: []const deployment.TaskQueueType = &.{ .workflow, .activity },
+    /// False leaves every `TypeInfo.pollers` empty.
+    report_pollers: bool = true,
+    /// True fills `TypeInfo.stats`.
+    report_stats: bool = false,
+};
+
+pub const DescribeTaskQueueError = error{
+    /// A payload codec (`Options.codecs`) failed; logged.
+    CodecFailed,
+    OutOfMemory,
+    Canceled,
+    /// The server refused; its reason is logged with the task queue and type.
+    RpcFailed,
+    /// No such namespace.
+    NotFound,
+    InvalidResponse,
+    /// An empty name or type list, or an `.unspecified` type; logged, and nothing was sent.
+    InvalidOptions,
+};
+
+/// A task queue, from `Client.describeTaskQueue`. Memory from the call's arena.
+pub const TaskQueueDescription = struct {
+    /// One entry per requested type, in the requested order.
+    types: []const TypeInfo,
+    /// The routing of the first entry of `types`. Null when the server sent none.
+    versioning_info: ?VersioningInfo,
+
+    pub const TypeInfo = struct {
+        type: deployment.TaskQueueType,
+        pollers: []const Poller,
+        /// Null unless `report_stats`.
+        stats: ?Stats,
+        /// This type's own routing; the types can differ for a moment after a routing change.
+        versioning_info: ?VersioningInfo,
+        /// The server's response for this type.
+        raw: wfs.DescribeTaskQueueResponse,
+
+        fn fromProto(arena: Allocator, t: deployment.TaskQueueType, r: wfs.DescribeTaskQueueResponse, options: DescribeTaskQueueOptions) error{OutOfMemory}!TypeInfo {
+            const pollers: []Poller = if (options.report_pollers) try arena.alloc(Poller, r.pollers.items.len) else &.{};
+            for (pollers, r.pollers.items[0..pollers.len]) |*out, p| out.* = .{
+                .identity = p.identity,
+                .last_access_time = proto_time.timestampFromProto(p.last_access_time),
+                .rate_per_second = p.rate_per_second,
+                .deployment_version = if (p.deployment_options) |o|
+                    if (o.worker_versioning_mode == .WORKER_VERSIONING_MODE_UNVERSIONED) null else deployment.Version.fromProto(.{ .deployment_name = o.deployment_name, .build_id = o.build_id })
+                else
+                    null,
+            };
+            const stats: ?Stats = if (!options.report_stats) null else if (r.stats) |s| .{
+                .approximate_backlog_count = s.approximate_backlog_count,
+                .approximate_backlog_age = proto_time.durationFromProto(s.approximate_backlog_age) orelse .zero,
+                .tasks_add_rate = s.tasks_add_rate,
+                .tasks_dispatch_rate = s.tasks_dispatch_rate,
+            } else null;
+            const versioning: ?VersioningInfo = if (r.versioning_info) |v| .{
+                .current = deployment.Version.fromProto(v.current_deployment_version),
+                .ramping = deployment.Version.fromProto(v.ramping_deployment_version),
+                .ramping_percentage = v.ramping_version_percentage,
+                .update_time = proto_time.timestampFromProto(v.update_time),
+            } else null;
+            return .{ .type = t, .pollers = pollers, .stats = stats, .versioning_info = versioning, .raw = r };
+        }
+    };
+    pub const Poller = struct {
+        identity: []const u8,
+        last_access_time: ?Io.Timestamp,
+        rate_per_second: f64,
+        /// Null for an unversioned worker.
+        deployment_version: ?deployment.Version,
+    };
+    pub const Stats = struct {
+        approximate_backlog_count: i64,
+        approximate_backlog_age: Duration,
+        tasks_add_rate: f32,
+        tasks_dispatch_rate: f32,
+    };
+    pub const VersioningInfo = struct {
+        /// Null routes to unversioned workers.
+        current: ?deployment.Version,
+        ramping: ?deployment.Version,
+        ramping_percentage: f32,
+        update_time: ?Io.Timestamp,
+    };
+
+    /// The entry for `t`, or null if it was not requested.
+    pub fn typeInfo(d: *const TaskQueueDescription, t: deployment.TaskQueueType) ?TypeInfo {
+        for (d.types) |info| if (info.type == t) return info;
+        return null;
+    }
+};
+
 /// A Worker Deployment on the server, from `Client.workerDeployment`. Owns its name with the
 /// client's allocator; free with `deinit`. Each method makes its calls to the server in
 /// turn and keeps no state on the handle, so a handle can be used from several threads at
@@ -7886,6 +8027,80 @@ test "pending activity states match the server's values" {
         try std.testing.expectEqual(value, @backingInt(server));
     }
     try std.testing.expectEqual(@typeInfo(enums.PendingActivityState).@"enum".field_names.len, info.field_names.len);
+}
+
+test "a DescribeTaskQueue response lifts pollers, stats and routing, reading only the version messages" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var r: wfs.DescribeTaskQueueResponse = .{
+        .stats = .{
+            .approximate_backlog_count = 7,
+            .approximate_backlog_age = .{ .seconds = 2, .nanos = 500_000_000 },
+            .tasks_add_rate = 3.5,
+            .tasks_dispatch_rate = 1.25,
+        },
+        .versioning_info = .{
+            .current_deployment_version = .{ .deployment_name = "shop", .build_id = "b2" },
+            .current_version = "deprecated.ignored",
+            .ramping_deployment_version = .{ .deployment_name = "shop", .build_id = "" },
+            .ramping_version = "deprecated.ignored",
+            .ramping_version_percentage = 25,
+            .update_time = .{ .seconds = 10, .nanos = 3 },
+        },
+    };
+    try r.pollers.appendSlice(a, &.{
+        .{ .identity = "versioned", .last_access_time = .{ .seconds = 1 }, .rate_per_second = 2, .deployment_options = .{
+            .deployment_name = "shop",
+            .build_id = "b2",
+            .worker_versioning_mode = .WORKER_VERSIONING_MODE_VERSIONED,
+        } },
+        .{ .identity = "unversioned-mode", .deployment_options = .{
+            .deployment_name = "shop",
+            .build_id = "b1",
+            .worker_versioning_mode = .WORKER_VERSIONING_MODE_UNVERSIONED,
+        } },
+        .{ .identity = "no-build-id", .deployment_options = .{ .deployment_name = "shop" } },
+        .{ .identity = "no-options" },
+    });
+
+    const info = try TaskQueueDescription.TypeInfo.fromProto(a, .activity, r, .{ .report_stats = true });
+    try std.testing.expectEqual(deployment.TaskQueueType.activity, info.type);
+    try std.testing.expectEqual(@as(usize, 4), info.pollers.len);
+    try std.testing.expectEqualStrings("versioned", info.pollers[0].identity);
+    try std.testing.expectEqual(@as(i96, std.time.ns_per_s), info.pollers[0].last_access_time.?.nanoseconds);
+    try std.testing.expectEqual(@as(f64, 2), info.pollers[0].rate_per_second);
+    try std.testing.expectEqualStrings("b2", info.pollers[0].deployment_version.?.build_id);
+    try std.testing.expectEqualStrings("shop", info.pollers[0].deployment_version.?.deployment_name);
+    for (info.pollers[1..]) |p| try std.testing.expectEqual(@as(?deployment.Version, null), p.deployment_version);
+    try std.testing.expectEqual(@as(?Io.Timestamp, null), info.pollers[3].last_access_time);
+
+    const stats = info.stats.?;
+    try std.testing.expectEqual(@as(i64, 7), stats.approximate_backlog_count);
+    try std.testing.expectEqual(@as(i96, 2_500_000_000), stats.approximate_backlog_age.nanoseconds);
+    try std.testing.expectEqual(@as(f32, 3.5), stats.tasks_add_rate);
+    try std.testing.expectEqual(@as(f32, 1.25), stats.tasks_dispatch_rate);
+
+    const routing = info.versioning_info.?;
+    try std.testing.expectEqualStrings("b2", routing.current.?.build_id);
+    // An empty build ID ramps unversioned workers, as `deployment.Routing` reads it.
+    try std.testing.expectEqual(@as(?deployment.Version, null), routing.ramping);
+    try std.testing.expectEqual(@as(f32, 25), routing.ramping_percentage);
+    try std.testing.expectEqual(@as(i96, 10 * std.time.ns_per_s + 3), routing.update_time.?.nanoseconds);
+
+    // Without the reports, the lifted fields stay empty and `raw` keeps what the server sent.
+    const quiet = try TaskQueueDescription.TypeInfo.fromProto(a, .workflow, r, .{ .report_pollers = false });
+    try std.testing.expectEqual(@as(usize, 0), quiet.pollers.len);
+    try std.testing.expectEqual(@as(usize, 4), quiet.raw.pollers.items.len);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.Stats, null), quiet.stats);
+
+    const none = try TaskQueueDescription.TypeInfo.fromProto(a, .nexus, .{}, .{ .report_stats = true });
+    try std.testing.expectEqual(@as(?TaskQueueDescription.VersioningInfo, null), none.versioning_info);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.Stats, null), none.stats);
+
+    const d: TaskQueueDescription = .{ .types = &.{ quiet, info }, .versioning_info = quiet.versioning_info };
+    try std.testing.expectEqual(deployment.TaskQueueType.activity, d.typeInfo(.activity).?.type);
+    try std.testing.expectEqual(@as(?TaskQueueDescription.TypeInfo, null), d.typeInfo(.nexus));
 }
 
 test "activity execution statuses match the server's values" {
