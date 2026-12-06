@@ -1,0 +1,1 @@
+A session worker filled to `worker.SessionWorkerOptions.max_concurrent_sessions` by recreated sessions no longer polls the shared session queue, so new sessions open on another worker with room instead of failing with `SessionWorkerFull`.

@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("core_c");
 const bytes = @import("bytes.zig");
+const slot_supplier = @import("slot_supplier.zig");
 const Allocator = std.mem.Allocator;
 
 ptr: *c.TemporalCoreRuntime,
@@ -344,12 +345,16 @@ pub const CoreObject = union(enum) {
     connection: *c.TemporalCoreConnection,
     worker: *c.TemporalCoreWorker,
     ephemeral_server: *c.TemporalCoreEphemeralServer,
+    /// Not the core's, but called by a worker's: released after that worker, so that a
+    /// forwarding runtime keeps it as long as the worker.
+    slot_supplier: *slot_supplier.Adapter,
 
     fn free(object: CoreObject) void {
         switch (object) {
             .connection => |p| c.temporal_core_client_free(p),
             .worker => |p| c.temporal_core_worker_free(p),
             .ephemeral_server => |p| c.temporal_core_ephemeral_server_free(p),
+            .slot_supplier => |a| a.destroy(),
         }
     }
 };
@@ -365,30 +370,40 @@ pub const CoreObject = union(enum) {
 // - a worker call that fails drops a temporary one to allocate its failure message: a failed
 //   `validate`, poll, completion, `finalizeShutdown` or `replaceClient`, and an activity
 //   heartbeat that doesn't decode.
-const kept_allocator = std.heap.smp_allocator;
+/// Also what slot supplier adapters are allocated from: a forwarding runtime keeps them past
+/// their worker's `deinit`, until `deinit` or `abandon`, so they can't come from an allocator
+/// the worker's owner may end first.
+pub const kept_allocator = std.heap.smp_allocator;
 
 /// Frees `object`, one of this runtime's: at once when the runtime forwards no logs or has
 /// stopped forwarding (`abandon`), otherwise when `deinit` or `abandon` runs, so that its
 /// runtime clone isn't dropped while forwarding goes on. A kept connection holds its socket
 /// until then. A worker must have been shut down (`Worker.finalizeShutdown`) first, or it
 /// stays registered with its client while kept. If keeping `object` fails for lack of
-/// memory, it is freed at once and forwarding ends: the only way this loses forwarding.
+/// memory, it is freed at once and forwarding ends: the only way this loses forwarding. A
+/// slot supplier that can't be kept is leaked instead, as its worker may have been kept.
 /// Callable from any thread, the core's included.
 pub fn release(r: Runtime, object: CoreObject) void {
     const i = r.forward_slot orelse return object.free();
     const slot = &forward_slots[i];
-    const kept = keep: {
+    const kept: enum { kept, not_live, no_memory } = keep: {
         while (!slot.kept_mutex.tryLock()) std.atomic.spinLoopHint();
         defer slot.kept_mutex.unlock();
-        if (!slot.live.load(.seq_cst)) break :keep false;
-        slot.kept.append(kept_allocator, object) catch break :keep false;
-        break :keep true;
+        if (!slot.live.load(.seq_cst)) break :keep .not_live;
+        slot.kept.append(kept_allocator, object) catch break :keep .no_memory;
+        break :keep .kept;
     };
-    if (!kept) object.free();
+    switch (kept) {
+        .kept => {},
+        .not_live => object.free(),
+        // Its worker may have been kept, and could still call it: leaking it is the only
+        // safe choice.
+        .no_memory => if (object != .slot_supplier) object.free(),
+    }
 }
 
 /// Stops keeping objects for the slot's runtime (`live` must be clear) and frees the kept
-/// ones: workers, then ephemeral servers, then connections.
+/// ones: workers, then slot suppliers, then ephemeral servers, then connections.
 fn freeKept(i: usize) void {
     const slot = &forward_slots[i];
     var list = list: {
@@ -400,7 +415,7 @@ fn freeKept(i: usize) void {
         break :list list;
     };
     defer list.deinit(kept_allocator);
-    for ([_]std.meta.Tag(CoreObject){ .worker, .ephemeral_server, .connection }) |tag| {
+    for ([_]std.meta.Tag(CoreObject){ .worker, .slot_supplier, .ephemeral_server, .connection }) |tag| {
         for (list.items) |object| if (object == tag) object.free();
     }
 }

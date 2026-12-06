@@ -12423,6 +12423,49 @@ const SessionFixtures = struct {
     }
     const LostHost = workflow.Def("SessionLostHost", lostHost);
 
+    var recreated_open: Io.Event = .unset;
+    fn markRecreated(ctx: *activity.Context) !void {
+        recreated_open.set(ctx.io());
+    }
+    const MarkRecreated = activity.Def("MarkRecreated", markRecreated);
+
+    const Release = workflow.SignalDef("release", fn () void);
+    const Held = struct {
+        released: bool = false,
+        fn release(h: *Held) void {
+            h.released = true;
+        }
+        fn isReleased(h: *Held) bool {
+            return h.released;
+        }
+    };
+
+    /// Fills a host of one session slot with a recreated session and holds it until
+    /// `release`; returns the host's queue.
+    fn holdRecreated(ctx: *workflow.Context) ![]const u8 {
+        const held = try ctx.allocator().create(Held);
+        held.* = .{};
+        try ctx.setSignalHandler(Release, held, Held.release);
+        const first = try ctx.createSession(options);
+        const host = first.info().task_queue;
+        try ctx.completeSession(first);
+        const s = try ctx.recreateSession(host, options);
+        try ctx.executeActivity(MarkRecreated, in(s), .{}).get();
+        try ctx.await(held, Held.isReleased);
+        try ctx.completeSession(s);
+        return host;
+    }
+    const HoldRecreated = workflow.Def("SessionHoldRecreated", holdRecreated);
+
+    /// Opens a session and completes it: returns its host queue, or why it didn't open.
+    fn createOne(ctx: *workflow.Context, creation_timeout_s: i64) ![]const u8 {
+        const s = ctx.createSession(.{ .creation_timeout = .fromSeconds(creation_timeout_s), .execution_timeout = .fromSeconds(60) }) catch |err|
+            return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ @errorName(err), try lastFailure(ctx) });
+        try ctx.completeSession(s);
+        return s.task_queue;
+    }
+    const CreateOne = workflow.Def("SessionCreateOne", createOne);
+
     fn start(max_concurrent_sessions: usize) !*WorkflowEnvironment {
         hold_started = .unset;
         const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
@@ -12522,6 +12565,55 @@ test "sessions: a session fails when its host stops, and then its activities are
     host.stop();
     const result = try env.getResult(SessionFixtures.LostHost, &run, arena.allocator(), null);
     try testing.expectEqualStrings("failed SessionFailed SessionWorkerStopped", result);
+}
+
+test "sessions: a host full of recreated sessions stops taking new ones, so they open on another host" {
+    SessionFixtures.recreated_open = .unset;
+    const env = try SessionFixtures.start(1);
+    defer env.deinit();
+    try env.registerWorkflow(SessionFixtures.HoldRecreated);
+    try env.registerWorkflow(SessionFixtures.CreateOne);
+    try env.registerActivity(SessionFixtures.MarkRecreated);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Host A (the environment's worker) holds its one session, recreated on its own queue.
+    var hold = try env.startWorkflow(SessionFixtures.HoldRecreated, .{ .task_queue = "" }, .{});
+    defer hold.deinit();
+    try SessionFixtures.recreated_open.wait(testing.io);
+
+    // A poll already waiting when the host filled may still take one creation and refuse it;
+    // with no other host it can't open anywhere.
+    const probe = try env.executeWorkflow(SessionFixtures.CreateOne, .{2}, a, null);
+    try testing.expect(std.mem.startsWith(u8, probe, "SessionCreationFailed ("));
+
+    // Host B has room. Every new session opens there: host A polls no more. A client of its
+    // own, as on another machine: one client takes one worker per task queue.
+    var client_b = try client_mod.Client.connect(testing.allocator, testing.io, env.server.clientOptions());
+    defer client_b.close();
+    var host_b = try worker_mod.Worker.init(testing.allocator, testing.io, &client_b, env.task_queue, .{ .sessions = .{ .max_concurrent_sessions = 1 } });
+    defer host_b.deinit();
+    try host_b.registerActivity(SessionFixtures.WhereAmI);
+    var b_running = try host_b.runInBackground();
+    defer {
+        host_b.stop();
+        b_running.await(testing.io) catch {};
+    }
+    const host_prefix = try std.fmt.allocPrint(a, "{s}@", .{env.task_queue});
+    var b_queue: ?[]const u8 = null;
+    for (0..6) |_| {
+        const queue = try env.executeWorkflow(SessionFixtures.CreateOne, .{10}, a, null);
+        if (!std.mem.startsWith(u8, queue, host_prefix)) {
+            std.debug.print("a new session didn't open: {s}\n", .{queue});
+            return error.TestUnexpectedResult;
+        }
+        if (b_queue) |q| try testing.expectEqualStrings(q, queue) else b_queue = queue;
+    }
+
+    try env.signalWorkflow(SessionFixtures.Release, hold.id, .{});
+    const host_a = try env.getResult(SessionFixtures.HoldRecreated, &hold, a, null);
+    try testing.expect(!std.mem.eql(u8, host_a, b_queue.?));
 }
 
 // Failure policy: a listed error fails the workflow task; the run stays open and completes

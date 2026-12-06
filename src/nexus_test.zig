@@ -1060,10 +1060,23 @@ test "nexus: a request whose link isn't UTF-8 once percent-decoded starts its wo
 const ActivityFixtures = struct {
     var beat_entered: Io.Event = .unset;
     var beat_canceled: Io.Event = .unset;
+    /// When true, `beat` holds after its first heartbeat until `held` is set.
+    var hold: std.atomic.Value(bool) = .init(false);
+    /// Set by the test to let a holding `beat` heartbeat again.
+    var held: Io.Event = .unset;
+    /// How many times `beat` was entered: how many attempts ran.
+    var beat_entries: std.atomic.Value(u32) = .init(0);
+    /// What `ctx.cancelReason()` returned when `beat`'s sleep was canceled. Written before
+    /// `beat_canceled` is set.
+    var beat_cancel_reason: ?activity.CancelReason = null;
 
     fn reset() void {
         beat_entered = .unset;
         beat_canceled = .unset;
+        hold.store(false, .release);
+        held = .unset;
+        beat_entries.store(0, .monotonic);
+        beat_cancel_reason = null;
     }
 
     fn compose(ctx: *activity.Context, name: []const u8) ![]const u8 {
@@ -1076,12 +1089,20 @@ const ActivityFixtures = struct {
     }
     const Refuse = activity.Def("NexusTestRefuse", refuse);
 
-    /// Heartbeats until canceled, for at most 60 s.
+    /// Heartbeats until canceled, for at most 60 s. When `hold` is set, it first heartbeats
+    /// once and holds until `held` is set: a heartbeat after a long gap, as a loaded host can
+    /// send one.
     fn beat(ctx: *activity.Context, _: []const u8) ![]const u8 {
+        _ = beat_entries.fetchAdd(1, .monotonic);
         beat_entered.set(testing.io);
+        if (hold.load(.acquire)) {
+            ctx.heartbeat({});
+            held.waitUncancelable(ctx.io());
+        }
         for (0..1200) |_| {
             ctx.heartbeat({});
             ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
+                beat_cancel_reason = ctx.cancelReason();
                 beat_canceled.set(testing.io);
                 return err;
             };
@@ -1154,8 +1175,12 @@ const ActivityHandlers = struct {
         return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "contextual-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(30) }, .args = .{name} };
     }
 
+    /// Starts `Beat` with no heartbeat timeout: with one, the worker sends its heartbeats 0.8
+    /// times that timeout apart, and a heartbeat late by the remaining fifth on a loaded host
+    /// times the attempt out before the cancel ends it. `startActivitySetupWith` has the worker
+    /// send heartbeats 100 ms apart instead, so a cancel reaches the attempt quickly.
     fn beat(_: *ActivityHandlers, _: *nexus.Context, name: []const u8) !nexus.ActivityStart(ActivityFixtures.Beat) {
-        return .{ .options = .{ .task_queue = "", .start_to_close_timeout = .fromSeconds(120), .heartbeat_timeout = .fromSeconds(10) }, .args = .{name} };
+        return .{ .options = .{ .task_queue = "", .start_to_close_timeout = .fromSeconds(120) }, .args = .{name} };
     }
 
     /// Signals `target` twice; the second is refused.
@@ -1244,6 +1269,8 @@ fn startActivitySetupWith(handlers: *ActivityHandlers, options: WorkflowEnvironm
     inline for (.{ CallActivityService, CancelBeat, PingTarget }) |W| try env.registerWorkflow(W);
     inline for (.{ ActivityFixtures.Compose, ActivityFixtures.Refuse, ActivityFixtures.Beat, ActivityFixtures.Contextual }) |A| try env.registerActivity(A);
     try env.registerNexusServiceWith(ActivityHandler, handlers);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout, as `ActivityHandlers.beat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     var s: Setup = .{ .env = env, .endpoint = undefined, .arena = .init(testing.allocator) };
     errdefer s.arena.deinit();
     s.endpoint = try uniqueName(s.arena.allocator(), "zig-activity-endpoint");
@@ -1320,6 +1347,36 @@ test "nexus: canceling an activity-run operation cancels its heartbeating activi
     try testing.expect(std.mem.startsWith(u8, result, "failed: "));
     try expectContains(result, "[canceled_failure_info]");
     try testing.expect(ActivityFixtures.beat_canceled.isSet());
+}
+
+test "nexus: canceling an activity-run operation cancels its heartbeating activity however late the activity's next heartbeat reaches the server" {
+    var handlers: ActivityHandlers = .{};
+    var s = try startActivitySetup(&handlers);
+    defer s.deinit();
+    // Runs before `s.deinit()`, so a failing test never leaves the worker waiting on a holding attempt.
+    defer ActivityFixtures.held.set(testing.io);
+    // After the setup, whose `reset` clears it.
+    ActivityFixtures.hold.store(true, .release);
+    const a = s.arena.allocator();
+    var r = try s.env.startWorkflow(CancelBeat, .{}, .{s.endpoint});
+    defer r.deinit();
+    try waitFor(&ActivityFixtures.beat_entered);
+    try s.env.client.signalWorkflow(CancelNow, r.id, r.run_id, .{});
+    // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
+    // 10 s heartbeat timeout `ActivityHandlers.beat` once had: a workflow nobody polls for,
+    // with a 12 s execution timeout started after the first heartbeat, times out after any
+    // such timer.
+    const nobody_polls = try std.fmt.allocPrint(a, "{s}-unpolled", .{s.env.task_queue});
+    var outlast = try s.env.startWorkflow(PingTarget, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(12) }, .{});
+    defer outlast.deinit();
+    try testing.expectError(error.WorkflowTimedOut, s.env.getResult(PingTarget, &outlast, a, null));
+    ActivityFixtures.held.set(testing.io);
+    const result = try s.env.getResult(CancelBeat, &r, a, null);
+    try testing.expect(std.mem.startsWith(u8, result, "failed: "));
+    try expectContains(result, "[canceled_failure_info]");
+    try testing.expect(ActivityFixtures.beat_canceled.isSet());
+    try testing.expectEqual(@as(?activity.CancelReason, .canceled), ActivityFixtures.beat_cancel_reason);
+    try testing.expectEqual(1, ActivityFixtures.beat_entries.load(.monotonic));
 }
 
 test "nexus: a handler's second signal in one request is refused as a bad request, without retries, and the target gets one signal" {
