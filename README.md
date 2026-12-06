@@ -2136,6 +2136,24 @@ Notes:
 - `fromPayload` returns `error.UnknownEncoding` for a payload with no `encoding` or with one the converter doesn't handle, which for a protobuf message type is anything but `binary/null` and the two protobuf encodings.
 - It returns `error.InvalidPayload` for `binary/null` into a type that isn't `void` or optional, `binary/plain` into anything but `converter.Bytes` or a byte slice, and JSON or protobuf data that doesn't parse as the type.
 
+`converter.RawValue` holds a payload that should travel unconverted, such as one in an encoding only the other end understands. As a workflow, activity, signal, query or update argument or result, encoding sends its `payload` as it is, with no JSON step, and decoding keeps the payload as it arrived, whatever its encoding, or none; payload codecs still apply on the wire.
+
+<!-- example: converter-raw-value -->
+```zig
+// A payload in an encoding this converter doesn't know, from another SDK or a tool.
+var payload = try converter.payloadWithEncoding(arena, "binary/custom", &.{ 0x00, 0xff });
+try payload.metadata.append(arena, .{ .key = "trace", .value = "t-1" });
+
+const sent = try converter.toPayload(arena, converter.RawValue{ .payload = payload }); // as it is
+const received = try converter.fromPayload(converter.RawValue, arena, sent); // a copy, as received
+try testing.expectEqualStrings("binary/custom", converter.encodingOf(received.payload).?);
+try testing.expectEqualSlices(u8, &.{ 0x00, 0xff }, received.payload.data);
+```
+
+- Encoding borrows: the payload sent is `payload` itself, its metadata and data included, not a copy. On a client it must stay valid until the call returns. In workflow code the commands are sent after the workflow yields, so it must live as long as the run: allocate it with `ctx.allocator()`, or pass on a `RawValue` the run received. Decoding copies the metadata and data into the arena passed in, as for other decoded values.
+- `?converter.RawValue` decodes a `binary/null` payload as null and any other as a value.
+- Only an argument or a result is passed through. A `RawValue` inside a struct or another value is not supported: it is written as JSON of the payload's internals and does not decode back.
+
 A type that needs to know what its value is for, such as one that picks its encoding by namespace or by workflow, declares `toPayloadWithContext` and `fromPayloadWithContext` instead. They receive a `converter.Context`: the namespace, the workflow ID and type, for an activity's values the activity type and ID, and the propagated values, which is also what payload codecs receive.
 
 <!-- example: converter-context-hooks -->

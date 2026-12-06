@@ -11,6 +11,7 @@
 //! | a generated protobuf message      | `json/protobuf`   | ProtoJSON                  |
 //! | `converter.ProtoBinary(T)`        | `binary/protobuf` | the message's wire format  |
 //! | `converter.Payload`               | its own           | as it is (already encoded) |
+//! | `converter.RawValue`              | its own           | as it is (already encoded) |
 //! | anything else (strings included)  | `json/plain`      | JSON from `std.json`       |
 //!
 //! Strings are JSON strings; use `Bytes` for raw binary data. Decoding
@@ -245,6 +246,30 @@ pub const FailureConverter = struct {
 /// Raw bytes, encoded as `binary/plain` instead of a JSON string.
 pub const Bytes = struct { data: []const u8 };
 
+/// A payload passed through unconverted, as a workflow, activity, signal, query or update
+/// argument or result. Encoding emits `payload` as it is, with no converter or JSON step;
+/// decoding keeps the payload as received, whatever its encoding (or none). Payload codecs
+/// still apply on the wire. Top-level values only (an argument or a result): inside another
+/// value it is not supported, as it is written as JSON of the payload's internals and does
+/// not decode back.
+pub const RawValue = struct {
+    payload: Payload,
+
+    /// Returns `v.payload` itself: nothing is copied, so it must stay valid as long as the
+    /// returned payload is used. In workflow code that is the run's lifetime, since commands
+    /// are sent after the workflow yields: allocate it with `ctx.allocator()`.
+    pub fn toPayload(v: RawValue, arena: Allocator) error{OutOfMemory}!Payload {
+        _ = arena;
+        return v.payload;
+    }
+
+    /// A copy of `p` (metadata and data) in `arena`. Never fails on the encoding, including a
+    /// payload with no `encoding` entry.
+    pub fn fromPayload(arena: Allocator, p: Payload) DecodeError!RawValue {
+        return .{ .payload = try p.dupe(arena) };
+    }
+};
+
 pub const encoding_key = "encoding";
 /// Metadata key of a protobuf payload's full message name, such as
 /// "temporal.api.common.v1.WorkflowExecution".
@@ -325,6 +350,14 @@ pub fn fromPayloadWithContext(comptime T: type, arena: Allocator, context: *cons
     if (T == Payload) return try p.dupe(arena);
     if (comptime hasContextHooks(T)) return T.fromPayloadWithContext(arena, context, p);
     if (comptime hasPayloadHooks(T)) return T.fromPayload(arena, p);
+    if (@typeInfo(T) == .optional) {
+        // A hook decides for itself what it accepts, a payload with no encoding included.
+        const Child = @typeInfo(T).optional.child;
+        if (comptime hasContextHooks(Child) or hasPayloadHooks(Child)) {
+            if (encodingOf(p)) |enc| if (std.mem.eql(u8, enc, Encoding.null.text())) return null;
+            return try fromPayloadWithContext(Child, arena, context, p);
+        }
+    }
     const enc = encodingOf(p) orelse return error.UnknownEncoding;
     if (std.mem.eql(u8, enc, Encoding.null.text())) {
         if (T == void) return {};
@@ -333,7 +366,7 @@ pub fn fromPayloadWithContext(comptime T: type, arena: Allocator, context: *cons
     }
     if (@typeInfo(T) == .optional) {
         const Child = @typeInfo(T).optional.child;
-        if (comptime hasContextHooks(Child) or hasPayloadHooks(Child) or isProtoMessage(Child))
+        if (comptime isProtoMessage(Child))
             return try fromPayloadWithContext(Child, arena, context, p);
         // std.json parses an optional itself, so a JSON `null` decodes to null. Any other
         // encoding holds a value of the child, such as `binary/plain` for `?Bytes`.
@@ -1267,6 +1300,94 @@ test "null, void and raw bytes use the binary encodings" {
     try testing.expectEqualStrings("binary/plain", encodingOf(b).?);
     try testing.expectEqualSlices(u8, "\x00\x01", (try fromPayload(Bytes, a, b)).data);
     try testing.expectEqualSlices(u8, "\x00\x01", try fromPayload([]const u8, a, b));
+}
+
+fn rawCustomPayload(a: Allocator) error{OutOfMemory}!Payload {
+    var p = try payloadWithEncoding(a, "binary/custom", "\x00\xff{not json");
+    try p.metadata.append(a, .{ .key = "trace", .value = "\x01\x02" });
+    return p;
+}
+
+fn expectSamePayload(want: Payload, got: Payload) !void {
+    try testing.expectEqual(want.metadata.items.len, got.metadata.items.len);
+    for (want.metadata.items, got.metadata.items) |w, g| {
+        try testing.expectEqualSlices(u8, w.key, g.key);
+        try testing.expectEqualSlices(u8, w.value, g.value);
+    }
+    try testing.expectEqualSlices(u8, want.data, got.data);
+    try testing.expectEqual(want.external_payloads.items.len, got.external_payloads.items.len);
+}
+
+test "RawValue encodes its payload as it is, borrowing its memory" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try rawCustomPayload(a);
+    const out = try toPayload(a, RawValue{ .payload = p });
+    try testing.expectEqual(p.data.ptr, out.data.ptr);
+    try testing.expectEqual(p.metadata.items.ptr, out.metadata.items.ptr);
+    try expectSamePayload(p, out);
+
+    const json = try toPayload(a, RawValue{ .payload = try toPayload(a, @as(u32, 7)) });
+    try testing.expectEqualStrings("json/plain", encodingOf(json).?);
+    try testing.expectEqualStrings("7", json.data);
+    try testing.expectEqual(@as(u32, 7), try fromPayload(u32, a, json));
+
+    const bare: Payload = .{ .data = "no encoding" };
+    try expectSamePayload(bare, try toPayloadWithContext(a, &.{ .workflow_id = "w" }, RawValue{ .payload = bare }));
+    try testing.expectEqualStrings("binary/null", encodingOf(try toPayload(a, @as(?RawValue, null))).?);
+}
+
+test "RawValue decodes a copy of any payload, a non-JSON one or one without an encoding included" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try rawCustomPayload(a);
+    const v = try fromPayload(RawValue, a, p);
+    try expectSamePayload(p, v.payload);
+    try testing.expect(v.payload.data.ptr != p.data.ptr);
+    try testing.expect(v.payload.metadata.items.ptr != p.metadata.items.ptr);
+    try testing.expect(v.payload.metadata.items[1].value.ptr != p.metadata.items[1].value.ptr);
+    try expectSamePayload(p, (try fromPayloadWithContext(RawValue, a, &.{ .namespace = "n" }, p)).payload);
+
+    const bare: Payload = .{ .data = "\x00" };
+    try expectSamePayload(bare, (try fromPayload(RawValue, a, bare)).payload);
+    try expectSamePayload(bare, (try fromPayload(?RawValue, a, bare)).?.payload);
+    try expectSamePayload(p, (try fromPayload(?RawValue, a, p)).?.payload);
+
+    const n = try toPayload(a, {});
+    try testing.expectEqual(@as(?RawValue, null), try fromPayload(?RawValue, a, n));
+    try expectSamePayload(n, (try fromPayload(RawValue, a, n)).payload);
+}
+
+test "RawValue mixes with converted values in arguments and in an EncodedValue" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try rawCustomPayload(a);
+    const ps = try toPayloads(a, .{ RawValue{ .payload = p }, "text", @as(?RawValue, null) });
+    try testing.expectEqual(@as(usize, 3), ps.items.len);
+    try expectSamePayload(p, ps.items[0]);
+    try testing.expectEqualStrings("json/plain", encodingOf(ps.items[1]).?);
+
+    const args = try fromPayloads(struct { RawValue, []const u8, ?RawValue, ?RawValue }, a, ps.items);
+    try expectSamePayload(p, args[0].payload);
+    try testing.expectEqualStrings("text", args[1]);
+    try testing.expectEqual(@as(?RawValue, null), args[2]);
+    try testing.expectEqual(@as(?RawValue, null), args[3]);
+    const as_raw = try fromPayloads(struct { RawValue, RawValue }, a, ps.items);
+    try expectSamePayload(ps.items[1], as_raw[1].payload);
+
+    const ev: EncodedValue = .{ .payload = p };
+    try expectSamePayload(p, (try ev.get(RawValue, a)).payload);
+    try testing.expectEqual(@as(?RawValue, null), try (EncodedValue{ .payload = null }).get(?RawValue, a));
+    const evs: EncodedValues = .{ .payloads = ps.items };
+    try expectSamePayload(ps.items[1], (try evs.get(RawValue, a, 1)).payload);
+    try testing.expectEqual(@as(?type, null), unconvertibleType(RawValue, .encode));
+    try testing.expectEqual(@as(?type, null), unconvertibleType(?RawValue, .decode));
 }
 
 test "an optional decodes a binary/plain payload as its child, and JSON into the optional itself" {
