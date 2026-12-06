@@ -27,10 +27,12 @@ const patience: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock =
 /// runner sent, and answers `cancelRequested` as told. Thread-safe.
 const Recorder = struct {
     mutex: Io.Mutex = .init,
-    /// Broadcast for each completion kept.
+    /// Broadcast for each completion and heartbeat kept.
     changed: Io.Condition = .init,
     arena: std.heap.ArenaAllocator = .init(testing.allocator),
     completions: std.ArrayList(Completion) = .empty,
+    /// For each completion, how many heartbeats came before it.
+    heartbeats_before: std.ArrayList(usize) = .empty,
     heartbeats: std.ArrayList(proto.coresdk.self.ActivityHeartbeat) = .empty,
     /// The task tokens `cancelRequested` was asked about.
     questions: std.ArrayList([]const u8) = .empty,
@@ -63,6 +65,7 @@ const Recorder = struct {
         var reader: Io.Reader = .fixed(encoded);
         const decoded = Completion.decode(&reader, r.arena.allocator()) catch @panic("the runner sent a completion that doesn't decode");
         r.completions.append(r.arena.allocator(), decoded) catch @panic("out of memory recording a completion");
+        r.heartbeats_before.append(r.arena.allocator(), r.heartbeats.items.len) catch @panic("out of memory recording a completion");
         r.changed.broadcast(testing.io);
     }
 
@@ -73,6 +76,7 @@ const Recorder = struct {
         var reader: Io.Reader = .fixed(encoded);
         const decoded = proto.coresdk.self.ActivityHeartbeat.decode(&reader, r.arena.allocator()) catch @panic("the runner sent a heartbeat that doesn't decode");
         r.heartbeats.append(r.arena.allocator(), decoded) catch @panic("out of memory recording a heartbeat");
+        r.changed.broadcast(testing.io);
     }
 
     fn cancelRequested(ptr: *anyopaque, _: Allocator, task_token: []const u8, _: []const converter.Payload, _: *const converter.Context) interceptor.ClientError!bool {
@@ -90,6 +94,15 @@ const Recorder = struct {
         defer r.mutex.unlock(testing.io);
         while (r.completions.items.len < n) try r.changed.waitTimeout(testing.io, &r.mutex, .{ .deadline = deadline });
         return r.completions.items[n - 1];
+    }
+
+    /// The `n`-th heartbeat (1-based), waiting for it.
+    fn nthHeartbeat(r: *Recorder, n: usize) !proto.coresdk.self.ActivityHeartbeat {
+        const deadline = patience.toTimestamp(testing.io).?;
+        r.mutex.lockUncancelable(testing.io);
+        defer r.mutex.unlock(testing.io);
+        while (r.heartbeats.items.len < n) try r.changed.waitTimeout(testing.io, &r.mutex, .{ .deadline = deadline });
+        return r.heartbeats.items[n - 1];
     }
 
     fn count(r: *Recorder) usize {
@@ -1537,4 +1550,208 @@ test "an attempt whose payloads external storage can't retrieve or store fails a
     const result = completion.result.?.status.?.completed.result.?;
     try testing.expect(converter.isStorageReference(result));
     try testing.expectEqual(@as(usize, 1), memory.count(testing.io));
+}
+
+/// Activities that heartbeat `beat_count` times in a row, each time with details
+/// "beat-<i>", then end as their name says.
+const Bursts = struct {
+    const beat_count = 50;
+    const last_beat = std.fmt.comptimePrint("beat-{d}", .{beat_count - 1});
+
+    fn burst(c: *activity.Context) void {
+        var buf: [16]u8 = undefined;
+        for (0..beat_count) |i| c.heartbeat(std.fmt.bufPrint(&buf, "beat-{d}", .{i}) catch unreachable);
+    }
+
+    fn thenFail(c: *activity.Context) ![]const u8 {
+        burst(c);
+        return error.Boom;
+    }
+    const ThenFail = activity.Def("BurstThenFail", thenFail);
+
+    fn thenWait(c: *activity.Context) ![]const u8 {
+        burst(c);
+        Probe.started.set(c.io());
+        var never: Io.Event = .unset;
+        try never.wait(c.io());
+        return "not canceled";
+    }
+    const ThenWait = activity.Def("BurstThenWait", thenWait);
+
+    fn thenComplete(c: *activity.Context) ![]const u8 {
+        burst(c);
+        return "done";
+    }
+    const ThenComplete = activity.Def("BurstThenComplete", thenComplete);
+
+    /// Heartbeats twice, then waits for its cancel.
+    fn twiceThenWait(c: *activity.Context) ![]const u8 {
+        c.heartbeat("one");
+        c.heartbeat("two");
+        Probe.started.set(c.io());
+        var never: Io.Event = .unset;
+        try never.wait(c.io());
+        return "not canceled";
+    }
+    const TwiceThenWait = activity.Def("TwiceThenWait", twiceThenWait);
+
+    fn register(h: *Harness) !void {
+        inline for (.{ ThenFail, ThenWait, ThenComplete, TwiceThenWait }) |Def|
+            try h.activities.put(h.arena.allocator(), Def.activity_name, Def.registered);
+    }
+
+    /// Expects heartbeat `hb`'s one detail, resolved through `storage` if it is a reference,
+    /// to hold `want`.
+    fn expectDetail(storage: ?*const converter.ExternalStorage, hb: proto.coresdk.self.ActivityHeartbeat, want: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqual(1, hb.details.items.len);
+        const details = if (storage) |s| try converter.retrievePayloads(s, arena.allocator(), testing.io, hb.details.items) else hb.details.items;
+        try testing.expect(std.mem.indexOf(u8, details[0].data, want) != null);
+    }
+};
+
+/// A runner whose external storage stores every payload in `memory`.
+const StoringHarness = struct {
+    h: Harness,
+    memory: @import("../testing.zig").MemoryStorageDriver,
+    drivers: [1]converter.StorageDriver,
+
+    fn init(s: *StoringHarness) !void {
+        try s.h.init(testing.allocator, testing.io);
+        try Bursts.register(&s.h);
+        s.memory = .init(testing.allocator, .{});
+        s.drivers = .{s.memory.driver()};
+        s.h.runner.options.external_storage = .{ .drivers = &s.drivers, .payload_size_threshold = 0 };
+    }
+
+    fn deinit(s: *StoringHarness) void {
+        s.h.deinit();
+        s.memory.deinit();
+    }
+
+    fn storage(s: *const StoringHarness) *const converter.ExternalStorage {
+        return &s.h.runner.options.external_storage.?;
+    }
+};
+
+test "an activity heartbeating large details many times in one window stores the first and, before its failure, the latest" {
+    var s: StoringHarness = undefined;
+    try s.init();
+    defer s.deinit();
+    const start = try s.h.start("token-1", Bursts.ThenFail);
+    s.h.queue.receive(start.task());
+    s.h.queue.drain();
+    _ = try expectFailed(try s.h.recorder.completion(1), "token-1", "Boom", false);
+    // The first heartbeat opens the 30 s window; the latest is sent before the failure.
+    try testing.expectEqual(2, s.memory.calls(testing.io).store);
+    try testing.expectEqual(2, s.h.recorder.heartbeats.items.len);
+    try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[0], "beat-0");
+    try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[1], Bursts.last_beat);
+    try testing.expectEqual(2, s.h.recorder.heartbeats_before.items[0]);
+}
+
+test "an activity heartbeating many times in one window and then canceled hands its latest details over before the cancel" {
+    var s: StoringHarness = undefined;
+    try s.init();
+    defer s.deinit();
+    const start = try s.h.start("token-1", Bursts.ThenWait);
+    s.h.queue.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    const cancel = try s.h.cancel("token-1", .CANCELLED);
+    s.h.queue.receive(cancel.task());
+    s.h.queue.drain();
+    try expectCanceled(try s.h.recorder.completion(1), "token-1", "activity canceled: canceled");
+    try testing.expectEqual(2, s.memory.calls(testing.io).store);
+    try testing.expectEqual(2, s.h.recorder.heartbeats.items.len);
+    try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[1], Bursts.last_beat);
+    try testing.expectEqual(2, s.h.recorder.heartbeats_before.items[0]);
+}
+
+test "an activity heartbeating many times in one window and then completing stores one heartbeat" {
+    var s: StoringHarness = undefined;
+    try s.init();
+    defer s.deinit();
+    const start = try s.h.start("token-1", Bursts.ThenComplete);
+    s.h.queue.receive(start.task());
+    s.h.queue.drain();
+    const completion = try s.h.recorder.completion(1);
+    try testing.expect(completion.result.?.status.? == .completed);
+    // The first heartbeat and the result; the core drops details on success.
+    try testing.expectEqual(2, s.memory.calls(testing.io).store);
+    try testing.expectEqual(1, s.h.recorder.heartbeats.items.len);
+    try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[0], "beat-0");
+}
+
+test "a heartbeat held back in a window is sent when the window ends, while the activity runs" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try Bursts.register(&h);
+    h.runner.options.default_heartbeat_throttle_interval = .fromMilliseconds(20);
+    const start = try h.start("token-1", Bursts.TwiceThenWait);
+    h.queue.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(1), "one");
+    try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(2), "two");
+    try testing.expectEqual(0, h.recorder.count());
+    const cancel = try h.cancel("token-1", .CANCELLED);
+    h.queue.receive(cancel.task());
+    h.queue.drain();
+    try expectCanceled(try h.recorder.completion(1), "token-1", "activity canceled: canceled");
+    // Nothing was left to flush.
+    try testing.expectEqual(2, h.recorder.heartbeats.items.len);
+}
+
+/// A pass-through codec that counts the encode calls for burst heartbeat details.
+const BeatCountingCodec = struct {
+    var encodes: std.atomic.Value(usize) = .init(0);
+
+    fn codec() converter.PayloadCodec {
+        return .{ .ptr = undefined, .vtable = &.{ .encode = encode, .decode = pass } };
+    }
+
+    fn encode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "beat-") != null) {
+            _ = encodes.fetchAdd(1, .acq_rel);
+            break;
+        };
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn pass(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return arena.dupe(converter.Payload, payloads);
+    }
+};
+
+test "the codecs encode the heartbeat details of a burst in one window twice before a failure, not once per heartbeat" {
+    BeatCountingCodec.encodes.store(0, .release);
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try Bursts.register(&h);
+    const codecs = [_]converter.PayloadCodec{BeatCountingCodec.codec()};
+    h.runner.options.codecs = &codecs;
+    const start = try h.start("token-1", Bursts.ThenFail);
+    h.queue.receive(start.task());
+    h.queue.drain();
+    _ = try expectFailed(try h.recorder.completion(1), "token-1", "Boom", false);
+    try testing.expectEqual(2, BeatCountingCodec.encodes.load(.acquire));
+    try testing.expectEqual(2, h.recorder.heartbeats.items.len);
+    try Bursts.expectDetail(null, h.recorder.heartbeats.items[1], Bursts.last_beat);
+}
+
+test "with a zero throttle interval every heartbeat reaches the link" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try Bursts.register(&h);
+    h.runner.options.default_heartbeat_throttle_interval = .zero;
+    h.runner.options.max_heartbeat_throttle_interval = .zero;
+    const start = try h.start("token-1", Bursts.ThenFail);
+    h.queue.receive(start.task());
+    h.queue.drain();
+    _ = try expectFailed(try h.recorder.completion(1), "token-1", "Boom", false);
+    try testing.expectEqual(Bursts.beat_count, h.recorder.heartbeats.items.len);
+    try Bursts.expectDetail(null, h.recorder.heartbeats.items[Bursts.beat_count - 1], Bursts.last_beat);
 }
