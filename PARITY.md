@@ -67,7 +67,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Feature | SDKs | Stage | Zig | Where |
 |---------|------|-------|-----|-------|
 | Typed workflow definitions and registration | all | GA | supported | [Definition](README.md#definition), [helloworld](samples/helloworld) |
-| Workflow initialization that sees the start arguments before handlers run | Java, Python, .NET, PHP, Ruby | GA | supported | [Definition](README.md#definition) (a function workflow reads its arguments, then registers its handlers) |
+| Workflow initialization that sees the start arguments before handlers run | Java, Python, .NET, PHP, Ruby | GA | supported | [Definition](README.md#definition) (a function workflow reads its arguments, then registers its handlers; a struct workflow declares `pub fn init(self, ctx, args...)` with `run`'s arguments, which runs before its declared signal and update handlers and before `run`, as Python's `@workflow.init` `__init__` does. Unlike Python, the state is `W{}` until `init` runs inside the workflow's coroutine after the inbound interceptors, and update validators of the first workflow task run on arrival, before `init`) |
 | Determinism enforcement at run time (sandbox, illegal-call checks) | Python, TypeScript, .NET, Ruby | GA | supported | [Determinism](README.md#determinism) |
 | Deterministic random numbers | Java, Python, TypeScript, .NET, Ruby, PHP | GA | supported | [Determinism](README.md#determinism) |
 | Deterministic UUIDs | Java, Python, TypeScript, .NET, PHP | GA | supported | [Determinism](README.md#determinism) |

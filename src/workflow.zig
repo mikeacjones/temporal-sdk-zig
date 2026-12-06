@@ -2935,16 +2935,20 @@ pub const DefOptions = struct {
 /// - A handler method takes `self: *W` followed by the Def's arguments and returns what
 ///   `Context.setQueryHandler`, `setSignalHandler`, or `setUpdateHandler` accepts. A
 ///   validator returns `void` or `!void`. Each Def appears once per declaration.
+/// - `pub fn init(self: *W, ctx: *Context, args...) void` (or `!void`), optional, takes
+///   exactly `run`'s argument types. It sets up `W`, typically `self.ctx = ctx` and state
+///   derived from the arguments, before any signal or update handler runs.
 /// - Other pub declarations of `W` are ignored.
 ///
 ///     pub const Counter = struct {
-///         ctx: *temporal.workflow.Context = undefined, // run sets it before any handler runs
+///         ctx: *temporal.workflow.Context = undefined, // init sets it before any handler runs
 ///         value: i64 = 0,
 ///
 ///         pub const queries = .{ .current = Current };
 ///         pub const signals = .{ .add = Add };
 ///         pub const updates = .{ .reset = .{ Reset, .checkReset } };
 ///
+///         pub fn init(c: *Counter, ctx: *temporal.workflow.Context) void { c.ctx = ctx; }
 ///         pub fn run(c: *Counter, ctx: *temporal.workflow.Context) !i64 { ... }
 ///         pub fn current(c: *Counter) i64 { ... }
 ///         pub fn add(c: *Counter, amount: i64) void { ... }
@@ -2957,13 +2961,20 @@ pub const DefOptions = struct {
 /// updates of its first workflow task are delivered. So those sent with the start
 /// (signal-with-start, update-with-start) reach their handlers in arrival order, and none
 /// waits in a buffer or is rejected as unregistered. Validators and query handlers run when
-/// their requests arrive, possibly before `run` starts, so they may see `W{}`. Signal and
-/// update handlers start, in arrival order, only once `run` is called, and run when it first
-/// blocks or returns. `run` can finish setting up `W` first, and no handler runs for a run
-/// whose arguments didn't decode. Handler methods take no `Context`: a handler that logs, runs
-/// an activity, or allocates reads a `*Context` field that `run` sets before it first blocks.
-/// `run` may call the `Context` setters too, with `self` as the context; registering a
-/// declared name again replaces its handler.
+/// their requests arrive, possibly before `init` and `run`, so they may see `W{}`. Signal and
+/// update handlers start, in arrival order, only once the arguments decoded and `init`
+/// returned, and no handler runs for a run whose arguments didn't decode or whose `init`
+/// returned an error. With `init`, those of the first workflow task each run until it returns
+/// or first blocks before `run` is called, so a `run` that completes without blocking still
+/// sees signal-with-start's signal; a history recorded before this order replays in the old
+/// one. Without `init`, they run when `run` first blocks or returns, so `run` can finish
+/// setting up `W` first. `init` is called in the workflow's coroutine after the inbound
+/// interceptors, with the arguments `run` gets; it may call what `run` may and should return
+/// without blocking (held handlers wait for it). Its error fails the workflow as `run`'s
+/// would, and `run` is not called. Handler methods take no `Context`: a handler that logs,
+/// runs an activity, or allocates reads a `*Context` field that `init` (or `run`, before it
+/// first blocks) sets. `init` and `run` may call the `Context` setters too, with `self` as
+/// the context; registering a declared name again replaces its handler.
 pub fn Def(comptime name: []const u8, comptime definition: anytype) type {
     return DefWithOptions(name, definition, .{});
 }
@@ -3020,8 +3031,12 @@ fn StructDef(comptime name: []const u8, comptime W: type, comptime options: DefO
         pub fn invoke(ctx: *Context, payloads: []const converter.Payload) anyerror!converter.Payload {
             const args = try converter.fromPayloadsWithContext(Args, ctx.allocator(), ctx.converterContext(), payloads);
             const state = ctx.instance.run_state orelse return error.StructWorkflowNotInitialized;
-            try ctx.instance.releaseHandlers();
             const w: *W = @ptrCast(@alignCast(state));
+            if (comptime @hasDecl(W, "init")) {
+                const init_result = @call(.auto, W.init, .{ w, ctx } ++ args);
+                if (@typeInfo(@TypeOf(init_result)) == .error_union) try init_result;
+                try ctx.instance.releaseHandlers(true);
+            } else try ctx.instance.releaseHandlers(false);
             const result = try @call(.auto, W.run, .{ w, ctx } ++ args);
             return converter.toPayloadWithContext(ctx.allocator(), ctx.instance.resultConverterContext(), result);
         }
@@ -3099,6 +3114,24 @@ fn structDefError(comptime prefix: []const u8, comptime W: type) ?[]const u8 {
     };
     if (f.is_generic or f.return_type == null or f.param_types.len < 2 or f.param_types[0] != *W or f.param_types[1] != *Context)
         return bad_run;
+    if (@hasDecl(W, "init")) {
+        const Init = @TypeOf(W.init);
+        var run_args: []const u8 = "";
+        for (f.param_types[2..], 0..) |T, i| run_args = run_args ++ (if (i > 0) ", " else "") ++ @typeName(T.?);
+        const bad_init = prefix ++ @typeName(W) ++ ".init must be pub fn init(self: *" ++ @typeName(W) ++
+            ", ctx: *temporal.workflow.Context, args...) void or !void with run's argument types (" ++ run_args ++ "), not " ++ @typeName(Init);
+        const init_f = switch (@typeInfo(Init)) {
+            .@"fn" => |init_f| init_f,
+            else => return bad_init,
+        };
+        if (init_f.is_generic or init_f.return_type == null or init_f.param_types.len != f.param_types.len) return bad_init;
+        for (init_f.param_types, f.param_types) |got, want| if (got != want) return bad_init;
+        const init_payload = switch (@typeInfo(init_f.return_type.?)) {
+            .error_union => |eu| eu.payload,
+            else => init_f.return_type.?,
+        };
+        if (init_payload != void) return bad_init;
+    }
 
     for (handler_declarations) |decl| {
         if (!@hasDecl(W, decl)) continue;
@@ -3606,6 +3639,55 @@ test "a struct Def's compile errors name the workflow and what to write" {
         pub const run = 5;
     };
     try T.expectMessage(comptime defError("W", NotFn), &.{ ".run must be", "comptime_int" });
+
+    // `init`: run's arguments after ctx, returning void or !void.
+    const want_init = "with run's argument types (i64, []const u8)";
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) void {}
+    }) == null);
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) error{Bad}!void {}
+    }) == null);
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        fn init(_: *@This()) u8 {
+            return 0;
+        }
+    }) == null);
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64) void {}
+    }), &.{ "workflow \"W\"", ".init must be pub fn init(self: *", "ctx: *temporal.workflow.Context, args...) void or !void", want_init, "not fn (*" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: []const u8, _: i64) void {}
+    }), &.{ ".init must be", want_init });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: i64, _: []const u8) void {}
+    }), &.{ ".init must be", want_init });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) !u8 {
+            return 0;
+        }
+    }), &.{ ".init must be", want_init, "u8" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        pub fn init(_: *const @This(), _: *Context) void {}
+    }), &.{ ".init must be", "with run's argument types ()" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        pub fn init(_: *@This(), _: *Context, x: anytype) void {
+            _ = x;
+        }
+    }), &.{".init must be"});
+    try T.expectMessage(comptime defError("W", struct {
+        pub const init: @This() = .{};
+        pub fn run(_: *@This(), _: *Context) !void {}
+    }), &.{".init must be"});
 }
 
 test "a struct Def's handler declaration errors name the workflow, the entry, and the signature" {
