@@ -72,7 +72,10 @@ pub const Options = struct {
     /// `Worker.purgeWorkflowCache` empties the cache of a running worker.
     max_cached_workflows: u32 = 1000,
     /// How many workflow activations the worker processes at once, each on its own thread,
-    /// for different runs. Must be positive; `run` returns `error.InvalidOptions` for 0.
+    /// for different runs. Must be positive, and at least 2 while the cache is on
+    /// (`max_cached_workflows` above 0): the worker polls its task queue and its sticky queue,
+    /// and each open poll holds one of these slots, so with a single slot a task on one queue
+    /// waits behind the poll on the other. `run` returns `error.InvalidOptions` otherwise.
     max_concurrent_workflow_task_executions: usize = 100,
     /// How many activities the worker runs at once, each on its own task; must be positive.
     /// `run` returns `error.InvalidOptions` for 0.
@@ -986,6 +989,15 @@ pub const Worker = struct {
                 sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " must be positive", .{log_mod.escaped(task_queue)});
                 return error.InvalidOptions;
             }
+        }
+        // The core's own worker config validation refuses `max_outstanding_workflow_tasks < 2`
+        // with the cache on, but only when that count is set; this worker passes its slots
+        // through the tuner (`.fixed` in `coreOptions`) instead, which skips the rule. Each
+        // sticky or normal-queue poll takes a slot permit before its long poll, so with one
+        // slot a task on the other queue waits until the sticky or execution timeout.
+        if (o.max_cached_workflows > 0 and o.max_concurrent_workflow_task_executions < 2) {
+            sdk_log.print(.warn, "worker for task queue {f}: max_concurrent_workflow_task_executions is {d}; it must be at least 2 while max_cached_workflows is above 0", .{ log_mod.escaped(task_queue), o.max_concurrent_workflow_task_executions });
+            return error.InvalidOptions;
         }
         if (o.sessions) |s| {
             if (s.max_concurrent_sessions == 0) {
@@ -3895,11 +3907,44 @@ test "a zero slot count is rejected, and a count of one is accepted" {
             try testing.expectEqual(1, sink.records.items.len);
             try testing.expectEqual(1, sink.countAt(.warn, "worker for task queue q: " ++ name ++ " must be positive", &.{}));
             @field(options, name) = 1;
+            // A single workflow slot needs the cache off; see "a single workflow slot is
+            // refused while the cache is on".
+            if (comptime std.mem.eql(u8, name, "max_concurrent_workflow_task_executions")) options.max_cached_workflows = 0;
             try Worker.checkOptions(.{}, options, "q", registered);
         }
     }
     // A zero cache size turns the cache off; it is not a slot count.
     try Worker.checkOptions(.{}, .{ .max_cached_workflows = 0 }, "q", .{ .workflows = true, .activities = true, .nexus = false });
+}
+
+test "a single workflow slot is refused while the cache is on" {
+    const msg = "worker for task queue q: max_concurrent_workflow_task_executions is 1; it must be at least 2 while max_cached_workflows is above 0";
+    // Registration does not matter, as for the core's own rule.
+    for ([_]bool{ false, true }) |with_workflows| {
+        const registered: Worker.Registered = .{ .workflows = with_workflows, .activities = true, .nexus = false };
+        const refused = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1 },
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 1 },
+        };
+        for (refused) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered));
+            try testing.expectEqual(1, sink.records.items.len);
+            try testing.expectEqual(1, sink.countAt(.warn, msg, &.{}));
+        }
+        const accepted = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 0 },
+            .{ .max_concurrent_workflow_task_executions = 2 },
+            .{ .max_concurrent_workflow_task_executions = 2, .max_cached_workflows = 1 },
+        };
+        for (accepted) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered);
+            try testing.expectEqual(0, sink.records.items.len);
+        }
+    }
 }
 
 test "run returns InvalidOptions for an invalid option, before it uses the client" {
@@ -3915,6 +3960,7 @@ test "run returns InvalidOptions for an invalid option, before it uses the clien
         .{ .workflow_stack_size = 0 },
         .{ .max_concurrent_local_activity_executions = 0 },
         .{ .max_concurrent_workflow_task_executions = 0 },
+        .{ .max_concurrent_workflow_task_executions = 1 },
     };
     for (invalid) |options| {
         var w = try Worker.init(testing.allocator, testing.io, &client, "invalid", options);
