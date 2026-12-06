@@ -3099,6 +3099,91 @@ const StructFixtures = struct {
     const LedgerChanged = workflow.Def("Ledger", LedgerOf(false));
 };
 
+/// `converter.RawValue` as every kind of argument and result. Each payload has a custom
+/// encoding, data that isn't JSON or UTF-8, and a second metadata entry; its last bytes are a tag.
+const RawFixtures = struct {
+    const RawValue = converter.RawValue;
+    const encoding = "binary/custom";
+
+    fn payload(a: std.mem.Allocator, tag: u8) !converter.Payload {
+        var p = try converter.payloadWithEncoding(a, encoding, try a.dupe(u8, &.{ 0x00, 0xff, '{', tag }));
+        try p.metadata.append(a, .{ .key = "trace", .value = try a.dupe(u8, &.{ 0x01, 0xfe, tag }) });
+        return p;
+    }
+
+    fn metadataValue(p: converter.Payload, key: []const u8) ?[]const u8 {
+        for (p.metadata.items) |entry| if (std.mem.eql(u8, entry.key, key)) return entry.value;
+        return null;
+    }
+
+    /// Whether `p` is `payload(tag)` byte for byte, in any order of its metadata.
+    fn isPayload(tag: u8, p: converter.Payload) bool {
+        return p.metadata.items.len == 2 and
+            std.mem.eql(u8, metadataValue(p, converter.encoding_key) orelse return false, encoding) and
+            std.mem.eql(u8, metadataValue(p, "trace") orelse return false, &.{ 0x01, 0xfe, tag }) and
+            std.mem.eql(u8, p.data, &.{ 0x00, 0xff, '{', tag }) and
+            p.external_payloads.items.len == 0;
+    }
+
+    fn expectPayload(tag: u8, p: converter.Payload) !void {
+        try testing.expectEqual(@as(usize, 2), p.metadata.items.len);
+        try testing.expectEqualSlices(u8, encoding, metadataValue(p, converter.encoding_key).?);
+        try testing.expectEqualSlices(u8, &.{ 0x01, 0xfe, tag }, metadataValue(p, "trace").?);
+        try testing.expectEqualSlices(u8, &.{ 0x00, 0xff, '{', tag }, p.data);
+    }
+
+    /// Fails, not to be retried, unless it receives `payload('a')`; returns what it received.
+    fn echo(ctx: *activity.Context, v: RawValue) !RawValue {
+        if (!isPayload('a', v.payload))
+            return ctx.fail(.{ .message = "the activity received another payload", .type = "PayloadChanged", .non_retryable = true });
+        return v;
+    }
+    const Echo = activity.Def("RawEcho", echo);
+
+    const Put = workflow.SignalDef("put", fn (v: RawValue) void);
+    const Close = workflow.SignalDef("close", fn () void);
+    const Latest = workflow.QueryDef("latest", fn () RawValue);
+    const Store = workflow.UpdateDef("store", fn (v: RawValue) RawValue);
+
+    /// Passes its argument through `Echo` and returns the result, after `close`. Holds the
+    /// last value `put` or `store` gave it, which `latest` returns.
+    const Holder = struct {
+        held: RawValue = .{ .payload = .{} },
+        closed: bool = false,
+
+        pub const signals = .{ .put = Put, .close = Close };
+        pub const queries = .{ .latest = Latest };
+        pub const updates = .{ .store = Store };
+
+        pub fn run(h: *Holder, ctx: *workflow.Context, arg: RawValue) !RawValue {
+            const echoed = try ctx.executeActivity(Echo, .{
+                .start_to_close_timeout = .fromSeconds(10),
+                .retry_policy = .{ .maximum_attempts = 1 },
+            }, .{arg}).get();
+            try ctx.await(h, isClosed);
+            try ctx.await(ctx, workflow.Context.allHandlersFinished);
+            return echoed;
+        }
+        pub fn put(h: *Holder, v: RawValue) void {
+            h.held = v;
+        }
+        pub fn latest(h: *Holder) RawValue {
+            return h.held;
+        }
+        pub fn store(h: *Holder, v: RawValue) RawValue {
+            h.held = v;
+            return v;
+        }
+        pub fn close(h: *Holder) void {
+            h.closed = true;
+        }
+        fn isClosed(h: *Holder) bool {
+            return h.closed;
+        }
+    };
+    const Pass = workflow.Def("RawPass", Holder);
+};
+
 // An update handler whose local activity fails, and one that calls ctx.fail.
 const UpdateFailureFixtures = struct {
     fn chargeActivity(ctx: *activity.Context, amount: i64) !i64 {
@@ -8179,9 +8264,10 @@ test "client: query a workflow by a name known only at run time" {
 
 test "ActivityEnvironment hands the activity every payload of the previous attempt's heartbeat" {
     const S = struct {
-        fn resumeWork(ctx: *activity.Context) !void {
+        fn resumeWork(ctx: *activity.Context, retried: bool) !void {
             const details = ctx.encodedHeartbeatDetails();
-            if (!ctx.hasHeartbeatDetails()) return testing.expectEqual(@as(usize, 0), details.len());
+            try testing.expectEqual(retried, ctx.hasHeartbeatDetails());
+            if (!retried) return testing.expectEqual(@as(usize, 0), details.len());
             try testing.expectEqual(@as(usize, 3), details.len());
             try testing.expectEqual(@as(i64, 5), try details.get(i64, ctx.allocator(), 0));
             try testing.expectEqualStrings("cursor-9", try details.get([]const u8, ctx.allocator(), 1));
@@ -8195,10 +8281,10 @@ test "ActivityEnvironment hands the activity every payload of the previous attem
     const a = arena.allocator();
 
     var env: ActivityEnvironment = .init(testing.io);
-    try env.executeActivity(S.Resume, .{}, a);
+    try env.executeActivity(S.Resume, .{false}, a);
     const previous = try converter.toPayloads(a, .{ @as(i64, 5), @as([]const u8, "cursor-9"), true });
     env.heartbeat_details = previous.items;
-    try env.executeActivity(S.Resume, .{}, a);
+    try env.executeActivity(S.Resume, .{true}, a);
 }
 
 test "client: signal a running workflow; signaling an unknown or closed one is NotFound" {
@@ -8445,6 +8531,28 @@ test "WorkflowEnvironment: a struct workflow's declared handlers take signal-wit
         var run = try env.client.getWorkflow([]const u8, options.id, accepted.run_id);
         defer run.deinit();
         try testing.expectEqualStrings("cy: Hello dee! (limit 25)", try env.getResult(StructFixtures.Ledger, &run, a, null));
+    }
+}
+
+test "WorkflowEnvironment: a RawValue passes byte for byte through a workflow, an activity, a signal, a query and an update" {
+    for (env_kinds) |kind| {
+        const env = try startEnv(kind);
+        defer env.deinit();
+        try env.registerWorkflow(RawFixtures.Pass);
+        try env.registerActivity(RawFixtures.Echo);
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var run = try env.startWorkflow(RawFixtures.Pass, .{ .task_queue = "" }, .{converter.RawValue{ .payload = try RawFixtures.payload(a, 'a') }});
+        defer run.deinit();
+        try env.signalWorkflow(RawFixtures.Put, run.id, .{converter.RawValue{ .payload = try RawFixtures.payload(a, 's') }});
+        try RawFixtures.expectPayload('s', (try env.queryWorkflow(RawFixtures.Latest, a, run.id, .{})).payload);
+        const stored = try env.updateWorkflow(RawFixtures.Store, a, run.id, .{converter.RawValue{ .payload = try RawFixtures.payload(a, 'u') }}, null);
+        try RawFixtures.expectPayload('u', stored.payload);
+        try RawFixtures.expectPayload('u', (try env.queryWorkflow(RawFixtures.Latest, a, run.id, .{})).payload);
+        try env.signalWorkflow(RawFixtures.Close, run.id, .{});
+        try RawFixtures.expectPayload('a', (try env.getResult(RawFixtures.Pass, &run, a, null)).payload);
     }
 }
 
@@ -9452,6 +9560,9 @@ test "client: standalone activities run without a workflow; get, describe, cance
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the activities that hold, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -9481,7 +9592,7 @@ test "client: standalone activities run without a workflow; get, describe, cance
     try testing.expectEqualStrings("nothing to charge", empty.failure().?.message);
     try testing.expectEqualStrings("EmptyCharge", failure_mod.applicationType(empty.failure().?.*).?);
 
-    const hold: client_mod.StartActivityOptions = .{ .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(2), .id_conflict_policy = .fail };
+    const hold: client_mod.StartActivityOptions = .{ .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .id_conflict_policy = .fail };
     var canceled = try c.executeActivity(StandaloneFixtures.Hold, blk: {
         var o = hold;
         o.id = "hold-cancel";
@@ -9673,6 +9784,9 @@ test "client: a standalone activity starts with a delay, a priority and a summar
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the activities that hold, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -9718,7 +9832,7 @@ test "client: a standalone activity starts with a delay, a priority and a summar
     try testing.expectEqual(@as(?Io.Duration, null), zeroed_d.start_delay);
     try testing.expect(zeroed_d.priority == null);
 
-    const hold: client_mod.StartActivityOptions = .{ .id = "attach", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(2), .id_conflict_policy = .use_existing };
+    const hold: client_mod.StartActivityOptions = .{ .id = "attach", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .id_conflict_policy = .use_existing };
     var first = try c.executeActivity(StandaloneFixtures.Hold, hold, .{});
     defer first.deinit();
     errdefer first.terminate("test failed") catch {};
@@ -9926,13 +10040,16 @@ test "client: cancelling a standalone activity while its pause reaches the runni
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(PauseThenCancelFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the held activity, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const c = &env.client;
 
-    var held = try c.executeActivity(PauseThenCancelFixtures.Hold, .{ .id = "pause-then-cancel", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(5) }, .{});
+    var held = try c.executeActivity(PauseThenCancelFixtures.Hold, .{ .id = "pause-then-cancel", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60) }, .{});
     defer held.deinit();
     errdefer held.terminate("test failed") catch {};
     try StandaloneFixtures.waitUntilStarted(&held, a);

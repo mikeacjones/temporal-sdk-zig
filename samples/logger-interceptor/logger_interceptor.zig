@@ -97,30 +97,29 @@ const ActivityOutbound = struct {
 };
 
 /// `t` as an RFC 3339 UTC time to the second, such as `2026-11-12T09:30:00Z`, in `arena`.
-pub fn rfc3339(arena: Allocator, t: std.Io.Timestamp) error{OutOfMemory}![]const u8 {
-    const epoch = std.time.epoch;
-    const seconds: epoch.EpochSeconds = .{ .secs = @intCast(@max(0, @divFloor(t.nanoseconds, std.time.ns_per_s))) };
-    const year_day = seconds.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const day_seconds = seconds.getDaySeconds();
-    return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        year_day.year,
-        month_day.month.numeric(),
-        @as(u6, month_day.day_index) + 1,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
-    });
+/// `error.OutOfRange` outside the years 0001 to 9999.
+pub fn rfc3339(arena: Allocator, t: std.Io.Timestamp) error{ OutOfMemory, OutOfRange }![]const u8 {
+    const seconds: std.Io.Timestamp = .{ .nanoseconds = @divFloor(t.nanoseconds, std.time.ns_per_s) * std.time.ns_per_s };
+    var buf: [temporal.converter.timestamp_text_max]u8 = undefined;
+    return arena.dupe(u8, try temporal.converter.formatTimestamp(seconds, &buf));
 }
 
 /// The worker's workflow fields: `WorkflowStartTime`, when the run started.
 pub fn workflowStartTime(ctx: *workflow.Context, logger: log.Logger, arena: Allocator) error{OutOfMemory}!log.Logger {
     const start = ctx.info().start_time orelse return logger;
-    return logger.with(arena, .{ .WorkflowStartTime = try rfc3339(arena, start) });
+    const text = rfc3339(arena, start) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfRange => return logger,
+    };
+    return logger.with(arena, .{ .WorkflowStartTime = text });
 }
 
 /// The worker's activity fields: `ActivityStartTime`, when the attempt started.
 pub fn activityStartTime(ctx: *activity.Context, logger: log.Logger, arena: Allocator) error{OutOfMemory}!log.Logger {
     const start = ctx.info().started_time orelse return logger;
-    return logger.with(arena, .{ .ActivityStartTime = try rfc3339(arena, start) });
+    const text = rfc3339(arena, start) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfRange => return logger,
+    };
+    return logger.with(arena, .{ .ActivityStartTime = text });
 }

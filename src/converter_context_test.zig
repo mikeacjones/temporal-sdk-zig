@@ -756,3 +756,98 @@ test "a codec that refuses another context accepts a by-ID completion, failure a
     try testing.expectEqualStrings("failed by ID", try runById(env, a, "fail", Finish.fail));
     try testing.expectEqualStrings("heartbeated by ID", try runById(env, a, "heartbeat", Finish.heartbeat));
 }
+
+const ByTokenFixtures = struct {
+    /// The task token of the first attempt of `wait`, for the test to finish it by.
+    const published = struct {
+        var started: std.Io.Event = .unset;
+        var token_buf: [1024]u8 = undefined;
+        var token: []const u8 = "";
+    };
+
+    /// Hands its task token to the test and leaves the activity for the client to complete.
+    /// A retry returns the details the client heartbeated, as this worker decodes them.
+    fn wait(ctx: *activity.Context) ![]const u8 {
+        const info = ctx.info();
+        if (info.attempt > 1) return ctx.heartbeatDetails([]const u8);
+        published.token = try ByIdFixtures.published.keep(&published.token_buf, info.task_token);
+        published.started.set(ctx.io());
+        return ctx.completeAsync();
+    }
+    const Wait = activity.Def("SignedTokenWait", wait);
+
+    /// As `ByIdFixtures.flow`, with `Wait`.
+    fn flow(ctx: *workflow.Context, mode: []const u8) ![]const u8 {
+        const retries: workflow.RetryPolicy = if (std.mem.eql(u8, mode, "heartbeat"))
+            .{ .initial_interval = .fromMilliseconds(100), .maximum_attempts = 2 }
+        else
+            .{ .maximum_attempts = 1 };
+        const future = ctx.executeActivity(Wait, .{ .start_to_close_timeout = .fromSeconds(60), .retry_policy = retries }, .{});
+        return future.get() catch |err| switch (err) {
+            error.ActivityFailed => {
+                if (!std.mem.eql(u8, mode, "fail")) return err;
+                const info = failure_mod.rootCause(future.failure().?).failure_info orelse return error.NoFailureInfo;
+                const details = info.application_failure_info.details orelse return error.NoFailureDetails;
+                return converter.fromPayload([]const u8, ctx.allocator(), details.payloads.items[0]);
+            },
+            else => err,
+        };
+    }
+    const Flow = workflow.Def("SignedTokenFlow", flow);
+};
+
+/// `runById` for a client call by the activity's task token.
+fn runByToken(env: *WorkflowEnvironment, a: Allocator, mode: []const u8, finish: *const fn (*client_mod.Client, []const u8) anyerror!void) ![]const u8 {
+    SigningCodec.mismatch.reset();
+    ByTokenFixtures.published.started.reset();
+    const id = try std.fmt.allocPrint(a, "converter-by-token-{s}", .{mode});
+    var run = try env.startWorkflow(ByTokenFixtures.Flow, .{ .id = id, .task_queue = "" }, .{mode});
+    defer run.deinit();
+    var watcher = try testing.io.concurrent(ByIdFixtures.watch, .{ &env.client, testing.io, run.id, run.run_id });
+    defer {
+        SigningCodec.mismatch.wake.set(testing.io);
+        watcher.await(testing.io);
+    }
+    try ByTokenFixtures.published.started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
+    try finish(&env.client, ByTokenFixtures.published.token);
+    const result = run.get(a) catch |err| {
+        try SigningCodec.mismatch.expectNone();
+        return err;
+    };
+    try SigningCodec.mismatch.expectNone();
+    return result;
+}
+
+test "a codec that refuses another context accepts a task token completion, failure and heartbeat from the server's own token" {
+    const codecs = [_]converter.PayloadCodec{SigningCodec.codec()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .codecs = &codecs });
+    defer env.deinit();
+    try env.registerWorkflow(ByTokenFixtures.Flow);
+    try env.registerActivity(ByTokenFixtures.Wait);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Finish = struct {
+        fn complete(client: *client_mod.Client, token: []const u8) anyerror!void {
+            try client.completeActivity(token, @as([]const u8, "completed by token"));
+        }
+
+        fn fail(client: *client_mod.Client, token: []const u8) anyerror!void {
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const detail = try converter.toPayload(scratch.allocator(), @as([]const u8, "failed by token"));
+            try client.failActivity(token, .{ .message = "refused", .non_retryable = true, .details = &.{detail} });
+        }
+
+        fn heartbeat(client: *client_mod.Client, token: []const u8) anyerror!void {
+            _ = try client.recordActivityHeartbeat(token, @as([]const u8, "heartbeated by token"));
+            try client.failActivity(token, .{ .message = "try again" });
+        }
+    };
+    // The server's token carries no workflow type, while the workflow's worker decodes the
+    // activity's result with its run's type: the client's context must agree with it.
+    try testing.expectEqualStrings("completed by token", try runByToken(env, a, "complete", Finish.complete));
+    try testing.expectEqualStrings("failed by token", try runByToken(env, a, "fail", Finish.fail));
+    try testing.expectEqualStrings("heartbeated by token", try runByToken(env, a, "heartbeat", Finish.heartbeat));
+}

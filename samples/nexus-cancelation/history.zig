@@ -76,20 +76,19 @@ pub fn operations(arena: std.mem.Allocator, history: History) ![]Operation {
 /// `NotCancelRequested` if no cancellation was requested, `NotEndedCanceled` if it didn't end
 /// canceled (or hasn't ended). `arena` holds scratch memory.
 pub fn cleanupAfterCancel(arena: std.mem.Allocator, history: History) error{ NotCancelRequested, NotEndedCanceled, OutOfMemory }!std.Io.Duration {
-    const Timer = struct { id: []const u8, ms: i64 };
+    const Timer = struct { id: []const u8, timeout: std.Io.Duration };
     var cancel_requested = false;
     var timers: std.ArrayList(Timer) = .empty;
-    var cleanup_ms: i64 = 0;
+    var cleanup: std.Io.Duration = .zero;
     for (history.events.items) |event| switch (event.attributes orelse continue) {
         .workflow_execution_cancel_requested_event_attributes => cancel_requested = true,
         .timer_started_event_attributes => |a| if (cancel_requested) {
-            const timeout = a.start_to_fire_timeout orelse continue;
-            try timers.append(arena, .{ .id = a.timer_id, .ms = timeout.seconds * std.time.ms_per_s + @divTrunc(timeout.nanos, std.time.ns_per_ms) });
+            try timers.append(arena, .{ .id = a.timer_id, .timeout = temporal.converter.durationFromProto(a.start_to_fire_timeout) orelse continue });
         },
         .timer_fired_event_attributes => |a| for (timers.items) |t| {
-            if (std.mem.eql(u8, t.id, a.timer_id)) cleanup_ms += t.ms;
+            if (std.mem.eql(u8, t.id, a.timer_id)) cleanup.nanoseconds += t.timeout.nanoseconds;
         },
-        .workflow_execution_canceled_event_attributes => return if (cancel_requested) .fromMilliseconds(cleanup_ms) else error.NotCancelRequested,
+        .workflow_execution_canceled_event_attributes => return if (cancel_requested) cleanup else error.NotCancelRequested,
         else => {},
     };
     return if (cancel_requested) error.NotEndedCanceled else error.NotCancelRequested;

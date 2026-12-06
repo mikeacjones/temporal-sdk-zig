@@ -61,8 +61,6 @@ pub const NexusCodec = struct {
     /// with different contexts each use their own key.
     pub fn codec(c: *const NexusCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(c), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -83,14 +81,6 @@ pub const NexusCodec = struct {
             return .{ .key = &e.key, .endpoint = e.endpoint, .compress = e.compress };
         log.warn("no key is configured for Nexus endpoint \"{s}\" (operation \"{s}\" of service \"{s}\")", .{ nexus.endpoint, nexus.operation, nexus.service });
         return error.CodecFailed;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) converter.CodecError![]Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
-    }
-
-    fn decode(ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) converter.CodecError![]Payload {
-        return decodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 
     /// Each payload is (compressed, for an endpoint that says so, then) serialized whole and

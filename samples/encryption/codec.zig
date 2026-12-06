@@ -43,8 +43,6 @@ pub const EncryptionCodec = struct {
     /// from several threads at once.
     pub fn codec(e: *const EncryptionCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(e), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -53,10 +51,6 @@ pub const EncryptionCodec = struct {
     fn keyFor(e: *const EncryptionCodec, id: []const u8) ?*const [Aes256Gcm.key_length]u8 {
         for (e.keys) |*k| if (std.mem.eql(u8, k.id, id)) return &k.bytes;
         return null;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) converter.CodecError![]Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 
     /// Each payload is serialized whole (data and metadata) and replaced by a payload of
@@ -88,13 +82,9 @@ pub const EncryptionCodec = struct {
         return out;
     }
 
-    fn decodeWithContext(ptr: *anyopaque, arena: Allocator, io: Io, _: *const converter.Context, payloads: []const Payload) converter.CodecError![]Payload {
-        return decode(ptr, arena, io, payloads);
-    }
-
     /// Decrypts `binary/encrypted` payloads with the key their metadata names and passes the
     /// others through.
-    fn decode(ptr: *anyopaque, arena: Allocator, _: Io, payloads: []const Payload) converter.CodecError![]Payload {
+    fn decodeWithContext(ptr: *anyopaque, arena: Allocator, _: Io, _: *const converter.Context, payloads: []const Payload) converter.CodecError![]Payload {
         const e: *const EncryptionCodec = @ptrCast(@alignCast(ptr));
         const out = try arena.dupe(Payload, payloads);
         for (out, 0..) |*p, i| {

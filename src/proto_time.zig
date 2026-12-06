@@ -124,15 +124,51 @@ pub fn timestampToProto(t: ?std.Io.Timestamp) ?pb.Timestamp {
     };
 }
 
-/// The protobuf value as std.Io's type, or null for null. Exact, with no range check: i64
-/// seconds times 10^9 plus i32 nanos always fits i96, so this never fails or panics,
-/// whatever the server or core sends.
+/// `d` as a protobuf Duration, or null for null. `error.OutOfRange` when `d` is beyond
+/// `max_duration` or `min_duration` (±315,576,000,000 s and 999,999,999 ns); the bounds
+/// themselves convert. Exact otherwise, with no rounding: `seconds` and `nanos` carry the same
+/// sign (truncating division), so -1.5 s is `{ .seconds = -1, .nanos = -500_000_000 }`.
+/// Never panics. `durationToProto` is the clamping form.
+pub fn durationToProtoChecked(d: ?std.Io.Duration) error{OutOfRange}!?pb.Duration {
+    const v = d orelse return null;
+    if (v.nanoseconds < min_duration.nanoseconds or v.nanoseconds > max_duration.nanoseconds) return error.OutOfRange;
+    return durationToProto(v);
+}
+
+/// `t` as a protobuf Timestamp, or null for null. `error.OutOfRange` before
+/// 0001-01-01T00:00:00Z (`min_timestamp`) or after 9999-12-31T23:59:59.999999999Z
+/// (`max_timestamp`); the bounds themselves convert. Exact otherwise, with no rounding:
+/// `nanos` is in [0, 999_999_999] (floor division), so 0.5 s before 1970 is
+/// `{ .seconds = -1, .nanos = 500_000_000 }`. Never panics. `timestampToProto` is the
+/// clamping form.
+pub fn timestampToProtoChecked(t: ?std.Io.Timestamp) error{OutOfRange}!?pb.Timestamp {
+    const v = t orelse return null;
+    if (v.nanoseconds < min_timestamp.nanoseconds or v.nanoseconds > max_timestamp.nanoseconds) return error.OutOfRange;
+    return timestampToProto(v);
+}
+
+/// Writes `t` in UTC as RFC 3339: "YYYY-MM-DDTHH:MM:SSZ", with 3, 6 or 9 fraction digits
+/// when the nanoseconds are not zero (the fewest of those that is exact). The text is a slice
+/// of `buf`; nothing is allocated. `error.OutOfRange` before 0001-01-01T00:00:00Z
+/// (`min_timestamp`) or after 9999-12-31T23:59:59.999999999Z (`max_timestamp`).
+pub fn formatIoTimestamp(t: std.Io.Timestamp, buf: *[timestamp_text_max]u8) error{OutOfRange}![]const u8 {
+    if (t.nanoseconds < min_timestamp.nanoseconds or t.nanoseconds > max_timestamp.nanoseconds) return error.OutOfRange;
+    return formatTimestamp(timestampToProto(t).?, buf);
+}
+
+/// The protobuf value as std.Io's type, or null for null. Exact, with no rounding and no
+/// range check: i64 seconds times 10^9 plus i32 nanos always fits i96, so this never fails or
+/// panics, whatever the server or core sends. `seconds` and `nanos` are added as they are, so
+/// nanos outside [-999_999_999, 999_999_999] or of the opposite sign still give their sum:
+/// `{ .seconds = -1, .nanos = -500_000_000 }` is -1.5 s.
 pub fn durationFromProto(d: ?pb.Duration) ?std.Io.Duration {
     const v = d orelse return null;
     return .{ .nanoseconds = @as(i96, v.seconds) * std.time.ns_per_s + v.nanos };
 }
 
-/// See `durationFromProto`.
+/// The protobuf value as std.Io's type (nanoseconds since 1970-01-01T00:00:00Z), or null for
+/// null. Exact, with no rounding and no range check, as `durationFromProto`: a time before
+/// 0001-01-01 or nanos outside [0, 999_999_999] convert to their sum. Never fails or panics.
 pub fn timestampFromProto(t: ?pb.Timestamp) ?std.Io.Timestamp {
     const v = t orelse return null;
     return .{ .nanoseconds = @as(i96, v.seconds) * std.time.ns_per_s + v.nanos };
@@ -236,6 +272,36 @@ test "formatTimestamp refuses a Timestamp outside protobuf's range" {
     }) |t| try testing.expectError(error.OutOfRange, formatTimestamp(t, &buf));
 }
 
+fn expectFormatIo(want: []const u8, nanoseconds: i96) !void {
+    var buf: [timestamp_text_max]u8 = undefined;
+    try testing.expectEqualStrings(want, try formatIoTimestamp(.{ .nanoseconds = nanoseconds }, &buf));
+}
+
+test "formatIoTimestamp writes a std.Io.Timestamp as RFC 3339" {
+    const s: i96 = 1_596_069_003 * std.time.ns_per_s;
+    try expectFormatIo("1970-01-01T00:00:00Z", 0);
+    try expectFormatIo("2020-07-30T00:30:03Z", s);
+    try expectFormatIo("2020-07-30T00:30:03.082Z", s + 82_000_000);
+    try expectFormatIo("2020-07-30T00:30:03.082421Z", s + 82_421_000);
+    try expectFormatIo("2020-07-30T00:30:03.082421843Z", s + 82_421_843);
+    try expectFormatIo("2020-07-30T00:30:03.000000001Z", s + 1);
+    try expectFormatIo("1970-01-01T00:00:00.000000001Z", 1);
+    try expectFormatIo("1969-12-31T23:59:59.999999999Z", -1);
+    try expectFormatIo("1969-12-31T23:59:58.500Z", -1_500_000_000);
+    try expectFormatIo("0001-01-01T00:00:00Z", min_timestamp.nanoseconds);
+    try expectFormatIo("9999-12-31T23:59:59.999999999Z", max_timestamp.nanoseconds);
+}
+
+test "formatIoTimestamp refuses a std.Io.Timestamp outside protobuf's range" {
+    var buf: [timestamp_text_max]u8 = undefined;
+    for ([_]i96{
+        min_timestamp.nanoseconds - 1,
+        max_timestamp.nanoseconds + 1,
+        std.math.minInt(i96),
+        std.math.maxInt(i96),
+    }) |ns| try testing.expectError(error.OutOfRange, formatIoTimestamp(.{ .nanoseconds = ns }, &buf));
+}
+
 test "the protobuf Duration and Timestamp conversions clamp going out and are exact coming in" {
     // Durations clamp to protobuf's range, with seconds and nanos of the same sign.
     {
@@ -285,4 +351,47 @@ test "the protobuf Duration and Timestamp conversions clamp going out and are ex
         try testing.expectEqual(@as(i96, 1), positiveDurationFromProto(.{ .nanos = 1 }).?.nanoseconds);
         try testing.expectEqual(@as(?std.Io.Duration, null), positiveDurationFromProto(null));
     }
+}
+
+test "the strict conversions to protobuf refuse values beyond protobuf's range and keep the bounds" {
+    // Durations: exact, same-sign seconds and nanos, both bounds convert, one nanosecond beyond fails.
+    try testing.expectEqual(@as(?pb.Duration, null), try durationToProtoChecked(null));
+    try testing.expectEqual(pb.Duration{}, (try durationToProtoChecked(.zero)).?);
+    try testing.expectEqual(pb.Duration{ .seconds = 1, .nanos = 500_000_000 }, (try durationToProtoChecked(.fromMilliseconds(1500))).?);
+    try testing.expectEqual(pb.Duration{ .seconds = -1, .nanos = -500_000_000 }, (try durationToProtoChecked(.fromMilliseconds(-1500))).?);
+    try testing.expectEqual(pb.Duration{ .seconds = 0, .nanos = -1 }, (try durationToProtoChecked(.fromNanoseconds(-1))).?);
+    try testing.expectEqual(pb.Duration{ .seconds = max_duration_seconds, .nanos = 999_999_999 }, (try durationToProtoChecked(max_duration)).?);
+    try testing.expectEqual(pb.Duration{ .seconds = -max_duration_seconds, .nanos = -999_999_999 }, (try durationToProtoChecked(min_duration)).?);
+    try testing.expectError(error.OutOfRange, durationToProtoChecked(.{ .nanoseconds = max_duration.nanoseconds + 1 }));
+    try testing.expectError(error.OutOfRange, durationToProtoChecked(.{ .nanoseconds = min_duration.nanoseconds - 1 }));
+    try testing.expectError(error.OutOfRange, durationToProtoChecked(.{ .nanoseconds = std.math.maxInt(i96) }));
+    try testing.expectError(error.OutOfRange, durationToProtoChecked(.{ .nanoseconds = std.math.minInt(i96) }));
+
+    // Timestamps: floored nanos, both bounds convert, one nanosecond beyond fails.
+    try testing.expectEqual(@as(?pb.Timestamp, null), try timestampToProtoChecked(null));
+    try testing.expectEqual(pb.Timestamp{}, (try timestampToProtoChecked(.zero)).?);
+    try testing.expectEqual(pb.Timestamp{ .seconds = 1_709_208_000, .nanos = 5 }, (try timestampToProtoChecked(.{ .nanoseconds = 1_709_208_000 * std.time.ns_per_s + 5 })).?);
+    try testing.expectEqual(pb.Timestamp{ .seconds = -1, .nanos = 500_000_000 }, (try timestampToProtoChecked(.{ .nanoseconds = -500_000_000 })).?);
+    try testing.expectEqual(pb.Timestamp{ .seconds = -1, .nanos = 999_999_999 }, (try timestampToProtoChecked(.{ .nanoseconds = -1 })).?);
+    try testing.expectEqual(pb.Timestamp{ .seconds = min_timestamp_seconds }, (try timestampToProtoChecked(min_timestamp)).?);
+    try testing.expectEqual(pb.Timestamp{ .seconds = max_timestamp_seconds, .nanos = 999_999_999 }, (try timestampToProtoChecked(max_timestamp)).?);
+    try testing.expectError(error.OutOfRange, timestampToProtoChecked(.{ .nanoseconds = min_timestamp.nanoseconds - 1 }));
+    try testing.expectError(error.OutOfRange, timestampToProtoChecked(.{ .nanoseconds = max_timestamp.nanoseconds + 1 }));
+    try testing.expectError(error.OutOfRange, timestampToProtoChecked(.{ .nanoseconds = std.math.maxInt(i96) }));
+    try testing.expectError(error.OutOfRange, timestampToProtoChecked(.{ .nanoseconds = std.math.minInt(i96) }));
+}
+
+test "the conversions round-trip negative and boundary values exactly" {
+    for ([_]i96{ 0, 1, -1, -1_500_000_000, 1_500_000_000, max_duration.nanoseconds, min_duration.nanoseconds }) |ns| {
+        const d: std.Io.Duration = .{ .nanoseconds = ns };
+        try testing.expectEqual(d, durationFromProto((try durationToProtoChecked(d)).?).?);
+    }
+    // 1969-12-31T23:59:59.5Z and 1900-01-01T00:00:00.000000001Z, before the epoch.
+    for ([_]i96{ 0, -500_000_000, -2_208_988_800 * std.time.ns_per_s + 1, min_timestamp.nanoseconds, max_timestamp.nanoseconds }) |ns| {
+        const t: std.Io.Timestamp = .{ .nanoseconds = ns };
+        try testing.expectEqual(t, timestampFromProto((try timestampToProtoChecked(t)).?).?);
+    }
+    try testing.expectEqual(@as(i96, -2_208_988_800 * std.time.ns_per_s), timestampFromProto(.{ .seconds = -2_208_988_800 }).?.nanoseconds);
+    try testing.expectEqual(@as(i96, -1_500_000_000), durationFromProto(.{ .seconds = -1, .nanos = -500_000_000 }).?.nanoseconds);
+    try testing.expectEqual(@as(i96, -500_000_000), durationFromProto(.{ .seconds = -1, .nanos = 500_000_000 }).?.nanoseconds);
 }

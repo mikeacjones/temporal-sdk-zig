@@ -17,6 +17,9 @@ const Io = std.Io;
 
 ptr: *c.TemporalCoreConnection,
 runtime: Runtime,
+/// The connection's retry policy, for calls whose retries are driven here
+/// (`CallOptions.no_retry_on`). Written once when the connection is made.
+retry: Options.Retry = .{},
 
 /// The client name and version sent to the server (as the `client-name` and
 /// `client-version` headers) unless the options name others.
@@ -235,7 +238,7 @@ pub fn connect(gpa: Allocator, io: Io, runtime: Runtime, options: Options, failu
         return error.ConnectFailed;
     };
     if (result.fail) |f| f.deinit();
-    return .{ .ptr = conn, .runtime = runtime };
+    return .{ .ptr = conn, .runtime = runtime, .retry = options.retry orelse .{} };
 }
 
 /// A connection the core is making, which any number of threads may wait for, each until
@@ -263,6 +266,7 @@ pub const Connecting = struct {
     taken: bool = false,
     io: Io,
     runtime: Runtime,
+    retry: Options.Retry,
 
     /// The callback stored its result.
     const done: u32 = 1;
@@ -287,7 +291,7 @@ pub const Connecting = struct {
         var core: CoreOptions = undefined;
         try core.init(arena_state.allocator(), options);
         const self = try allocator.create(Connecting);
-        self.* = .{ .io = io, .runtime = runtime };
+        self.* = .{ .io = io, .runtime = runtime, .retry = options.retry orelse .{} };
         handToCore(self);
         c.temporal_core_client_connect(runtime.ptr, &core.connection, self, onConnecting);
         return self;
@@ -385,7 +389,7 @@ pub const Connecting = struct {
         if (self.taken) return null;
         const p = self.conn orelse return null;
         self.taken = true;
-        return .{ .ptr = p, .runtime = self.runtime };
+        return .{ .ptr = p, .runtime = self.runtime, .retry = self.retry };
     }
 
     /// Why a done attempt failed: the core's message. Valid until the last `unref`.
@@ -530,6 +534,12 @@ pub const Service = enum {
 pub const CallOptions = struct {
     /// Retry retryable failures with the connection's retry policy.
     retry: bool = false,
+    /// Only read with `retry`. Called for each failed attempt whose status the retry policy
+    /// would retry; returning true returns that failure to the caller at once instead. With
+    /// it set, the attempts are driven from Zig with the connection's `Options.Retry`,
+    /// because the core's C API carries only the bool. `message` is borrowed for the call.
+    /// Must be safe to call from any thread.
+    no_retry_on: ?*const fn (status_code: u32, message: []const u8) bool = null,
     metadata: []const bytes.MetadataEntry = &.{},
     binary_metadata: []const bytes.MetadataEntry = &.{},
     /// 0 means no timeout.
@@ -556,8 +566,118 @@ pub const CallError = error{ OutOfMemory, InvalidOptions, Canceled, RpcFailed };
 
 /// Calls `rpc` (for example "GetSystemInfo") on `service` with a serialized request and
 /// returns the serialized response, allocated with `gpa`. On `error.RpcFailed`, `failure`
-/// (if given) receives the status. Canceling the calling task cancels the call in the core.
+/// (if given) receives the last attempt's status. Canceling the calling task cancels the
+/// call in the core, or the wait between two attempts.
 pub fn call(
+    conn: Connection,
+    gpa: Allocator,
+    io: Io,
+    service: Service,
+    rpc: []const u8,
+    request: []const u8,
+    options: CallOptions,
+    failure: ?*?RpcFailure,
+) CallError![]u8 {
+    const no_retry_on = options.no_retry_on orelse return conn.callOnce(gpa, io, service, rpc, request, options, failure);
+    if (!options.retry) return conn.callOnce(gpa, io, service, rpc, request, options, failure);
+
+    // The core's retry handler (crates/client/src/retry.rs, `TonicErrorHandler::handle`),
+    // with the predicate it applies to `NoRetryOnMatching` calls.
+    var once = options;
+    once.retry = false;
+    const started = Io.Timestamp.now(io, .awake);
+    var attempt: usize = 1;
+    var throttled: u32 = 0;
+    while (true) : (attempt += 1) {
+        var last: ?RpcFailure = null;
+        const response = conn.callOnce(gpa, io, service, rpc, request, once, &last) catch |err| switch (err) {
+            error.RpcFailed => null,
+            else => return err,
+        };
+        if (response) |r| return r;
+        const f = last.?;
+        const delay_ns: ?u64 = delay: {
+            if (conn.retry.max_retries > 0 and attempt >= conn.retry.max_retries) break :delay null;
+            if (no_retry_on(f.status_code, f.message)) break :delay null;
+            if (!retryable(f.status_code, f.message)) break :delay null;
+            var random: [2]u64 = undefined;
+            io.random(std.mem.sliceAsBytes(&random));
+            const unit: [2]f64 = .{ unitInterval(random[0]), unitInterval(random[1]) };
+            // As in the core, the time limit is checked against the policy's wait alone.
+            const policy = nextDelay(conn.retry, attempt - 1, throttled, false, unit);
+            const elapsed = started.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds;
+            if (conn.retry.max_elapsed_time_ms > 0 and elapsed + policy > @as(i96, conn.retry.max_elapsed_time_ms) * std.time.ns_per_ms) break :delay null;
+            if (f.status_code != resource_exhausted) break :delay policy;
+            throttled +|= 1;
+            break :delay nextDelay(conn.retry, attempt - 1, throttled - 1, true, unit);
+        };
+        const ns = delay_ns orelse {
+            if (failure) |out| out.* = f else f.deinit(gpa);
+            return error.RpcFailed;
+        };
+        f.deinit(gpa);
+        io.sleep(.fromNanoseconds(ns), .awake) catch return error.Canceled;
+    }
+}
+
+const resource_exhausted = 8;
+
+/// The statuses the core retries (`RETRYABLE_ERROR_CODES`), less the RESOURCE_EXHAUSTED
+/// failures it forwards because the server answered with a message too large for the client.
+/// Status 0, a failure with no gRPC status, is never retried.
+fn retryable(status_code: u32, message: []const u8) bool {
+    return switch (status_code) {
+        2, 10, 11, 13, 14, 15 => true,
+        resource_exhausted => !messageTooLarge(message),
+        else => false,
+    };
+}
+
+/// Whether a RESOURCE_EXHAUSTED `message` is the client's own rejection of a response larger
+/// than it accepts.
+pub fn messageTooLarge(message: []const u8) bool {
+    for ([_][]const u8{
+        "grpc: received message larger than max",
+        "grpc: message after decompression larger than max",
+        "grpc: received message after decompression larger than max",
+    }) |prefix| {
+        if (std.mem.startsWith(u8, message, prefix)) return true;
+    }
+    return false;
+}
+
+/// The wait in nanoseconds before retry number `retries + 1`: the policy's exponential
+/// interval, jittered with `random[0]` in [0, 1). For a RESOURCE_EXHAUSTED failure
+/// (`throttle`), the larger of that and the core's throttle interval after `throttled`
+/// earlier throttled retries, jittered with `random[1]`.
+fn nextDelay(retry: Options.Retry, retries: usize, throttled: u32, throttle: bool, random: [2]f64) u64 {
+    const ms: f64 = std.time.ns_per_ms;
+    const policy = jittered(exponential(@as(f64, @floatFromInt(retry.initial_interval_ms)) * ms, retry.multiplier, @as(f64, @floatFromInt(retry.max_interval_ms)) * ms, retries), retry.randomization_factor, random[0]);
+    if (!throttle) return policy;
+    // RetryOptions::throttle_retry_policy.
+    return @max(policy, jittered(exponential(std.time.ns_per_s, 2, 10 * std.time.ns_per_s, throttled), 0.2, random[1]));
+}
+
+fn exponential(initial_ns: f64, multiplier: f64, max_ns: f64, retries: usize) f64 {
+    const grown = initial_ns * std.math.pow(f64, multiplier, @floatFromInt(retries));
+    return if (std.math.isNan(grown)) max_ns else @min(grown, max_ns);
+}
+
+/// The core's `jittered`: `base_ns` times a value in [1 - factor, 1 + factor], not below
+/// zero.
+fn jittered(base_ns: f64, factor: f64, random: f64) u64 {
+    const v = if (factor <= 0) base_ns else base_ns + factor * base_ns * (2 * random - 1);
+    const max: f64 = @floatFromInt(std.math.maxInt(u64));
+    if (!(v > 0)) return 0;
+    return if (v >= max) std.math.maxInt(u64) else @intFromFloat(v);
+}
+
+fn unitInterval(x: u64) f64 {
+    return @as(f64, @floatFromInt(x >> 11)) / (1 << 53);
+}
+
+/// One attempt of `call`; the core retries it when `options.retry` is set.
+fn callOnce(
     conn: Connection,
     gpa: Allocator,
     io: Io,
@@ -950,4 +1070,182 @@ test "Retry defaults are the core's default policy" {
     try testing.expectEqual(@as(u64, 5_000), r.max_interval_ms);
     try testing.expectEqual(@as(u64, 10_000), r.max_elapsed_time_ms);
     try testing.expectEqual(@as(usize, 10), r.max_retries);
+}
+
+/// Answers GetSystemInfo, and the calls after it with `statuses` in turn (0 is success, with
+/// `success` as the response; past the end, success), each failure's message naming the
+/// attempt. Sets `answered` after each.
+const ScriptedService = struct {
+    /// A ResetWorkflowExecutionResponse.
+    const success = "\x0a\x05run-2";
+
+    statuses: []const u32,
+    calls: std.atomic.Value(u32) = .init(0),
+    answered: std.Io.Event = .unset,
+    override: GrpcOverride = .{ .handle = handle },
+
+    fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
+        const s: *ScriptedService = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, req.rpc(), "GetSystemInfo")) return req.respond(testing.allocator, .{});
+        const i = s.calls.fetchAdd(1, .monotonic);
+        const status = if (i < s.statuses.len) s.statuses[i] else 0;
+        var buf: [32]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, "attempt {d}", .{i + 1}) catch unreachable;
+        req.respond(testing.allocator, .{ .status_code = status, .message = message, .proto = success });
+        s.answered.set(testing.io);
+    }
+
+    fn connect(s: *ScriptedService, rt: Runtime, retry: Options.Retry) !Connection {
+        s.override.ctx = s;
+        return Connection.connect(testing.allocator, testing.io, rt, .{
+            .target_url = "http://127.0.0.1:1",
+            .identity = "test@zig",
+            .grpc_override = &s.override,
+            .retry = retry,
+        }, null);
+    }
+};
+
+/// Exact millisecond waits, three attempts in all, no time limit.
+const fast_retry: Options.Retry = .{ .initial_interval_ms = 1, .randomization_factor = 0, .max_interval_ms = 2, .max_elapsed_time_ms = 0, .max_retries = 3 };
+
+fn neverStop(_: u32, _: []const u8) bool {
+    return false;
+}
+
+fn stopOnUnavailable(status_code: u32, _: []const u8) bool {
+    return status_code == 14;
+}
+
+test "a call with a retry predicate is retried from Zig on retryable statuses the predicate lets through" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var s: ScriptedService = .{ .statuses = &.{ 14, 13 } };
+    const conn = try s.connect(rt, fast_retry);
+    defer conn.deinit();
+    try testing.expectEqual(@as(u64, 3), conn.retry.max_retries);
+    const resp = try conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null);
+    defer testing.allocator.free(resp);
+    try testing.expectEqualStrings(ScriptedService.success, resp);
+    try testing.expectEqual(@as(u32, 3), s.calls.load(.monotonic));
+}
+
+test "a call with a retry predicate returns at once the failure the predicate stops on, and is not retried by the core" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var s: ScriptedService = .{ .statuses = &.{ 14, 14, 14 } };
+    const conn = try s.connect(rt, fast_retry);
+    defer conn.deinit();
+    var failure: ?RpcFailure = null;
+    defer if (failure) |f| f.deinit(testing.allocator);
+    try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = stopOnUnavailable }, &failure));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 14), failure.?.status_code);
+    try testing.expectEqualStrings("attempt 1", failure.?.message);
+}
+
+test "a call with a retry predicate is not retried after a status the core does not retry" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    // DEADLINE_EXCEEDED and CANCELLED; a RESOURCE_EXHAUSTED of a response too large.
+    for ([_]u32{ 4, 1 }) |status| {
+        var s: ScriptedService = .{ .statuses = &.{ status, status } };
+        const conn = try s.connect(rt, fast_retry);
+        defer conn.deinit();
+        try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null));
+        try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    }
+    try testing.expect(!retryable(8, "grpc: received message larger than max (5000 vs. 4000)"));
+    try testing.expect(retryable(8, "namespace rate limit exceeded"));
+    try testing.expect(!retryable(0, "transport error"));
+}
+
+test "a call with a retry predicate stops at the policy's attempt limit and returns the last failure" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var s: ScriptedService = .{ .statuses = &.{ 14, 14, 14, 14, 14 } };
+    const conn = try s.connect(rt, fast_retry);
+    defer conn.deinit();
+    var failure: ?RpcFailure = null;
+    defer if (failure) |f| f.deinit(testing.allocator);
+    try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, &failure));
+    try testing.expectEqual(@as(u32, 3), s.calls.load(.monotonic));
+    try testing.expectEqualStrings("attempt 3", failure.?.message);
+}
+
+test "a call with a retry predicate stops when the next wait would pass the policy's time limit" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var s: ScriptedService = .{ .statuses = &.{ 14, 14 } };
+    const conn = try s.connect(rt, .{ .initial_interval_ms = 60_000, .randomization_factor = 0, .max_interval_ms = 60_000, .max_elapsed_time_ms = 1_000, .max_retries = 0 });
+    defer conn.deinit();
+    try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+}
+
+test "a retry predicate is ignored without retry, and without one the core retries as before" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    {
+        var s: ScriptedService = .{ .statuses = &.{14} };
+        const conn = try s.connect(rt, fast_retry);
+        defer conn.deinit();
+        try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .no_retry_on = neverStop }, null));
+        try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    }
+    {
+        var s: ScriptedService = .{ .statuses = &.{14} };
+        const conn = try s.connect(rt, fast_retry);
+        defer conn.deinit();
+        const resp = try conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true }, null);
+        testing.allocator.free(resp);
+        try testing.expectEqual(@as(u32, 2), s.calls.load(.monotonic));
+    }
+}
+
+fn retriedCall(conn: Connection) CallError!void {
+    const resp = try conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null);
+    testing.allocator.free(resp);
+}
+
+test "canceling the calling task stops a call with a retry predicate while it waits to retry" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var s: ScriptedService = .{ .statuses = &.{ 14, 14 } };
+    const conn = try s.connect(rt, .{ .initial_interval_ms = 600_000, .randomization_factor = 0, .max_interval_ms = 600_000, .max_elapsed_time_ms = 0, .max_retries = 0 });
+    defer conn.deinit();
+    var task = try testing.io.concurrent(retriedCall, .{conn});
+    try s.answered.wait(testing.io);
+    try testing.expectError(error.Canceled, task.cancel(testing.io));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+}
+
+test "the wait before a retry grows by the multiplier up to the maximum, is jittered, and throttles RESOURCE_EXHAUSTED" {
+    const ms = std.time.ns_per_ms;
+    const r: Options.Retry = .{ .initial_interval_ms = 100, .randomization_factor = 0, .multiplier = 2, .max_interval_ms = 500 };
+    const mid: [2]f64 = .{ 0.5, 0.5 };
+    try testing.expectEqual(@as(u64, 100 * ms), nextDelay(r, 0, 0, false, mid));
+    try testing.expectEqual(@as(u64, 200 * ms), nextDelay(r, 1, 0, false, mid));
+    try testing.expectEqual(@as(u64, 400 * ms), nextDelay(r, 2, 0, false, mid));
+    try testing.expectEqual(@as(u64, 500 * ms), nextDelay(r, 3, 0, false, mid));
+    try testing.expectEqual(@as(u64, 500 * ms), nextDelay(r, 1000, 0, false, mid));
+
+    // The factor spreads the wait over [1 - f, 1 + f] of the interval.
+    var jit = r;
+    jit.randomization_factor = 0.5;
+    try testing.expectEqual(@as(u64, 50 * ms), nextDelay(jit, 0, 0, false, .{ 0, 0.5 }));
+    try testing.expectEqual(@as(u64, 100 * ms), nextDelay(jit, 0, 0, false, mid));
+    try testing.expectEqual(@as(u64, 0), nextDelay(.{ .initial_interval_ms = 100, .randomization_factor = 2 }, 0, 0, false, .{ 0, 0.5 }));
+
+    // RESOURCE_EXHAUSTED waits at least the throttle interval: 1 s, doubling, up to 10 s.
+    try testing.expectEqual(@as(u64, 1000 * ms), nextDelay(r, 0, 0, true, mid));
+    try testing.expectEqual(@as(u64, 2000 * ms), nextDelay(r, 5, 1, true, mid));
+    try testing.expectEqual(@as(u64, 10_000 * ms), nextDelay(r, 5, 9, true, mid));
+    try testing.expectEqual(@as(u64, 800 * ms), nextDelay(r, 0, 0, true, .{ 0.5, 0 }));
+    const slow: Options.Retry = .{ .initial_interval_ms = 30_000, .randomization_factor = 0, .max_interval_ms = 60_000 };
+    try testing.expectEqual(@as(u64, 30_000 * ms), nextDelay(slow, 0, 0, true, mid));
+
+    // Extreme policies don't overflow.
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), nextDelay(.{ .initial_interval_ms = std.math.maxInt(u64), .randomization_factor = 0, .max_interval_ms = std.math.maxInt(u64) }, 50, 0, false, mid));
+    try testing.expectEqual(@as(u64, 5_000 * ms), nextDelay(.{ .initial_interval_ms = 0, .randomization_factor = 0, .multiplier = std.math.inf(f64) }, 3, 0, false, mid));
 }

@@ -73,15 +73,22 @@ pub const Options = struct {
     /// `Worker.purgeWorkflowCache` empties the cache of a running worker.
     max_cached_workflows: u32 = 1000,
     /// How many workflow activations the worker processes at once, each on its own thread,
-    /// for different runs.
+    /// for different runs. Must be positive, and at least 2 while the cache is on
+    /// (`max_cached_workflows` above 0): the worker polls its task queue and its sticky queue,
+    /// and each open poll holds one of these slots, so with a single slot a task on one queue
+    /// waits behind the poll on the other. `run` returns `error.InvalidOptions` otherwise.
     max_concurrent_workflow_task_executions: usize = 100,
+    /// How many activities the worker runs at once, each on its own task; must be positive.
+    /// `run` returns `error.InvalidOptions` for 0.
     max_concurrent_activity_executions: usize = 100,
     /// How many local activities the worker runs at once, each on its own task: a fixed slot
     /// count, separate from `max_concurrent_activity_executions`. A local activity waits for a
-    /// free slot up to its `schedule_to_start_timeout`.
+    /// free slot up to its `schedule_to_start_timeout`. Must be positive; `run` returns
+    /// `error.InvalidOptions` for 0.
     max_concurrent_local_activity_executions: usize = 100,
     /// How many Nexus requests (starts and cancels of operations) the worker handles at
-    /// once, each on its own task. Only used with a registered Nexus service.
+    /// once, each on its own task. Only used with a registered Nexus service, but must be
+    /// positive either way; `run` returns `error.InvalidOptions` for 0.
     max_concurrent_nexus_task_executions: usize = 100,
     /// The slot suppliers that decide how many tasks of each kind run at once (`Tuner`).
     /// Null: fixed suppliers of the four `max_concurrent_*_executions` options, which a tuner
@@ -125,7 +132,11 @@ pub const Options = struct {
     identity: []const u8 = "",
     /// How long a workflow task may wait on this worker's sticky queue before the server
     /// times it out and hands it to any worker on the task queue, which replays the run from
-    /// its history. Must not be negative; counted in whole milliseconds.
+    /// its history. Must not be negative; counted in whole milliseconds. Zero, or anything
+    /// under 1 ms, is accepted: a sticky task that no sticky poller takes at once then goes
+    /// straight to the task queue, at the cost of a `WorkflowTaskTimedOut` event and a
+    /// replay on whichever worker takes it. A task a waiting sticky poller takes at once
+    /// still runs on this worker.
     sticky_schedule_to_start_timeout: Io.Duration = .fromSeconds(10),
     /// The most activities per second this worker starts from its task queue; it polls no
     /// more while starting another would go over. Null: no limit. Must be positive and finite.
@@ -1174,6 +1185,23 @@ pub const Worker = struct {
             sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ log_mod.escaped(task_queue), o.workflow_stack_size });
             return error.InvalidOptions;
         }
+        // The core's tuner would get `.fixed = 0` and never grant a slot: the worker would
+        // start and never run that kind of task, logging nothing.
+        inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+            if (@field(o, name) == 0) {
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " must be positive", .{log_mod.escaped(task_queue)});
+                return error.InvalidOptions;
+            }
+        }
+        // The core's own worker config validation refuses `max_outstanding_workflow_tasks < 2`
+        // with the cache on, but only when that count is set; this worker passes its slots
+        // through the tuner (`.fixed` in `coreOptions`) instead, which skips the rule. Each
+        // sticky or normal-queue poll takes a slot permit before its long poll, so with one
+        // slot a task on the other queue waits until the sticky or execution timeout.
+        if (o.max_cached_workflows > 0 and o.max_concurrent_workflow_task_executions < 2) {
+            sdk_log.print(.warn, "worker for task queue {f}: max_concurrent_workflow_task_executions is {d}; it must be at least 2 while max_cached_workflows is above 0", .{ log_mod.escaped(task_queue), o.max_concurrent_workflow_task_executions });
+            return error.InvalidOptions;
+        }
         if (o.sessions) |s| {
             if (s.max_concurrent_sessions == 0) {
                 sdk_log.print(.warn, "worker for task queue {f}: sessions.max_concurrent_sessions must be positive", .{log_mod.escaped(task_queue)});
@@ -2050,33 +2078,41 @@ pub const WorkflowRunner = struct {
         return .{ .completion = .{ .bytes = out.buffered(), .fallback = true } };
     }
 
-    /// Decodes `act`'s payloads with the codecs, in the context of its run: `cached` if the
-    /// run is cached. A run that isn't cached yet starts with this activation: its start
-    /// header is decoded first, without propagated values, so the rest is decoded with the
-    /// values the propagators extract from it, the same ones the workflow will see.
-    fn decodeActivation(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, cached: ?*const Instance, a: Allocator, io: Io) converter.CodecError!void {
-        try r.decodeActivationPayloads(act, cached, a, io);
+    /// The InitializeWorkflow job of a run's first activation, with its headers decoded.
+    const StartJob = struct {
+        index: usize,
+        headers: std.ArrayList(act_pb.InitializeWorkflow.HeadersEntry),
+    };
+
+    /// Decodes the start header of the InitializeWorkflow job at `index` with the codecs, in
+    /// the context of the run's ID and type and without propagated values: those come from
+    /// this header. The job itself is left as it is.
+    fn decodeStartHeader(r: *WorkflowRunner, act: *const act_pb.WorkflowActivation, index: usize, a: Allocator, io: Io) converter.CodecError!StartJob {
+        const init = &act.jobs.items[index].variant.?.initialize_workflow;
+        var headers = init.headers;
+        if (r.codecs.len > 0) try converter.decodeMessage(@TypeOf(headers), &headers, r.codecs, a, io, &.{ .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type });
+        return .{ .index = index, .headers = headers };
+    }
+
+    /// Decodes `act`'s payloads with the codecs, in the context of `inst`'s run. For the run's
+    /// first activation, `start` is its InitializeWorkflow job with the header already decoded
+    /// (`decodeStartHeader`) and `inst` was created with that header, so the rest is decoded
+    /// with the values the propagators extracted from it, the same ones the workflow sees.
+    fn decodeActivation(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, inst: *const Instance, start: ?StartJob, a: Allocator, io: Io) converter.CodecError!void {
+        try r.decodeActivationPayloads(act, inst, start, a, io);
         try failure_mod.decodeAttributes(act_pb.WorkflowActivation, act, a);
     }
 
-    fn decodeActivationPayloads(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, cached: ?*const Instance, a: Allocator, io: Io) converter.CodecError!void {
+    fn decodeActivationPayloads(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, inst: *const Instance, start: ?StartJob, a: Allocator, io: Io) converter.CodecError!void {
         if (r.codecs.len == 0) return;
-        if (cached) |inst| return codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.codecs, a, io, &runCodecContext(r.namespace, inst), .decode);
-        const index = for (act.jobs.items, 0..) |job, i| {
-            if (job.variant) |v| if (v == .initialize_workflow) break i;
-        } else return converter.decodeMessage(act_pb.WorkflowActivation, act, r.codecs, a, io, &.{ .namespace = r.namespace });
-        const init = &act.jobs.items[index].variant.?.initialize_workflow;
-        var context: converter.Context = .{ .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type };
-        var headers = init.headers;
-        try converter.decodeMessage(@TypeOf(headers), &headers, r.codecs, a, io, &context);
-        const values = try a.create(propagation.Values);
-        values.* = .init(a);
-        try propagation.extractAll(r.propagators, a, try .fromEntries(a, headers.items), values, "the workflow start");
-        context.values = values;
+        const s = start orelse return codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.codecs, a, io, &runCodecContext(r.namespace, inst), .decode);
+        const init = &act.jobs.items[s.index].variant.?.initialize_workflow;
+        // The run's info is set by the activation itself, so its identity comes from the job.
+        const context: converter.Context = .{ .values = &inst.propagated, .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type };
         init.headers = .empty;
         try converter.decodeMessage(act_pb.WorkflowActivation, act, r.codecs, a, io, &context);
         // Decoding copied the jobs; the header goes back into the copy.
-        act.jobs.items[index].variant.?.initialize_workflow.headers = headers;
+        act.jobs.items[s.index].variant.?.initialize_workflow.headers = s.headers;
     }
 
     /// Encodes the completion's payloads: an activity's, local activity's or child's start
@@ -2132,15 +2168,22 @@ pub const WorkflowRunner = struct {
         };
 
         const cached = r.acquire(act.run_id, io) catch return .{ .completion = try r.busyFailure(a, act.run_id) };
+        var start: ?StartJob = null;
         const inst = cached orelse blk: {
-            const init = for (act.jobs.items) |job| {
-                if (job.variant) |v| if (v == .initialize_workflow) break v.initialize_workflow;
+            const index = for (act.jobs.items, 0..) |job, i| {
+                if (job.variant) |v| if (v == .initialize_workflow) break i;
             } else return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "activation for a workflow run that is not cached and has no InitializeWorkflow job") };
+            const init = act.jobs.items[index].variant.?.initialize_workflow;
             const entry = r.workflows.get(init.workflow_type) orelse r.dynamic_workflow orelse {
                 const known = try registeredNames(a, r.workflows.*);
                 return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
             };
-            break :blk r.insert(act.run_id, init, entry, io) catch |err| switch (err) {
+            // Before the run exists, so a failure here leaves nothing cached.
+            start = r.decodeStartHeader(&act, index, a, io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled, error.CodecFailed => return .{ .completion = try decodeFailure(r.sdkLog(), a, act.run_id, err) },
+            };
+            break :blk r.insert(act.run_id, init, try .fromEntries(a, start.?.headers.items), entry, io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.RunBusy => return .{ .completion = try r.busyFailure(a, act.run_id) },
             };
@@ -2149,10 +2192,9 @@ pub const WorkflowRunner = struct {
         var abandoned = false;
         defer if (!abandoned) r.release(act.run_id, io);
 
-        r.decodeActivation(&act, cached, a, io) catch |err| switch (err) {
+        r.decodeActivation(&act, inst, start, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // The task fails and is retried; the workflow never sees undecoded payloads.
-            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err})) },
+            error.Canceled, error.CodecFailed => return .{ .completion = try decodeFailure(r.sdkLog(), a, act.run_id, err) },
         };
         const activated = switch (r.activateWatched(inst, &act, a, io, sender)) {
             .returned => |result| result,
@@ -2361,7 +2403,9 @@ pub const WorkflowRunner = struct {
 
     /// Creates an instance for a new run and caches it, busy. The instance is created outside
     /// the lock.
-    fn insert(r: *WorkflowRunner, run_id: []const u8, init: act_pb.InitializeWorkflow, entry: workflow.Registered, io: Io) error{ OutOfMemory, RunBusy }!*Instance {
+    /// `start_header` is the run's start header, decoded by the codecs; the instance extracts
+    /// the propagated values from it.
+    fn insert(r: *WorkflowRunner, run_id: []const u8, init: act_pb.InitializeWorkflow, start_header: converter.Header, entry: workflow.Registered, io: Io) error{ OutOfMemory, RunBusy }!*Instance {
         const inst = try Instance.create(r.gpa, entry, .{
             .task_queue = r.task_queue,
             .namespace = r.namespace,
@@ -2377,6 +2421,7 @@ pub const WorkflowRunner = struct {
             .metrics = r.metrics,
             .metrics_during_replay = r.metrics_during_replay,
             .send_versioning_behavior = r.send_versioning_behavior,
+            .start_header = start_header,
         });
         errdefer inst.destroy();
         const key = try r.gpa.dupe(u8, run_id);
@@ -2517,6 +2562,12 @@ fn commandCodecContext(inst: *const Instance, cmd: *const proto.coresdk.workflow
 /// The codec context of a cached run: its identity and the values `ctx.propagated()` returns.
 fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Context {
     return .{ .values = &inst.propagated, .namespace = namespace, .workflow_id = inst.info.workflow_id, .workflow_type = inst.info.workflow_type };
+}
+
+/// The task failure for an activation whose payloads the codecs could not decode. The task
+/// fails and is retried; the workflow never sees undecoded payloads.
+fn decodeFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, err: converter.CodecError) !done_pb.WorkflowActivationCompletion {
+    return taskFailure(sdk_log, a, run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err}));
 }
 
 fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
@@ -4459,6 +4510,7 @@ test "invalid worker options are rejected before the worker starts" {
     try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
 }
 
+<<<<<<< HEAD
 const PluginTest = struct {
     /// What the hooks did, in order: "<tag> configure", "<tag> in", "<tag> out".
     trace: std.ArrayList(u8) = .empty,
@@ -4608,6 +4660,60 @@ test "run runs inside the plugins' runWorker hooks, the first outermost, and a h
     defer arena.deinit();
     const records = try recorder.records(arena.allocator());
     try testing.expectEqualStrings("running the worker for task queue q failed: plugin \"a\" called next.run() a second time in its runWorker; call it at most once", records[records.len - 1].message);
+=======
+test "a zero slot count is rejected, and a count of one is accepted" {
+    inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+        // Registration does not matter: a 0 is refused even for a kind of task the worker
+        // will not poll.
+        for ([_]bool{ false, true }) |with_nexus| {
+            const registered: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = with_nexus };
+            var options: Options = .{};
+            @field(options, name) = 0;
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered));
+            try testing.expectEqual(1, sink.records.items.len);
+            try testing.expectEqual(1, sink.countAt(.warn, "worker for task queue q: " ++ name ++ " must be positive", &.{}));
+            @field(options, name) = 1;
+            // A single workflow slot needs the cache off; see "a single workflow slot is
+            // refused while the cache is on".
+            if (comptime std.mem.eql(u8, name, "max_concurrent_workflow_task_executions")) options.max_cached_workflows = 0;
+            try Worker.checkOptions(.{}, options, "q", registered);
+        }
+    }
+    // A zero cache size turns the cache off; it is not a slot count.
+    try Worker.checkOptions(.{}, .{ .max_cached_workflows = 0 }, "q", .{ .workflows = true, .activities = true, .nexus = false });
+}
+
+test "a single workflow slot is refused while the cache is on" {
+    const msg = "worker for task queue q: max_concurrent_workflow_task_executions is 1; it must be at least 2 while max_cached_workflows is above 0";
+    // Registration does not matter, as for the core's own rule.
+    for ([_]bool{ false, true }) |with_workflows| {
+        const registered: Worker.Registered = .{ .workflows = with_workflows, .activities = true, .nexus = false };
+        const refused = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1 },
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 1 },
+        };
+        for (refused) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered));
+            try testing.expectEqual(1, sink.records.items.len);
+            try testing.expectEqual(1, sink.countAt(.warn, msg, &.{}));
+        }
+        const accepted = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 0 },
+            .{ .max_concurrent_workflow_task_executions = 2 },
+            .{ .max_concurrent_workflow_task_executions = 2, .max_cached_workflows = 1 },
+        };
+        for (accepted) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered);
+            try testing.expectEqual(0, sink.records.items.len);
+        }
+    }
+>>>>>>> 337f23e5c629224949b198d3c74a609f4b4fc730
 }
 
 test "run returns InvalidOptions for an invalid option, before it uses the client" {
@@ -4621,6 +4727,9 @@ test "run returns InvalidOptions for an invalid option, before it uses the clien
         .{ .nexus_task_poller_behavior = .{ .autoscaling = .{ .initial = 101 } } },
         .{ .nonsticky_to_sticky_poll_ratio = std.math.nan(f32) },
         .{ .workflow_stack_size = 0 },
+        .{ .max_concurrent_local_activity_executions = 0 },
+        .{ .max_concurrent_workflow_task_executions = 0 },
+        .{ .max_concurrent_workflow_task_executions = 1 },
     };
     for (invalid) |options| {
         var w = try Worker.init(testing.allocator, testing.io, &client, "invalid", options);
@@ -5149,10 +5258,11 @@ test "max_activities_per_second also limits activities a workflow task asks to s
     try testing.expect(spread.nanoseconds >= Io.Duration.fromSeconds(2).nanoseconds);
 }
 
-test "a max_activities_per_second too small for the core's poll spacing is rejected or still runs the first activity" {
-    // One activity per 1e19 seconds passes the 2^64-second check, but the core adds the
-    // poll spacing to a monotonic instant with signed 64-bit seconds, which overflows from
-    // about 2^63 seconds: the core's activity poller panics, and no activity ever starts.
+test "a max_activities_per_second too small for the core's poll spacing is rejected" {
+    // One activity per 1e19 seconds is a poll spacing above the 2^61-second bound
+    // (`Worker.max_poll_spacing_seconds`). Accepted, the core would add two spacings to a
+    // monotonic instant of signed 64-bit seconds and its activity poller would panic, so
+    // `checkOptions` refuses it.
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
@@ -5170,20 +5280,9 @@ test "a max_activities_per_second too small for the core's poll spacing is rejec
         w.stop();
         running.await(testing.io) catch {};
     };
-    w.waitUntilRunning() catch |err| {
-        // Rejecting the rate up front fixes it too.
-        try testing.expectEqual(error.WorkerFailedToStart, err);
-        awaited = true;
-        try testing.expectError(error.InvalidOptions, running.await(testing.io));
-        return;
-    };
-
-    // Accepted, the limit spaces the polls after the first, which goes at once.
-    var run = try client.executeWorkflow(HelloTest.Hello, .{ .task_queue = "one-activity-per-1e19-seconds", .execution_timeout = .fromSeconds(10) }, .{"rate"});
-    defer run.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqualStrings("Hello rate!", try run.get(arena.allocator()));
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    awaited = true;
+    try testing.expectError(error.InvalidOptions, running.await(testing.io));
 }
 
 test "the smallest max_activities_per_second accepted still runs the first activity" {
@@ -5972,11 +6071,15 @@ const CancelTest = struct {
     }
     const WaitStarted = activity.Def("WaitStarted", waitStarted);
 
+    /// No heartbeat timeout: with one, the worker sends heartbeats 0.8 times that timeout
+    /// apart, and a heartbeat late by the remaining fifth on a loaded host times the attempt
+    /// out before its cancel reaches it. `start` sets the flush cadence instead.
     const beat_options: workflow.ActivityOptions = .{
         .start_to_close_timeout = .fromSeconds(60),
-        .heartbeat_timeout = .fromSeconds(2),
         .cancellation_type = .wait_cancellation_completed,
     };
+    /// How often the group's worker sends heartbeats, so a cancel reaches a beating activity quickly.
+    const heartbeat_flush: Io.Duration = .fromMilliseconds(100);
 
     /// Cancels `Beat` once it is running and returns its result, or "canceled".
     fn cancelBeat(ctx: *workflow.Context, ignore: bool) ![]const u8 {
@@ -5997,6 +6100,25 @@ const CancelTest = struct {
         return ctx.executeActivity(Beat, beat_options, .{false}).get();
     }
     const RunBeat = workflow.Def("RunBeat", runBeat);
+
+    /// Set by the test, or by `stop`, to let `HeldBeat` heartbeat again.
+    var held: Io.Event = .unset;
+
+    /// Heartbeats once, holds until `held` is set, then runs as `beat` does: a heartbeat
+    /// after a long gap, as a loaded host can send one.
+    fn heldBeat(ctx: *activity.Context) ![]const u8 {
+        started.set(ctx.io());
+        ctx.heartbeat({});
+        held.waitUncancelable(ctx.io());
+        return beat(ctx, false);
+    }
+    const HeldBeat = activity.Def("HeldBeat", heldBeat);
+
+    /// Runs `HeldBeat` with `beat_options`, as `runBeat` runs `Beat`.
+    fn runHeldBeat(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(HeldBeat, beat_options, .{}).get();
+    }
+    const RunHeldBeat = workflow.Def("RunHeldBeat", runHeldBeat);
 
     var release: Io.Event = .unset;
 
@@ -6020,6 +6142,7 @@ const CancelTest = struct {
         started = .unset;
         observed = .unset;
         release = .unset;
+        held = .unset;
         seen_reason = null;
         abandon.store(false, .release);
     }
@@ -6045,6 +6168,9 @@ const CancelTest = struct {
         try env.registerActivity(WaitStarted);
         try env.registerWorkflow(RunFinish);
         try env.registerActivity(Finish);
+        try env.registerWorkflow(RunHeldBeat);
+        try env.registerActivity(HeldBeat);
+        env.worker.options.default_heartbeat_throttle_interval = heartbeat_flush;
         return env;
     }
 
@@ -6072,6 +6198,7 @@ const CancelTest = struct {
         abandon.store(true, .release);
         release.set(testing.io);
         started.set(testing.io);
+        held.set(testing.io);
         env.deinit();
         testing.log_level = .warn;
     }
@@ -6123,6 +6250,33 @@ test "canceling a workflow cancels its heartbeating activity" {
     try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunBeat, &run, arena.allocator(), null));
     try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
     try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+}
+
+test "canceling a workflow cancels its heartbeating activity however late the activity's next heartbeat reaches the server" {
+    const env = try CancelTest.start();
+    defer CancelTest.stop(env);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var run = try env.startWorkflow(CancelTest.RunHeldBeat, CancelTest.run_options, .{});
+    defer run.deinit();
+    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
+    try CancelTest.waitFor(&CancelTest.started, "HeldBeat to start");
+    try env.client.cancelWorkflow(run.id, run.run_id, "testing activity cancellation");
+    // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
+    // 2 s heartbeat timeout `beat_options` once had: a workflow nobody polls for, with a 3 s
+    // execution timeout started after the first heartbeat, times out after any such timer.
+    const nobody_polls = try std.fmt.allocPrint(arena.allocator(), "{s}-unpolled", .{env.task_queue});
+    var outlast = try env.startWorkflow(CancelTest.RunFinish, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(3) }, .{});
+    defer outlast.deinit();
+    try testing.expectError(error.WorkflowTimedOut, env.getResult(CancelTest.RunFinish, &outlast, arena.allocator(), null));
+    // A failure from here on releases the attempt in `CancelTest.stop`.
+    CancelTest.held.set(testing.io);
+    try CancelTest.waitFor(&CancelTest.observed, "HeldBeat to see the cancel of its canceled workflow");
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunHeldBeat, &run, arena.allocator(), null));
+    try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
+    try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+    try testing.expectEqual(0, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT));
 }
 
 test "stopping the worker cancels running activities with reason worker_shutdown" {
@@ -7380,6 +7534,116 @@ test "the workflow runner hands codecs the run's propagated values and identity"
     for (want, recorder.calls.items) |w, got| try testing.expectEqualStrings(w, got);
     // The workflow saw the header decoded once, not dropped by the two-step decode.
     try testing.expectEqualStrings("acme", runner.runs.get("run-1").?.inst.propagated.get(ContextRecordingCodec.tenant).?);
+}
+
+/// `HeaderPropagator(ContextRecordingCodec.tenant)`, counting its extractions. Used from one
+/// thread.
+const CountingPropagator = struct {
+    extracts: usize = 0,
+
+    fn propagator(c: *CountingPropagator) propagation.ContextPropagator {
+        return .{ .ptr = c, .vtable = &.{ .inject = inject, .extract = extract } };
+    }
+
+    fn inject(_: ?*anyopaque, arena: Allocator, values: *const propagation.Values, header: *converter.HeaderWriter) error{OutOfMemory}!void {
+        return propagation.HeaderPropagator(ContextRecordingCodec.tenant).propagator.inject(arena, values, header);
+    }
+
+    fn extract(ptr: ?*anyopaque, arena: Allocator, header: converter.Header, values: *propagation.Values) converter.DecodeError!void {
+        const c: *CountingPropagator = @ptrCast(@alignCast(ptr.?));
+        c.extracts += 1;
+        return propagation.HeaderPropagator(ContextRecordingCodec.tenant).propagator.extract(arena, header, values);
+    }
+};
+
+test "the workflow runner extracts a run's start header once on its first activation, with or without codecs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, CodecContextTest.Echo.workflow_name, CodecContextTest.Echo.registered);
+
+    for ([_]bool{ false, true }) |with_codecs| {
+        var recorder: ContextRecordingCodec = .{ .arena = a };
+        const codecs = [_]converter.PayloadCodec{recorder.codec()};
+        var counter: CountingPropagator = .{};
+        const propagators = [_]propagation.ContextPropagator{counter.propagator()};
+        var runner: WorkflowRunner = .{
+            .gpa = testing.allocator,
+            .workflows = &workflows,
+            .task_queue = "tq",
+            .namespace = "ns",
+            .stack_size = 256 * 1024,
+            .codecs = if (with_codecs) &codecs else &.{},
+            .propagators = &propagators,
+        };
+        defer runner.deinit();
+
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+        init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
+        try init.headers.append(a, .{ .key = "tenant", .value = try converter.toPayload(a, @as([]const u8, "acme")) });
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try act.encode(&bytes.writer, a);
+
+        const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+        try testing.expect(completion.status.?.successful.commands.items[0].variant.? == .complete_workflow_execution);
+        try testing.expectEqual(@as(usize, 1), counter.extracts);
+        const inst = runner.runs.get("run-1").?.inst;
+        try testing.expectEqualStrings("acme", inst.propagated.get(ContextRecordingCodec.tenant).?);
+        try testing.expectEqualStrings("acme", (try inst.header.value([]const u8, a, "tenant")).?);
+        if (with_codecs) {
+            // The arguments were decoded with the values the run extracted.
+            try testing.expectEqualStrings("decode tenant=acme ns/Echo/wf-1", recorder.calls.items[1]);
+        } else {
+            try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
+        }
+    }
+}
+
+test "the workflow runner fails the task and caches nothing when the codecs cannot decode a new run's start header" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, CodecContextTest.Echo.workflow_name, CodecContextTest.Echo.registered);
+    const Failing = struct {
+        fn decode(_: *anyopaque, _: Allocator, _: Io, _: []const converter.Payload) converter.CodecError![]converter.Payload {
+            return error.CodecFailed;
+        }
+        fn encode(_: *anyopaque, arena_: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+            return arena_.dupe(converter.Payload, payloads);
+        }
+    };
+    const codecs = [_]converter.PayloadCodec{.{ .ptr = undefined, .vtable = &.{ .encode = Failing.encode, .decode = Failing.decode } }};
+    var counter: CountingPropagator = .{};
+    const propagators = [_]propagation.ContextPropagator{counter.propagator()};
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .codecs = &codecs,
+        .propagators = &propagators,
+    };
+    defer runner.deinit();
+
+    var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+    try init.headers.append(a, .{ .key = "tenant", .value = try converter.toPayload(a, @as([]const u8, "acme")) });
+    var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+    var bytes: Io.Writer.Allocating = .init(a);
+    try act.encode(&bytes.writer, a);
+
+    const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+    const failure = completion.status.?.failed.failure.?;
+    try testing.expectEqualStrings("decoding the workflow activation's payloads with the client's codecs failed: CodecFailed", failure.message);
+    try testing.expectEqual(@as(usize, 0), counter.extracts);
+    try testing.expect(runner.runs.get("run-1") == null);
 }
 
 const HeaderCodecTest = struct {
