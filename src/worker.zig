@@ -384,6 +384,8 @@ pub const PollerBehavior = union(enum) {
 /// an eager task taken, only once its supplier has granted a slot. Kinds may differ: a
 /// tuner that mixes them is a composite tuner.
 pub const Tuner = struct {
+    /// While `max_cached_workflows` is above 0, a `fixed` count or `resource_based.maximum_slots`
+    /// of 1 is refused, as `max_concurrent_workflow_task_executions = 1` is.
     workflow: SlotSupplier = .{ .fixed = 100 },
     /// Also sizes the slot pool of session activities (`Options.sessions`), which the host
     /// queue runs beside this one: a `fixed` count or a `resource_based.maximum_slots`, plus
