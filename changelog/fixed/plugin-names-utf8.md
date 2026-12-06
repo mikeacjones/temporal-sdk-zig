@@ -1,0 +1,1 @@
+`Client.connect`, `Client.init` and `worker.Worker.init` return `error.InvalidOptions`, logged with the escaped plugin name, when a plugin's `name` or `version` is not valid UTF-8, instead of letting the worker's heartbeats stop silently.

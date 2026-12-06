@@ -28,6 +28,7 @@ const Worker = @This();
 const std = @import("std");
 const c = @import("core_c");
 const bytes = @import("bytes.zig");
+const clearFailure = bytes.clearFailure;
 const Runtime = @import("Runtime.zig");
 const Connection = @import("Connection.zig");
 const Completion = @import("completion.zig").Completion;
@@ -125,8 +126,12 @@ pub const Options = struct {
 
 pub const InitError = error{ OutOfMemory, InvalidOptions, WorkerInitFailed };
 
-/// Creates a worker on `connection`. The core copies the options. On
-/// `error.WorkerInitFailed`, `failure` (if given) receives the core's message.
+/// Creates a worker on `connection`. The core copies the options. Returns
+/// `error.InvalidOptions` before reaching the core when a string in `options` is not valid
+/// UTF-8 (`bytes.checkUtf8`); `failure` (if given) then receives a message naming the field,
+/// such as "worker option plugins[1].name is not valid UTF-8". On `error.WorkerInitFailed`,
+/// `failure` receives the core's message. The slot is cleared on entry (see the module doc
+/// comment).
 pub fn init(gpa: Allocator, connection: Connection, options: Options, failure: ?*?[]u8) InitError!Worker {
     clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -135,7 +140,7 @@ pub fn init(gpa: Allocator, connection: Connection, options: Options, failure: ?
     // Until the core has a worker that may call them.
     var adapters_owned = true;
     defer if (adapters_owned) destroyAdapters(adapters);
-    const core = try coreOptions(arena_state.allocator(), options, adapters);
+    const core = try coreOptions(gpa, arena_state.allocator(), options, adapters, failure);
 
     const result = c.temporal_core_worker_new(connection.ptr, &core);
     if (bytes.Owned.take(connection.runtime.ptr, result.fail)) |fail| {
@@ -178,7 +183,8 @@ pub const Replayer = struct {
     }
 };
 
-/// Creates a replay worker. Only workflow task options matter for replay.
+/// Creates a replay worker. Only workflow task options matter for replay. Every string in
+/// `options` must still be valid UTF-8; `error.InvalidOptions` and `failure` are as for `init`.
 pub fn initReplayer(gpa: Allocator, runtime: Runtime, options: Options, failure: ?*?[]u8) InitError!Replayer {
     clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -186,7 +192,7 @@ pub fn initReplayer(gpa: Allocator, runtime: Runtime, options: Options, failure:
     const adapters = try createAdapters(options.tuner);
     var adapters_owned = true;
     defer if (adapters_owned) destroyAdapters(adapters);
-    const core = try coreOptions(arena_state.allocator(), options, adapters);
+    const core = try coreOptions(gpa, arena_state.allocator(), options, adapters, failure);
     const result = c.temporal_core_worker_replayer_new(runtime.ptr, &core);
     if (bytes.Owned.take(runtime.ptr, result.fail)) |fail| {
         defer fail.deinit();
@@ -227,7 +233,11 @@ fn destroyAdapters(adapters: [4]?*slot_supplier.Adapter) void {
     for (adapters) |a| if (a) |p| p.destroy();
 }
 
-fn coreOptions(arena: Allocator, options: Options, adapters: [4]?*slot_supplier.Adapter) error{OutOfMemory}!c.TemporalCoreWorkerOptions {
+/// The core's options for `options`, borrowing its strings. Returns `error.InvalidOptions`,
+/// with a message in `failure`, when one of them is not valid UTF-8: the core reads them as
+/// Rust strings without checking.
+fn coreOptions(gpa: Allocator, arena: Allocator, options: Options, adapters: [4]?*slot_supplier.Adapter, failure: ?*?[]u8) error{ OutOfMemory, InvalidOptions }!c.TemporalCoreWorkerOptions {
+    try bytes.checkUtf8(gpa, "worker option", options, &.{}, failure);
     var core: c.TemporalCoreWorkerOptions = std.mem.zeroes(c.TemporalCoreWorkerOptions);
     core.namespace_ = bytes.ref(options.namespace);
     core.task_queue = bytes.ref(options.task_queue);
@@ -437,14 +447,6 @@ fn freeOwned(o: ?bytes.Owned) void {
     if (o) |v| v.deinit();
 }
 
-/// Frees what a `failure` slot holds and sets it to null (see the module doc comment); a null
-/// `failure` is left alone.
-fn clearFailure(gpa: Allocator, failure: ?*?[]u8) void {
-    const f = failure orelse return;
-    if (f.*) |m| gpa.free(m);
-    f.* = null;
-}
-
 fn finishDone(gpa: Allocator, fail: ?bytes.Owned, failure: ?*?[]u8, comptime err: anytype) @TypeOf(err)!void {
     const f = fail orelse return;
     defer f.deinit();
@@ -533,7 +535,7 @@ test "a fixed slot count above the core's limit is lowered to it" {
 test "non-default options land in the core's worker options" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const core = try coreOptions(arena_state.allocator(), .{
+    const core = try coreOptions(testing.allocator, arena_state.allocator(), .{
         .namespace = "ns",
         .task_queue = "q",
         .tuner = .{ .local_activity = .{ .fixed = 7 } },
@@ -545,7 +547,7 @@ test "non-default options land in the core's worker options" {
         .max_task_queue_activities_per_second = 2.5,
         .graceful_shutdown_period_ms = 6000,
         .max_eager_activity_reservations_per_workflow_task = 0,
-    }, @splat(null));
+    }, @splat(null), null);
     try testing.expectEqual(2500, core.sticky_queue_schedule_to_start_timeout_millis);
     try testing.expectEqual(9000, core.max_heartbeat_throttle_interval_millis);
     try testing.expectEqual(4000, core.default_heartbeat_throttle_interval_millis);
@@ -559,6 +561,93 @@ test "non-default options land in the core's worker options" {
     try testing.expect(!core.task_types.enable_remote_activities);
     try testing.expect(core.task_types.enable_local_activities and core.task_types.enable_workflows and core.task_types.enable_nexus);
 }
+
+/// Replay worker options that need no server.
+const replay_options: Options = .{
+    .namespace = "default",
+    .task_queue = "utf8-check",
+    .task_types = .{ .local_activities = false, .remote_activities = false, .nexus = false },
+    .max_cached_workflows = 1,
+};
+
+/// Creates a replay worker with `options` and shuts it down again.
+fn expectReplayerStarts(options: Options) !void {
+    const rt = try testRuntime();
+    defer rt.deinit();
+    var replayer = try Worker.initReplayer(testing.allocator, rt, options, null);
+    replayer.finishPushing();
+    replayer.worker.initiateShutdown();
+    while (try replayer.worker.pollWorkflowActivation(testing.allocator, testing.io, null)) |polled| polled.deinit();
+    try replayer.worker.finalizeShutdown(testing.allocator, testing.io, null);
+    replayer.worker.deinit();
+}
+
+fn testRuntime() !Runtime {
+    return Runtime.init(testing.allocator, .{ .worker_heartbeat_interval_ms = 0 }, null);
+}
+
+/// Expects `initReplayer` to refuse `options` before reaching the core, with `message`.
+fn expectReplayerRefuses(message: []const u8, options: Options) !void {
+    const rt = try testRuntime();
+    defer rt.deinit();
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, Worker.initReplayer(testing.allocator, rt, options, &failure));
+    try testing.expectEqualStrings(message, failure orelse return error.TestExpectedMessage);
+}
+
+// sdk-core turns every string of its worker options into a Rust &str without checking it, so
+// bytes that are not UTF-8 were undefined behaviour in the core instead of an error here.
+test "worker options with a string that is not UTF-8 are refused with the field's path" {
+    var with_plugins = replay_options;
+    with_plugins.plugins = &.{ .{ .name = "ok" }, .{ .name = "\xff" } };
+    try expectReplayerRefuses("worker option plugins[1].name is not valid UTF-8", with_plugins);
+
+    var with_version = replay_options;
+    with_version.plugins = &.{.{ .name = "ok", .version = "1.\xc0" }};
+    try expectReplayerRefuses("worker option plugins[0].version is not valid UTF-8", with_version);
+
+    var with_drivers = replay_options;
+    with_drivers.storage_drivers = &.{ "s3", "\xff" };
+    try expectReplayerRefuses("worker option storage_drivers[1] is not valid UTF-8", with_drivers);
+
+    var with_build_id = replay_options;
+    with_build_id.versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "\xfe" } };
+    try expectReplayerRefuses("worker option versioning.deployment.build_id is not valid UTF-8", with_build_id);
+
+    var with_queue = replay_options;
+    with_queue.task_queue = "q\x80";
+    try expectReplayerRefuses("worker option task_queue is not valid UTF-8", with_queue);
+}
+
+// The adapters made for custom suppliers before the check are freed; testing.allocator
+// reports a leak otherwise.
+test "a worker refused for a string that is not UTF-8 frees its custom slot suppliers' adapters" {
+    var options = replay_options;
+    options.tuner.workflow = .{ .custom = .{ .ptr = null, .vtable = &NeverSupplier.vtable } };
+    options.identity_override = "\xff";
+    try expectReplayerRefuses("worker option identity_override is not valid UTF-8", options);
+}
+
+test "worker options with non-ASCII UTF-8 strings still create a worker" {
+    var options = replay_options;
+    options.task_queue = "очередь-é";
+    options.plugins = &.{.{ .name = "插件", .version = "1.0-β" }};
+    options.storage_drivers = &.{"größe"};
+    try expectReplayerStarts(options);
+}
+
+/// A custom slot supplier that never grants a slot.
+const NeverSupplier = struct {
+    fn reserve(_: ?*anyopaque, _: slot_supplier.ReserveContext, _: slot_supplier.Reservation) void {}
+    fn cancelReserve(_: ?*anyopaque, _: slot_supplier.Reservation) void {}
+    fn tryReserve(_: ?*anyopaque, _: slot_supplier.ReserveContext) ?slot_supplier.Permit {
+        return null;
+    }
+    fn markUsed(_: ?*anyopaque, _: slot_supplier.Permit, _: slot_supplier.SlotInfo) void {}
+    fn release(_: ?*anyopaque, _: slot_supplier.Permit, _: ?slot_supplier.SlotInfo) void {}
+    const vtable: slot_supplier.Supplier.VTable = .{ .reserve = reserve, .cancelReserve = cancelReserve, .tryReserve = tryReserve, .markUsed = markUsed, .release = release };
+};
 
 test "a workflow started by RPC is polled, completed, and shut down through the core" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -701,17 +790,7 @@ test "a worker the core refuses frees its custom slot suppliers' adapters" {
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
     defer conn.deinit();
 
-    const Never = struct {
-        fn reserve(_: ?*anyopaque, _: slot_supplier.ReserveContext, _: slot_supplier.Reservation) void {}
-        fn cancelReserve(_: ?*anyopaque, _: slot_supplier.Reservation) void {}
-        fn tryReserve(_: ?*anyopaque, _: slot_supplier.ReserveContext) ?slot_supplier.Permit {
-            return null;
-        }
-        fn markUsed(_: ?*anyopaque, _: slot_supplier.Permit, _: slot_supplier.SlotInfo) void {}
-        fn release(_: ?*anyopaque, _: slot_supplier.Permit, _: ?slot_supplier.SlotInfo) void {}
-        const vtable: slot_supplier.Supplier.VTable = .{ .reserve = reserve, .cancelReserve = cancelReserve, .tryReserve = tryReserve, .markUsed = markUsed, .release = release };
-    };
-    const custom: Options.SlotSupplier = .{ .custom = .{ .ptr = null, .vtable = &Never.vtable } };
+    const custom: Options.SlotSupplier = .{ .custom = .{ .ptr = null, .vtable = &NeverSupplier.vtable } };
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
     try testing.expectError(error.WorkerInitFailed, Worker.init(testing.allocator, conn, .{
@@ -720,17 +799,6 @@ test "a worker the core refuses frees its custom slot suppliers' adapters" {
         .versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "1", .default_versioning_behavior = 99 } },
         .tuner = .{ .workflow = custom, .activity = custom },
     }, &failure));
-}
-
-// Writers set the slot without freeing it, so a slot reused across calls leaked the earlier
-// message, and a call that couldn't copy its own left the earlier text behind.
-test "clearFailure frees and nulls a slot's message and accepts no slot" {
-    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
-    clearFailure(testing.allocator, &failure);
-    try testing.expectEqual(null, failure);
-    clearFailure(testing.allocator, &failure);
-    try testing.expectEqual(null, failure);
-    clearFailure(testing.allocator, null);
 }
 
 test "a failure slot holding an earlier message gets the core's new one without a leak" {
