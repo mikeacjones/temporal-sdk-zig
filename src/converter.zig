@@ -129,6 +129,12 @@
 //! `RemoteCodec` is the client side of `codecHandler`: a codec that has a codec server do
 //! the work.
 //!
+//! Experimental: external payload storage (`ExternalStorage`, set with
+//! `client.Options.external_storage`) comes after the codecs on the way out and before them
+//! on the way in: a payload at or above a size threshold is handed to a `StorageDriver` and
+//! replaced by a small reference payload (`StorageReference`), which the driver that wrote it
+//! resolves on the way in. src/converter/storage.zig describes the design.
+//!
 //! Errors become failures (`Failure`) by a fixed step: an error's name, or the
 //! `failure.Application` given to `ctx.fail`. A `FailureConverter`, set with
 //! `client.Options.failure_converter`, then transforms each failure user code sends and each
@@ -158,6 +164,20 @@ pub const decodePayloadsWithContext = codec.decodePayloadsWithContext;
 pub const encodeMessage = codec.encodeMessage;
 pub const decodeMessage = codec.decodeMessage;
 pub const visitPayloads = codec.visitPayloads;
+const storage = @import("converter/storage.zig");
+pub const StorageError = storage.StorageError;
+pub const StoredPayloadsError = storage.StoredPayloadsError;
+pub const default_payload_size_threshold = storage.default_payload_size_threshold;
+pub const StorageClaim = storage.StorageClaim;
+pub const StorageDriver = storage.StorageDriver;
+pub const ExternalStorage = storage.ExternalStorage;
+pub const StorageReference = storage.StorageReference;
+pub const isStorageReference = storage.isStorageReference;
+pub const storePayloads = storage.storePayloads;
+pub const retrievePayloads = storage.retrievePayloads;
+pub const StorageReferences = storage.StorageReferences;
+pub const encodeStoredPayloads = storage.encodeStoredPayloads;
+pub const decodeStoredPayloads = storage.decodeStoredPayloads;
 /// A protobuf `google.protobuf.Duration` as a `std.Io.Duration`, or null for null. Exact, with
 /// no rounding; never fails or panics, for any seconds and nanos (their sum is taken as is).
 pub const durationFromProto = proto_time.durationFromProto;
@@ -1112,6 +1132,7 @@ test {
     _ = codec;
     _ = codec_handler;
     _ = remote_codec;
+    _ = storage;
 }
 
 /// A point in time that encodes in JSON as an RFC 3339 string with up to nanosecond

@@ -6,6 +6,7 @@ const proto = @import("../proto.zig");
 const converter = @import("../converter.zig");
 const propagation = @import("../propagation.zig");
 const system = @import("../nexus/system.zig");
+const storage = @import("storage.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Payload = converter.Payload;
@@ -280,99 +281,144 @@ pub fn decodeMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, ar
     return visitPayloads(T, msg, arena, ChainVisitor{ .codecs = codecs, .arena = arena, .io = io, .context = context, .encode = false });
 }
 
-const ChainVisitor = struct {
-    codecs: []const PayloadCodec,
-    arena: Allocator,
-    io: Io,
-    context: *const Context,
-    encode: bool,
-    /// The header fields an encoding pass encodes, sorted; the others are left as they are.
-    /// A decoding pass decodes every header field.
-    header_fields: []const []const u8 = &.{},
-    /// How many system envelopes enclose the payloads being visited.
-    depth: u8 = 0,
+/// The codec pass's visitor.
+const ChainVisitor = ChainVisitorWith(CodecError);
 
-    /// The deepest nesting of system envelopes the pass opens. The SDK writes one level;
-    /// the limit keeps a payload's author, who decides how deep envelopes nest, from
-    /// overflowing the stack of the thread doing the pass.
-    const max_system_payload_depth = 8;
+/// Runs `encodeMessage`'s or `decodeMessage`'s pass over `msg` with external storage too:
+/// out, the codecs then `storage.storePayloads` per payload list (header fields are never
+/// stored); in, `storage.retrievePayloads` then the codecs. Used by `storage.encodeMessage` and
+/// `storage.decodeMessage`.
+pub fn storedMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, external: *const storage.ExternalStorage, arena: Allocator, io: Io, context: *const Context, encode: bool, header_fields: []const []const u8) storage.StoredPayloadsError!void {
+    return visitPayloadsWithErrors(storage.StoredPayloadsError, T, msg, arena, ChainVisitorWith(storage.StoredPayloadsError){
+        .codecs = codecs,
+        .storage = external,
+        .arena = arena,
+        .io = io,
+        .context = context,
+        .encode = encode,
+        .header_fields = header_fields,
+    });
+}
 
-    pub fn visit(v: ChainVisitor, payloads: []const Payload) CodecError![]Payload {
-        const any_marked = for (payloads) |p| {
-            if (system.isMarked(p)) break true;
-        } else false;
-        if (!any_marked) return chainPayloads(v.codecs, v.arena, v.io, v.context, payloads, v.encode);
+/// The visitor of a pass that returns `E`: `CodecError` for the codecs alone, or
+/// `storage.StoredPayloadsError` for the codecs and external storage.
+fn ChainVisitorWith(comptime E: type) type {
+    const stores = E != CodecError;
+    return struct {
+        codecs: []const PayloadCodec,
+        /// The external storage of a pass with storage.
+        storage: if (stores) *const storage.ExternalStorage else void = if (stores) undefined else {},
+        arena: Allocator,
+        io: Io,
+        context: *const Context,
+        encode: bool,
+        /// The header fields an encoding pass encodes, sorted; the others are left as they are.
+        /// A decoding pass decodes every header field.
+        header_fields: []const []const u8 = &.{},
+        /// How many system envelopes enclose the payloads being visited.
+        depth: u8 = 0,
 
-        // The unmarked payloads are still coded together in one call, and go back to their
-        // positions; each marked one is opened instead of coded.
-        var plain: std.ArrayList(Payload) = .empty;
-        for (payloads) |p| if (!system.isMarked(p)) try plain.append(v.arena, p);
-        const coded = if (plain.items.len == 0)
-            plain.items
-        else
-            try chainPayloads(v.codecs, v.arena, v.io, v.context, plain.items, v.encode);
-        const out = try v.arena.alloc(Payload, payloads.len);
-        var next: usize = 0;
-        for (payloads, out) |p, *o| {
-            if (system.isMarked(p)) {
-                o.* = try v.visitSystemPayload(p);
-            } else {
-                o.* = coded[next];
-                next += 1;
+        const Self = @This();
+
+        /// The deepest nesting of system envelopes the pass opens. The SDK writes one level;
+        /// the limit keeps a payload's author, who decides how deep envelopes nest, from
+        /// overflowing the stack of the thread doing the pass.
+        const max_system_payload_depth = 8;
+
+        pub fn visit(v: Self, in: []const Payload) E![]Payload {
+            // In, references are resolved before anything else looks at the payloads.
+            const payloads = if (stores and !v.encode) try storage.retrievePayloads(v.storage, v.arena, v.io, in) else in;
+            const any_marked = for (payloads) |p| {
+                if (system.isMarked(p)) break true;
+            } else false;
+            if (!any_marked) return v.code(payloads);
+
+            // The unmarked payloads are still coded together in one call, and go back to their
+            // positions; each marked one is opened instead of coded.
+            var plain: std.ArrayList(Payload) = .empty;
+            for (payloads) |p| if (!system.isMarked(p)) try plain.append(v.arena, p);
+            const coded = if (plain.items.len == 0)
+                plain.items
+            else
+                try v.code(plain.items);
+            const out = try v.arena.alloc(Payload, payloads.len);
+            var next: usize = 0;
+            for (payloads, out) |p, *o| {
+                if (system.isMarked(p)) {
+                    o.* = try v.visitSystemPayload(p);
+                } else {
+                    o.* = coded[next];
+                    next += 1;
+                }
+            }
+            return out;
+        }
+
+        /// The codecs, and out, the storage step after them.
+        fn code(v: Self, payloads: []const Payload) E![]Payload {
+            if (stores and v.encode) {
+                // A payload that is already a reference is neither coded nor stored again.
+                const coded = try storage.codeNonReferences(v.codecs, v.arena, v.io, v.context, payloads, true);
+                return storage.storePayloads(v.storage, v.arena, v.io, v.context, coded);
+            }
+            return chainPayloads(v.codecs, v.arena, v.io, v.context, payloads, v.encode);
+        }
+
+        pub fn visitHeaderField(v: Self, name: []const u8, in: Payload) E!Payload {
+            if (v.encode and std.sort.binarySearch([]const u8, v.header_fields, name, nameOrder) == null) return in;
+            // A header field is never stored, but one stored by another SDK is resolved.
+            const payload = if (stores and !v.encode and storage.isStorageReference(in))
+                (try storage.retrievePayloads(v.storage, v.arena, v.io, &.{in}))[0]
+            else
+                in;
+            if (system.isMarked(payload)) return v.visitSystemPayload(payload);
+            const out = try chainPayloads(v.codecs, v.arena, v.io, v.context, &.{payload}, v.encode);
+            return out[0];
+        }
+
+        fn nameOrder(name: []const u8, other: []const u8) std.math.Order {
+            return std.mem.order(u8, name, other);
+        }
+
+        /// Codes the payloads inside the system Nexus envelope `p` and encodes it again with its
+        /// metadata kept; the envelope's own bytes never reach a codec or a storage driver. A
+        /// request's payloads get the context of the workflow it names.
+        fn visitSystemPayload(v: Self, p: Payload) E!Payload {
+            const what = if (v.encode) "encoding" else "decoding";
+            if (v.depth >= max_system_payload_depth) {
+                log.warn("{s} payloads failed: Temporal system payloads (marked {s}: \"{s}\") are nested more than {d} deep", .{ what, system.mark_key, system.mark_value, max_system_payload_depth });
+                return error.CodecFailed;
+            }
+            var inner = v;
+            inner.depth += 1;
+            const message = system.decode(v.arena, p) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownMessageType => {
+                    log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" has message type \"{s}\", which is not a Temporal system payload this SDK knows", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
+                    return error.CodecFailed;
+                },
+                error.InvalidPayload => {
+                    log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" is not binary/protobuf of its message type \"{s}\"", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
+                    return error.CodecFailed;
+                },
+            };
+            switch (message) {
+                .signal_with_start_request => |request| {
+                    var req = request;
+                    const target = system.targetContext(v.context, &req);
+                    inner.context = &target;
+                    try visitPayloadsWithErrors(E, system.SignalWithStartRequest, &req, v.arena, inner);
+                    return system.reencode(v.arena, p, .{ .signal_with_start_request = req });
+                },
+                .signal_with_start_response => |response| {
+                    var resp = response;
+                    try visitPayloadsWithErrors(E, system.SignalWithStartResponse, &resp, v.arena, inner);
+                    return system.reencode(v.arena, p, .{ .signal_with_start_response = resp });
+                },
             }
         }
-        return out;
-    }
-
-    pub fn visitHeaderField(v: ChainVisitor, name: []const u8, payload: Payload) CodecError!Payload {
-        if (v.encode and std.sort.binarySearch([]const u8, v.header_fields, name, nameOrder) == null) return payload;
-        if (system.isMarked(payload)) return v.visitSystemPayload(payload);
-        const out = try chainPayloads(v.codecs, v.arena, v.io, v.context, &.{payload}, v.encode);
-        return out[0];
-    }
-
-    fn nameOrder(name: []const u8, other: []const u8) std.math.Order {
-        return std.mem.order(u8, name, other);
-    }
-
-    /// Codes the payloads inside the system Nexus envelope `p` and encodes it again with its
-    /// metadata kept; the envelope's own bytes never reach a codec. A request's payloads get
-    /// the context of the workflow it names.
-    fn visitSystemPayload(v: ChainVisitor, p: Payload) CodecError!Payload {
-        const what = if (v.encode) "encoding" else "decoding";
-        if (v.depth >= max_system_payload_depth) {
-            log.warn("{s} payloads failed: Temporal system payloads (marked {s}: \"{s}\") are nested more than {d} deep", .{ what, system.mark_key, system.mark_value, max_system_payload_depth });
-            return error.CodecFailed;
-        }
-        var inner = v;
-        inner.depth += 1;
-        const message = system.decode(v.arena, p) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownMessageType => {
-                log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" has message type \"{s}\", which is not a Temporal system payload this SDK knows", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
-                return error.CodecFailed;
-            },
-            error.InvalidPayload => {
-                log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" is not binary/protobuf of its message type \"{s}\"", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
-                return error.CodecFailed;
-            },
-        };
-        switch (message) {
-            .signal_with_start_request => |request| {
-                var req = request;
-                const target = system.targetContext(v.context, &req);
-                inner.context = &target;
-                try visitPayloads(system.SignalWithStartRequest, &req, v.arena, inner);
-                return system.reencode(v.arena, p, .{ .signal_with_start_request = req });
-            },
-            .signal_with_start_response => |response| {
-                var resp = response;
-                try visitPayloads(system.SignalWithStartResponse, &resp, v.arena, inner);
-                return system.reencode(v.arena, p, .{ .signal_with_start_response = resp });
-            },
-        }
-    }
-};
+    };
+}
 
 /// Calls `visitor.visit(payloads: []const Payload) CodecError![]Payload` on every payload in
 /// the generated protobuf message `value` and stores what it returns in their place: once
@@ -394,6 +440,11 @@ const ChainVisitor = struct {
 /// before replacing anything, so memory `value` borrows is never written. The visitor must
 /// return as many payloads as it was given.
 pub fn visitPayloads(comptime T: type, value: *T, arena: Allocator, visitor: anytype) CodecError!void {
+    return visitPayloadsWithErrors(CodecError, T, value, arena, visitor);
+}
+
+/// `visitPayloads` for a visitor whose functions return the error set `E`.
+fn visitPayloadsWithErrors(comptime E: type, comptime T: type, value: *T, arena: Allocator, visitor: anytype) E!void {
     if (comptime !mayHoldPayloads(T)) return;
     if (T == Payload) {
         const out = try checkCount(1, try visitor.visit(@as(*const [1]Payload, value)), "visiting");
@@ -401,30 +452,30 @@ pub fn visitPayloads(comptime T: type, value: *T, arena: Allocator, visitor: any
         return;
     }
     switch (@typeInfo(T)) {
-        .optional => |o| if (value.*) |*inner| try visitPayloads(o.child, inner, arena, visitor),
+        .optional => |o| if (value.*) |*inner| try visitPayloadsWithErrors(E, o.child, inner, arena, visitor),
         .pointer => |p| {
             const copy = try arena.create(p.child);
             copy.* = value.*.*;
-            try visitPayloads(p.child, copy, arena, visitor);
+            try visitPayloadsWithErrors(E, p.child, copy, arena, visitor);
             value.* = copy;
         },
         .@"union" => switch (value.*) {
-            inline else => |*field| try visitPayloads(@TypeOf(field.*), field, arena, visitor),
+            inline else => |*field| try visitPayloadsWithErrors(E, @TypeOf(field.*), field, arena, visitor),
         },
         .@"struct" => |s| if (comptime isArrayList(T)) {
-            const E = @typeInfo(@FieldType(T, "items")).pointer.child;
-            const items = if (E == Payload)
+            const Item = @typeInfo(@FieldType(T, "items")).pointer.child;
+            const items = if (Item == Payload)
                 try checkCount(value.items.len, try visitor.visit(value.items), "visiting")
             else
-                try arena.dupe(E, value.items);
-            if (E != Payload) for (items) |*item| try visitPayloads(E, item, arena, visitor);
+                try arena.dupe(Item, value.items);
+            if (Item != Payload) for (items) |*item| try visitPayloadsWithErrors(E, Item, item, arena, visitor);
             value.* = .fromOwnedSlice(items);
         } else {
             inline for (s.field_names) |name| {
                 const F = @FieldType(T, name);
                 if (comptime isHeaderEntries(T, name) and hasHeaderHook(@TypeOf(visitor))) {
-                    try visitHeaderEntries(F, &@field(value, name), arena, visitor);
-                } else try visitPayloads(F, &@field(value, name), arena, visitor);
+                    try visitHeaderEntries(E, F, &@field(value, name), arena, visitor);
+                } else try visitPayloadsWithErrors(E, F, &@field(value, name), arena, visitor);
             }
         },
         else => {},
@@ -455,9 +506,9 @@ fn hasHeaderHook(comptime V: type) bool {
 
 /// Replaces each value of the header entries `list` with what `visitor.visitHeaderField`
 /// returns for it, in the list's order, after copying the list into `arena`.
-fn visitHeaderEntries(comptime L: type, list: *L, arena: Allocator, visitor: anytype) CodecError!void {
-    const E = @typeInfo(@FieldType(L, "items")).pointer.child;
-    const items = try arena.dupe(E, list.items);
+fn visitHeaderEntries(comptime E: type, comptime L: type, list: *L, arena: Allocator, visitor: anytype) E!void {
+    const Entry = @typeInfo(@FieldType(L, "items")).pointer.child;
+    const items = try arena.dupe(Entry, list.items);
     for (items) |*e| if (e.value) |p| {
         e.value = try visitor.visitHeaderField(e.key, p);
     };

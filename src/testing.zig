@@ -442,6 +442,11 @@ pub const WorkflowEnvironment = struct {
         /// replay of each finished workflow use too. Borrowed: they must outlive the
         /// environment.
         codecs: []const converter.PayloadCodec = &.{},
+        /// Experimental: the client's external payload storage
+        /// (`client.Options.external_storage`), which its worker and the replay of each
+        /// finished workflow use too. The drivers are borrowed: they must outlive the
+        /// environment.
+        external_storage: ?converter.ExternalStorage = null,
         /// Encode the message and stack trace of failures the client and its worker send
         /// (`client.Options.encode_failure_attributes`).
         encode_failure_attributes: bool = false,
@@ -558,6 +563,7 @@ pub const WorkflowEnvironment = struct {
         };
         errdefer env.server.stop(io);
         client_options.codecs = options.codecs;
+        client_options.external_storage = options.external_storage;
         client_options.encode_failure_attributes = options.encode_failure_attributes;
         client_options.failure_converter = options.failure_converter;
         client_options.logger = options.logger;
@@ -1278,6 +1284,7 @@ pub const WorkflowEnvironment = struct {
                 .namespace = env.client.namespace,
                 .task_queue = env.task_queue,
                 .codecs = env.client.codecs,
+                .external_storage = env.client.external_storage,
                 .failure_converter = env.client.failure_converter,
                 .propagators = env.client.propagators,
                 .interceptors = interceptors.items,
@@ -1523,6 +1530,130 @@ pub const ActivityEnvironment = struct {
     }
 };
 
+/// Experimental: a storage driver (`converter.StorageDriver`) that keeps payloads in memory,
+/// for tests of external payload storage (`client.Options.external_storage`). Its claim is
+/// one entry, `key`, a decimal counter. Safe to use from several threads at once.
+pub const MemoryStorageDriver = struct {
+    gpa: Allocator,
+    name: []const u8,
+    mutex: Io.Mutex = .init,
+    /// The protobuf encoding of each stored payload, by key; owned.
+    stored: std.ArrayList([]u8) = .empty,
+    store_calls: usize = 0,
+    retrieve_calls: usize = 0,
+    fail_store: bool = false,
+    fail_retrieve: bool = false,
+
+    pub const Options = struct {
+        /// The driver's name (`converter.StorageDriver.name`). Borrowed.
+        name: []const u8 = "memory",
+    };
+
+    /// The driver's `converter.StorageDriver.driver_type`.
+    pub const driver_type = "memory";
+
+    /// Experimental: an empty driver; stored payloads are copied into `gpa`.
+    pub fn init(gpa: Allocator, options: Options) MemoryStorageDriver {
+        return .{ .gpa = gpa, .name = options.name };
+    }
+
+    /// Experimental: frees every stored payload.
+    pub fn deinit(d: *MemoryStorageDriver) void {
+        for (d.stored.items) |bytes| d.gpa.free(bytes);
+        d.stored.deinit(d.gpa);
+        d.* = undefined;
+    }
+
+    /// Experimental: the driver. Borrows `d`, which must not move and must outlive the client.
+    pub fn driver(d: *MemoryStorageDriver) converter.StorageDriver {
+        return .{ .name = d.name, .driver_type = driver_type, .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+    }
+
+    /// Experimental: how many payloads are stored now.
+    pub fn count(d: *MemoryStorageDriver, io: Io) usize {
+        d.mutex.lockUncancelable(io);
+        defer d.mutex.unlock(io);
+        return d.stored.items.len;
+    }
+
+    /// Experimental: how many `store` and `retrieve` calls succeeded so far.
+    pub fn calls(d: *MemoryStorageDriver, io: Io) struct { store: usize, retrieve: usize } {
+        d.mutex.lockUncancelable(io);
+        defer d.mutex.unlock(io);
+        return .{ .store = d.store_calls, .retrieve = d.retrieve_calls };
+    }
+
+    /// Experimental: makes later `store` and/or `retrieve` calls return
+    /// `error.StorageFailed` (after logging), until set back.
+    pub fn setFailing(d: *MemoryStorageDriver, io: Io, failing: struct { store: bool = false, retrieve: bool = false }) void {
+        d.mutex.lockUncancelable(io);
+        defer d.mutex.unlock(io);
+        d.fail_store = failing.store;
+        d.fail_retrieve = failing.retrieve;
+    }
+
+    fn store(ptr: *anyopaque, arena: Allocator, io: Io, _: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+        const d: *MemoryStorageDriver = @ptrCast(@alignCast(ptr));
+        // Encoded before the lock, into the arena; copied into `gpa` under it.
+        const encoded = try arena.alloc([]const u8, payloads.len);
+        for (payloads, encoded) |p, *e| {
+            var w: Io.Writer.Allocating = .init(arena);
+            p.encode(&w.writer, arena) catch return error.OutOfMemory;
+            e.* = w.written();
+        }
+        const claims = try arena.alloc(converter.StorageClaim, payloads.len);
+        const entries = try arena.alloc(converter.StorageClaim.Entry, payloads.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        if (d.fail_store) {
+            log.warn("memory storage driver \"{s}\": storing {d} payloads failed: setFailing made it fail", .{ d.name, payloads.len });
+            return error.StorageFailed;
+        }
+        try d.stored.ensureUnusedCapacity(d.gpa, payloads.len);
+        const first = d.stored.items.len;
+        errdefer {
+            for (d.stored.items[first..]) |bytes| d.gpa.free(bytes);
+            d.stored.shrinkRetainingCapacity(first);
+        }
+        for (encoded, claims, entries) |bytes, *c, *e| {
+            e.* = .{ .key = "key", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len}) };
+            d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes));
+            c.* = .{ .data = @as(*const [1]converter.StorageClaim.Entry, e) };
+        }
+        d.store_calls += 1;
+        return claims;
+    }
+
+    fn retrieve(ptr: *anyopaque, arena: Allocator, io: Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+        const d: *MemoryStorageDriver = @ptrCast(@alignCast(ptr));
+        const out = try arena.alloc(converter.Payload, claims.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        if (d.fail_retrieve) {
+            log.warn("memory storage driver \"{s}\": retrieving {d} payloads failed: setFailing made it fail", .{ d.name, claims.len });
+            return error.StorageFailed;
+        }
+        for (claims, out) |c, *o| {
+            const key = c.get("key") orelse "";
+            const index = std.fmt.parseInt(usize, key, 10) catch std.math.maxInt(usize);
+            if (index >= d.stored.items.len) {
+                log.warn("memory storage driver \"{s}\": no payload is stored under the key \"{s}\"", .{ d.name, key });
+                return error.StorageFailed;
+            }
+            var reader: Io.Reader = .fixed(try arena.dupe(u8, d.stored.items[index]));
+            o.* = converter.Payload.decode(&reader, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    log.warn("memory storage driver \"{s}\": the payload under the key \"{s}\" does not decode: {t}", .{ d.name, key, err });
+                    return error.StorageFailed;
+                },
+            };
+        }
+        d.retrieve_calls += 1;
+        return out;
+    }
+};
+
 /// A thread-safe `log.Sink` that keeps a copy of every record it receives, for a test to read.
 ///
 /// Zig's test runner fails a test that logs at error level through `std.log`, where the
@@ -1679,6 +1810,11 @@ pub const WorkflowReplayer = struct {
         /// through a client with codecs is already decoded; codecs pass decoded payloads
         /// through.
         codecs: []const converter.PayloadCodec = &.{},
+        /// Experimental: the external payload storage of the original worker's client
+        /// (`client.Options.external_storage`), whose drivers resolve the history's stored
+        /// payloads before the workflow sees them. A history fetched through a client with
+        /// storage is already resolved. The drivers are borrowed.
+        external_storage: ?converter.ExternalStorage = null,
         /// The failure converter of the original worker's client
         /// (`client.Options.failure_converter`), which replayed workflows send and read
         /// failures through. It must be the one the recording worker used.
@@ -2005,6 +2141,7 @@ pub const WorkflowReplayer = struct {
                     .task_failure_errors = r.options.workflow_task_failure_errors,
                     .deadlock_timeout = r.options.deadlock_detection_timeout,
                     .codecs = r.options.codecs,
+                    .external_storage = r.options.external_storage,
                     .failure_converter = r.options.failure_converter,
                     .propagators = r.options.propagators,
                     .interceptors = r.options.interceptors,
@@ -5078,7 +5215,7 @@ const VersionFixtures = struct {
         const id = try std.fmt.allocPrint(arena, "temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, build_id });
         const d = h.client.describeWorkflow(arena, id, "") catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => |e| return e,
-            error.NotFound, error.RpcFailed, error.InvalidResponse, error.CodecFailed => return false,
+            error.NotFound, error.RpcFailed, error.InvalidResponse, error.CodecFailed, error.StorageFailed => return false,
         };
         if (d.raw.pending_workflow_task != null) return false;
         for (d.raw.pending_activities.items) |pa| {
@@ -6897,7 +7034,7 @@ const ResetFixtures = struct {
 
 test "client: terminate, reset and execution-options API shapes" {
     // terminateWorkflow keeps its signature and error set.
-    try testing.expect(@TypeOf(client_mod.Client.terminateWorkflow) == fn (*client_mod.Client, []const u8, []const u8, []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void);
+    try testing.expect(@TypeOf(client_mod.Client.terminateWorkflow) == fn (*client_mod.Client, []const u8, []const u8, []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void);
     const terminate_options: client_mod.TerminateOptions = .{};
     try testing.expectEqualStrings("", terminate_options.first_execution_run_id);
 
@@ -7011,7 +7148,7 @@ test "client: cancel with a first-execution run ID after continue-as-new, and li
     const common = proto.temporal.api.common.v1;
 
     // cancelWorkflow keeps its signature and error set.
-    try testing.expect(@TypeOf(client_mod.Client.cancelWorkflow) == fn (*client_mod.Client, []const u8, []const u8, []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void);
+    try testing.expect(@TypeOf(client_mod.Client.cancelWorkflow) == fn (*client_mod.Client, []const u8, []const u8, []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void);
     const cancel_defaults: client_mod.CancelOptions = .{};
     try testing.expectEqualStrings("", cancel_defaults.first_execution_run_id);
     try testing.expectEqual(0, cancel_defaults.links.len);
@@ -11391,6 +11528,179 @@ test "codecs encode every payload the client and worker send and decode what the
     replayer.workflow_id = run.id;
     try replayer.registerWorkflow(CodecFixtures.Coded);
     try replayer.replayHistory(raw);
+}
+
+const StorageFixtures = struct {
+    fn shout(ctx: *activity.Context, text: []const u8) ![]const u8 {
+        return std.ascii.allocUpperString(ctx.allocator(), text);
+    }
+    const Shout = activity.Def("StorageShout", shout);
+
+    /// Returns the activity's result for `text`, and `text`'s length as the workflow saw it.
+    fn echo(ctx: *workflow.Context, text: []const u8) ![]const u8 {
+        const loud = try ctx.executeActivity(Shout, .{ .start_to_close_timeout = .fromSeconds(10) }, .{text}).get();
+        return std.fmt.allocPrint(ctx.allocator(), "{s}|{d}", .{ loud, text.len });
+    }
+    const Echo = workflow.Def("StorageEcho", echo);
+
+    const threshold = 1024;
+
+    /// The first payload of the start input, the activity's scheduled input, its completed
+    /// result and the workflow's result in `history`, in that order.
+    fn payloadsOf(history: history_mod.History) ![4]converter.Payload {
+        var out: [4]?converter.Payload = @splat(null);
+        for (history.events.items) |event| switch (event.attributes orelse continue) {
+            .workflow_execution_started_event_attributes => |at| out[0] = at.input.?.payloads.items[0],
+            .activity_task_scheduled_event_attributes => |at| out[1] = at.input.?.payloads.items[0],
+            .activity_task_completed_event_attributes => |at| out[2] = at.result.?.payloads.items[0],
+            .workflow_execution_completed_event_attributes => |at| out[3] = at.result.?.payloads.items[0],
+            else => {},
+        };
+        var found: [4]converter.Payload = undefined;
+        for (out, &found) |o, *f| f.* = o orelse return error.TestUnexpectedResult;
+        return found;
+    }
+};
+
+test "external storage keeps large inputs and results out of history and gives the workflow the original values" {
+    var memory: MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = StorageFixtures.threshold };
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .external_storage = storage });
+    defer env.deinit();
+    try env.registerWorkflow(StorageFixtures.Echo);
+    try env.registerActivity(StorageFixtures.Shout);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const big = try a.alloc(u8, 2 * StorageFixtures.threshold);
+    @memset(big, 'q');
+    var run = try env.startWorkflow(StorageFixtures.Echo, .{ .task_queue = "" }, .{big});
+    defer run.deinit();
+    // Waiting for the result also replays the history with the storage.
+    const result = try env.getResult(StorageFixtures.Echo, &run, a, null);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}|{d}", .{ try std.ascii.allocUpperString(a, big), big.len }), result);
+    // The first client reads the original value too.
+    var again = try env.client.getWorkflow(StorageFixtures.Echo.Result, run.id, run.run_id);
+    defer again.deinit();
+    try testing.expectEqualStrings(result, try again.get(a));
+
+    // A client without storage sees the references the server holds, not the data.
+    var plain = try client_mod.Client.connect(testing.allocator, testing.io, env.server.clientOptions());
+    defer plain.close();
+    const raw = try plain.fetchHistory(a, run.id, run.run_id);
+    for (try StorageFixtures.payloadsOf(raw)) |p| {
+        try testing.expect(converter.isStorageReference(p));
+        const ref = try converter.StorageReference.decode(a, p);
+        try testing.expectEqualStrings("memory", ref.driver_name);
+        try testing.expect(ref.stored_size >= StorageFixtures.threshold);
+    }
+    var raw_bytes: Io.Writer.Allocating = .init(a);
+    try raw.encode(&raw_bytes.writer, a);
+    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "qqqqqqqq") == null);
+    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "QQQQQQQQ") == null);
+    try testing.expect(memory.count(testing.io) >= 4);
+
+    // The history with references replays with the storage.
+    var replayer: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .namespace = env.client.namespace, .task_queue = env.task_queue, .external_storage = storage });
+    defer replayer.deinit();
+    replayer.workflow_id = run.id;
+    try replayer.registerWorkflow(StorageFixtures.Echo);
+    try replayer.replayHistory(raw);
+}
+
+test "external storage leaves payloads below the threshold inline" {
+    var memory: MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .external_storage = .{ .drivers = &drivers, .payload_size_threshold = StorageFixtures.threshold } });
+    defer env.deinit();
+    try env.registerWorkflow(StorageFixtures.Echo);
+    try env.registerActivity(StorageFixtures.Shout);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(StorageFixtures.Echo, .{ .task_queue = "" }, .{"small"});
+    defer run.deinit();
+    try testing.expectEqualStrings("SMALL|5", try env.getResult(StorageFixtures.Echo, &run, a, null));
+    var plain = try client_mod.Client.connect(testing.allocator, testing.io, env.server.clientOptions());
+    defer plain.close();
+    for (try StorageFixtures.payloadsOf(try plain.fetchHistory(a, run.id, run.run_id))) |p| try testing.expect(!converter.isStorageReference(p));
+    try testing.expectEqual(@as(usize, 0), memory.count(testing.io));
+    try testing.expectEqual(@as(usize, 0), memory.calls(testing.io).store);
+}
+
+test "a storage driver that fails makes the client call return error.StorageFailed" {
+    var memory: MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .external_storage = .{ .drivers = &drivers, .payload_size_threshold = StorageFixtures.threshold } });
+    defer env.deinit();
+    try env.registerWorkflow(StorageFixtures.Echo);
+    try env.registerActivity(StorageFixtures.Shout);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 2 * StorageFixtures.threshold);
+    @memset(big, 'f');
+
+    // A store failure is before the RPC: nothing was started.
+    memory.setFailing(testing.io, .{ .store = true });
+    const id = "storage-fails-to-store";
+    try testing.expectError(error.StorageFailed, env.startWorkflow(StorageFixtures.Echo, .{ .id = id, .task_queue = "" }, .{big}));
+    try testing.expectError(error.NotFound, env.client.describeWorkflow(a, id, ""));
+    memory.setFailing(testing.io, .{});
+
+    var run = try env.startWorkflow(StorageFixtures.Echo, .{ .task_queue = "" }, .{big});
+    defer run.deinit();
+    const result = try env.getResult(StorageFixtures.Echo, &run, a, null);
+    try testing.expect(std.mem.startsWith(u8, result, "FFFF"));
+
+    memory.setFailing(testing.io, .{ .retrieve = true });
+    var again = try env.client.getWorkflow(StorageFixtures.Echo.Result, run.id, run.run_id);
+    defer again.deinit();
+    try testing.expectError(error.StorageFailed, again.get(a));
+    memory.setFailing(testing.io, .{});
+    try testing.expectEqualStrings(result, try again.get(a));
+}
+
+test "external storage leaves a schedule's own memo inline, so the server's scheduler can run the schedule" {
+    // The server runs each schedule as a workflow of its own, on a worker that has no storage
+    // driver; that worker reads the schedule's memo from the workflow's start, so a reference
+    // there fails every task of it: the schedule never runs and DescribeSchedule never answers.
+    var memory: MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .external_storage = .{ .drivers = &drivers, .payload_size_threshold = StorageFixtures.threshold } });
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = try a.alloc(u8, 2 * StorageFixtures.threshold);
+    @memset(owner, 'm');
+    const id = try std.fmt.allocPrint(a, "storage-schedule-memo-{s}", .{env.task_queue});
+
+    var handle = try env.client.createSchedule(id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflowByName(a, "ScheduledBy", .{"hello"}, .{ .id = "storage-scheduled", .task_queue = env.task_queue }),
+            .spec = .{},
+        },
+        .memo = try converter.toFields(a, .{ .owner = owner }),
+    });
+    defer handle.deinit();
+    defer handle.delete() catch {};
+    const d = try handle.describe(a);
+    try testing.expectEqualStrings(owner, (try d.memoValue([]const u8, a, "owner")).?);
+
+    // A client without storage reads the memo too: it was sent inline.
+    var plain = try client_mod.Client.connect(testing.allocator, testing.io, env.server.clientOptions());
+    defer plain.close();
+    var plain_handle = try plain.getScheduleHandle(id);
+    defer plain_handle.deinit();
+    try testing.expectEqualStrings(owner, (try (try plain_handle.describe(a)).memoValue([]const u8, a, "owner")).?);
 }
 
 const TimeSkippingFixtures = struct {

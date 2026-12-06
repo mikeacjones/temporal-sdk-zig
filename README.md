@@ -2556,9 +2556,122 @@ Notes:
 - The warning sizes belong to the connection: they apply to every client sharing it (`Client.forNamespace`, `Client.withRpcOptions`) and to the completions of every worker on it, whatever `fail_oversized_payloads` is. `Client.reconnect` takes them in `client.ConnectionOptions`; a `ConnectionOptions` that leaves them out gets the defaults.
 
 #### External payload storage
-<!-- stub: temporal-sdk-zig-d51.4.9 -->
-Not implemented yet.
-Drivers that store large payloads outside history behind reference payloads.
+
+Experimental. External payload storage keeps large payloads out of workflow history: a payload whose encoded size is at or above a threshold is handed to a storage driver (`converter.StorageDriver`), such as one backed by an object store, and replaced in the request by a small reference payload naming the driver and where it put the payload. The reference is resolved through that driver whenever the payload is read. The client and every worker on it do this for every payload they send and receive: workflow and activity inputs and results, signals, queries, updates, memos, failures' details and Nexus operations. Workflow code only ever sees the original values. The reference uses the wire format Temporal's other SDKs share, so their workers and clients can read it with a driver of the same name.
+
+Set it with `client.Options.external_storage` (or `testing.WorkflowEnvironment.Options.external_storage`), as a list of drivers and a threshold:
+
+<!-- example: converter-external-storage -->
+```zig
+var list: ListDriver = .{ .gpa = testing.allocator };
+defer list.deinit();
+const drivers = [_]converter.StorageDriver{list.driver()};
+const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 1024 };
+
+// What a client with `.external_storage = storage` does to every payload list it sends
+// and receives, after its codecs and before them.
+const stored = try converter.encodeStoredPayloads(&.{}, &storage, arena, io, &.{}, &.{try converter.toPayload(arena, name)});
+try testing.expect(converter.isStorageReference(stored[0]));
+const back = try converter.decodeStoredPayloads(&.{}, &storage, .resolve, arena, io, &.{}, stored);
+try testing.expectEqualStrings(name, try converter.fromPayload([]const u8, arena, back[0]));
+
+const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, io, .{ .external_storage = storage });
+defer env.deinit();
+// A codec server that shows references as they are with `?preserveStorageRefs=true`.
+const handler = converter.codecHandler(&.{}, .{ .external_storage = storage });
+```
+
+A driver is a `ptr` and a vtable of two functions: `store` gets a list of payloads and returns one `converter.StorageClaim` per payload, in order, which says where it put each one (driver-defined string pairs, such as a bucket and a key); `retrieve` gets a list of claims and returns the payloads. Both allocate what they return from the `arena` they are given and must copy anything they keep past the call. A driver logs why it failed under the `temporal` log scope and returns `error.StorageFailed`:
+
+<!-- example: converter-storage-driver -->
+```zig
+/// A storage driver that keeps payloads in memory, one per index.
+const ListDriver = struct {
+    gpa: Allocator,
+    mutex: std.Io.Mutex = .init,
+    /// The protobuf encoding of each stored payload, owned: what `store` is given lives
+    /// only as long as the call's arena.
+    stored: std.ArrayList([]u8) = .empty,
+
+    fn deinit(d: *ListDriver) void {
+        for (d.stored.items) |bytes| d.gpa.free(bytes);
+        d.stored.deinit(d.gpa);
+    }
+
+    fn driver(d: *ListDriver) converter.StorageDriver {
+        return .{ .name = "list", .driver_type = "example.list", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+    }
+
+    fn store(ptr: *anyopaque, arena: Allocator, io: std.Io, _: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+        const d: *ListDriver = @ptrCast(@alignCast(ptr));
+        const claims = try arena.alloc(converter.StorageClaim, payloads.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        for (payloads, claims) |p, *claim| {
+            var bytes: std.Io.Writer.Allocating = .init(arena);
+            p.encode(&bytes.writer, arena) catch return error.OutOfMemory;
+            try d.stored.ensureUnusedCapacity(d.gpa, 1);
+            d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes.written()));
+            const entry = try arena.create(converter.StorageClaim.Entry);
+            entry.* = .{ .key = "index", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len - 1}) };
+            claim.* = .{ .data = entry[0..1] };
+        }
+        return claims;
+    }
+
+    fn retrieve(ptr: *anyopaque, arena: Allocator, io: std.Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+        const d: *ListDriver = @ptrCast(@alignCast(ptr));
+        const out = try arena.alloc(converter.Payload, claims.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        for (claims, out) |claim, *p| {
+            const index = std.fmt.parseInt(usize, claim.get("index") orelse "", 10) catch d.stored.items.len;
+            if (index >= d.stored.items.len) {
+                std.log.scoped(.temporal).warn("list driver: no payload under index \"{s}\"", .{claim.get("index") orelse ""});
+                return error.StorageFailed;
+            }
+            var reader: std.Io.Reader = .fixed(try arena.dupe(u8, d.stored.items[index]));
+            p.* = converter.Payload.decode(&reader, arena) catch return error.StorageFailed;
+        }
+        return out;
+    }
+};
+```
+
+`testing.MemoryStorageDriver` is a driver for tests: it keeps payloads in memory, counts what it stores and retrieves, and can be made to fail:
+
+<!-- example: converter-memory-storage-driver -->
+```zig
+var memory: temporal.testing.MemoryStorageDriver = .init(testing.allocator, .{});
+defer memory.deinit();
+const drivers = [_]converter.StorageDriver{memory.driver()};
+const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, io, .{
+    .external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 },
+});
+defer env.deinit();
+try env.registerWorkflow(Greeting);
+try env.registerActivity(Greet);
+var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+defer arena_state.deinit();
+_ = try env.executeWorkflow(Greeting, .{"stored"}, arena_state.allocator(), null);
+try testing.expect(memory.count(io) > 0);
+// Make the next stores fail, as an unreachable backend would.
+memory.setFailing(io, .{ .store = true });
+```
+
+Notes:
+- `ExternalStorage.payload_size_threshold` (`converter.default_payload_size_threshold`, 256 KiB): a payload whose protobuf-encoded size, after the codecs, is at or above it is stored. 0 stores every payload. The reference records that size, so the Web UI can show it.
+- The codecs run first on the way out and last on the way in: the driver stores what the codecs encoded (encrypted payloads stay encrypted in the store), and the codecs never see a reference.
+- `drivers[0]` stores every payload. Every driver in the list resolves the references that carry its name, so moving to a new backend means putting its driver first and keeping the old one after it until nothing references it. Driver names must be unique and must not change once payloads are stored under them. `client.Client.init` and `connect` return `error.InvalidOptions`, logged, for an empty list, an empty `name` or `driver_type`, or a repeated name.
+- Each payload list a message carries is one `store` call (only when one of its payloads qualifies), and each driver named in a received list is one `retrieve` call. Calls run one after another on the thread that sends or receives the message, never in workflow code; no SDK timeout bounds them, so a driver bounds its own I/O and returns `error.Canceled` when its `io` is canceled. `store` gets the call's `converter.Context`; `retrieve` gets none, so only the claim decides what is fetched.
+- A replayed workflow task encodes its commands again, so a driver is given payloads it already stored and must accept them again.
+- Header fields are never stored: they stay in history as written. A received header field that is a reference, written by another SDK, is resolved.
+- Payloads the server keeps in a workflow of its own are never stored, as that workflow's worker has no driver: a schedule's own memo (`schedule.CreateOptions.memo`, and the memo of a schedule update) and a Worker Deployment version's metadata. They are sent inline, after the codecs. The payloads of a schedule's action are stored as any others.
+- A failing driver is `error.StorageFailed` from a client call, logged; a store failure happens before the request is sent. A workflow task whose payloads can't be retrieved or stored fails and is retried, and the workflow never sees a reference. An activity attempt fails with a retryable application failure of type `PayloadStorageFailed`. A Nexus handler answers with an internal handler error.
+- Without `external_storage`, references are not looked for: a received reference reaches the payload converter, which fails to decode it.
+- The worker reports its drivers' `driver_type`s to the server in its heartbeat.
+- `testing.WorkflowReplayer.Options.external_storage` resolves the references in a history fetched by a client without storage.
+- The codec server (`converter.codecHandler`) takes `CodecHandlerOptions.external_storage`: `/encode` stores after the codecs and `/decode` resolves before them. A decode whose query string holds `preserveStorageRefs=true` leaves references as they are and decodes only the other payloads, without calling a driver, so tools can show where a payload is stored.
 
 #### Remote codec client
 

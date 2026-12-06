@@ -537,3 +537,113 @@ test "converter: a failure converter masks what failures send" {
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(PayByCard, .{"4242"}, arena.allocator(), &failure));
     try testing.expectEqualStrings("card **** declined", temporal.failure.rootCause(&failure.?).message);
 }
+
+// example: converter-storage-driver
+/// A storage driver that keeps payloads in memory, one per index.
+const ListDriver = struct {
+    gpa: Allocator,
+    mutex: std.Io.Mutex = .init,
+    /// The protobuf encoding of each stored payload, owned: what `store` is given lives
+    /// only as long as the call's arena.
+    stored: std.ArrayList([]u8) = .empty,
+
+    fn deinit(d: *ListDriver) void {
+        for (d.stored.items) |bytes| d.gpa.free(bytes);
+        d.stored.deinit(d.gpa);
+    }
+
+    fn driver(d: *ListDriver) converter.StorageDriver {
+        return .{ .name = "list", .driver_type = "example.list", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+    }
+
+    fn store(ptr: *anyopaque, arena: Allocator, io: std.Io, _: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+        const d: *ListDriver = @ptrCast(@alignCast(ptr));
+        const claims = try arena.alloc(converter.StorageClaim, payloads.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        for (payloads, claims) |p, *claim| {
+            var bytes: std.Io.Writer.Allocating = .init(arena);
+            p.encode(&bytes.writer, arena) catch return error.OutOfMemory;
+            try d.stored.ensureUnusedCapacity(d.gpa, 1);
+            d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes.written()));
+            const entry = try arena.create(converter.StorageClaim.Entry);
+            entry.* = .{ .key = "index", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len - 1}) };
+            claim.* = .{ .data = entry[0..1] };
+        }
+        return claims;
+    }
+
+    fn retrieve(ptr: *anyopaque, arena: Allocator, io: std.Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+        const d: *ListDriver = @ptrCast(@alignCast(ptr));
+        const out = try arena.alloc(converter.Payload, claims.len);
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        for (claims, out) |claim, *p| {
+            const index = std.fmt.parseInt(usize, claim.get("index") orelse "", 10) catch d.stored.items.len;
+            if (index >= d.stored.items.len) {
+                std.log.scoped(.temporal).warn("list driver: no payload under index \"{s}\"", .{claim.get("index") orelse ""});
+                return error.StorageFailed;
+            }
+            var reader: std.Io.Reader = .fixed(try arena.dupe(u8, d.stored.items[index]));
+            p.* = converter.Payload.decode(&reader, arena) catch return error.StorageFailed;
+        }
+        return out;
+    }
+};
+// end-example
+
+test "converter: external storage keeps large payloads out of history" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const name = try arena.alloc(u8, 4096);
+    @memset(name, 'n');
+
+    // example: converter-external-storage
+    var list: ListDriver = .{ .gpa = testing.allocator };
+    defer list.deinit();
+    const drivers = [_]converter.StorageDriver{list.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 1024 };
+
+    // What a client with `.external_storage = storage` does to every payload list it sends
+    // and receives, after its codecs and before them.
+    const stored = try converter.encodeStoredPayloads(&.{}, &storage, arena, io, &.{}, &.{try converter.toPayload(arena, name)});
+    try testing.expect(converter.isStorageReference(stored[0]));
+    const back = try converter.decodeStoredPayloads(&.{}, &storage, .resolve, arena, io, &.{}, stored);
+    try testing.expectEqualStrings(name, try converter.fromPayload([]const u8, arena, back[0]));
+
+    const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, io, .{ .external_storage = storage });
+    defer env.deinit();
+    // A codec server that shows references as they are with `?preserveStorageRefs=true`.
+    const handler = converter.codecHandler(&.{}, .{ .external_storage = storage });
+    // end-example
+    _ = handler;
+    try env.registerWorkflow(Greeting);
+    try env.registerActivity(Greet);
+    const result = try env.executeWorkflow(Greeting, .{name}, arena, null);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Hello, {s}!", .{name}), result);
+    try testing.expect(list.stored.items.len >= 4);
+}
+
+test "converter: the testing storage driver counts what it stores" {
+    const io = testing.io;
+    // example: converter-memory-storage-driver
+    var memory: temporal.testing.MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, io, .{
+        .external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 },
+    });
+    defer env.deinit();
+    try env.registerWorkflow(Greeting);
+    try env.registerActivity(Greet);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    _ = try env.executeWorkflow(Greeting, .{"stored"}, arena_state.allocator(), null);
+    try testing.expect(memory.count(io) > 0);
+    // Make the next stores fail, as an unreachable backend would.
+    memory.setFailing(io, .{ .store = true });
+    // end-example
+    memory.setFailing(io, .{});
+}
