@@ -2862,6 +2862,30 @@ const SignalFixtures = struct {
         return std.mem.join(ctx.allocator(), " ", s.names.items);
     }
     const BufferedApproval = workflow.Def("BufferedApproval", bufferedApproval);
+
+    /// The struct form of `bufferedApproval`: `init` sets `ctx`, so the declared handler of a
+    /// signal sent with the start (which sleeps 1 s) can run before `run` greets "zed".
+    const StructApprovals = struct {
+        ctx: *workflow.Context = undefined,
+        names: std.ArrayList([]const u8) = .empty,
+
+        pub const signals = .{ .approve = Approve };
+
+        pub fn init(s: *StructApprovals, ctx: *workflow.Context) void {
+            s.ctx = ctx;
+        }
+        pub fn run(s: *StructApprovals, ctx: *workflow.Context) ![]const u8 {
+            const greeting = try ctx.executeActivity(Fixtures.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"zed"}).get();
+            try ctx.await(ctx, workflow.Context.allHandlersFinished);
+            try s.names.append(ctx.allocator(), greeting);
+            return std.mem.join(ctx.allocator(), " ", s.names.items);
+        }
+        pub fn approve(s: *StructApprovals, approver: []const u8) !void {
+            try s.ctx.io().sleep(.fromSeconds(1), .awake);
+            try s.names.append(s.ctx.allocator(), approver);
+        }
+    };
+    const StructBufferedApproval = workflow.Def("StructBufferedApproval", StructApprovals);
 };
 
 const UpdateFixtures = struct {
@@ -4870,6 +4894,26 @@ test "WorkflowReplayer replays a buffered signal's handler in the order its hist
     defer after.deinit();
     try after.registerWorkflow(SignalFixtures.BufferedApproval);
     try after.replayHistoryJson(buffered_signal_flag_history);
+}
+
+/// Dev-server runs of `SignalFixtures.StructBufferedApproval` signal-started with "ann",
+/// recorded from a `WorkflowEnvironment` dev server with `Client.fetchHistory` and encoded as
+/// ProtoJSON. The first was recorded with held struct handlers running once `run` blocks
+/// (the order before `init` ran them first): its handler's timer follows the activity, and
+/// its first task records no SDK flag. The second records SDK flag 3 and the timer first.
+const struct_init_before_flag_history = @embedFile("testdata/struct_init_before_flag_history.json");
+const struct_init_flag_history = @embedFile("testdata/struct_init_flag_history.json");
+
+test "WorkflowReplayer replays a struct workflow's held handlers in the order its history recorded" {
+    var before: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer before.deinit();
+    try before.registerWorkflow(SignalFixtures.StructBufferedApproval);
+    try before.replayHistoryJson(struct_init_before_flag_history);
+
+    var after: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer after.deinit();
+    try after.registerWorkflow(SignalFixtures.StructBufferedApproval);
+    try after.replayHistoryJson(struct_init_flag_history);
 }
 
 /// A dev-server run of `UpdateFixtures.HandleUpdates` sent, with `temporal workflow update

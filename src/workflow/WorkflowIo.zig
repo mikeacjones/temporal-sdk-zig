@@ -302,6 +302,12 @@ pub fn currentName(w: *const WorkflowIo) []const u8 {
     return f.name;
 }
 
+/// The running coroutine's `Task.inherited`; null outside a coroutine.
+pub fn currentInherited(w: *WorkflowIo) ?*const anyopaque {
+    const t = w.currentTask() orelse return null;
+    return t.inherited;
+}
+
 /// Renames the running coroutine. `name` is not copied and must outlive the coroutine. Does
 /// nothing outside a coroutine.
 pub fn setCurrentName(w: *WorkflowIo, name: []const u8) void {
@@ -371,6 +377,10 @@ pub const Task = struct {
     /// coroutine waits (the stack trace query). Set and cleared around each block, with no
     /// allocation.
     waiting_on: ?*const Wait = null,
+    /// A value the embedding runtime attaches to this coroutine, borrowed and never followed
+    /// here. A future or group member starts with the value of the coroutine that started it;
+    /// a top-level task starts with null.
+    inherited: ?*const anyopaque = null,
     group: ?*GroupState = null,
     group_next: ?*Task = null,
     /// For a group member: the address of its std.Io.Group, and where that is.
@@ -464,6 +474,7 @@ fn createTask(
         .context = memory[context_offset..][0..context.len],
         .result = memory[result_offset..][0..result_len],
         .kind = kind,
+        .inherited = if (kind == .detached) null else if (w.currentTask()) |t| t.inherited else null,
         .memory = memory,
         .memory_align = alignment,
     };
@@ -1322,6 +1333,49 @@ fn sleepers(i: Io, trace: *Trace) void {
     g.async(i, napThenRecord, .{ i, trace, 2, 20 });
     g.await(i) catch unreachable;
     trace.add(99);
+}
+
+const Inherited = struct {
+    future: ?*const anyopaque = null,
+    member: ?*const anyopaque = null,
+    nested: ?*const anyopaque = null,
+    top: ?*const anyopaque = @ptrFromInt(1),
+};
+
+fn recordInherited(w: *WorkflowIo, out: *?*const anyopaque) void {
+    out.* = w.currentInherited();
+}
+
+fn recordNestedInherited(w: *WorkflowIo, out: *Inherited) void {
+    var f = w.io().async(recordInherited, .{ w, &out.nested });
+    f.await(w.io());
+}
+
+fn inheritingParent(w: *WorkflowIo, value: *const u32, out: *Inherited) void {
+    w.currentTask().?.inherited = value;
+    var f = w.io().async(recordInherited, .{ w, &out.future });
+    var g: Io.Group = .init;
+    g.async(w.io(), recordInherited, .{ w, &out.member });
+    g.async(w.io(), recordNestedInherited, .{ w, out });
+    _ = w.spawn("top", recordInherited, .{ w, &out.top }) catch unreachable;
+    f.await(w.io());
+    g.await(w.io()) catch unreachable;
+}
+
+test "futures and group members inherit their starter's value; top-level tasks don't" {
+    var e: Env = undefined;
+    e.init();
+    defer e.deinit();
+    const value: u32 = 7;
+    var out: Inherited = .{};
+    try testing.expectEqual(@as(?*const anyopaque, null), e.wio.currentInherited());
+    _ = try e.wio.spawn("wf", inheritingParent, .{ &e.wio, &value, &out });
+    e.wio.run();
+    try testing.expectEqual(@as(?*const anyopaque, &value), out.future);
+    try testing.expectEqual(@as(?*const anyopaque, &value), out.member);
+    try testing.expectEqual(@as(?*const anyopaque, &value), out.nested);
+    try testing.expectEqual(@as(?*const anyopaque, null), out.top);
+    try testing.expectEqual(@as(usize, 0), e.sched.live);
 }
 
 test "sleep is a durable timer and groups wait for all members" {

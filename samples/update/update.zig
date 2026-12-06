@@ -19,7 +19,7 @@ pub const ValidationError = error{NegativeAddend};
 /// The counter workflow. Each run starts from `Counter{}`; the SDK registers the declared
 /// update and signal handlers before the run's first workflow task delivers anything to them.
 pub const Counter = struct {
-    /// Set by `run` before it first blocks, which is before any handler runs.
+    /// Set by `init`, which runs before any signal or update handler.
     ctx: *workflow.Context = undefined,
     value: i64 = 0,
     done: bool = false,
@@ -27,8 +27,12 @@ pub const Counter = struct {
     pub const updates = .{ .fetchAndAdd = .{ FetchAndAdd, .nonNegative } };
     pub const signals = .{ .finish = Done };
 
-    pub fn run(c: *Counter, ctx: *workflow.Context) !i64 {
+    /// Sets up the counter before its handlers run, so a handler can log through `ctx`.
+    pub fn init(c: *Counter, ctx: *workflow.Context) void {
         c.ctx = ctx;
+    }
+
+    pub fn run(c: *Counter, ctx: *workflow.Context) !i64 {
         try ctx.await(c, isDone);
         return c.value;
     }
@@ -40,8 +44,8 @@ pub const Counter = struct {
         return previous;
     }
 
-    /// Reads only its argument: an update sent with the start is validated before `run`
-    /// has set `ctx`.
+    /// Reads only its argument: an update sent with the start is validated when it arrives,
+    /// before `init` has set `ctx`.
     pub fn nonNegative(_: *Counter, addend: i64) ValidationError!void {
         if (addend < 0) return error.NegativeAddend;
     }

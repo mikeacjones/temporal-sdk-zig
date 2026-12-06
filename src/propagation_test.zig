@@ -476,3 +476,106 @@ test "signal, query and update handlers see their message's propagated values ov
     try c.signalWorkflowWithOptions(HandlerFixtures.Note, "propagation-handlers", "", .{}, .{ .context = &signal });
     try testing.expectEqualStrings("signal=acme/bob workflow=acme/none", try env.getResult(HandlerFixtures.Handlers, &run, a, null));
 }
+
+const SpawnFixtures = struct {
+    const Note = workflow.SignalDef("note", fn () void);
+    const Ask = workflow.UpdateDef("ask", fn () []const u8);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        /// Members a signal handler starts; the workflow function waits for them.
+        group: std.Io.Group = .init,
+        signal_async: ?[]const u8 = null,
+        signal_later: ?[]const u8 = null,
+        asked: bool = false,
+
+        /// What `ctx.propagated()` holds in the calling coroutine, and what an activity it
+        /// runs receives. It runs the activity only when the values carry a user, so a
+        /// replay that sees other values than the recorded run sends other commands.
+        fn probe(s: *State) ![]const u8 {
+            const own = try HandlerFixtures.seen(s.ctx);
+            if (s.ctx.propagated().get(user) == null) return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity=skipped", .{own});
+            const sent = try s.ctx.executeActivity(HandlerFixtures.WhoAmI, Fixtures.opts, .{}).get();
+            return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity={s}", .{ own, sent });
+        }
+
+        /// Probes once the handler that started it has returned.
+        fn probeLater(s: *State) void {
+            s.ctx.io().sleep(.fromSeconds(1), .awake) catch return;
+            s.signal_later = probe(s) catch |err| @errorName(err);
+        }
+
+        fn note(s: *State) !void {
+            const io = s.ctx.io();
+            var f = io.async(probe, .{s});
+            s.signal_async = try f.await(io);
+            s.group.async(io, probeLater, .{s});
+        }
+
+        fn ask(s: *State) ![]const u8 {
+            const io = s.ctx.io();
+            var f = io.async(probe, .{s});
+            defer s.asked = true;
+            return f.await(io);
+        }
+
+        fn done(s: *const State) bool {
+            return s.asked and s.signal_async != null;
+        }
+    };
+
+    /// Reports what the coroutines its handlers start see, and what a coroutine the
+    /// workflow function starts sees.
+    fn spawning(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setSignalHandler(Note, s, State.note);
+        try ctx.setUpdateHandler(Ask, s, State.ask);
+        try ctx.await(s, State.done);
+        try s.group.await(ctx.io());
+        var f = ctx.io().async(State.probe, .{s});
+        const own = try f.await(ctx.io());
+        return std.fmt.allocPrint(ctx.allocator(), "signal={s} later={s} workflow={s} async={s}", .{
+            s.signal_async.?, s.signal_later.?, try HandlerFixtures.seen(ctx), own,
+        });
+    }
+    const Spawning = workflow.Def("PropagationHandlerCoroutines", spawning);
+};
+
+test "coroutines a signal or update handler starts see and send its message's propagated values, and replay" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .propagators = &two_propagators });
+    defer env.deinit();
+    try env.registerWorkflow(SpawnFixtures.Spawning);
+    try env.registerActivity(HandlerFixtures.WhoAmI);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = &env.client;
+
+    var start: propagation.Values = .init(a);
+    try start.put(tenant, "acme");
+    var run = try env.startWorkflow(SpawnFixtures.Spawning, .{ .id = "propagation-handler-coroutines", .task_queue = "", .context = &start }, .{});
+    defer run.deinit();
+
+    // The update handler's io.async coroutine sees the update's user beside the start
+    // header's tenant, and its activity gets both.
+    var update: propagation.Values = .init(a);
+    try update.put(user, "dave");
+    var asked = try c.updateWorkflow(SpawnFixtures.Ask, "propagation-handler-coroutines", "", .{}, .{ .context = &update });
+    defer asked.deinit();
+    try testing.expectEqualStrings("acme/dave activity=acme/dave", try asked.get(a));
+
+    // The signal handler's io.async coroutine and its Group member, which runs after the
+    // handler returned, see the signal's values; the workflow function and its own io.async
+    // coroutine keep the start header's.
+    var signal: propagation.Values = .init(a);
+    try signal.put(tenant, "initech");
+    try signal.put(user, "bob");
+    try c.signalWorkflowWithOptions(SpawnFixtures.Note, "propagation-handler-coroutines", "", .{}, .{ .context = &signal });
+    try testing.expectEqualStrings(
+        "signal=initech/bob activity=initech/bob later=initech/bob activity=initech/bob workflow=acme/none async=acme/none activity=skipped",
+        try env.getResult(SpawnFixtures.Spawning, &run, a, null),
+    );
+
+    try env.replayRun(run.id, run.run_id);
+}

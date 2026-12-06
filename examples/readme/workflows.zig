@@ -280,6 +280,39 @@ test "workflows: signal, query, and update handlers of a struct workflow" {
     try testing.expectEqual(1, try env.queryWorkflow(GuestCount, a, run.id, .{}));
 }
 
+// example: workflow-init
+pub const Join = workflow.SignalDef("join", fn (name: []const u8) void);
+pub const Roster = struct {
+    ctx: *workflow.Context = undefined, // init sets it before any handler runs
+    names: std.ArrayList([]const u8) = .empty,
+    pub const signals = .{ .join = Join };
+    pub fn init(r: *Roster, ctx: *workflow.Context, host: []const u8) !void {
+        r.ctx = ctx;
+        try r.names.append(ctx.allocator(), host);
+    }
+    pub fn run(r: *Roster, ctx: *workflow.Context, _: []const u8) ![]const u8 {
+        // A signal sent with the start has already been added.
+        return std.mem.join(ctx.allocator(), ", ", r.names.items);
+    }
+    pub fn join(r: *Roster, name: []const u8) !void {
+        try r.names.append(r.ctx.allocator(), name);
+    }
+};
+pub const RosterWorkflow = workflow.Def("roster", Roster);
+// end-example
+
+test "workflows: a struct workflow's init runs before the signal sent with the start" {
+    const env = try temporal.testing.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(RosterWorkflow);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var run = try env.signalWithStartWorkflow(RosterWorkflow, .{}, .{"Ann"}, Join, .{"Bo"});
+    defer run.deinit();
+    try testing.expectEqualStrings("Ann, Bo", try env.getResult(RosterWorkflow, &run, arena.allocator(), null));
+}
+
 // example: workflow-update-validator
 pub const SetLimit = workflow.UpdateDef("set_limit", fn (limit: i64) i64);
 const Limits = struct {
