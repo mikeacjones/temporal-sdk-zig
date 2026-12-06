@@ -1821,3 +1821,40 @@ test "a heartbeat whose send failed in external storage is still flushed before 
     try testing.expectEqual(1, s.h.recorder.heartbeats_before.items[0]);
     try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[0], "only-beat");
 }
+
+/// An activity whose one heartbeat is sent while external storage fails, and which then
+/// waits for its cancel with storage working.
+const FlakyStoreThenWait = struct {
+    fn heartbeatThenWait(c: *activity.Context) ![]const u8 {
+        const m = FlakyStore.memory.?;
+        m.setFailing(c.io(), .{ .store = true });
+        c.heartbeat("only-beat");
+        m.setFailing(c.io(), .{});
+        Probe.started.set(c.io());
+        var never: Io.Event = .unset;
+        try never.wait(c.io());
+        return "not canceled";
+    }
+    const Def = activity.Def("HeartbeatThenWait", heartbeatThenWait);
+};
+
+test "a heartbeat whose send failed in external storage is sent again when its window ends" {
+    var s: StoringHarness = undefined;
+    try s.init();
+    defer s.deinit();
+    FlakyStore.memory = &s.memory;
+    defer FlakyStore.memory = null;
+    try s.h.activities.put(s.h.arena.allocator(), FlakyStoreThenWait.Def.activity_name, FlakyStoreThenWait.Def.registered);
+    s.h.runner.options.default_heartbeat_throttle_interval = .fromMilliseconds(20);
+    const start = try s.h.start("token-1", FlakyStoreThenWait.Def);
+    s.h.queue.receive(start.task());
+    errdefer cancelOnFailure(&s.h, "token-1");
+    try Probe.started.waitTimeout(testing.io, patience);
+    try Bursts.expectDetail(s.storage(), try s.h.recorder.nthHeartbeat(1), "only-beat");
+    try testing.expectEqual(0, s.h.recorder.count());
+    const cancel = try s.h.cancel("token-1", .CANCELLED);
+    s.h.queue.receive(cancel.task());
+    s.h.queue.drain();
+    try expectCanceled(try s.h.recorder.completion(1), "token-1", "activity canceled: canceled");
+    try testing.expectEqual(1, s.h.recorder.heartbeats.items.len);
+}
