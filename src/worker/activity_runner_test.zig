@@ -1755,3 +1755,27 @@ test "with a zero throttle interval every heartbeat reaches the link" {
     try testing.expectEqual(Bursts.beat_count, h.recorder.heartbeats.items.len);
     try Bursts.expectDetail(null, h.recorder.heartbeats.items[Bursts.beat_count - 1], Bursts.last_beat);
 }
+
+test "an attempt with a heartbeat timeout throttles its heartbeats to 80% of it, not to the default interval" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try Bursts.register(&h);
+    const start = try h.polled(.{ .task_token = "token-1", .variant = .{ .start = .{
+        .activity_id = "act-1",
+        .activity_type = Bursts.TwiceThenWait.activity_name,
+        .workflow_type = "Workflow",
+        .workflow_execution = .{ .workflow_id = "wf-1", .run_id = "run-1" },
+        .attempt = 1,
+        .heartbeat_timeout = .{ .nanos = 50 * std.time.ns_per_ms },
+    } } });
+    h.queue.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    // Within the default 30 s window it would wait for the cancel.
+    try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(2), "two");
+    try testing.expectEqual(0, h.recorder.count());
+    const cancel = try h.cancel("token-1", .CANCELLED);
+    h.queue.receive(cancel.task());
+    h.queue.drain();
+    try expectCanceled(try h.recorder.completion(1), "token-1", "activity canceled: canceled");
+}
