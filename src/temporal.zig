@@ -20,6 +20,8 @@ pub const protojson = @import("protojson.zig");
 pub const metrics = @import("metrics.zig");
 pub const schedule = @import("schedule.zig");
 pub const deployment = @import("deployment.zig");
+/// A plugin of clients and workers: hooks that configure them and wrap worker runs.
+pub const Plugin = @import("Plugin.zig");
 pub const Failure = failure.Failure;
 pub const Header = converter.Header;
 pub const testing = @import("testing.zig");
@@ -53,6 +55,7 @@ test {
     _ = @import("client_rpc_options_test.zig");
     _ = @import("client_service_test.zig");
     _ = @import("client_test.zig");
+    _ = @import("plugin_test.zig");
     _ = @import("nexus_test.zig");
     _ = @import("failure_test.zig");
     _ = @import("debug_info_lock.zig");

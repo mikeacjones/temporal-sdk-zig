@@ -147,7 +147,8 @@ fn runWorker(w: *Worker) void {
 // end-example
 
 test "workers: deadlock detection takes a limit, or null to turn it off" {
-    var client: temporal.client.Client = undefined; // never used: the workers don't run
+    var client: temporal.client.Client = undefined; // the workers don't run: only its plugins are read
+    client.plugins = &.{};
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -164,7 +165,8 @@ test "workers: deadlock detection takes a limit, or null to turn it off" {
 }
 
 test "workers: poller behavior is a simple maximum or autoscaling, per kind of task" {
-    var client: temporal.client.Client = undefined; // never used: the worker doesn't run
+    var client: temporal.client.Client = undefined; // the worker doesn't run: only its plugins are read
+    client.plugins = &.{};
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -181,6 +183,65 @@ test "workers: poller behavior is a simple maximum or autoscaling, per kind of t
     // end-example
     try testing.expectEqual(20, w.options.workflow_task_poller_behavior.?.autoscaling.maximum);
     try testing.expectEqual(4, w.options.nexus_task_poller_behavior.?.simple_maximum);
+}
+
+// example: worker-plugins
+/// Gives every client and worker it is on an identity, an activity interceptor, and a log
+/// line when a run ends.
+const Auditing = struct {
+    activities: std.atomic.Value(u64) = .init(0),
+
+    fn configureClient(_: ?*anyopaque, _: std.mem.Allocator, options: *temporal.client.Options) temporal.Plugin.ConfigureError!void {
+        if (options.identity.len == 0) options.identity = "audited";
+    }
+
+    fn configureWorker(ptr: ?*anyopaque, arena: std.mem.Allocator, _: []const u8, options: *temporal.worker.Options) temporal.Plugin.ConfigureError!void {
+        const self: *Auditing = @ptrCast(@alignCast(ptr.?));
+        const added = [_]temporal.interceptor.Worker{.from(Auditing, self)};
+        // Allocated from `arena`, which lives as long as the worker.
+        options.interceptors = try std.mem.concat(arena, temporal.interceptor.Worker, &.{ options.interceptors, &added });
+    }
+
+    fn wrapRun(_: ?*anyopaque, w: *Worker, next: temporal.Plugin.Next) Worker.RunError!void {
+        defer std.log.info("worker for {s} stopped", .{w.task_queue});
+        return next.run();
+    }
+
+    pub fn interceptActivity(self: *Auditing, ctx: *activity.Context) error{OutOfMemory}!temporal.interceptor.Activity {
+        _ = self.activities.fetchAdd(1, .monotonic); // from several activity threads at once
+        ctx.logger().info("audited activity", .{ .type = ctx.info().activity_type });
+        return .{};
+    }
+
+    fn plugin(self: *Auditing) temporal.Plugin {
+        return .{
+            .name = "acme.auditing",
+            .version = "1.0.0",
+            .ptr = self,
+            .configureClient = configureClient,
+            .configureWorker = configureWorker,
+            .runWorker = wrapRun,
+        };
+    }
+};
+// end-example
+
+test "workers: a plugin configures the client and every worker on it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // example: worker-plugins-use
+    var auditing: Auditing = .{};
+    const plugins = [_]temporal.Plugin{auditing.plugin()};
+    var client = try temporal.client.Client.init(gpa, io, .{ .plugins = &plugins });
+    defer client.close();
+    // Workers apply the client's plugins, then their own `worker.Options.plugins`.
+    var w = try Worker.init(gpa, io, &client, "orders", .{});
+    defer w.deinit();
+    // end-example
+    try testing.expectEqualStrings("audited", client.identity);
+    try testing.expectEqual(1, w.options.interceptors.len);
+    try testing.expectEqualStrings("acme.auditing", w.plugins[0].name);
 }
 
 test "workers: a versioned worker compiles" {

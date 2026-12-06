@@ -144,7 +144,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Custom slot suppliers | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | missing | `temporal-sdk-zig-d51.9.3`. `worker.Options` has no option for it; only the SDK's internal bridge to sdk-core passes one. |
 | Poller autoscaling (GA August 2026) | Go, Java, Python, TypeScript, .NET, Ruby | GA | supported | [Poller behavior](README.md#poller-behavior) |
 | Worker heartbeats to the server (Public Preview) | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | supported | [Proxy, keep-alive, and worker heartbeats](README.md#proxy-keep-alive-and-worker-heartbeats) |
-| Client and worker plugins | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | partial | `temporal-sdk-zig-d51.9.7`. Missing: registering plugins on a client or worker and reporting their names to the server; `worker.Options` has no option for it, and only the SDK's internal bridge to sdk-core passes plugin names. A function that adjusts `client.Options` and `worker.Options` before use is plain code. |
+| Client and worker plugins | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | supported | [Plugins](README.md#plugins). No replayer hook and no hook that wraps the client's service connection. |
 | Serverless workers on AWS Lambda and Cloud Run (Public Preview) | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | partial | `temporal-sdk-zig-d51.13.5`. Missing: helpers that start a worker for an invocation, set defaults for it, and drain it before the invocation ends; a program can run `Worker.run` and call `Worker.stop` itself. |
 
 ### Data conversion

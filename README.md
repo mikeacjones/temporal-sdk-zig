@@ -2133,9 +2133,71 @@ Not implemented yet.
 `worker.Options` is to take slot tuners (fixed, resource-based, composite, custom).
 
 #### Plugins
-<!-- stub: temporal-sdk-zig-d51.9.7 -->
-Not implemented yet.
-Plugins are to be registered on a client or worker, with hooks that configure its options and wrap `run`, and their names and versions reported to the server.
+
+A `temporal.Plugin` packages configuration that several clients or workers share, such as interceptors, codecs or options a library needs. It has a `name`, a `version`, a `ptr` passed to its hooks, and three optional hooks: `configureClient` changes a `client.Options` before the client checks it, `configureWorker` changes a `worker.Options` in `Worker.init`, and `runWorker` wraps each run of a worker.
+
+<!-- example: worker-plugins -->
+```zig
+/// Gives every client and worker it is on an identity, an activity interceptor, and a log
+/// line when a run ends.
+const Auditing = struct {
+    activities: std.atomic.Value(u64) = .init(0),
+
+    fn configureClient(_: ?*anyopaque, _: std.mem.Allocator, options: *temporal.client.Options) temporal.Plugin.ConfigureError!void {
+        if (options.identity.len == 0) options.identity = "audited";
+    }
+
+    fn configureWorker(ptr: ?*anyopaque, arena: std.mem.Allocator, _: []const u8, options: *temporal.worker.Options) temporal.Plugin.ConfigureError!void {
+        const self: *Auditing = @ptrCast(@alignCast(ptr.?));
+        const added = [_]temporal.interceptor.Worker{.from(Auditing, self)};
+        // Allocated from `arena`, which lives as long as the worker.
+        options.interceptors = try std.mem.concat(arena, temporal.interceptor.Worker, &.{ options.interceptors, &added });
+    }
+
+    fn wrapRun(_: ?*anyopaque, w: *Worker, next: temporal.Plugin.Next) Worker.RunError!void {
+        defer std.log.info("worker for {s} stopped", .{w.task_queue});
+        return next.run();
+    }
+
+    pub fn interceptActivity(self: *Auditing, ctx: *activity.Context) error{OutOfMemory}!temporal.interceptor.Activity {
+        _ = self.activities.fetchAdd(1, .monotonic); // from several activity threads at once
+        ctx.logger().info("audited activity", .{ .type = ctx.info().activity_type });
+        return .{};
+    }
+
+    fn plugin(self: *Auditing) temporal.Plugin {
+        return .{
+            .name = "acme.auditing",
+            .version = "1.0.0",
+            .ptr = self,
+            .configureClient = configureClient,
+            .configureWorker = configureWorker,
+            .runWorker = wrapRun,
+        };
+    }
+};
+```
+
+Give plugins to `client.Options.plugins`, which every worker on the client applies too, or to `worker.Options.plugins` for one worker:
+
+<!-- example: worker-plugins-use -->
+```zig
+var auditing: Auditing = .{};
+const plugins = [_]temporal.Plugin{auditing.plugin()};
+var client = try temporal.client.Client.init(gpa, io, .{ .plugins = &plugins });
+defer client.close();
+// Workers apply the client's plugins, then their own `worker.Options.plugins`.
+var w = try Worker.init(gpa, io, &client, "orders", .{});
+defer w.deinit();
+```
+
+Notes:
+- `Client.connect` and `Client.init` call the `configureClient` hooks in order, each on the options the one before it left, before checking them. `Worker.init` builds the worker's list, the client's plugins then `worker.Options.plugins`, skipping with a warning a plugin whose name is already in it, and calls the `configureWorker` hooks in that order. The options are still checked by `run`.
+- A hook allocates what the changed options point to from its `arena`, whose allocations live as long as the client (and the clients `forNamespace` makes from it) or the worker. Changing `options.plugins` in a hook has no effect.
+- A hook that returns `error.InvalidOptions` or `error.OutOfMemory` fails `connect`, `init` or `Worker.init` with that error, logged with the plugin's name. `Worker.init` returns `error.InvalidOptions` only for this.
+- `runWorker` hooks wrap `run` and the run `runInBackground` starts, the first plugin's outermost. A hook calls `next.run()` at most once and returns its result or an error of its own; a hook that returns without calling it runs nothing, and `waitUntilRunning` then reports the run as failed to start. A second call of `next.run()` returns `error.InvalidOptions`, logged.
+- `client.Options.plugins` and `worker.Options.plugins` are borrowed until `connect`, `init` or `Worker.init` returns: the list, names and versions are copied (`Client.plugins`, `Worker.plugins`). Each plugin's `ptr` must outlive its clients and workers. Hooks run on the calling thread, and a plugin on several clients or workers can be called concurrently.
+- Every plugin's name and version, hooks or not, is reported to the server with the worker, once per name.
 
 ### Data conversion
 

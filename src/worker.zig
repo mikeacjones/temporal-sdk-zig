@@ -41,6 +41,7 @@ const client_mod = @import("client.zig");
 const propagation = @import("propagation.zig");
 const interceptor = @import("interceptor.zig");
 const metrics_mod = @import("metrics.zig");
+const Plugin = @import("Plugin.zig");
 const Instance = @import("workflow/Instance.zig");
 const Scheduler = @import("workflow/Scheduler.zig");
 const CancelBlockingAllocator = @import("CancelBlockingAllocator.zig");
@@ -306,6 +307,14 @@ pub const Options = struct {
     /// they must outlive the worker. Called concurrently from workflow and activity threads
     /// and Nexus handler tasks.
     interceptors: []const interceptor.Worker = &.{},
+    /// Plugins (`temporal.Plugin`) of this worker, applied after the client's
+    /// (`client.Options.plugins`): `Worker.init` calls each one's `configureWorker` on these
+    /// options, and `run` runs inside their `runWorker` hooks. A plugin whose name is already
+    /// among the client's or an earlier one here is skipped, with a warning. Borrowed until
+    /// `Worker.init` returns, which copies the list, names and versions included; the
+    /// Worker's own `options.plugins` is then its whole list (`Worker.plugins`). Each
+    /// plugin's `ptr` must outlive the Worker.
+    plugins: []const Plugin = &.{},
     /// Makes this worker a version of a Worker Deployment (see `temporal.deployment`). Null
     /// leaves it unversioned.
     deployment: ?DeploymentOptions = null,
@@ -484,16 +493,73 @@ pub const Worker = struct {
     interceptors: []const interceptor.Worker = &.{},
     /// The sessions this worker holds, while `run` is active with `options.sessions`.
     session_host: ?*SessionHost = null,
+    /// The plugins this worker applied: its client's (`client.Client.plugins`), then
+    /// `options.plugins`, the first of each name. Owned, in `plugin_arena`.
+    plugins: []const Plugin = &.{},
+    /// Each of `plugins`' name and version, as `run` reports them to sdk-core.
+    plugin_infos: []const bridge.Worker.Options.Plugin = &.{},
+    /// Holds `plugins`, `plugin_infos` and what the plugins' `configureWorker` allocated for
+    /// `options`.
+    plugin_arena: std.heap.ArenaAllocator,
     /// Unused and always null. The read of the executable's debug info (`warmDebugInfo`)
     /// belongs to the process, not to the worker that starts it (`DebugInfoRead`); the field
     /// stays so that the Worker's public fields don't change.
     debug_info_read: ?std.Thread = null,
 
-    pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{OutOfMemory}!Worker {
-        return .{ .gpa = gpa, .io = io, .client = client, .task_queue = try gpa.dupe(u8, task_queue), .options = options };
+    /// A worker for `task_queue` on `client`, which must outlive it. Applies the plugins
+    /// (`Options.plugins`): `error.InvalidOptions` or `error.OutOfMemory` from one's
+    /// `configureWorker` is returned, logged with the plugin's name. The options themselves
+    /// are checked by `run`.
+    pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{ OutOfMemory, InvalidOptions }!Worker {
+        const queue = try gpa.dupe(u8, task_queue);
+        errdefer gpa.free(queue);
+        var w: Worker = .{ .gpa = gpa, .io = io, .client = client, .task_queue = queue, .options = options, .plugin_arena = .init(gpa) };
+        if (client.plugins.len == 0 and options.plugins.len == 0) return w;
+        errdefer w.plugin_arena.deinit();
+        try w.applyPlugins();
+        return w;
+    }
+
+    /// Sets `plugins` and `plugin_infos`, and `options` to what the plugins' `configureWorker`
+    /// hooks make of it.
+    fn applyPlugins(w: *Worker) Plugin.ConfigureError!void {
+        const arena = w.plugin_arena.allocator();
+        const given = [_][]const Plugin{ w.client.plugins, w.options.plugins };
+        var plugins: std.ArrayList(Plugin) = try .initCapacity(arena, given[0].len + given[1].len);
+        for (given) |list| for (list) |p| {
+            const repeated = for (plugins.items) |kept| {
+                if (std.mem.eql(u8, kept.name, p.name)) break true;
+            } else false;
+            if (repeated) {
+                w.logger().print(.warn, "worker for task queue {f}: plugin \"{f}\" is given more than once (on the client or the worker); only the first is applied", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name) });
+                continue;
+            }
+            var copy = p;
+            copy.name = try arena.dupe(u8, p.name);
+            copy.version = try arena.dupe(u8, p.version);
+            plugins.appendAssumeCapacity(copy);
+        };
+        w.plugins = plugins.items;
+        const infos = try arena.alloc(bridge.Worker.Options.Plugin, plugins.items.len);
+        for (plugins.items, infos) |p, *info| info.* = .{ .name = p.name, .version = p.version };
+        w.plugin_infos = infos;
+
+        var options = w.options;
+        for (w.plugins) |p| {
+            const configure = p.configureWorker orelse continue;
+            options.plugins = w.plugins;
+            configure(p.ptr, arena, w.task_queue, &options) catch |err| {
+                const failed_log: log_mod.Logger = .{ .sink = options.logger orelse w.client.logger };
+                failed_log.print(.err, "creating the worker for task queue {f} failed: plugin \"{f}\" returned error.{t} from configureWorker", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name), err });
+                return err;
+            };
+        }
+        options.plugins = w.plugins;
+        w.options = options;
     }
 
     pub fn deinit(w: *Worker) void {
+        w.plugin_arena.deinit();
         w.workflows.deinit(w.gpa);
         w.activities.deinit(w.gpa);
         w.nexus_services.deinit(w.gpa);
@@ -723,7 +789,7 @@ pub const Worker = struct {
     /// Use `runInBackground` to schedule a run and then wait for that run's startup.
     pub fn run(w: *Worker) RunError!void {
         w.reserveRun();
-        return w.runReserved();
+        return w.runWithPlugins();
     }
 
     /// Reserves a new run before scheduling it on the Worker's Io. After this returns,
@@ -736,7 +802,7 @@ pub const Worker = struct {
     /// to end the run, then await the future on the Worker's Io for its result.
     pub fn runInBackground(w: *Worker) Io.ConcurrentError!Io.Future(RunError!void) {
         w.reserveRun();
-        return io_tasks.concurrent(w.io, runReserved, .{w}) catch |err| {
+        return io_tasks.concurrent(w.io, runWithPlugins, .{w}) catch |err| {
             _ = w.settleStart(false);
             return err;
         };
@@ -753,6 +819,51 @@ pub const Worker = struct {
         w.run_generation += 1;
         w.start_changed.broadcast(w.io);
     }
+
+    /// `runReserved` inside the plugins' `runWorker` hooks, the first outermost. A run that
+    /// no hook let through to `runReserved` is settled here as failed to start.
+    fn runWithPlugins(w: *Worker) RunError!void {
+        var chain: RunChain = .{ .w = w };
+        const result = chain.from(0);
+        if (!chain.reached) _ = w.settleStart(false);
+        return result;
+    }
+
+    /// One run's way through the `runWorker` hooks.
+    const RunChain = struct {
+        w: *Worker,
+        /// Set when `runReserved` is entered, which settles the start itself.
+        reached: bool = false,
+
+        /// Runs the hooks of `w.plugins[start..]`, then `runReserved`.
+        fn from(chain: *RunChain, start: usize) RunError!void {
+            for (chain.w.plugins[start..], start..) |p, i| {
+                const hook = p.runWorker orelse continue;
+                var link: Link = .{ .chain = chain, .index = i + 1, .plugin = p.name };
+                return hook(p.ptr, chain.w, .{ .ctx = &link, .call = Link.call });
+            }
+            chain.reached = true;
+            return chain.w.runReserved();
+        }
+
+        /// The `Plugin.Next` one hook is given.
+        const Link = struct {
+            chain: *RunChain,
+            index: usize,
+            plugin: []const u8,
+            called: bool = false,
+
+            fn call(ctx: *anyopaque) RunError!void {
+                const link: *Link = @ptrCast(@alignCast(ctx));
+                if (link.called) {
+                    link.chain.w.logger().print(.err, "running the worker for task queue {f} failed: plugin \"{f}\" called next.run() a second time in its runWorker; call it at most once", .{ log_mod.escaped(link.chain.w.task_queue), log_mod.escaped(link.plugin) });
+                    return error.InvalidOptions;
+                }
+                link.called = true;
+                return link.chain.from(link.index);
+            }
+        };
+    };
 
     fn runReserved(w: *Worker) RunError!void {
         var start_settled = false;
@@ -771,7 +882,7 @@ pub const Worker = struct {
         // activities, workflows, signal handlers and updates stay empty until a later `run`
         // starts the read or something else calls `failure.addressesText`.
         if (w.readsDebugInfo()) DebugInfoRead.start();
-        var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
+        var core_options = w.mainCoreOptions(strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
         defer w.gpa.free(nondeterminism_types);
         core_options.nondeterminism_as_workflow_fail_for_types = nondeterminism_types;
@@ -1135,6 +1246,13 @@ pub const Worker = struct {
         };
     }
 
+    /// `coreOptions` of the worker's own options, with its plugins' names and versions.
+    fn mainCoreOptions(w: *const Worker, versioning: bridge.Worker.Options.Versioning, registered: Registered) bridge.Worker.Options {
+        var o = coreOptions(w.options, w.client.namespace, w.task_queue, versioning, registered);
+        o.plugins = w.plugin_infos;
+        return o;
+    }
+
     fn coreSlotSupplier(s: SlotSupplier) bridge.Worker.Options.SlotSupplier {
         return switch (s) {
             .fixed => |n| .{ .fixed = n },
@@ -1184,6 +1302,7 @@ pub const Worker = struct {
             .activity_task_pollers = main.activity_task_pollers,
             .graceful_shutdown_period_ms = main.graceful_shutdown_period_ms,
             .disable_payload_error_limit = main.disable_payload_error_limit,
+            .plugins = main.plugins,
         };
     }
 
@@ -3223,6 +3342,7 @@ const no_thread_failure_type = ActivityRunner.no_thread_failure_type;
 fn undefinedClient() client_mod.Client {
     var c: client_mod.Client = undefined;
     c.logger = .std_log;
+    c.plugins = &.{};
     return c;
 }
 
@@ -3913,6 +4033,157 @@ test "invalid worker options are rejected before the worker starts" {
     };
     for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
     try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
+}
+
+const PluginTest = struct {
+    /// What the hooks did, in order: "<tag> configure", "<tag> in", "<tag> out".
+    trace: std.ArrayList(u8) = .empty,
+    trace_buf: [64]u8 = undefined,
+
+    fn init(t: *PluginTest) void {
+        t.trace = .initBuffer(&t.trace_buf);
+    }
+
+    const Hooked = struct {
+        test_state: *PluginTest,
+        tag: u8,
+        call_next: u8 = 1,
+        refuse: ?Plugin.ConfigureError = null,
+
+        fn configure(ptr: ?*anyopaque, arena: Allocator, _: []const u8, options: *Options) Plugin.ConfigureError!void {
+            const h: *Hooked = @ptrCast(@alignCast(ptr.?));
+            h.test_state.trace.appendAssumeCapacity(h.tag);
+            if (h.refuse) |err| return err;
+            // Each hook sees what the one before it left.
+            options.identity = try std.fmt.allocPrint(arena, "{s}{c}", .{ options.identity, h.tag });
+        }
+
+        fn runWorker(ptr: ?*anyopaque, _: *Worker, next: Plugin.Next) Worker.RunError!void {
+            const h: *Hooked = @ptrCast(@alignCast(ptr.?));
+            h.test_state.trace.appendAssumeCapacity(h.tag);
+            defer h.test_state.trace.appendAssumeCapacity(std.ascii.toUpper(h.tag));
+            if (h.call_next == 0) return error.ConnectFailed;
+            var result = next.run();
+            for (1..h.call_next) |_| result = next.run();
+            return result;
+        }
+
+        fn plugin(h: *Hooked, name: []const u8) Plugin {
+            return .{ .name = name, .version = "v", .ptr = h, .configureWorker = configure, .runWorker = runWorker };
+        }
+    };
+};
+
+test "Worker.init applies the client's plugins, then its own, once per name, and the core options carry every name and version" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b' };
+    var c: PluginTest.Hooked = .{ .test_state = &t, .tag = 'c' };
+    var client = undefinedClient();
+    client.namespace = @constCast("ns");
+    const client_plugins = [_]Plugin{ a.plugin("a"), .{ .name = "info-only", .version = "9.9" } };
+    client.plugins = &client_plugins;
+    var b_name = "b".*;
+    const own = [_]Plugin{ b.plugin(&b_name), c.plugin("a"), b.plugin("b") };
+    var w = try Worker.init(testing.allocator, testing.io, &client, "q", .{ .identity = "id-", .plugins = &own });
+    defer w.deinit();
+    b_name = "x".*; // copied
+
+    try testing.expectEqualStrings("ab", t.trace.items);
+    try testing.expectEqualStrings("id-ab", w.options.identity);
+    try testing.expectEqual(@as(usize, 3), w.plugins.len);
+    try testing.expectEqual(w.plugins.ptr, w.options.plugins.ptr);
+
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = false };
+    const core = w.mainCoreOptions(.{ .none = .{} }, all);
+    const want = [_]bridge.Worker.Options.Plugin{ .{ .name = "a", .version = "v" }, .{ .name = "info-only", .version = "9.9" }, .{ .name = "b", .version = "v" } };
+    try testing.expectEqual(want.len, core.plugins.len);
+    for (want, core.plugins) |expected, got| {
+        try testing.expectEqualStrings(expected.name, got.name);
+        try testing.expectEqualStrings(expected.version, got.version);
+    }
+    try testing.expectEqualStrings("id-ab", core.identity_override);
+    const session = Worker.sessionCoreOptions(core, "q@host", 1);
+    try testing.expectEqual(core.plugins.ptr, session.plugins.ptr);
+    try testing.expectEqual(core.plugins.len, session.plugins.len);
+
+    // Without plugins the core options report none.
+    var bare = undefinedClient();
+    bare.namespace = @constCast("ns");
+    var plain = try Worker.init(testing.allocator, testing.io, &bare, "q", .{});
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 0), plain.mainCoreOptions(.{ .none = .{} }, all).plugins.len);
+}
+
+test "Worker.init returns a plugin's configureWorker error and frees what the plugins allocated" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b', .refuse = error.InvalidOptions };
+    var c: PluginTest.Hooked = .{ .test_state = &t, .tag = 'c' };
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = undefinedClient();
+    client.logger = recorder.sink();
+    const plugins = [_]Plugin{ a.plugin("a"), b.plugin("b"), c.plugin("c") };
+    try testing.expectError(error.InvalidOptions, Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins }));
+    try testing.expectEqualStrings("ab", t.trace.items);
+    b.refuse = error.OutOfMemory;
+    try testing.expectError(error.OutOfMemory, Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins }));
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), records.len);
+    try testing.expectEqualStrings("creating the worker for task queue q failed: plugin \"b\" returned error.InvalidOptions from configureWorker", records[0].message);
+    try testing.expectEqualStrings("creating the worker for task queue q failed: plugin \"b\" returned error.OutOfMemory from configureWorker", records[1].message);
+}
+
+test "run runs inside the plugins' runWorker hooks, the first outermost, and a hook that skips next fails the start" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b' };
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = undefinedClient(); // the run is refused before the client is used
+    client.logger = recorder.sink();
+    const plugins = [_]Plugin{ a.plugin("a"), .{ .name = "no hooks" }, b.plugin("b") };
+    // An invalid option: `run` itself returns InvalidOptions before it uses the client.
+    var w = try Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins, .workflow_stack_size = 0 });
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    t.trace.clearRetainingCapacity();
+
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+
+    // In the background too.
+    t.trace.clearRetainingCapacity();
+    var running = try w.runInBackground();
+    try testing.expectError(error.InvalidOptions, running.await(testing.io));
+    try testing.expectEqualStrings("abBA", t.trace.items);
+
+    // A hook that returns without calling next: nothing runs, the start is settled as failed.
+    t.trace.clearRetainingCapacity();
+    b.call_next = 0;
+    try testing.expectError(error.ConnectFailed, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+
+    // A second call of next runs nothing more.
+    t.trace.clearRetainingCapacity();
+    b.call_next = 1;
+    a.call_next = 2;
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqualStrings("running the worker for task queue q failed: plugin \"a\" called next.run() a second time in its runWorker; call it at most once", records[records.len - 1].message);
 }
 
 test "run returns InvalidOptions for an invalid option, before it uses the client" {

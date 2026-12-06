@@ -38,6 +38,7 @@ const log_mod = @import("log.zig");
 const propagation = @import("propagation.zig");
 const interceptor = @import("interceptor.zig");
 const metrics_mod = @import("metrics.zig");
+const Plugin = @import("Plugin.zig");
 const call_check = @import("nexus/call_check.zig");
 const nexus_outcome = @import("nexus/outcome.zig");
 const protobuf = @import("protobuf");
@@ -171,6 +172,12 @@ pub const Options = struct {
     payloads_warning_size: u64 = default_payloads_warning_size,
     /// The same as `payloads_warning_size`, for a request's memo. 0 turns the warning off.
     memo_warning_size: u64 = default_memo_warning_size,
+    /// Plugins (`temporal.Plugin`), in order: `connect` and `init` call each one's
+    /// `configureClient` on these options before checking them, and every worker on this
+    /// client applies them before its own `worker.Options.plugins`. Borrowed until `connect`
+    /// or `init` returns: the client keeps a copy of the list (`Client.plugins`), names and
+    /// versions included. Each plugin's `ptr` must outlive the client and its workers.
+    plugins: []const Plugin = &.{},
 
     const default_payloads_warning_size = (bridge.Connection.Options{ .target_url = "", .identity = "" }).payloads_warn_size;
     const default_memo_warning_size = (bridge.Connection.Options{ .target_url = "", .identity = "" }).memo_warn_size;
@@ -665,6 +672,9 @@ const Shared = struct {
     /// The core workers running on any client sharing the connection, which `reconnect`
     /// moves to the new one. Registered by `worker.Worker.run`.
     running_workers: std.ArrayList(*bridge.c.TemporalCoreWorker) = .empty,
+    /// Holds `Client.plugins` and what the plugins' `configureClient` allocated for the
+    /// options.
+    plugin_arena: std.heap.ArenaAllocator,
 
     /// Frees the connections, the runtime and `s`. Called by the last client to close.
     fn destroy(s: *Shared) void {
@@ -694,6 +704,7 @@ const Shared = struct {
         if (s.meter) |m| m.destroy();
         if (in_flight) s.runtime.abandon() else s.runtime.deinit();
         if (s.core_log_sink) |sink| gpa.destroy(sink);
+        s.plugin_arena.deinit();
         gpa.destroy(s);
     }
 
@@ -757,6 +768,9 @@ pub const Client = struct {
     interceptors: []const interceptor.Client,
     /// `Options.rpc_timeout` in milliseconds; 0 sends none.
     rpc_timeout_ms: u32 = 0,
+    /// A copy of `Options.plugins`, which workers on this client apply before their own.
+    /// Shared with the clients `forNamespace` makes from this one.
+    plugins: []const Plugin = &.{},
     /// Set on a view from `withRpcOptions`, which borrows the rest from the client it was
     /// made from: the timeout and metadata its calls send.
     rpc_options: ?RpcOptions = null,
@@ -808,8 +822,8 @@ pub const Client = struct {
     }
 
     /// The client without a connection: its runtime, and `options`' connection options kept
-    /// for the first connection.
-    fn create(gpa: Allocator, io: Io, options: Options, comptime attempt: Attempt) InitError!Client {
+    /// for the first connection, after the plugins changed them.
+    fn create(gpa: Allocator, io: Io, caller_options: Options, comptime attempt: Attempt) InitError!Client {
         var message: ?[]u8 = null;
         defer if (message) |m| gpa.free(m);
 
@@ -817,6 +831,25 @@ pub const Client = struct {
             .connect => "connecting to",
             else => "creating a client for",
         };
+        var plugin_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer plugin_arena.deinit();
+        const plugins = try plugin_arena.allocator().alloc(Plugin, caller_options.plugins.len);
+        for (caller_options.plugins, plugins) |p, *copy| {
+            copy.* = p;
+            copy.name = try plugin_arena.allocator().dupe(u8, p.name);
+            copy.version = try plugin_arena.allocator().dupe(u8, p.version);
+        }
+        var options = caller_options;
+        options.plugins = plugins;
+        for (plugins) |p| {
+            const configure = p.configureClient orelse continue;
+            configure(p.ptr, plugin_arena.allocator(), &options) catch |err| {
+                const failed_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
+                failed_log.print(.err, what ++ " {f} failed: plugin \"{f}\" returned error.{t} from configureClient", .{ log_mod.escaped(options.host_port), log_mod.escaped(p.name), err });
+                return err;
+            };
+            options.plugins = plugins;
+        }
         const sdk_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
         var rejection: Rejection = .{};
         const heartbeat_ms = heartbeatIntervalMs(options.worker_heartbeat_interval, &rejection) catch |err| {
@@ -882,6 +915,7 @@ pub const Client = struct {
             .meter = meter,
             .core_log_sink = core_log_sink,
             .pending_connection = pending,
+            .plugin_arena = plugin_arena,
         };
 
         return .{
@@ -898,6 +932,7 @@ pub const Client = struct {
             .worker_interceptors = options.worker_interceptors,
             .interceptors = options.interceptors,
             .rpc_timeout_ms = rpc_timeout_ms,
+            .plugins = plugins,
         };
     }
 
