@@ -2862,6 +2862,30 @@ const SignalFixtures = struct {
         return std.mem.join(ctx.allocator(), " ", s.names.items);
     }
     const BufferedApproval = workflow.Def("BufferedApproval", bufferedApproval);
+
+    /// The struct form of `bufferedApproval`: `init` sets `ctx`, so the declared handler of a
+    /// signal sent with the start (which sleeps 1 s) can run before `run` greets "zed".
+    const StructApprovals = struct {
+        ctx: *workflow.Context = undefined,
+        names: std.ArrayList([]const u8) = .empty,
+
+        pub const signals = .{ .approve = Approve };
+
+        pub fn init(s: *StructApprovals, ctx: *workflow.Context) void {
+            s.ctx = ctx;
+        }
+        pub fn run(s: *StructApprovals, ctx: *workflow.Context) ![]const u8 {
+            const greeting = try ctx.executeActivity(Fixtures.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"zed"}).get();
+            try ctx.await(ctx, workflow.Context.allHandlersFinished);
+            try s.names.append(ctx.allocator(), greeting);
+            return std.mem.join(ctx.allocator(), " ", s.names.items);
+        }
+        pub fn approve(s: *StructApprovals, approver: []const u8) !void {
+            try s.ctx.io().sleep(.fromSeconds(1), .awake);
+            try s.names.append(s.ctx.allocator(), approver);
+        }
+    };
+    const StructBufferedApproval = workflow.Def("StructBufferedApproval", StructApprovals);
 };
 
 const UpdateFixtures = struct {
@@ -4870,6 +4894,26 @@ test "WorkflowReplayer replays a buffered signal's handler in the order its hist
     defer after.deinit();
     try after.registerWorkflow(SignalFixtures.BufferedApproval);
     try after.replayHistoryJson(buffered_signal_flag_history);
+}
+
+/// Dev-server runs of `SignalFixtures.StructBufferedApproval` signal-started with "ann",
+/// recorded from a `WorkflowEnvironment` dev server with `Client.fetchHistory` and encoded as
+/// ProtoJSON. The first was recorded with held struct handlers running once `run` blocks
+/// (the order before `init` ran them first): its handler's timer follows the activity, and
+/// its first task records no SDK flag. The second records SDK flag 3 and the timer first.
+const struct_init_before_flag_history = @embedFile("testdata/struct_init_before_flag_history.json");
+const struct_init_flag_history = @embedFile("testdata/struct_init_flag_history.json");
+
+test "WorkflowReplayer replays a struct workflow's held handlers in the order its history recorded" {
+    var before: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer before.deinit();
+    try before.registerWorkflow(SignalFixtures.StructBufferedApproval);
+    try before.replayHistoryJson(struct_init_before_flag_history);
+
+    var after: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer after.deinit();
+    try after.registerWorkflow(SignalFixtures.StructBufferedApproval);
+    try after.replayHistoryJson(struct_init_flag_history);
 }
 
 /// A dev-server run of `UpdateFixtures.HandleUpdates` sent, with `temporal workflow update
@@ -10399,6 +10443,108 @@ test "signalExternalWorkflow: a parent signals its child, which signals the pare
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("ann via the child", try env.executeWorkflow(ExternalFixtures.PingPong, .{}, arena.allocator(), null));
+}
+
+/// Workflows that signal a target by workflow ID while it continues as new, the pattern of the
+/// batch-sliding-window sample's record processors and their parent. A signal by ID goes to the
+/// target's current run, so a real server never refuses one while a run of the target is open;
+/// the time-skipping test server can refuse it as not found
+/// (docs/upstream/test-server-signal-continue-as-new/report.md).
+const SignalRaceFixtures = struct {
+    const Bump = workflow.SignalDef("Bump", fn () void);
+
+    const TargetInput = struct { received: u32, total: u32 };
+
+    const Counter = struct {
+        received: u32,
+        start: u32,
+        fn bump(c: *Counter) void {
+            c.received += 1;
+        }
+        fn grew(c: *Counter) bool {
+            return c.received > c.start;
+        }
+    };
+
+    /// Counts `Bump` signals and returns the count once it reaches `total`. Until then each run
+    /// continues as new as soon as it has received a signal, so the target spends much of its
+    /// life between runs.
+    fn target(ctx: *workflow.Context, input: TargetInput) !u32 {
+        const c = try ctx.allocator().create(Counter);
+        c.* = .{ .received = input.received, .start = input.received };
+        try ctx.setSignalHandler(Bump, c, Counter.bump);
+        if (c.received == input.total) return c.received;
+        try ctx.await(c, Counter.grew);
+        try ctx.await(ctx, workflow.Context.allHandlersFinished);
+        return ctx.continueAsNew(Target, .{}, .{.{ .received = c.received, .total = input.total }});
+    }
+    const Target = workflow.Def("SignalRaceTarget", target);
+
+    const SenderInput = struct { target_id: []const u8, count: u32 };
+
+    /// Delivers `count` `Bump` signals to the latest run of `target_id`, one after another,
+    /// and returns how many attempts the server refused as not found. A refused signal is
+    /// sent again, so the target always gets all of them and the test can't hang on it.
+    fn sender(ctx: *workflow.Context, input: SenderInput) !u32 {
+        var refused: u32 = 0;
+        var delivered: u32 = 0;
+        while (delivered < input.count) {
+            ctx.signalExternalWorkflow(Bump, input.target_id, "", .{}).get() catch |err| switch (err) {
+                error.ExternalWorkflowNotFound => {
+                    refused += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            delivered += 1;
+        }
+        return refused;
+    }
+    const Sender = workflow.Def("SignalRaceSender", sender);
+};
+
+/// Runs one `SignalRaceFixtures.Target` and 8 `SignalRaceFixtures.Sender`s of 50 signals each
+/// on a server of `kind`, expects the target to count all of them, and returns how many
+/// signals the server refused as not found.
+fn signalsRefusedAcrossContinueAsNew(kind: WorkflowEnvironment.OwnServer) !u32 {
+    const senders = 8;
+    const count = 50;
+    const env = try startEnv(kind);
+    defer env.deinit();
+    try env.registerWorkflow(SignalRaceFixtures.Target);
+    try env.registerWorkflow(SignalRaceFixtures.Sender);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target = try env.startWorkflow(SignalRaceFixtures.Target, .{ .task_queue = "" }, .{.{ .received = 0, .total = senders * count }});
+    defer target.deinit();
+    var runs: [senders]client_mod.WorkflowRun(u32) = undefined;
+    var started: usize = 0;
+    defer for (runs[0..started]) |*run| run.deinit();
+    while (started < senders) : (started += 1) {
+        runs[started] = try env.startWorkflow(SignalRaceFixtures.Sender, .{ .task_queue = "" }, .{.{ .target_id = target.id, .count = count }});
+    }
+
+    var refused: u32 = 0;
+    for (&runs) |*run| refused += try env.getResult(SignalRaceFixtures.Sender, run, a, null);
+    try testing.expectEqual(senders * count, try env.getResult(SignalRaceFixtures.Target, &target, a, null));
+    return refused;
+}
+
+test "signalExternalWorkflow: a signal by workflow ID is never refused while its target continues as new (dev server)" {
+    try testing.expectEqual(0, try signalsRefusedAcrossContinueAsNew(.dev));
+}
+
+test "time-skipping server: a signal by workflow ID is refused as not found while its target continues as new (upstream defect; reproduction)" {
+    // The time-skipping server refuses some of these signals, so the test fails until the
+    // server is fixed; it runs only when asked for
+    // (docs/upstream/test-server-signal-continue-as-new/report.md).
+    if (!try testing.environ.containsUnempty(testing.allocator, "TEMPORAL_ZIG_REPRO_SIGNAL_RACE")) {
+        std.log.warn("skipping: reproduces a time-skipping test server defect; set TEMPORAL_ZIG_REPRO_SIGNAL_RACE=1 to run it", .{});
+        return error.SkipZigTest;
+    }
+    try testing.expectEqual(0, try signalsRefusedAcrossContinueAsNew(.time_skipping));
 }
 
 /// A dev-server run of `ExternalFixtures.PingPong`, whose child ran on the same worker,

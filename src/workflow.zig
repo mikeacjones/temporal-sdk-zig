@@ -670,8 +670,10 @@ pub const ParentClosePolicy = enum { terminate, abandon, request_cancel };
 /// sent as the longest one it can; a negative one is sent as it is.
 pub const ChildWorkflowOptions = struct {
     /// Empty generates a UUID from the workflow's seeded randomness, the same on replay.
+    /// Must be valid UTF-8: otherwise the future returns `error.InvalidOptions` (logged).
     id: []const u8 = "",
     /// Empty runs the child on the parent's task queue.
+    /// Must be valid UTF-8: otherwise the future returns `error.InvalidOptions` (logged).
     task_queue: []const u8 = "",
     /// Limits the child's whole chain of runs (retries, cron runs, continue-as-new).
     execution_timeout: ?Duration = null,
@@ -798,6 +800,7 @@ pub const InitialVersioningBehavior = enum {
 /// sent as the longest one it can; a negative one is sent as it is.
 pub const ContinueAsNewOptions = struct {
     /// Empty continues on this run's task queue.
+    /// Must be valid UTF-8: otherwise `continueAsNew` returns `error.InvalidOptions` (logged).
     task_queue: []const u8 = "",
     /// Limits the new run. Null keeps this run's run timeout.
     run_timeout: ?Duration = null,
@@ -933,8 +936,12 @@ pub const Context = struct {
     /// Inside a signal handler, query handler, update validator or update handler they are
     /// that message's: the start header's values, with those the propagators extracted from
     /// the message's header in place of the start header's for the same keys. What the
-    /// handler's coroutine sends carries the message's values. Valid for the run, or in a
-    /// query handler until its answer is sent.
+    /// handler's coroutine sends carries the message's values. So does a coroutine a signal
+    /// or update handler starts with `io.async`, `io.concurrent` or a `std.Io.Group`
+    /// (directly, or through coroutines so started): it keeps the values of the handler that
+    /// started it, fixed when it starts, also after that handler returned. The workflow
+    /// function and the coroutines it starts have the start header's. Valid for the run, or
+    /// in a query handler until its answer is sent.
     pub fn propagated(ctx: *const Context) *const propagation.Values {
         return ctx.instance.currentPropagated();
     }
@@ -1087,12 +1094,13 @@ pub const Context = struct {
     /// earlier request. The error from a signal handler fails the workflow and from an update
     /// handler rejects the update, like any other error.
     ///
-    /// `error.InvalidSearchAttribute` means `options.search_attributes` holds a value the
-    /// server can't index; the run doesn't continue as new. Any other error is one a workflow
-    /// outbound interceptor's `continueAsNew` returned, unchanged; no continue-as-new is
-    /// recorded then, so returning it fails the workflow (or the task, per
-    /// `workflow_task_failure_errors`) like any other error. On success the result is
-    /// `error.ContinueAsNew`.
+    /// `error.InvalidOptions` means `options.task_queue`, or the workflow type given by name
+    /// or by an interceptor, is not valid UTF-8; the worker logs which. `error.InvalidSearchAttribute`
+    /// means `options.search_attributes` holds a value the server can't index. Any other error
+    /// is one a workflow outbound interceptor's `continueAsNew` returned, unchanged. After any
+    /// of these no continue-as-new is recorded, so returning the error fails the workflow (or
+    /// the task, per `workflow_task_failure_errors`) like any other error. On success the
+    /// result is `error.ContinueAsNew`.
     pub fn continueAsNew(ctx: *Context, comptime Workflow: type, options: ContinueAsNewOptions, args: Workflow.Args) anyerror {
         if (ctx.instance.requestContinueAsNew(Workflow.workflow_name, options, args)) |_| return error.ContinueAsNew else |err| return err;
     }
@@ -1105,7 +1113,8 @@ pub const Context = struct {
     ///     return ctx.continueAsNewByName(ctx.info().workflow_type, .{}, .{ count + 1 });
     ///
     /// Return the error this gives back from the workflow function; everything else is as for
-    /// `continueAsNew`, and workflow outbound interceptors see both alike.
+    /// `continueAsNew`, and workflow outbound interceptors see both alike. A `workflow_type`
+    /// that is not valid UTF-8 returns `error.InvalidOptions` (logged).
     pub fn continueAsNewByName(ctx: *Context, workflow_type: []const u8, options: ContinueAsNewOptions, args: anytype) anyerror {
         const name = if (workflow_type.len == 0) ctx.info().workflow_type else workflow_type;
         if (ctx.instance.requestContinueAsNew(name, options, args)) |_| return error.ContinueAsNew else |err| return err;
@@ -1499,7 +1508,8 @@ pub const Context = struct {
     }
 
     /// Starts a child workflow by its type name, decoding its result as `Result`. `args` is a
-    /// tuple of argument values.
+    /// tuple of argument values. `workflow_type` must be non-empty and valid UTF-8: otherwise
+    /// the future returns `error.InvalidOptions` (logged) and no child is started.
     pub fn executeChildWorkflowByName(ctx: *Context, comptime Result: type, workflow_type: []const u8, options: ChildWorkflowOptions, args: anytype) ChildWorkflowFuture(Result) {
         return .{ .ctx = ctx, .state = ctx.instance.executeChildWorkflow(workflow_type, options, args).state };
     }
@@ -1777,7 +1787,10 @@ pub const Context = struct {
     /// Signals that arrived before this call are buffered, and each starts its handler
     /// coroutine here, in arrival order. Called from workflow code, those handlers have each
     /// run until they returned or first blocked before this returns, so code after the call
-    /// sees their effects; no other ready coroutine runs in between. When replaying a
+    /// sees their effects; no other ready coroutine runs in between. Called from a struct
+    /// workflow's `init`, the signals delivered with the start are the exception: their
+    /// handlers have not run when this returns, and run after `init` returns, after the
+    /// declared handlers' held runs, in registration order (see `Def`). When replaying a
     /// history recorded before handlers ran at registration, they run once the caller
     /// blocks, as they did then. A signal whose arguments don't decode as the handler's
     /// parameters is dropped with a warning.
@@ -1851,8 +1864,9 @@ pub const Context = struct {
     /// the dynamic handler for the signals that arrive afterwards.
     ///
     /// Signals buffered before this call, of any name, start the handler here in arrival
-    /// order, and run before this returns as in `setSignalHandler`. A handler registered for a signal's name later still takes that name's later
-    /// signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
+    /// order, and run before this returns as in `setSignalHandler` (with its exception for a
+    /// struct workflow's `init`). A handler registered for a signal's name later still takes
+    /// that name's later signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
     /// that doesn't decode is the handler's error to handle or return.
     ///
     ///     fn onSignal(s: *State, name: []const u8, args: temporal.converter.EncodedValues) !void {
@@ -1892,7 +1906,10 @@ pub const Context = struct {
     /// Signals of that name buffered before this call are in the channel, in arrival order,
     /// when this returns, so `len` and `tryReceive` see them; later ones arrive as they are
     /// delivered. (When replaying a history recorded before that was so, they reach it
-    /// once the calling coroutine blocks.)
+    /// once the calling coroutine blocks.) Called from a struct workflow's `init`, the
+    /// channel is empty when this returns: the signals delivered with the start reach it
+    /// after `init` returns, after the declared handlers' held runs, in registration order
+    /// (see `Def`).
     ///
     /// The channel takes the place of the signal's handler, the same way registering a
     /// handler replaces the one before it; `setSignalHandler` or `removeSignalHandler` for
@@ -2925,16 +2942,20 @@ pub const DefOptions = struct {
 /// - A handler method takes `self: *W` followed by the Def's arguments and returns what
 ///   `Context.setQueryHandler`, `setSignalHandler`, or `setUpdateHandler` accepts. A
 ///   validator returns `void` or `!void`. Each Def appears once per declaration.
+/// - `pub fn init(self: *W, ctx: *Context, args...) void` (or `!void`), optional, takes
+///   exactly `run`'s argument types. It sets up `W`, typically `self.ctx = ctx` and state
+///   derived from the arguments, before any signal or update handler runs.
 /// - Other pub declarations of `W` are ignored.
 ///
 ///     pub const Counter = struct {
-///         ctx: *temporal.workflow.Context = undefined, // run sets it before any handler runs
+///         ctx: *temporal.workflow.Context = undefined, // init sets it before any handler runs
 ///         value: i64 = 0,
 ///
 ///         pub const queries = .{ .current = Current };
 ///         pub const signals = .{ .add = Add };
 ///         pub const updates = .{ .reset = .{ Reset, .checkReset } };
 ///
+///         pub fn init(c: *Counter, ctx: *temporal.workflow.Context) void { c.ctx = ctx; }
 ///         pub fn run(c: *Counter, ctx: *temporal.workflow.Context) !i64 { ... }
 ///         pub fn current(c: *Counter) i64 { ... }
 ///         pub fn add(c: *Counter, amount: i64) void { ... }
@@ -2947,13 +2968,26 @@ pub const DefOptions = struct {
 /// updates of its first workflow task are delivered. So those sent with the start
 /// (signal-with-start, update-with-start) reach their handlers in arrival order, and none
 /// waits in a buffer or is rejected as unregistered. Validators and query handlers run when
-/// their requests arrive, possibly before `run` starts, so they may see `W{}`. Signal and
-/// update handlers start, in arrival order, only once `run` is called, and run when it first
-/// blocks or returns. `run` can finish setting up `W` first, and no handler runs for a run
-/// whose arguments didn't decode. Handler methods take no `Context`: a handler that logs, runs
-/// an activity, or allocates reads a `*Context` field that `run` sets before it first blocks.
-/// `run` may call the `Context` setters too, with `self` as the context; registering a
-/// declared name again replaces its handler.
+/// their requests arrive, possibly before `init` and `run`, so they may see `W{}`. Signal and
+/// update handlers start, in arrival order, only once the arguments decoded and `init`
+/// returned, and no handler runs for a run whose arguments didn't decode or whose `init`
+/// returned an error. With `init`, those of the first workflow task each run until it returns
+/// or first blocks before `run` is called, so a `run` that completes without blocking still
+/// sees signal-with-start's signal; a history recorded before this order replays in the old
+/// one. A handler that `init` registers (with a `Context` setter or `signalChannel`) for a
+/// signal or update delivered with the start doesn't run before the registration returns,
+/// as it would elsewhere: it is held with the declared handlers and runs after `init`
+/// returns, after the declared handlers' held runs, in registration order. Such an update
+/// is still validated and accepted at the registration, so its validator sees `init`'s
+/// state up to that call. Without `init`, the held handlers run when `run` first blocks or
+/// returns, so `run` can finish setting up `W` first. `init` is called in the workflow's
+/// coroutine after the inbound interceptors, with the arguments `run` gets; it may call
+/// what `run` may and should return without blocking (held handlers wait for it). Its error
+/// fails the workflow as `run`'s would, and `run` is not called. Handler methods take no
+/// `Context`: a handler that logs, runs an activity, or allocates reads a `*Context` field
+/// that `init` (or `run`, before it first blocks) sets. `init` and `run` may call the
+/// `Context` setters too, with `self` as the context; registering a declared name again
+/// replaces its handler.
 pub fn Def(comptime name: []const u8, comptime definition: anytype) type {
     return DefWithOptions(name, definition, .{});
 }
@@ -3010,8 +3044,12 @@ fn StructDef(comptime name: []const u8, comptime W: type, comptime options: DefO
         pub fn invoke(ctx: *Context, payloads: []const converter.Payload) anyerror!converter.Payload {
             const args = try converter.fromPayloadsWithContext(Args, ctx.allocator(), ctx.converterContext(), payloads);
             const state = ctx.instance.run_state orelse return error.StructWorkflowNotInitialized;
-            try ctx.instance.releaseHandlers();
             const w: *W = @ptrCast(@alignCast(state));
+            if (comptime @hasDecl(W, "init")) {
+                const init_result = @call(.auto, W.init, .{ w, ctx } ++ args);
+                if (@typeInfo(@TypeOf(init_result)) == .error_union) try init_result;
+                try ctx.instance.releaseHandlers(true);
+            } else try ctx.instance.releaseHandlers(false);
             const result = try @call(.auto, W.run, .{ w, ctx } ++ args);
             return converter.toPayloadWithContext(ctx.allocator(), ctx.instance.resultConverterContext(), result);
         }
@@ -3089,6 +3127,24 @@ fn structDefError(comptime prefix: []const u8, comptime W: type) ?[]const u8 {
     };
     if (f.is_generic or f.return_type == null or f.param_types.len < 2 or f.param_types[0] != *W or f.param_types[1] != *Context)
         return bad_run;
+    if (@hasDecl(W, "init")) {
+        const Init = @TypeOf(W.init);
+        var run_args: []const u8 = "";
+        for (f.param_types[2..], 0..) |T, i| run_args = run_args ++ (if (i > 0) ", " else "") ++ @typeName(T.?);
+        const bad_init = prefix ++ @typeName(W) ++ ".init must be pub fn init(self: *" ++ @typeName(W) ++
+            ", ctx: *temporal.workflow.Context, args...) void or !void with run's argument types (" ++ run_args ++ "), not " ++ @typeName(Init);
+        const init_f = switch (@typeInfo(Init)) {
+            .@"fn" => |init_f| init_f,
+            else => return bad_init,
+        };
+        if (init_f.is_generic or init_f.return_type == null or init_f.param_types.len != f.param_types.len) return bad_init;
+        for (init_f.param_types, f.param_types) |got, want| if (got != want) return bad_init;
+        const init_payload = switch (@typeInfo(init_f.return_type.?)) {
+            .error_union => |eu| eu.payload,
+            else => init_f.return_type.?,
+        };
+        if (init_payload != void) return bad_init;
+    }
 
     for (handler_declarations) |decl| {
         if (!@hasDecl(W, decl)) continue;
@@ -3596,6 +3652,55 @@ test "a struct Def's compile errors name the workflow and what to write" {
         pub const run = 5;
     };
     try T.expectMessage(comptime defError("W", NotFn), &.{ ".run must be", "comptime_int" });
+
+    // `init`: run's arguments after ctx, returning void or !void.
+    const want_init = "with run's argument types (i64, []const u8)";
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) void {}
+    }) == null);
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) error{Bad}!void {}
+    }) == null);
+    try std.testing.expect(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        fn init(_: *@This()) u8 {
+            return 0;
+        }
+    }) == null);
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64) void {}
+    }), &.{ "workflow \"W\"", ".init must be pub fn init(self: *", "ctx: *temporal.workflow.Context, args...) void or !void", want_init, "not fn (*" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: []const u8, _: i64) void {}
+    }), &.{ ".init must be", want_init });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: i64, _: []const u8) void {}
+    }), &.{ ".init must be", want_init });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context, _: i64, _: []const u8) !void {}
+        pub fn init(_: *@This(), _: *Context, _: i64, _: []const u8) !u8 {
+            return 0;
+        }
+    }), &.{ ".init must be", want_init, "u8" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        pub fn init(_: *const @This(), _: *Context) void {}
+    }), &.{ ".init must be", "with run's argument types ()" });
+    try T.expectMessage(comptime defError("W", struct {
+        pub fn run(_: *@This(), _: *Context) !void {}
+        pub fn init(_: *@This(), _: *Context, x: anytype) void {
+            _ = x;
+        }
+    }), &.{".init must be"});
+    try T.expectMessage(comptime defError("W", struct {
+        pub const init: @This() = .{};
+        pub fn run(_: *@This(), _: *Context) !void {}
+    }), &.{".init must be"});
 }
 
 test "a struct Def's handler declaration errors name the workflow, the entry, and the signature" {

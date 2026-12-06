@@ -493,14 +493,18 @@ const UpdateResponseContext = struct { protocol_instance_id: []const u8, context
 pub const SdkFlag = enum(u32) {
     /// Handlers of signals buffered when `setSignalHandler`, `setDynamicSignalHandler` or
     /// `createSignalChannel` registers their handler run until they first block before the
-    /// registering coroutine goes on. A struct workflow's held handler runs are not covered:
-    /// `releaseHandlers` still starts them to run once `run` first blocks.
+    /// registering coroutine goes on. A struct workflow's held handler runs are covered by
+    /// `struct_handlers_run_first` instead.
     buffered_handlers_run_first = 1,
     /// An accepted update's handler coroutine, and the handler coroutines started before it
     /// that have not run yet, run until each first blocks before the next update is validated
     /// and before the task's later jobs are applied. A struct workflow's held handler runs are
-    /// not covered, as for `buffered_handlers_run_first`.
+    /// covered by `struct_handlers_run_first` instead.
     update_handlers_run_first = 2,
+    /// The signal and update handler runs a struct workflow held since initialization run, in
+    /// arrival order, until each returns or first blocks before `run` is called, for a struct
+    /// that declares `init`.
+    struct_handlers_run_first = 3,
 };
 
 /// Whether `flag`'s behaviour applies now: recorded for this task, or the task is not a
@@ -513,11 +517,11 @@ fn hasSdkFlag(inst: *Instance, flag: SdkFlag) bool {
 }
 
 /// Runs the handler coroutines started since `inst.handlers.items.len` was `first`
-/// before the caller, when the flag applies.
-fn runStartedHandlersFirst(inst: *Instance, first: usize) void {
+/// before the caller, when `flag` applies.
+fn runStartedHandlersFirst(inst: *Instance, first: usize, flag: SdkFlag) void {
     if (inst.handlers.items.len <= first or inst.evicting or inst.sched.currentFiber() == null) return;
     // Consulted only here, so a task that never runs handlers first doesn't record the flag.
-    if (!inst.hasSdkFlag(.buffered_handlers_run_first)) return;
+    if (!inst.hasSdkFlag(flag)) return;
     // Read before any handler runs: a finished handler removes itself from `handlers`.
     inst.wio.runFirst(inst.handlers.items[first].task);
 }
@@ -1742,7 +1746,7 @@ pub fn setSignalHandler(inst: *Instance, name: []const u8, handler: SignalHandle
         _ = inst.buffered_signals.orderedRemove(i);
         try inst.startSignalHandler(handler, signal);
     }
-    inst.runStartedHandlersFirst(first);
+    inst.runStartedHandlersFirst(first, .buffered_handlers_run_first);
 }
 
 /// Registers `handler` for signals with no handler registered for their name, replacing any
@@ -1761,7 +1765,7 @@ pub fn setDynamicSignalHandler(inst: *Instance, handler: SignalHandler, context_
     inst.buffered_signals = .empty;
     const first = inst.handlers.items.len;
     for (buffered) |signal| try inst.startSignalHandler(handler, signal);
-    inst.runStartedHandlersFirst(first);
+    inst.runStartedHandlersFirst(first, .buffered_handlers_run_first);
 }
 
 /// Creates a signal channel and registers it as the handler for signals called `name` (which
@@ -2060,17 +2064,25 @@ fn startHandler(inst: *Instance, run: *HandlerRun) error{OutOfMemory}!void {
         inst.logger.warn("starting a handler coroutine failed", .{ .HandlerName = run.name, .error_name = err });
         return error.OutOfMemory;
     };
+    run.task.inherited = run.propagated;
     inst.handlers.appendAssumeCapacity(run);
 }
 
 /// Starts the handler runs held since a struct workflow's initialization, in arrival order;
-/// later ones start on delivery. Called by the struct workflow's `invoke` before `run`.
-pub fn releaseHandlers(inst: *Instance) error{OutOfMemory}!void {
+/// later ones start on delivery. Called by the struct workflow's `invoke` before `run`. With
+/// `run_first` (the struct declares `init`), they run until each returns or first blocks
+/// before this returns, when `SdkFlag.struct_handlers_run_first` applies; otherwise, and on
+/// replay of a task recorded without it, they run once the caller blocks.
+pub fn releaseHandlers(inst: *Instance, run_first: bool) error{OutOfMemory}!void {
     if (!inst.holding_handlers) return;
     inst.holding_handlers = false;
     const held = inst.held_handlers.items;
     inst.held_handlers = .empty;
+    // Nothing between the first start and `runStartedHandlersFirst` may switch coroutines:
+    // the handlers must be the tail of the ready queue.
+    const first = inst.handlers.items.len;
     for (held) |run| try inst.startHandler(run);
+    if (run_first) inst.runStartedHandlersFirst(first, .struct_handlers_run_first);
 }
 
 fn handlerMain(inst: *Instance, run: *HandlerRun) void {
@@ -2199,16 +2211,21 @@ fn handlerPropagated(inst: *Instance, a: Allocator, header: converter.Header, co
 }
 
 /// `Context.propagated`: the values of the query handler or update validator running now,
-/// else those of the calling signal or update handler's message, else the run's.
+/// else those the calling coroutine inherited: a signal or update handler's message's, also
+/// in a coroutine started with `io.async`, `io.concurrent` or a `Group` by that handler or by
+/// a coroutine it started, fixed when that coroutine started; else the run's (the workflow
+/// function, the coroutines it started, and a handler whose message carried none).
 pub fn currentPropagated(inst: *Instance) *const propagation.Values {
     if (inst.readOnly()) |r| return r.propagated orelse &inst.propagated;
-    if (inst.currentHandler()) |run| if (run.propagated) |p| return p;
+    if (inst.wio.currentInherited()) |p| return @ptrCast(@alignCast(p));
     return &inst.propagated;
 }
 
 /// The handler run executing now, or null in the workflow function, the coroutines it
 /// started, and outside any coroutine. A coroutine that a handler starts with `io.async` or a
-/// `Group` isn't matched: its failure details go to the workflow function's.
+/// `Group` isn't matched: its failure details go to the workflow function's and its
+/// `currentUpdate` is null. It does inherit the handler's propagated values (see
+/// `currentPropagated`).
 fn currentHandler(inst: *Instance) ?*HandlerRun {
     const fiber = inst.sched.currentFiber() orelse return null;
     for (inst.handlers.items) |run| if (run.task.fiber == fiber) return run;
@@ -2512,7 +2529,7 @@ fn finishIfDone(inst: *Instance, out: Allocator) !void {
             if (i > 0) try names.appendSlice(a, ", ");
             try names.appendSlice(a, run.name);
         }
-        inst.logger.warn("the workflow finished before its run method was called (its arguments didn't decode, or an interceptor didn't call next); its signals and updates are dropped", .{ .count = inst.held_handlers.items.len, .HandlerNames = names.items });
+        inst.logger.warn("the workflow finished before its run method was called (its arguments didn't decode, its init returned an error, or an interceptor didn't call next); its signals and updates are dropped", .{ .count = inst.held_handlers.items.len, .HandlerNames = names.items });
     }
     switch (outcome) {
         .completed, .continued_as_new => try inst.warnUnfinishedHandlers(),
@@ -2614,7 +2631,18 @@ pub fn requestContinueAsNew(inst: *Instance, workflow_type: []const u8, options:
 /// Records the ContinueAsNewWorkflowExecution command to send if the workflow function returns
 /// error.ContinueAsNew, replacing any earlier request. `args` and `header` are arena memory;
 /// `workflow_type` is copied.
-fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8) sa.EncodeError!void {
+fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8) (sa.EncodeError || error{InvalidOptions})!void {
+    // Core refuses every completion carrying a command with a string that isn't UTF-8, so the
+    // run would make no progress until its timeout. Checked here, after the interceptors ran.
+    const fields = .{ .WorkflowType = workflow_type, .TaskQueue = options.task_queue };
+    if (!std.unicode.utf8ValidateSlice(workflow_type)) {
+        inst.logger.warn("continueAsNewByName: the workflow type is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
+    if (!std.unicode.utf8ValidateSlice(options.task_queue)) {
+        inst.logger.warn("continueAsNew: ContinueAsNewOptions.task_queue is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
     const a = inst.arena();
     var cmd: cmd_pb.ContinueAsNewWorkflowExecution = .{
         // Copied: a name given at run time (or by an interceptor) may not outlive the call.
@@ -3537,6 +3565,20 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
     if (workflow_type.len == 0) {
         inst.logger.warn("executeChildWorkflowByName: the child workflow type is empty", .{ .ChildWorkflowID = options.id });
         return error.InvalidOptions;
+    }
+    // Core refuses every completion carrying a command with a string that isn't UTF-8, so the
+    // run would make no progress until its timeout. Checked before anything is drawn or
+    // allocated, so a refused start leaves later commands and IDs as they would have been.
+    const fields = .{ .ChildWorkflowID = options.id, .WorkflowType = workflow_type };
+    if (!std.unicode.utf8ValidateSlice(workflow_type)) {
+        inst.logger.warn("executeChildWorkflowByName: the child workflow type is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
+    inline for (.{ "id", "task_queue" }) |name| {
+        if (!std.unicode.utf8ValidateSlice(@field(options, name))) {
+            inst.logger.warn("executeChildWorkflow: ChildWorkflowOptions." ++ name ++ " is not valid UTF-8", fields);
+            return error.InvalidOptions;
+        }
     }
     const a = inst.arena();
     const state = try a.create(ChildState);
@@ -5506,6 +5548,288 @@ test "running buffered handlers first is recorded as SDK flag 1, and replay with
         try expectCommandKinds(c, &.{.schedule_activity});
         try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
     }
+}
+
+/// A struct workflow declaring `add`: `run` adds its argument and awaits a positive sum,
+/// which already holds, so its result shows whether the start-carried signal ran first.
+const BufferedStructSum = struct {
+    value: i64 = 0,
+
+    pub const signals = .{ .add = BufferedSignals.Add };
+
+    pub fn init(_: *BufferedStructSum, _: *workflow.Context, _: i64) void {}
+    pub fn run(s: *BufferedStructSum, ctx: *workflow.Context, start: i64) !i64 {
+        s.value += start;
+        try ctx.await(s, positive);
+        return s.value;
+    }
+    pub fn add(s: *BufferedStructSum, n: i64) void {
+        s.value += n;
+    }
+    fn positive(s: *BufferedStructSum) bool {
+        return s.value > 0;
+    }
+};
+const BufferedStructWf = workflow.Def("BufferedStruct", BufferedStructSum);
+
+test "a struct workflow's start-carried signal runs its declared handler before run can complete" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try testing.expectEqualStrings("43", try startWithAdd(BufferedStructWf, a));
+}
+
+/// `BufferedStructSum` without `init`: its held handlers keep running once `run` first
+/// blocks or returns.
+const BufferedStructSumNoInit = struct {
+    value: i64 = 0,
+
+    pub const signals = .{ .add = BufferedSignals.Add };
+
+    pub fn run(s: *BufferedStructSumNoInit, ctx: *workflow.Context, start: i64) !i64 {
+        s.value += start;
+        try ctx.await(s, positive);
+        return s.value;
+    }
+    pub fn add(s: *BufferedStructSumNoInit, n: i64) void {
+        s.value += n;
+    }
+    fn positive(s: *BufferedStructSumNoInit) bool {
+        return s.value > 0;
+    }
+};
+const BufferedStructNoInitWf = workflow.Def("BufferedStructNoInit", BufferedStructSumNoInit);
+
+test "a struct workflow without init still completes before its start-carried handlers run, and records no flag" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, BufferedStructNoInitWf.registered, .{});
+    defer inst.destroy();
+    var start = try initActivation(a, "BufferedStructNoInit", .{@as(i64, 1)});
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "add", .{@as(i64, 42)}) });
+    const c = try inst.activate(&start, a);
+    try testing.expectEqualStrings("1", completedWith(c));
+    try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+}
+
+/// A struct workflow whose `init` sets `ctx`, whose `add` handler sleeps, and whose `run`
+/// runs an activity: the order of the timer and the activity shows whether the handler ran
+/// before `run`.
+const StructNapper = struct {
+    ctx: *workflow.Context = undefined,
+
+    pub const signals = .{ .add = BufferedSignals.Add };
+
+    pub fn init(s: *StructNapper, ctx: *workflow.Context) void {
+        s.ctx = ctx;
+    }
+    pub fn run(_: *StructNapper, ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(Greet, Signals.opts, .{"x"}).get();
+    }
+    pub fn add(s: *StructNapper, _: i64) !void {
+        try s.ctx.io().sleep(.fromSeconds(1), .awake);
+    }
+};
+const StructNapperWf = workflow.Def("StructNapper", StructNapper);
+
+test "running a struct workflow's held handlers before run is recorded as SDK flag 3, and replay without it keeps the old order" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Activate = struct {
+        fn first(gpa_arena: Allocator, inst: *Instance, signaled: bool, replaying: bool, flags: []const u32) !done_pb.WorkflowActivationCompletion {
+            var start = try initActivation(gpa_arena, "StructNapper", .{});
+            if (signaled) try start.jobs.append(gpa_arena, .{ .variant = try signalJob(gpa_arena, "add", .{@as(i64, 7)}) });
+            start.is_replaying = replaying;
+            try start.available_internal_flags.appendSlice(gpa_arena, flags);
+            return inst.activate(&start, gpa_arena);
+        }
+    };
+    {
+        // History recorded before the flag: the handler's timer follows the activity.
+        const inst = try create(testing.allocator, StructNapperWf.registered, .{});
+        defer inst.destroy();
+        const c = try Activate.first(a, inst, true, true, &.{});
+        try expectCommandKinds(c, &.{ .schedule_activity, .start_timer });
+        try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+    }
+    {
+        // History recorded with the flag.
+        const inst = try create(testing.allocator, StructNapperWf.registered, .{});
+        defer inst.destroy();
+        try expectCommandKinds(try Activate.first(a, inst, true, true, &.{3}), &.{ .start_timer, .schedule_activity });
+    }
+    {
+        // The flags of function workflows don't apply to held struct handlers.
+        const inst = try create(testing.allocator, StructNapperWf.registered, .{});
+        defer inst.destroy();
+        try expectCommandKinds(try Activate.first(a, inst, true, true, &.{ 1, 2 }), &.{ .schedule_activity, .start_timer });
+    }
+    {
+        // A new task takes the flag into use and reports it.
+        const inst = try create(testing.allocator, StructNapperWf.registered, .{});
+        defer inst.destroy();
+        const c = try Activate.first(a, inst, true, false, &.{});
+        try expectCommandKinds(c, &.{ .start_timer, .schedule_activity });
+        try testing.expectEqualSlices(u32, &.{3}, c.status.?.successful.used_internal_flags.items);
+    }
+    {
+        // Nothing held: nothing ran first, so nothing is recorded.
+        const inst = try create(testing.allocator, StructNapperWf.registered, .{});
+        defer inst.destroy();
+        const c = try Activate.first(a, inst, false, false, &.{});
+        try expectCommandKinds(c, &.{.schedule_activity});
+        try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+    }
+}
+
+/// A struct workflow with `init`: `init` records its arguments and sets `ctx`, the `note`
+/// signal handler and the `set` update handler write through `ctx`, and `run` records its
+/// arguments and returns what happened, without blocking. `init` fails for a negative start.
+const StructInit = struct {
+    const Note = workflow.SignalDef("note", fn (text: []const u8) void);
+    const Set = workflow.UpdateDef("set", fn (value: i64) i64);
+
+    ctx: *workflow.Context = undefined,
+    events: std.ArrayList(u8) = .empty,
+    value: i64 = 0,
+    ran: bool = false,
+
+    pub const signals = .{ .note = Note };
+    pub const updates = .{ .set = Set };
+
+    pub fn init(s: *StructInit, ctx: *workflow.Context, start: i64, label: []const u8) error{ NegativeStart, OutOfMemory }!void {
+        if (start < 0) return error.NegativeStart;
+        s.ctx = ctx;
+        try s.record("init {d} {s}", .{ start, label });
+    }
+    pub fn run(s: *StructInit, _: *workflow.Context, start: i64, label: []const u8) ![]const u8 {
+        s.ran = true;
+        try s.record("run {d} {s} value {d}", .{ start, label, s.value });
+        return s.events.items;
+    }
+    pub fn note(s: *StructInit, text: []const u8) !void {
+        try s.record("note {s}", .{text});
+    }
+    pub fn set(s: *StructInit, value: i64) !i64 {
+        try s.record("set {d}", .{value});
+        defer s.value = value;
+        return s.value;
+    }
+    fn record(s: *StructInit, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+        const a = s.ctx.allocator();
+        if (s.events.items.len > 0) try s.events.append(a, ',');
+        try s.events.print(a, fmt, args);
+    }
+};
+const StructInitWf = workflow.Def("StructInit", StructInit);
+
+test "struct workflow init: held signal and update handlers reach ctx and run before run, with run's arguments" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StructInitWf.registered, .{});
+    defer inst.destroy();
+
+    var start = try initActivation(a, "StructInit", .{ @as(i64, 5), @as([]const u8, "x") });
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "note", .{@as([]const u8, "hi")}) });
+    try start.jobs.append(a, .{ .variant = try updateJob(a, "u1", "set", .{@as(i64, 9)}, true) });
+    const c = try inst.activate(&start, a);
+    const cmds = commandsOf(c);
+    try testing.expectEqual(@as(usize, 3), cmds.len);
+    try testing.expect(try updateResponse(cmds[0], "u1") == .accepted);
+    try testing.expectEqualStrings("0", (try updateResponse(cmds[1], "u1")).completed.data);
+    try testing.expectEqualStrings("\"init 5 x,note hi,set 9,run 5 x value 9\"", completedWith(c));
+    try testing.expectEqualSlices(u32, &.{3}, c.status.?.successful.used_internal_flags.items);
+}
+
+test "struct workflow init: an error from init fails the workflow, and neither run nor the held handlers run" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StructInitWf.registered, .{});
+    defer inst.destroy();
+
+    var start = try initActivation(a, "StructInit", .{ @as(i64, -1), @as([]const u8, "x") });
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "note", .{@as([]const u8, "hi")}) });
+    const c = try inst.activate(&start, a);
+    const cmds = commandsOf(c);
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("NegativeStart", cmds[0].variant.?.fail_workflow_execution.failure.?.message);
+    const s: *StructInit = @ptrCast(@alignCast(inst.run_state.?));
+    try testing.expect(!s.ran);
+    try testing.expectEqual(@as(usize, 0), s.events.items.len);
+    try testing.expectEqual(@as(usize, 1), inst.held_handlers.items.len);
+    try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
+}
+
+/// A struct workflow declaring the `note` signal whose `init` registers a handler for
+/// `other`: the order of the events shows when a handler `init` registers runs for a signal
+/// delivered with the start.
+const StructInitRegisters = struct {
+    const Note = workflow.SignalDef("note", fn (text: []const u8) void);
+    const Other = workflow.SignalDef("other", fn (text: []const u8) void);
+
+    ctx: *workflow.Context = undefined,
+    events: std.ArrayList(u8) = .empty,
+
+    pub const signals = .{ .note = Note };
+
+    pub fn init(s: *StructInitRegisters, ctx: *workflow.Context) !void {
+        s.ctx = ctx;
+        try s.record("init", .{});
+        try ctx.setSignalHandler(Other, s, other);
+    }
+    pub fn run(s: *StructInitRegisters, _: *workflow.Context) ![]const u8 {
+        try s.record("run", .{});
+        return s.events.items;
+    }
+    pub fn note(s: *StructInitRegisters, text: []const u8) !void {
+        try s.record("note {s}", .{text});
+    }
+    fn other(s: *StructInitRegisters, text: []const u8) !void {
+        try s.record("other {s}", .{text});
+    }
+    fn record(s: *StructInitRegisters, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+        const a = s.ctx.allocator();
+        if (s.events.items.len > 0) try s.events.append(a, ',');
+        try s.events.print(a, fmt, args);
+    }
+};
+const StructInitRegistersWf = workflow.Def("StructInitRegisters", StructInitRegisters);
+
+test "struct workflow init: a handler init registers for a start-carried signal runs after init, after the declared handlers' held runs" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StructInitRegistersWf.registered, .{});
+    defer inst.destroy();
+
+    // `other` arrives first, but its handler is held from `init`'s registration, after the
+    // declared `note`'s held run. This order is recorded under flag 3: changing it changes
+    // replay.
+    var start = try initActivation(a, "StructInitRegisters", .{});
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "other", .{@as([]const u8, "first")}) });
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "note", .{@as([]const u8, "second")}) });
+    const c = try inst.activate(&start, a);
+    try testing.expectEqualStrings("\"init,note second,other first,run\"", completedWith(c));
+    try testing.expectEqualSlices(u32, &.{3}, c.status.?.successful.used_internal_flags.items);
+}
+
+test "struct workflow init: on replay without flag 3, init still runs first and the held handlers run once run returns" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StructInitWf.registered, .{});
+    defer inst.destroy();
+
+    var start = try initActivation(a, "StructInit", .{ @as(i64, 5), @as([]const u8, "x") });
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "note", .{@as([]const u8, "hi")}) });
+    start.is_replaying = true;
+    const c = try inst.activate(&start, a);
+    try testing.expectEqualStrings("\"init 5 x,run 5 x value 0\"", completedWith(c));
+    try testing.expectEqualStrings("init 5 x,run 5 x value 0,note hi", @as(*StructInit, @ptrCast(@alignCast(inst.run_state.?))).events.items);
 }
 
 test "an SDK flag this version doesn't know fails the workflow task" {
@@ -12326,6 +12650,32 @@ test "child workflow: an empty workflow type returns error.InvalidOptions from g
     try testing.expectEqualStrings("InvalidOptions", done[0].variant.?.fail_workflow_execution.failure.?.message);
 }
 
+test "child workflow: a workflow type, ID or task queue that isn't UTF-8 returns error.InvalidOptions and starts nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const by_name = ctx.executeChildWorkflowByName([]const u8, "Kid\xff", .{}, .{"x"});
+            if (by_name.get()) |_| return "started" else |err| if (err != error.InvalidOptions) return @errorName(err);
+            const futures = [_]workflow.ChildWorkflowFuture([]const u8){
+                ctx.executeChildWorkflow(ChildWf.Kid, .{ .id = "bad\xff" }, .{"x"}),
+                ctx.executeChildWorkflow(ChildWf.Kid, .{ .task_queue = "\xc3" }, .{"x"}),
+            };
+            for (futures) |f| if (f.get()) |_| return "started" else |err| if (err != error.InvalidOptions) return @errorName(err);
+            return "all invalid";
+        }
+        const Def = workflow.Def("InvalidUtf8Child", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8Child", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"all invalid\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    // A refused start takes no sequence number.
+    try testing.expectEqual(@as(u32, 1), inst.next_child_seq);
+}
+
 // Nexus operations. No handler runs here: the tests resolve the operations as the core does.
 const NexusWf = struct {
     const nexus_mod = @import("../nexus.zig");
@@ -13609,6 +13959,44 @@ test "continue-as-new: an empty memo option sends the current memo, and a memo e
         try testing.expectEqual(@as(usize, 0), inst.memo.len);
         try testing.expectEqual(@as(usize, 0), cmds[1].variant.?.continue_as_new_workflow_execution.memo.items.len);
     }
+}
+
+test "continue-as-new: a workflow type that isn't UTF-8 returns error.InvalidOptions and records nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const err = ctx.continueAsNewByName("T\xff", .{}, .{@as(u32, 1)});
+            return if (err == error.InvalidOptions) "refused" else @errorName(err);
+        }
+        const Def = workflow.Def("InvalidUtf8ContinueType", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8ContinueType", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"refused\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    try testing.expect(inst.continue_as_new == null);
+}
+
+test "continue-as-new: a task queue that isn't UTF-8 returns error.InvalidOptions and records nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const err = ctx.continueAsNew(Def, .{ .task_queue = "\xc3" }, .{});
+            return if (err == error.InvalidOptions) "refused" else @errorName(err);
+        }
+        const Def = workflow.Def("InvalidUtf8ContinueQueue", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8ContinueQueue", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"refused\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    try testing.expect(inst.continue_as_new == null);
 }
 
 test "continue-as-new: error.ContinueAsNew without ctx.continueAsNew fails the workflow saying so" {

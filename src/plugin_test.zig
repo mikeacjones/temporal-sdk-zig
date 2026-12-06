@@ -206,3 +206,70 @@ test "a worker plugin's interceptor sees the worker's workflow and activity, and
     try running.await(testing.io);
     try testing.expectEqual(@as(usize, 1), watching.runs_left);
 }
+
+fn configureWorkerCounting(ptr: ?*anyopaque, _: Allocator, _: []const u8, _: *worker_mod.Options) Plugin.ConfigureError!void {
+    const calls: *usize = @ptrCast(@alignCast(ptr.?));
+    calls.* += 1;
+}
+
+fn configureClientCounting(ptr: ?*anyopaque, _: Allocator, _: *client_mod.Options) Plugin.ConfigureError!void {
+    const calls: *usize = @ptrCast(@alignCast(ptr.?));
+    calls.* += 1;
+}
+
+test "a client plugin whose name or version is not valid UTF-8 fails connect and init with InvalidOptions before any hook runs" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var calls: usize = 0;
+    const bad_name = [_]Plugin{ .{ .name = "fine", .ptr = &calls, .configureClient = configureClientCounting }, .{ .name = "bad\xff\n", .version = "1.0.0" } };
+    const bad_version = [_]Plugin{ .{ .name = "versioned", .version = "1.\xc3" }, .{ .name = "fine", .ptr = &calls, .configureClient = configureClientCounting } };
+    var options: client_mod.Options = .{ .host_port = "127.0.0.1:1", .core_log_level = null, .plugins = &bad_name, .logger = recorder.sink() };
+    try testing.expectError(error.InvalidOptions, client_mod.Client.init(testing.allocator, testing.io, options));
+    try testing.expectError(error.InvalidOptions, client_mod.Client.connect(testing.allocator, testing.io, options));
+    options.plugins = &bad_version;
+    try testing.expectError(error.InvalidOptions, client_mod.Client.init(testing.allocator, testing.io, options));
+    try testing.expectEqual(@as(usize, 0), calls);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    // `log.escaped` escapes the newline (a control character) and passes other bytes through.
+    try testing.expectEqual(@as(usize, 3), records.len);
+    try testing.expectEqual(log_mod.Level.err, records[0].level);
+    try testing.expectEqualStrings("creating a client for 127.0.0.1:1 failed: plugin \"bad\xff\\n\" has a name that is not valid UTF-8", records[0].message);
+    try testing.expectEqualStrings("connecting to 127.0.0.1:1 failed: plugin \"bad\xff\\n\" has a name that is not valid UTF-8", records[1].message);
+    try testing.expectEqualStrings("creating a client for 127.0.0.1:1 failed: plugin \"versioned\" has a version that is not valid UTF-8", records[2].message);
+}
+
+test "a worker plugin whose name or version is not valid UTF-8 fails Worker.init with InvalidOptions before any hook runs" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var calls: usize = 0;
+    const counting: Plugin = .{ .name = "counting", .ptr = &calls, .configureWorker = configureWorkerCounting };
+    var c = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = "127.0.0.1:1", .core_log_level = null, .plugins = &.{counting}, .logger = recorder.sink() });
+    defer c.close();
+
+    const bad_name = [_]Plugin{.{ .name = "w\xfe", .version = "2.0" }};
+    try testing.expectError(error.InvalidOptions, worker_mod.Worker.init(testing.allocator, testing.io, &c, "plugin-utf8", .{ .plugins = &bad_name }));
+    // Checked before the repeat test, so a bad entry repeating an earlier name is refused too.
+    const bad_version = [_]Plugin{.{ .name = "counting", .version = "\x80" }};
+    try testing.expectError(error.InvalidOptions, worker_mod.Worker.init(testing.allocator, testing.io, &c, "plugin-utf8", .{ .plugins = &bad_version }));
+    try testing.expectEqual(@as(usize, 0), calls);
+
+    // A valid non-ASCII name and version are kept as they are.
+    const non_ascii = [_]Plugin{.{ .name = "plug-ïn-日本", .version = "β1" }};
+    var w = try worker_mod.Worker.init(testing.allocator, testing.io, &c, "plugin-utf8", .{ .plugins = &non_ascii });
+    defer w.deinit();
+    try testing.expectEqual(@as(usize, 1), calls);
+    try testing.expectEqual(@as(usize, 2), w.plugins.len);
+    try testing.expectEqualStrings("plug-ïn-日本", w.plugins[1].name);
+    try testing.expectEqualStrings("β1", w.plugins[1].version);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), records.len);
+    try testing.expectEqual(log_mod.Level.err, records[0].level);
+    try testing.expectEqualStrings("creating the worker for task queue plugin-utf8 failed: plugin \"w\xfe\" has a name that is not valid UTF-8", records[0].message);
+    try testing.expectEqualStrings("creating the worker for task queue plugin-utf8 failed: plugin \"counting\" has a version that is not valid UTF-8", records[1].message);
+}

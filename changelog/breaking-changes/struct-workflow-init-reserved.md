@@ -1,0 +1,1 @@
+A struct workflow's `pub fn init` is now its initialization hook, and one that isn't `pub fn init(self: *W, ctx: *workflow.Context, args...) void` (or `!void`) with `run`'s argument types is a compile error; before, any other `pub` declaration named `init` was ignored. Rename such a declaration, or make it non-`pub`.

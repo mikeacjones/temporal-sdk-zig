@@ -1,0 +1,1 @@
+`workflow.Context.executeChildWorkflow`, `executeChildWorkflowByName`, `continueAsNew` and `continueAsNewByName` now give `error.InvalidOptions` (logged) for a workflow type, child workflow ID or task queue that is not valid UTF-8, where the run used to make no progress until its timeout.

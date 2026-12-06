@@ -102,6 +102,132 @@ pub const Owned = struct {
     }
 };
 
+/// Frees what a `failure: ?*?[]u8` slot holds and sets it to null; a null `failure` is left
+/// alone. Every bridge function that takes such a slot calls this before anything else (see
+/// the failure-slot paragraph in the module doc comment of `Worker.zig`), so `gpa` must be the
+/// allocator the slot's message came from.
+pub fn clearFailure(gpa: std.mem.Allocator, failure: ?*?[]u8) void {
+    const f = failure orelse return;
+    if (f.*) |m| gpa.free(m);
+    f.* = null;
+}
+
+/// Checks that every string in `options` is valid UTF-8. On the first that is not, returns
+/// `error.InvalidOptions` and `failure` (if given) receives "<what> <path> is not valid UTF-8",
+/// allocated with `gpa`, or stays null when that allocation fails. The message names the field
+/// only, never the bytes in it. Allocates nothing on success.
+///
+/// sdk-core's C bridge turns the strings it is given into Rust `&str` without checking them
+/// (`ByteArrayRef::to_str` in `crates/sdk-core-c-bridge/src/lib.rs`), and bytes that are not
+/// UTF-8 there are undefined behaviour. Run this on an options struct before building the
+/// refs from it.
+///
+/// The walk follows `@TypeOf(options)` in field declaration order:
+///
+/// - `[]const u8` and `[]u8` (and their sentinel forms) are strings. The empty string is valid.
+/// - Other slices and arrays: each element. Structs: each field. Optionals: the payload if
+///   present. Tagged unions: the active payload only.
+/// - Bools, ints, floats, enums and void are skipped, and so are single-item, many-item and
+///   C pointers, which are not followed.
+/// - Any other kind of type is a compile error, so a new kind of field forces a decision.
+///
+/// A path is the field names joined with `.`; a slice or array element appends `[<index>]`
+/// and a union payload `.<tag>`; optionals add nothing. `not_text` lists paths that may hold
+/// any bytes, written with `[]` in place of each index (for example `"binary_metadata[].value"`);
+/// they are not descended into.
+///
+/// `failure` must be null when this is called (callers clear the slot on entry).
+pub fn checkUtf8(
+    gpa: std.mem.Allocator,
+    comptime what: []const u8,
+    options: anytype,
+    comptime not_text: []const []const u8,
+    failure: ?*?[]u8,
+) error{InvalidOptions}!void {
+    var indices: [max_utf8_depth]usize = undefined;
+    const pattern = findNotUtf8(@TypeOf(options), options, "", 0, not_text, &indices) orelse return;
+    if (failure) |f| f.* = std.fmt.allocPrint(gpa, what ++ " {f} is not valid UTF-8", .{Utf8Path{ .pattern = pattern, .indices = &indices }}) catch null;
+    return error.InvalidOptions;
+}
+
+/// How many slices or arrays `checkUtf8` may find nested inside each other.
+const max_utf8_depth = 8;
+
+/// The path pattern (with `[]` for each index) of the first string in `value` that is not
+/// UTF-8, its indices in `indices[0..]`, or null if every string is.
+fn findNotUtf8(
+    comptime T: type,
+    value: T,
+    comptime path: []const u8,
+    comptime depth: usize,
+    comptime not_text: []const []const u8,
+    indices: *[max_utf8_depth]usize,
+) ?[]const u8 {
+    inline for (not_text) |skip| if (comptime std.mem.eql(u8, skip, path)) return null;
+    switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void => return null,
+        .optional => |o| return findNotUtf8(o.child, value orelse return null, path, depth, not_text, indices),
+        .@"struct" => |s| {
+            inline for (s.field_names) |name| {
+                const sub = if (path.len == 0) name else path ++ "." ++ name;
+                if (findNotUtf8(@FieldType(T, name), @field(value, name), sub, depth, not_text, indices)) |bad| return bad;
+            }
+            return null;
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) @compileError("checkUtf8 cannot tell the active field of the untagged union " ++ @typeName(T));
+            switch (value) {
+                inline else => |payload, tag| {
+                    const name = @tagName(tag);
+                    const sub = if (path.len == 0) name else path ++ "." ++ name;
+                    return findNotUtf8(@TypeOf(payload), payload, sub, depth, not_text, indices);
+                },
+            }
+        },
+        .array => |a| return findNotUtf8Elements(a.child, &value, path, depth, not_text, indices),
+        .pointer => |p| switch (p.size) {
+            .one, .many, .c => return null,
+            .slice => {
+                if (p.child == u8) return if (std.unicode.utf8ValidateSlice(value)) null else path;
+                return findNotUtf8Elements(p.child, value, path, depth, not_text, indices);
+            },
+        },
+        else => @compileError("checkUtf8 does not know whether " ++ @typeName(T) ++ " at " ++ path ++ " holds text"),
+    }
+}
+
+fn findNotUtf8Elements(
+    comptime E: type,
+    elements: []const E,
+    comptime path: []const u8,
+    comptime depth: usize,
+    comptime not_text: []const []const u8,
+    indices: *[max_utf8_depth]usize,
+) ?[]const u8 {
+    if (depth == max_utf8_depth) @compileError("checkUtf8 found slices nested deeper than max_utf8_depth at " ++ path);
+    for (elements, 0..) |e, i| {
+        indices[depth] = i;
+        if (findNotUtf8(E, e, path ++ "[]", depth + 1, not_text, indices)) |bad| return bad;
+    }
+    return null;
+}
+
+/// Formats a `findNotUtf8` pattern with each `[]` replaced by its index.
+const Utf8Path = struct {
+    pattern: []const u8,
+    indices: []const usize,
+
+    pub fn format(p: Utf8Path, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var rest = p.pattern;
+        var depth: usize = 0;
+        while (std.mem.indexOf(u8, rest, "[]")) |at| : (depth += 1) {
+            try w.print("{s}[{d}]", .{ rest[0..at], p.indices[depth] });
+            rest = rest[at + 2 ..];
+        }
+        try w.writeAll(rest);
+    }
+};
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -172,4 +298,102 @@ test "byte arrays returned by the core are read and freed" {
     const copy = try message.dupe(testing.allocator);
     defer testing.allocator.free(copy);
     try testing.expectEqualStrings(message.bytes(), copy);
+}
+
+// Writers set the slot without freeing it, so a slot reused across calls leaked the earlier
+// message, and a call that couldn't copy its own left the earlier text behind.
+test "clearFailure frees and nulls a slot's message and accepts no slot" {
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, null);
+}
+
+fn expectUtf8Failure(expected: ?[]const u8, options: anytype, comptime not_text: []const []const u8) !void {
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    if (expected) |message| {
+        try testing.expectError(error.InvalidOptions, checkUtf8(testing.allocator, "test option", options, not_text, &failure));
+        try testing.expectEqualStrings(message, failure orelse return error.TestExpectedMessage);
+    } else {
+        try checkUtf8(testing.allocator, "test option", options, not_text, &failure);
+        try testing.expectEqual(null, failure);
+    }
+}
+
+// sdk-core reads every string it is given as UTF-8 without checking (`from_utf8_unchecked`),
+// so the bridge checks the options it hands over, naming the field but never its bytes.
+test "checkUtf8 finds the first string that is not UTF-8 and names its path" {
+    const Inner = struct { build_id: []const u8 = "", count: u32 = 0 };
+    const Entry = struct { key: []const u8, value: []const u8 };
+    const Options = struct {
+        name: []const u8 = "ok",
+        flag: bool = true,
+        ratio: f64 = 0.5,
+        kind: enum { a, b } = .a,
+        nothing: void = {},
+        nested: Inner = .{},
+        maybe: ?Inner = null,
+        choice: union(enum) { none: void, deployment: Inner } = .none,
+        list: []const []const u8 = &.{},
+        entries: []const Entry = &.{},
+        fixed: [2][]const u8 = .{ "", "" },
+        pointer: ?*const []const u8 = null,
+        opaque_ptr: ?*anyopaque = null,
+        callback: ?*const fn () void = null,
+        mutable: []u8 = &.{},
+    };
+    const bad = "\xff";
+    var buf = "ok\xc3".*;
+
+    // Valid, including the empty string and non-ASCII.
+    try expectUtf8Failure(null, Options{}, &.{});
+    try expectUtf8Failure(null, Options{ .name = "", .list = &.{ "größe", "名前" }, .maybe = .{ .build_id = "é" } }, &.{});
+
+    try expectUtf8Failure("test option name is not valid UTF-8", Options{ .name = bad }, &.{});
+    try expectUtf8Failure("test option nested.build_id is not valid UTF-8", Options{ .nested = .{ .build_id = bad } }, &.{});
+    try expectUtf8Failure("test option maybe.build_id is not valid UTF-8", Options{ .maybe = .{ .build_id = bad } }, &.{});
+    try expectUtf8Failure("test option choice.deployment.build_id is not valid UTF-8", Options{ .choice = .{ .deployment = .{ .build_id = bad } } }, &.{});
+    try expectUtf8Failure("test option list[2] is not valid UTF-8", Options{ .list = &.{ "a", "b", bad } }, &.{});
+    try expectUtf8Failure("test option entries[1].value is not valid UTF-8", Options{ .entries = &.{ .{ .key = "k", .value = "v" }, .{ .key = "k", .value = bad } } }, &.{});
+    try expectUtf8Failure("test option fixed[1] is not valid UTF-8", Options{ .fixed = .{ "", bad } }, &.{});
+    try expectUtf8Failure("test option mutable is not valid UTF-8", Options{ .mutable = &buf }, &.{});
+    // The first in declaration order wins.
+    try expectUtf8Failure("test option name is not valid UTF-8", Options{ .name = bad, .list = &.{bad} }, &.{});
+    // A truncated sequence is not valid either.
+    try expectUtf8Failure("test option name is not valid UTF-8", Options{ .name = "caf\xc3" }, &.{});
+
+    // Opted-out paths are skipped, at any index; others in the same element are not.
+    const binary: Options = .{ .entries = &.{ .{ .key = "k", .value = "v" }, .{ .key = "k", .value = bad } } };
+    try expectUtf8Failure(null, binary, &.{"entries[].value"});
+    try expectUtf8Failure(null, binary, &.{"entries"});
+    try expectUtf8Failure("test option entries[0].key is not valid UTF-8", Options{ .entries = &.{.{ .key = bad, .value = bad }} }, &.{"entries[].value"});
+    try expectUtf8Failure(null, Options{ .maybe = .{ .build_id = bad } }, &.{"maybe.build_id"});
+
+    // Pointers are not followed.
+    const pointee: []const u8 = bad;
+    try expectUtf8Failure(null, Options{ .pointer = &pointee }, &.{});
+}
+
+test "checkUtf8 indexes nested slices and works on a bare slice" {
+    const Row = struct { cells: []const []const u8 };
+    try expectUtf8Failure("test option rows[1].cells[2] is not valid UTF-8", struct { rows: []const Row }{ .rows = &.{
+        .{ .cells = &.{"a"} },
+        .{ .cells = &.{ "a", "b", "\xfe" } },
+    } }, &.{});
+    try expectUtf8Failure("test option [1] is not valid UTF-8", @as([]const []const u8, &.{ "a", "\x80" }), &.{});
+}
+
+test "checkUtf8 still returns InvalidOptions without a slot or when the message can't be allocated" {
+    const Options = struct { name: []const u8 };
+    try testing.expectError(error.InvalidOptions, checkUtf8(testing.allocator, "test option", Options{ .name = "\xff" }, &.{}, null));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var failure: ?[]u8 = null;
+    try testing.expectError(error.InvalidOptions, checkUtf8(failing.allocator(), "test option", Options{ .name = "\xff" }, &.{}, &failure));
+    try testing.expectEqual(null, failure);
+    // Success allocates nothing.
+    try checkUtf8(failing.allocator(), "test option", Options{ .name = "ok" }, &.{}, &failure);
+    try testing.expectEqual(null, failure);
 }

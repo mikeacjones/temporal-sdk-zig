@@ -841,6 +841,7 @@ pub const GreeterWorkflow = workflow.DefWithOptions("greeter", Greeter, .{ .vers
 
 Notes:
 - `Args` and `Result` come from the signature; a bad signature or a struct field without a default is a compile error.
+- A struct workflow may declare `pub fn init(self: *W, ctx: *workflow.Context, args...) void` (or `!void`) with exactly `run`'s argument types. It is called once per run with the same arguments as `run`, before any signal or update handler runs and before `run`, to set up the state handlers read, such as a `ctx` field; see [Signals, queries, and updates](#signals-queries-and-updates). It runs in the workflow's coroutine after the inbound interceptors, may call what `run` may, and should return without blocking, since the held handlers wait for it. Its error fails the workflow (or the task) as `run`'s would, and then neither `run` nor the held handlers run. Any other `pub` declaration named `init` is a compile error. Without `init`, `W` starts as `W{}` and `run` sets it up.
 - Arguments, results, and `ctx.allocator()` memory live in the run's arena while the run stays cached.
 - A returned error fails the workflow, `error.Canceled` cancels it, and `error.OutOfMemory` fails only the workflow task, which is retried.
 
@@ -1036,12 +1037,36 @@ pub const Party = struct {
 pub const PartyWorkflow = workflow.Def("party", Party);
 ```
 
+Handler methods take no `Context`. A struct workflow whose handlers need one (to log, allocate, or run an activity) declares `init`, which receives the context and `run`'s arguments before any signal or update handler runs:
+
+<!-- example: workflow-init -->
+```zig
+pub const Join = workflow.SignalDef("join", fn (name: []const u8) void);
+pub const Roster = struct {
+    ctx: *workflow.Context = undefined, // init sets it before any handler runs
+    names: std.ArrayList([]const u8) = .empty,
+    pub const signals = .{ .join = Join };
+    pub fn init(r: *Roster, ctx: *workflow.Context, host: []const u8) !void {
+        r.ctx = ctx;
+        try r.names.append(ctx.allocator(), host);
+    }
+    pub fn run(r: *Roster, ctx: *workflow.Context, _: []const u8) ![]const u8 {
+        // A signal sent with the start has already been added.
+        return std.mem.join(ctx.allocator(), ", ", r.names.items);
+    }
+    pub fn join(r: *Roster, name: []const u8) !void {
+        try r.names.append(r.ctx.allocator(), name);
+    }
+};
+pub const RosterWorkflow = workflow.Def("roster", Roster);
+```
+
 Notes:
 - Function workflows use `ctx.setSignalHandler`, `setQueryHandler`, and `setUpdateHandler(WithValidator)`, with a context from `ctx.allocator()`. `ctx.currentUpdate()` gives an update handler or validator its update's ID and name.
 - Signal and update handlers run in their own coroutines and may block; query handlers and validators must only read state (see below).
 - `ctx.setSignalHandlerByName` handles a signal named at run time, and `ctx.setDynamicSignalHandler` every signal without a handler.
-- Signals that arrived before their handler was registered, such as one sent with the start, are buffered. Registering the handler (`setSignalHandler`, its by-name and dynamic forms, or `signalChannel`) runs their handlers in arrival order, each until it returns or first blocks, before the call returns, so the workflow cannot complete without having seen them. A struct workflow's declared handlers take the first task's signals and updates once `run` first blocks, as before: that timing is unchanged, so a struct workflow's `run` that returns without blocking can finish before those handlers run. A run whose history was recorded before handlers ran at registration keeps that history's timing when it is replayed.
-- Updates are validated and accepted in arrival order, and each accepted update's handler runs until it returns or first blocks before the next update's validator runs, so a validator sees what earlier updates' handlers changed. Updates buffered before their handler was registered are taken at registration the same way, before the call returns, so set up the state a handler reads before registering it. A struct workflow's updates delivered before `run` are all validated before their handlers start with `run`, and a run whose history was recorded before this order replays in the old one.
+- Signals that arrived before their handler was registered, such as one sent with the start, are buffered. Registering the handler (`setSignalHandler`, its by-name and dynamic forms, or `signalChannel`) runs their handlers in arrival order, each until it returns or first blocks, before the call returns, so the workflow cannot complete without having seen them. A struct workflow's declared handlers take the first task's signals and updates once its arguments decoded: with `init`, each runs until it returns or first blocks after `init` returns and before `run` is called, so `run` sees them; without `init`, they run once `run` first blocks or returns, so a `run` that returns without blocking can finish before them (declare `init` to change that). A handler that `init` registers for a signal delivered with the start is the exception to running before the call returns: it is held with the declared handlers, and runs after `init` returns, after the declared handlers' held runs, in the order `init` registered it, whatever order the signals arrived in. A run whose history was recorded before handlers ran at registration, or before a struct workflow's `init` ran them first, keeps that history's timing when it is replayed.
+- Updates are validated and accepted in arrival order, and each accepted update's handler runs until it returns or first blocks before the next update's validator runs, so a validator sees what earlier updates' handlers changed. Updates buffered before their handler was registered are taken at registration the same way, before the call returns, so set up the state a handler reads before registering it. A struct workflow's updates delivered in its first workflow task whose handlers the struct declares are validated when they arrive, before `init` and `run`, so a validator may see `W{}`; their handlers start after `init` (or with `run`, without `init`) as the signals' do. An update delivered with the start whose handler `init` registers is buffered until then and validated and accepted at that registration, so its validator sees `init`'s state up to that call; its handler likewise doesn't run before the call returns: it runs after `init` returns, after the declared handlers' held runs, in registration order. A run whose history was recorded before this order replays in the old one.
 - A handler can carry a description, which Temporal's UI shows from the answer to the `__temporal_workflow_metadata` query: `.description` in `QueryHandlerOptions` (`ctx.setQueryHandlerWithOptions`) or `HandlerOptions` (`setSignalHandlerWithOptions`, `setUpdateHandlerWithOptions`), or in a struct workflow's entry, such as `.{ GuestCount, .{ .description = "Guests so far" } }`. See [Stack trace and metadata queries](#stack-trace-and-metadata-queries).
 
 `ctx.setDynamicQueryHandler(context, handler)` answers every query that has no handler of its own. The handler gets the query type and the arguments still encoded (`converter.EncodedValues`), like a dynamic signal handler, and returns the answer:
@@ -1211,7 +1236,7 @@ pub const GreetArrivals = workflow.Def("greet_arrivals", greetArrivals);
 
 Notes:
 - `receive` blocks until a signal arrives and returns `error.Canceled` if its coroutine is canceled, so it works as a `std.Io.Select` case; a signal that arrives in the same workflow task as a raced timer wins the race. A receive that returned has taken its signal, and `cancelDiscard` drops every finished case but the one `await` returned: with receives on several channels, or a Select awaited only after its cases had time to finish, cancel with `select.cancel()` until it returns null and handle each result instead. `tryReceive` returns null instead of blocking, and `len` counts unread signals.
-- A signal with one argument is received as that value, one with several as its argument tuple. Signals buffered before the channel was opened are in it, in arrival order, when `ctx.signalChannel` returns, so `len` and `tryReceive` see them; `ctx.unhandledSignalNames()` lists them until they are taken.
+- A signal with one argument is received as that value, one with several as its argument tuple. Signals buffered before the channel was opened are in it, in arrival order, when `ctx.signalChannel` returns, so `len` and `tryReceive` see them. The exception is a struct workflow's `init`: there the channel is empty (`len` is 0) when the call returns, and the signals delivered with the start reach it after `init` returns, after the declared handlers' held runs, in registration order; `ctx.unhandledSignalNames()` lists them until they are taken.
 - `ctx.removeSignalHandler(Signal)`, `removeSignalHandlerByName`, and `removeDynamicSignalHandler` unregister a handler or channel: later signals go to the dynamic handler or are buffered, handler coroutines already running finish, and a channel keeps what it took.
 - `ctx.unhandledSignalNames()` lists the names of the signals nothing has taken, buffered or unread in a channel, in first-arrival order; a workflow that finishes with any logs a warning counting them.
 
@@ -3468,7 +3493,7 @@ Notes:
 
 - Workers on the client use `client.Options.propagators` too.
 - A workflow's `ctx.propagated()` holds its start header's values and passes them on to every activity, child, signal, continue-as-new, and Nexus operation it sends.
-- Inside a signal handler, query handler, update validator or update handler, `ctx.propagated()` holds that message's values: the start header's, with those the propagators extract from the signal's, query's or update's header in place of the start header's for the same keys. What the handler's coroutine sends carries them; the workflow function and other coroutines keep the start header's. They are read from history, the same way on replay.
+- Inside a signal handler, query handler, update validator or update handler, `ctx.propagated()` holds that message's values: the start header's, with those the propagators extract from the signal's, query's or update's header in place of the start header's for the same keys. What the handler's coroutine sends carries them, and so does every coroutine a signal or update handler starts with `io.async`, `io.concurrent` or a `std.Io.Group` (directly, or through coroutines so started): it takes the values of the coroutine that started it when it starts and keeps them after the handler returns. Such a coroutine's failure details still go to the workflow function's, and `ctx.currentUpdate()` in it is null. The workflow function and the coroutines it starts keep the start header's. They are read from history, the same way on replay.
 - `Values.put` copies the value but borrows what it points to, such as a string's bytes.
 - Header fields are sent as written, without the [payload codecs](#payload-codecs), unless the propagator that writes them sets `ContextPropagator.encode_fields`: `HeaderPropagator(tenant).encoded_propagator` is `HeaderPropagator(tenant).propagator` with its field encoded. An opted-in field is encoded alone, with the same `converter.Context` as the other payloads of its call; in a workflow, by its worker when it sends the workflow's commands. Fields an interceptor or other code writes into a header (`converter.HeaderWriter.put` and `set`) are sent as written.
 - On receipt every header field is decoded by the codecs before any propagator's `extract`, interceptor or `ctx.headers()` sees it, whether its sender encoded it or not: a field the codecs encoded arrives decoded, and one they didn't arrives unchanged, as long as each codec passes through payloads it didn't encode. So `ctx.headers()` holds decoded values, and code that copies one into an outgoing header sends it as written, not encoded.
