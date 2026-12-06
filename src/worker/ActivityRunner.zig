@@ -652,6 +652,8 @@ const Heartbeats = struct {
     last_arena: std.heap.ArenaAllocator,
     /// `last` is newer than what the link was given.
     pending: bool = false,
+    /// Counts the details `last` has held, so a failed send can tell whether they changed.
+    last_version: u64 = 0,
     /// When the open window ends; null when none is open.
     window_end: ?Io.Clock.Timestamp = null,
     /// Held across a whole send, so the link never gets older details after newer ones.
@@ -701,6 +703,7 @@ const Heartbeats = struct {
         h.last_arena.deinit();
         h.last_arena = next;
         h.last = copy;
+        h.last_version += 1;
         return true;
     }
 
@@ -743,7 +746,8 @@ const Heartbeats = struct {
     }
 
     /// Encodes the latest details and hands them to the link. A failure is logged and drops
-    /// this send only: the details stay in `last`.
+    /// this send only: the details stay pending, so the next window's end or the final flush
+    /// sends them again.
     fn send(h: *Heartbeats) void {
         const io = h.r.options.io;
         h.send_mutex.lockUncancelable(io);
@@ -752,7 +756,10 @@ const Heartbeats = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         var heartbeat: proto.coresdk.self.ActivityHeartbeat = .{ .task_token = h.task_token };
-        heartbeat.details = .fromOwnedSlice(h.latest(a, .sent) catch return);
+        var version: u64 = undefined;
+        heartbeat.details = .fromOwnedSlice(h.latest(a, .{ .sent = &version }) catch return);
+        var sent = false;
+        defer if (!sent) h.unsent(version);
         // Cancels are blocked on both callers: a codec waiting here can't take the activity's
         // cancel.
         payload_pass.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.pipeline(), a, io, h.codec_context, &.{}) catch |err| {
@@ -768,17 +775,33 @@ const Heartbeats = struct {
         defer if (message) |m| h.r.options.gpa.free(m);
         h.link.heartbeat(h.r.options.gpa, encoded.written(), &message) catch {
             h.r.logger().print(.warn, "recording an activity heartbeat failed: {f}", .{log_mod.escaped(message orelse "unknown error")});
+            return;
         };
+        sent = true;
     }
 
-    /// A copy of `last` in `arena`, no longer pending if it is to be `.sent`. Out of memory
-    /// nothing changes.
-    fn latest(h: *Heartbeats, arena: Allocator, use: enum { sent, asked }) Allocator.Error![]converter.Payload {
+    /// Marks the details of `version` pending again after their send failed, unless newer
+    /// ones replaced them (those are pending already).
+    fn unsent(h: *Heartbeats, version: u64) void {
+        h.mutex.lockUncancelable(h.r.options.io);
+        defer h.mutex.unlock(h.r.options.io);
+        if (h.last_version == version) h.pending = true;
+    }
+
+    /// A copy of `last` in `arena`. To be `.sent`, it is no longer pending, and its version
+    /// is stored. Out of memory nothing changes.
+    fn latest(h: *Heartbeats, arena: Allocator, use: union(enum) { sent: *u64, asked }) Allocator.Error![]converter.Payload {
         h.mutex.lockUncancelable(h.r.options.io);
         defer h.mutex.unlock(h.r.options.io);
         const copy = try arena.alloc(converter.Payload, h.last.len);
         for (h.last, copy) |p, *c| c.* = try p.dupe(arena);
-        if (use == .sent) h.pending = false;
+        switch (use) {
+            .sent => |version| {
+                h.pending = false;
+                version.* = h.last_version;
+            },
+            .asked => {},
+        }
         return copy;
     }
 
