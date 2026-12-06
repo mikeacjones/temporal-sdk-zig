@@ -2724,6 +2724,44 @@ test "describeWorkflow decodes a pending Nexus operation's last failures with th
     try testing.expectEqual(@as(usize, 4), f.codec.seen.items.len);
 }
 
+test "describeWorkflow lifts the run's versioning behavior and deployment version, ignoring the deprecated fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const execution: common.WorkflowExecution = .{ .workflow_id = "wf-v", .run_id = "run-1" };
+    const versioned: wfs.DescribeWorkflowExecutionResponse = .{ .workflow_execution_info = .{ .execution = execution, .versioning_info = .{
+        .behavior = .VERSIONING_BEHAVIOR_PINNED,
+        .deployment_version = .{ .deployment_name = "shop", .build_id = "b2" },
+        .version = "shop.b1",
+        .deployment = .{ .series_name = "old", .build_id = "b0" },
+    } } };
+    // A behavior this SDK has no name for, and a version with no build ID.
+    const unknown: wfs.DescribeWorkflowExecutionResponse = .{ .workflow_execution_info = .{ .execution = execution, .versioning_info = .{
+        .behavior = @fromBackingInt(7),
+        .deployment_version = .{ .deployment_name = "shop", .build_id = "" },
+        .version = "shop.b1",
+    } } };
+    const unversioned: wfs.DescribeWorkflowExecutionResponse = .{ .workflow_execution_info = .{ .execution = execution } };
+    const answers = [_]Answer{
+        .{ .rpc = describe_rpc, .proto = try encodeMessage(a, versioned) },
+        .{ .rpc = describe_rpc, .proto = try encodeMessage(a, unknown) },
+        .{ .rpc = describe_rpc, .proto = try encodeMessage(a, unversioned) },
+    };
+    var f: NexusReadFixture = undefined;
+    try f.init(&answers);
+    defer f.deinit();
+
+    const d = try f.client.describeWorkflow(a, "wf-v", "run-1");
+    try testing.expectEqual(workflow.VersioningBehavior.pinned, d.versioning_behavior);
+    try testing.expectEqualStrings("shop", d.deployment_version.?.deployment_name);
+    try testing.expectEqualStrings("b2", d.deployment_version.?.build_id);
+    for (0..2) |_| {
+        const none = try f.client.describeWorkflow(a, "wf-v", "run-1");
+        try testing.expectEqual(workflow.VersioningBehavior.unspecified, none.versioning_behavior);
+        try testing.expectEqual(@as(?deployment.Version, null), none.deployment_version);
+    }
+}
+
 test "an update handle from updateWorkflowByName decodes its result and failure with the propagated Nexus context" {
     testing.log_level = .err;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

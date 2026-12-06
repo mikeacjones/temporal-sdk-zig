@@ -1641,7 +1641,9 @@ pub const Context = struct {
     /// `searchAttributes()` right away, the same way on replay. The attributes must exist on
     /// the server; an unknown one fails the workflow task, which retries until it is
     /// registered. `error.InvalidSearchAttribute` (logged) means a value the server can't
-    /// index, such as a NaN Double; nothing is recorded then.
+    /// index, such as a NaN Double; nothing is recorded then. An untyped upsert of raw
+    /// name-value pairs is deliberately not offered: typed keys replace it, and
+    /// `search_attributes.key` builds one for a name known only at run time.
     ///
     ///     try ctx.upsertSearchAttributes(&.{ status.set("shipped"), reviewer.unset() });
     pub fn upsertSearchAttributes(ctx: *Context, updates: []const search_attributes.Update) search_attributes.EncodeError!void {

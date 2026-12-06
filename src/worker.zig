@@ -72,15 +72,22 @@ pub const Options = struct {
     /// `Worker.purgeWorkflowCache` empties the cache of a running worker.
     max_cached_workflows: u32 = 1000,
     /// How many workflow activations the worker processes at once, each on its own thread,
-    /// for different runs.
+    /// for different runs. Must be positive, and at least 2 while the cache is on
+    /// (`max_cached_workflows` above 0): the worker polls its task queue and its sticky queue,
+    /// and each open poll holds one of these slots, so with a single slot a task on one queue
+    /// waits behind the poll on the other. `run` returns `error.InvalidOptions` otherwise.
     max_concurrent_workflow_task_executions: usize = 100,
+    /// How many activities the worker runs at once, each on its own task; must be positive.
+    /// `run` returns `error.InvalidOptions` for 0.
     max_concurrent_activity_executions: usize = 100,
     /// How many local activities the worker runs at once, each on its own task: a fixed slot
     /// count, separate from `max_concurrent_activity_executions`. A local activity waits for a
-    /// free slot up to its `schedule_to_start_timeout`.
+    /// free slot up to its `schedule_to_start_timeout`. Must be positive; `run` returns
+    /// `error.InvalidOptions` for 0.
     max_concurrent_local_activity_executions: usize = 100,
     /// How many Nexus requests (starts and cancels of operations) the worker handles at
-    /// once, each on its own task. Only used with a registered Nexus service.
+    /// once, each on its own task. Only used with a registered Nexus service, but must be
+    /// positive either way; `run` returns `error.InvalidOptions` for 0.
     max_concurrent_nexus_task_executions: usize = 100,
     /// How many workflow task polls the worker keeps open at once, split between the task
     /// queue and the worker's sticky queue by `nonsticky_to_sticky_poll_ratio`. Must be at
@@ -119,7 +126,11 @@ pub const Options = struct {
     identity: []const u8 = "",
     /// How long a workflow task may wait on this worker's sticky queue before the server
     /// times it out and hands it to any worker on the task queue, which replays the run from
-    /// its history. Must not be negative; counted in whole milliseconds.
+    /// its history. Must not be negative; counted in whole milliseconds. Zero, or anything
+    /// under 1 ms, is accepted: a sticky task that no sticky poller takes at once then goes
+    /// straight to the task queue, at the cost of a `WorkflowTaskTimedOut` event and a
+    /// replay on whichever worker takes it. A task a waiting sticky poller takes at once
+    /// still runs on this worker.
     sticky_schedule_to_start_timeout: Io.Duration = .fromSeconds(10),
     /// The most activities per second this worker starts from its task queue; it polls no
     /// more while starting another would go over. Null: no limit. Must be positive and finite.
@@ -969,6 +980,23 @@ pub const Worker = struct {
         }
         if (Scheduler.stackMappingLen(o.workflow_stack_size) == null) {
             sdk_log.print(.warn, "worker for task queue {f}: workflow_stack_size is {d}; it is too large to round up to whole pages plus a guard page", .{ log_mod.escaped(task_queue), o.workflow_stack_size });
+            return error.InvalidOptions;
+        }
+        // The core's tuner would get `.fixed = 0` and never grant a slot: the worker would
+        // start and never run that kind of task, logging nothing.
+        inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+            if (@field(o, name) == 0) {
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " must be positive", .{log_mod.escaped(task_queue)});
+                return error.InvalidOptions;
+            }
+        }
+        // The core's own worker config validation refuses `max_outstanding_workflow_tasks < 2`
+        // with the cache on, but only when that count is set; this worker passes its slots
+        // through the tuner (`.fixed` in `coreOptions`) instead, which skips the rule. Each
+        // sticky or normal-queue poll takes a slot permit before its long poll, so with one
+        // slot a task on the other queue waits until the sticky or execution timeout.
+        if (o.max_cached_workflows > 0 and o.max_concurrent_workflow_task_executions < 2) {
+            sdk_log.print(.warn, "worker for task queue {f}: max_concurrent_workflow_task_executions is {d}; it must be at least 2 while max_cached_workflows is above 0", .{ log_mod.escaped(task_queue), o.max_concurrent_workflow_task_executions });
             return error.InvalidOptions;
         }
         if (o.sessions) |s| {
@@ -3888,6 +3916,60 @@ test "invalid worker options are rejected before the worker starts" {
     try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
 }
 
+test "a zero slot count is rejected, and a count of one is accepted" {
+    inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+        // Registration does not matter: a 0 is refused even for a kind of task the worker
+        // will not poll.
+        for ([_]bool{ false, true }) |with_nexus| {
+            const registered: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = with_nexus };
+            var options: Options = .{};
+            @field(options, name) = 0;
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered));
+            try testing.expectEqual(1, sink.records.items.len);
+            try testing.expectEqual(1, sink.countAt(.warn, "worker for task queue q: " ++ name ++ " must be positive", &.{}));
+            @field(options, name) = 1;
+            // A single workflow slot needs the cache off; see "a single workflow slot is
+            // refused while the cache is on".
+            if (comptime std.mem.eql(u8, name, "max_concurrent_workflow_task_executions")) options.max_cached_workflows = 0;
+            try Worker.checkOptions(.{}, options, "q", registered);
+        }
+    }
+    // A zero cache size turns the cache off; it is not a slot count.
+    try Worker.checkOptions(.{}, .{ .max_cached_workflows = 0 }, "q", .{ .workflows = true, .activities = true, .nexus = false });
+}
+
+test "a single workflow slot is refused while the cache is on" {
+    const msg = "worker for task queue q: max_concurrent_workflow_task_executions is 1; it must be at least 2 while max_cached_workflows is above 0";
+    // Registration does not matter, as for the core's own rule.
+    for ([_]bool{ false, true }) |with_workflows| {
+        const registered: Worker.Registered = .{ .workflows = with_workflows, .activities = true, .nexus = false };
+        const refused = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1 },
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 1 },
+        };
+        for (refused) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered));
+            try testing.expectEqual(1, sink.records.items.len);
+            try testing.expectEqual(1, sink.countAt(.warn, msg, &.{}));
+        }
+        const accepted = [_]Options{
+            .{ .max_concurrent_workflow_task_executions = 1, .max_cached_workflows = 0 },
+            .{ .max_concurrent_workflow_task_executions = 2 },
+            .{ .max_concurrent_workflow_task_executions = 2, .max_cached_workflows = 1 },
+        };
+        for (accepted) |options| {
+            var sink: RecordingSink = .{};
+            defer sink.deinit();
+            try Worker.checkOptions(.{ .sink = sink.sink() }, options, "q", registered);
+            try testing.expectEqual(0, sink.records.items.len);
+        }
+    }
+}
+
 test "run returns InvalidOptions for an invalid option, before it uses the client" {
     var client = undefinedClient(); // rejected before the client is used; only its logger is read
     const invalid = [_]Options{
@@ -3899,6 +3981,9 @@ test "run returns InvalidOptions for an invalid option, before it uses the clien
         .{ .nexus_task_poller_behavior = .{ .autoscaling = .{ .initial = 101 } } },
         .{ .nonsticky_to_sticky_poll_ratio = std.math.nan(f32) },
         .{ .workflow_stack_size = 0 },
+        .{ .max_concurrent_local_activity_executions = 0 },
+        .{ .max_concurrent_workflow_task_executions = 0 },
+        .{ .max_concurrent_workflow_task_executions = 1 },
     };
     for (invalid) |options| {
         var w = try Worker.init(testing.allocator, testing.io, &client, "invalid", options);
@@ -4058,10 +4143,11 @@ test "max_activities_per_second also limits activities a workflow task asks to s
     try testing.expect(spread.nanoseconds >= Io.Duration.fromSeconds(2).nanoseconds);
 }
 
-test "a max_activities_per_second too small for the core's poll spacing is rejected or still runs the first activity" {
-    // One activity per 1e19 seconds passes the 2^64-second check, but the core adds the
-    // poll spacing to a monotonic instant with signed 64-bit seconds, which overflows from
-    // about 2^63 seconds: the core's activity poller panics, and no activity ever starts.
+test "a max_activities_per_second too small for the core's poll spacing is rejected" {
+    // One activity per 1e19 seconds is a poll spacing above the 2^61-second bound
+    // (`Worker.max_poll_spacing_seconds`). Accepted, the core would add two spacings to a
+    // monotonic instant of signed 64-bit seconds and its activity poller would panic, so
+    // `checkOptions` refuses it.
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
@@ -4079,20 +4165,9 @@ test "a max_activities_per_second too small for the core's poll spacing is rejec
         w.stop();
         running.await(testing.io) catch {};
     };
-    w.waitUntilRunning() catch |err| {
-        // Rejecting the rate up front fixes it too.
-        try testing.expectEqual(error.WorkerFailedToStart, err);
-        awaited = true;
-        try testing.expectError(error.InvalidOptions, running.await(testing.io));
-        return;
-    };
-
-    // Accepted, the limit spaces the polls after the first, which goes at once.
-    var run = try client.executeWorkflow(HelloTest.Hello, .{ .task_queue = "one-activity-per-1e19-seconds", .execution_timeout = .fromSeconds(10) }, .{"rate"});
-    defer run.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqualStrings("Hello rate!", try run.get(arena.allocator()));
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    awaited = true;
+    try testing.expectError(error.InvalidOptions, running.await(testing.io));
 }
 
 test "the smallest max_activities_per_second accepted still runs the first activity" {
@@ -4881,11 +4956,15 @@ const CancelTest = struct {
     }
     const WaitStarted = activity.Def("WaitStarted", waitStarted);
 
+    /// No heartbeat timeout: with one, the worker sends heartbeats 0.8 times that timeout
+    /// apart, and a heartbeat late by the remaining fifth on a loaded host times the attempt
+    /// out before its cancel reaches it. `start` sets the flush cadence instead.
     const beat_options: workflow.ActivityOptions = .{
         .start_to_close_timeout = .fromSeconds(60),
-        .heartbeat_timeout = .fromSeconds(2),
         .cancellation_type = .wait_cancellation_completed,
     };
+    /// How often the group's worker sends heartbeats, so a cancel reaches a beating activity quickly.
+    const heartbeat_flush: Io.Duration = .fromMilliseconds(100);
 
     /// Cancels `Beat` once it is running and returns its result, or "canceled".
     fn cancelBeat(ctx: *workflow.Context, ignore: bool) ![]const u8 {
@@ -4906,6 +4985,25 @@ const CancelTest = struct {
         return ctx.executeActivity(Beat, beat_options, .{false}).get();
     }
     const RunBeat = workflow.Def("RunBeat", runBeat);
+
+    /// Set by the test, or by `stop`, to let `HeldBeat` heartbeat again.
+    var held: Io.Event = .unset;
+
+    /// Heartbeats once, holds until `held` is set, then runs as `beat` does: a heartbeat
+    /// after a long gap, as a loaded host can send one.
+    fn heldBeat(ctx: *activity.Context) ![]const u8 {
+        started.set(ctx.io());
+        ctx.heartbeat({});
+        held.waitUncancelable(ctx.io());
+        return beat(ctx, false);
+    }
+    const HeldBeat = activity.Def("HeldBeat", heldBeat);
+
+    /// Runs `HeldBeat` with `beat_options`, as `runBeat` runs `Beat`.
+    fn runHeldBeat(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(HeldBeat, beat_options, .{}).get();
+    }
+    const RunHeldBeat = workflow.Def("RunHeldBeat", runHeldBeat);
 
     var release: Io.Event = .unset;
 
@@ -4929,6 +5027,7 @@ const CancelTest = struct {
         started = .unset;
         observed = .unset;
         release = .unset;
+        held = .unset;
         seen_reason = null;
         abandon.store(false, .release);
     }
@@ -4954,6 +5053,9 @@ const CancelTest = struct {
         try env.registerActivity(WaitStarted);
         try env.registerWorkflow(RunFinish);
         try env.registerActivity(Finish);
+        try env.registerWorkflow(RunHeldBeat);
+        try env.registerActivity(HeldBeat);
+        env.worker.options.default_heartbeat_throttle_interval = heartbeat_flush;
         return env;
     }
 
@@ -4981,6 +5083,7 @@ const CancelTest = struct {
         abandon.store(true, .release);
         release.set(testing.io);
         started.set(testing.io);
+        held.set(testing.io);
         env.deinit();
         testing.log_level = .warn;
     }
@@ -5032,6 +5135,33 @@ test "canceling a workflow cancels its heartbeating activity" {
     try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunBeat, &run, arena.allocator(), null));
     try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
     try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+}
+
+test "canceling a workflow cancels its heartbeating activity however late the activity's next heartbeat reaches the server" {
+    const env = try CancelTest.start();
+    defer CancelTest.stop(env);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var run = try env.startWorkflow(CancelTest.RunHeldBeat, CancelTest.run_options, .{});
+    defer run.deinit();
+    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
+    try CancelTest.waitFor(&CancelTest.started, "HeldBeat to start");
+    try env.client.cancelWorkflow(run.id, run.run_id, "testing activity cancellation");
+    // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
+    // 2 s heartbeat timeout `beat_options` once had: a workflow nobody polls for, with a 3 s
+    // execution timeout started after the first heartbeat, times out after any such timer.
+    const nobody_polls = try std.fmt.allocPrint(arena.allocator(), "{s}-unpolled", .{env.task_queue});
+    var outlast = try env.startWorkflow(CancelTest.RunFinish, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(3) }, .{});
+    defer outlast.deinit();
+    try testing.expectError(error.WorkflowTimedOut, env.getResult(CancelTest.RunFinish, &outlast, arena.allocator(), null));
+    // A failure from here on releases the attempt in `CancelTest.stop`.
+    CancelTest.held.set(testing.io);
+    try CancelTest.waitFor(&CancelTest.observed, "HeldBeat to see the cancel of its canceled workflow");
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunHeldBeat, &run, arena.allocator(), null));
+    try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
+    try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+    try testing.expectEqual(0, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT));
 }
 
 test "stopping the worker cancels running activities with reason worker_shutdown" {
