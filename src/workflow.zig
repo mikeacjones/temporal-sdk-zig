@@ -936,8 +936,12 @@ pub const Context = struct {
     /// Inside a signal handler, query handler, update validator or update handler they are
     /// that message's: the start header's values, with those the propagators extracted from
     /// the message's header in place of the start header's for the same keys. What the
-    /// handler's coroutine sends carries the message's values. Valid for the run, or in a
-    /// query handler until its answer is sent.
+    /// handler's coroutine sends carries the message's values. So does a coroutine a signal
+    /// or update handler starts with `io.async`, `io.concurrent` or a `std.Io.Group`
+    /// (directly, or through coroutines so started): it keeps the values of the handler that
+    /// started it, fixed when it starts, also after that handler returned. The workflow
+    /// function and the coroutines it starts have the start header's. Valid for the run, or
+    /// in a query handler until its answer is sent.
     pub fn propagated(ctx: *const Context) *const propagation.Values {
         return ctx.instance.currentPropagated();
     }
