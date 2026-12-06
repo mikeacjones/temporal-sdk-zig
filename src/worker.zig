@@ -4933,11 +4933,15 @@ const CancelTest = struct {
     }
     const WaitStarted = activity.Def("WaitStarted", waitStarted);
 
+    /// No heartbeat timeout: with one, the worker sends heartbeats 0.8 times that timeout
+    /// apart, and a heartbeat late by the remaining fifth on a loaded host times the attempt
+    /// out before its cancel reaches it. `start` sets the flush cadence instead.
     const beat_options: workflow.ActivityOptions = .{
         .start_to_close_timeout = .fromSeconds(60),
-        .heartbeat_timeout = .fromSeconds(2),
         .cancellation_type = .wait_cancellation_completed,
     };
+    /// How often the group's worker sends heartbeats, so a cancel reaches a beating activity quickly.
+    const heartbeat_flush: Io.Duration = .fromMilliseconds(100);
 
     /// Cancels `Beat` once it is running and returns its result, or "canceled".
     fn cancelBeat(ctx: *workflow.Context, ignore: bool) ![]const u8 {
@@ -4958,6 +4962,25 @@ const CancelTest = struct {
         return ctx.executeActivity(Beat, beat_options, .{false}).get();
     }
     const RunBeat = workflow.Def("RunBeat", runBeat);
+
+    /// Set by the test, or by `stop`, to let `HeldBeat` heartbeat again.
+    var held: Io.Event = .unset;
+
+    /// Heartbeats once, holds until `held` is set, then runs as `beat` does: a heartbeat
+    /// after a long gap, as a loaded host can send one.
+    fn heldBeat(ctx: *activity.Context) ![]const u8 {
+        started.set(ctx.io());
+        ctx.heartbeat({});
+        held.waitUncancelable(ctx.io());
+        return beat(ctx, false);
+    }
+    const HeldBeat = activity.Def("HeldBeat", heldBeat);
+
+    /// Runs `HeldBeat` with `beat_options`, as `runBeat` runs `Beat`.
+    fn runHeldBeat(ctx: *workflow.Context) ![]const u8 {
+        return ctx.executeActivity(HeldBeat, beat_options, .{}).get();
+    }
+    const RunHeldBeat = workflow.Def("RunHeldBeat", runHeldBeat);
 
     var release: Io.Event = .unset;
 
@@ -4981,6 +5004,7 @@ const CancelTest = struct {
         started = .unset;
         observed = .unset;
         release = .unset;
+        held = .unset;
         seen_reason = null;
         abandon.store(false, .release);
     }
@@ -5006,6 +5030,9 @@ const CancelTest = struct {
         try env.registerActivity(WaitStarted);
         try env.registerWorkflow(RunFinish);
         try env.registerActivity(Finish);
+        try env.registerWorkflow(RunHeldBeat);
+        try env.registerActivity(HeldBeat);
+        env.worker.options.default_heartbeat_throttle_interval = heartbeat_flush;
         return env;
     }
 
@@ -5033,6 +5060,7 @@ const CancelTest = struct {
         abandon.store(true, .release);
         release.set(testing.io);
         started.set(testing.io);
+        held.set(testing.io);
         env.deinit();
         testing.log_level = .warn;
     }
@@ -5084,6 +5112,33 @@ test "canceling a workflow cancels its heartbeating activity" {
     try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunBeat, &run, arena.allocator(), null));
     try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
     try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+}
+
+test "canceling a workflow cancels its heartbeating activity however late the activity's next heartbeat reaches the server" {
+    const env = try CancelTest.start();
+    defer CancelTest.stop(env);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var run = try env.startWorkflow(CancelTest.RunHeldBeat, CancelTest.run_options, .{});
+    defer run.deinit();
+    errdefer env.client.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
+    try CancelTest.waitFor(&CancelTest.started, "HeldBeat to start");
+    try env.client.cancelWorkflow(run.id, run.run_id, "testing activity cancellation");
+    // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
+    // 2 s heartbeat timeout `beat_options` once had: a workflow nobody polls for, with a 3 s
+    // execution timeout started after the first heartbeat, times out after any such timer.
+    const nobody_polls = try std.fmt.allocPrint(arena.allocator(), "{s}-unpolled", .{env.task_queue});
+    var outlast = try env.startWorkflow(CancelTest.RunFinish, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(3) }, .{});
+    defer outlast.deinit();
+    try testing.expectError(error.WorkflowTimedOut, env.getResult(CancelTest.RunFinish, &outlast, arena.allocator(), null));
+    // A failure from here on releases the attempt in `CancelTest.stop`.
+    CancelTest.held.set(testing.io);
+    try CancelTest.waitFor(&CancelTest.observed, "HeldBeat to see the cancel of its canceled workflow");
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelTest.RunHeldBeat, &run, arena.allocator(), null));
+    try testing.expectEqual(@as(?activity.CancelReason, .canceled), CancelTest.seen_reason);
+    try testing.expectEqual(1, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_CANCELED));
+    try testing.expectEqual(0, try CancelTest.countEvents(env, &run, .EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT));
 }
 
 test "stopping the worker cancels running activities with reason worker_shutdown" {
