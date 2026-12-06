@@ -1789,3 +1789,35 @@ test "an attempt with a heartbeat timeout throttles its heartbeats to 80% of it,
     h.queue.drain();
     try expectCanceled(try h.recorder.completion(1), "token-1", "activity canceled: canceled");
 }
+
+/// An activity whose one heartbeat is sent while external storage fails, and which fails
+/// once storage works again.
+const FlakyStore = struct {
+    var memory: ?*@import("../testing.zig").MemoryStorageDriver = null;
+
+    fn heartbeatThenFail(c: *activity.Context) ![]const u8 {
+        const m = memory.?;
+        m.setFailing(c.io(), .{ .store = true });
+        c.heartbeat("only-beat");
+        m.setFailing(c.io(), .{});
+        return error.Boom;
+    }
+    const HeartbeatThenFail = activity.Def("HeartbeatThenFail", heartbeatThenFail);
+};
+
+test "a heartbeat whose send failed in external storage is still flushed before the failure" {
+    var s: StoringHarness = undefined;
+    try s.init();
+    defer s.deinit();
+    FlakyStore.memory = &s.memory;
+    defer FlakyStore.memory = null;
+    try s.h.activities.put(s.h.arena.allocator(), FlakyStore.HeartbeatThenFail.activity_name, FlakyStore.HeartbeatThenFail.registered);
+    const start = try s.h.start("token-1", FlakyStore.HeartbeatThenFail);
+    s.h.queue.receive(start.task());
+    s.h.queue.drain();
+    _ = try expectFailed(try s.h.recorder.completion(1), "token-1", "Boom", false);
+    // The send at the window's start failed and dropped only that send: the details stay
+    // the latest, so the flush before the failure still hands them to the link.
+    try testing.expectEqual(1, s.h.recorder.heartbeats_before.items[0]);
+    try Bursts.expectDetail(s.storage(), s.h.recorder.heartbeats.items[0], "only-beat");
+}
