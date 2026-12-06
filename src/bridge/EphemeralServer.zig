@@ -3,6 +3,15 @@
 //!
 //! The core either runs an existing executable or downloads one into a cache directory and
 //! reuses it on later starts.
+//!
+//! The `failure: ?*?[]u8` slot that `startDevServer`, `startTestServer` and `shutdown` take
+//! belongs to the caller, who sets it to null before the first call and frees it when done. It
+//! must be null or hold memory from the same allocator the call uses: `gpa` for the starts, the
+//! server's `gpa` for `shutdown`. Each frees what the slot holds and sets it to null before
+//! doing anything else, so after the call the slot holds this call's message or null: never an
+//! earlier call's text, also when the call succeeded, returned `error.OutOfMemory` or
+//! `error.InvalidOptions` before reaching the core, or could not copy the core's message. This
+//! is the same contract as `Worker.zig`'s.
 
 const EphemeralServer = @This();
 
@@ -94,8 +103,10 @@ const sdk_version = @import("../temporal.zig").version;
 /// after one attempt. A cancel during that sleep stops the retries. Each attempt waits,
 /// uncancelably, up to the startup timeout (`DevServerOptions.startup_timeout_ms`, 60 s by
 /// default) for the server to accept a connection. On `error.StartFailed`, `failure` (if
-/// given) receives the last attempt's message, allocated with `gpa`.
+/// given) receives the last attempt's message, allocated with `gpa`. `failure` is cleared on
+/// entry (see the module doc comment).
 pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
+    bytes.clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -125,8 +136,10 @@ pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServ
 /// the port is picked here rather than by sdk-core (see `pickTestServerPort`); when none can be
 /// picked, `error.StartFailed` comes back with the reason in `failure`. Each attempt waits,
 /// uncancelably, up to the startup timeout (`TestServerOptions.startup_timeout_ms`, 60 s by
-/// default) for the server to accept a connection.
+/// default) for the server to accept a connection. `failure` is cleared on entry (see the
+/// module doc comment).
 pub fn startTestServer(gpa: Allocator, io: Io, runtime: Runtime, options: TestServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
+    bytes.clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -137,8 +150,10 @@ pub fn startTestServer(gpa: Allocator, io: Io, runtime: Runtime, options: TestSe
 }
 
 /// Stops the server and frees it. On `error.ShutdownFailed`, `failure` (if given) receives the
-/// core's message; the server is freed either way.
+/// core's message, allocated with the server's `gpa`; the server is freed either way.
+/// `failure` is cleared on entry (see the module doc comment).
 pub fn shutdown(s: *EphemeralServer, io: Io, failure: ?*?[]u8) error{ OutOfMemory, ShutdownFailed }!void {
+    bytes.clearFailure(s.gpa, failure);
     defer s.deinit();
     const done = try Completion(?bytes.Owned).create(s.gpa, io, freeOwned);
     handToCore(done);
@@ -1262,6 +1277,41 @@ test "arguments with newlines are rejected" {
     try testing.expectError(error.InvalidOptions, startDevServer(testing.allocator, testing.io, rt, .{
         .extra_args = &.{"--bad\narg"},
     }, null));
+}
+
+// The starts and `shutdown` wrote the slot only on a core failure, so a reused slot kept an
+// earlier call's text after an early return or a success.
+test "a start rejected before reaching the core clears a reused failure slot" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, startDevServer(testing.allocator, testing.io, rt, .{
+        .extra_args = &.{"--bad\narg"},
+    }, &failure));
+    try testing.expectEqual(null, failure);
+
+    failure = try testing.allocator.dupe(u8, "an earlier failure");
+    // A fixed port, so no port is picked here before the arguments are checked.
+    try testing.expectError(error.InvalidOptions, startTestServer(testing.allocator, testing.io, rt, .{
+        .port = 1,
+        .extra_args = &.{"--bad\narg"},
+    }, &failure));
+    try testing.expectEqual(null, failure);
+}
+
+test "a shutdown that succeeds clears a reused failure slot" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    var server = startDevServer(testing.allocator, testing.io, rt, .{}, &failure) catch |err| {
+        std.debug.print("dev server failed to start: {s}\n", .{failure orelse "(no message)"});
+        return err;
+    };
+    failure = try testing.allocator.dupe(u8, "an earlier failure");
+    try server.shutdown(testing.io, &failure);
+    try testing.expectEqual(null, failure);
 }
 
 test "a time-skipping test server starts and shuts down" {

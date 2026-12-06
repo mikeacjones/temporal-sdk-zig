@@ -1,6 +1,14 @@
 //! The sdk-core runtime: the thread pool, telemetry (logging and metrics), and process-wide
 //! worker settings that clients and workers are created from. A runtime must outlive every
 //! client, worker, and byte array created from it.
+//!
+//! The `failure: ?*?[]u8` slot that `init` takes belongs to the caller, who sets it to null
+//! before the first call and frees it when done. It must be null or hold memory from the same
+//! `gpa` passed to the call. `init` frees what the slot holds and sets it to null before doing
+//! anything else, so after the call the slot holds this call's message or null: never an
+//! earlier call's text, also when the call succeeded, returned `error.OutOfMemory`,
+//! `error.InvalidOptions` or `error.TooManyLogForwarders` before reaching the core, or could
+//! not copy the core's message. This is the same contract as `Worker.zig`'s.
 
 const Runtime = @This();
 
@@ -199,7 +207,7 @@ pub const InitError = error{
 /// Creates a runtime. On `error.RuntimeInitFailed`, `failure` (if given) receives the core's
 /// message, allocated with `gpa`; the caller frees it. On `error.InvalidOptions` from a histogram
 /// bucket override, `failure` (if given) receives a message naming the metric, allocated with
-/// `gpa`.
+/// `gpa`. `failure` is cleared on entry (see the module doc comment).
 ///
 /// Outside Windows, the core's threads run with SIGPIPE blocked, so a write by sdk-core to a
 /// connection its peer has closed fails with EPIPE instead of raising SIGPIPE, whose default
@@ -209,6 +217,7 @@ pub const InitError = error{
 /// custom metric meter's callbacks, on a thread that is inside a call into the bridge; there the
 /// callback runs with that thread's own signal mask, so it must not rely on SIGPIPE being blocked.
 pub fn init(gpa: Allocator, options: Options, failure: ?*?[]u8) InitError!Runtime {
+    bytes.clearFailure(gpa, failure);
     var custom_meter: ?*const c.TemporalCoreCustomMetricMeter = if (options.metrics) |m| switch (m.exporter) {
         .custom => |meter| meter,
         else => null,
@@ -607,6 +616,30 @@ test "a rejected bucket override names the metric and the offending buckets" {
     }, &message));
     try testing.expectEqualStrings(
         "histogram bucket override for metric \"m\": bucket 0 is nan; buckets must be finite and strictly increasing",
+        message.?,
+    );
+}
+
+// `init` wrote the slot only when it failed, without freeing it, so a reused slot kept an
+// earlier call's text after an early return and leaked it when a new message was written.
+test "Runtime.init clears a reused failure slot on an early InvalidOptions" {
+    var message: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (message) |m| testing.allocator.free(m);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .worker_heartbeat_interval_ms = 500 }, &message));
+    try testing.expectEqual(null, message);
+}
+
+test "Runtime.init replaces a reused failure slot's message with a rejected bucket's without a leak" {
+    var message: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (message) |m| testing.allocator.free(m);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{
+        .metrics = .{ .exporter = .{ .prometheus = .{
+            .bind_address = "127.0.0.1:0",
+            .histogram_bucket_overrides = &.{.{ .metric = "m", .buckets = &.{ 2, 1 } }},
+        } } },
+    }, &message));
+    try testing.expectEqualStrings(
+        "histogram bucket override for metric \"m\": bucket 1 (1) is not above bucket 0 (2); buckets must be finite and strictly increasing",
         message.?,
     );
 }

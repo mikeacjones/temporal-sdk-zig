@@ -28,6 +28,7 @@ const Worker = @This();
 const std = @import("std");
 const c = @import("core_c");
 const bytes = @import("bytes.zig");
+const clearFailure = bytes.clearFailure;
 const Runtime = @import("Runtime.zig");
 const Connection = @import("Connection.zig");
 const Completion = @import("completion.zig").Completion;
@@ -437,14 +438,6 @@ fn freeOwned(o: ?bytes.Owned) void {
     if (o) |v| v.deinit();
 }
 
-/// Frees what a `failure` slot holds and sets it to null (see the module doc comment); a null
-/// `failure` is left alone.
-fn clearFailure(gpa: Allocator, failure: ?*?[]u8) void {
-    const f = failure orelse return;
-    if (f.*) |m| gpa.free(m);
-    f.* = null;
-}
-
 fn finishDone(gpa: Allocator, fail: ?bytes.Owned, failure: ?*?[]u8, comptime err: anytype) @TypeOf(err)!void {
     const f = fail orelse return;
     defer f.deinit();
@@ -720,17 +713,6 @@ test "a worker the core refuses frees its custom slot suppliers' adapters" {
         .versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "1", .default_versioning_behavior = 99 } },
         .tuner = .{ .workflow = custom, .activity = custom },
     }, &failure));
-}
-
-// Writers set the slot without freeing it, so a slot reused across calls leaked the earlier
-// message, and a call that couldn't copy its own left the earlier text behind.
-test "clearFailure frees and nulls a slot's message and accepts no slot" {
-    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
-    clearFailure(testing.allocator, &failure);
-    try testing.expectEqual(null, failure);
-    clearFailure(testing.allocator, &failure);
-    try testing.expectEqual(null, failure);
-    clearFailure(testing.allocator, null);
 }
 
 test "a failure slot holding an earlier message gets the core's new one without a leak" {

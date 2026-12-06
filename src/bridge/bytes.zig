@@ -102,6 +102,16 @@ pub const Owned = struct {
     }
 };
 
+/// Frees what a `failure: ?*?[]u8` slot holds and sets it to null; a null `failure` is left
+/// alone. Every bridge function that takes such a slot calls this before anything else (see
+/// the failure-slot paragraph in the module doc comment of `Worker.zig`), so `gpa` must be the
+/// allocator the slot's message came from.
+pub fn clearFailure(gpa: std.mem.Allocator, failure: ?*?[]u8) void {
+    const f = failure orelse return;
+    if (f.*) |m| gpa.free(m);
+    f.* = null;
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -172,4 +182,15 @@ test "byte arrays returned by the core are read and freed" {
     const copy = try message.dupe(testing.allocator);
     defer testing.allocator.free(copy);
     try testing.expectEqualStrings(message.bytes(), copy);
+}
+
+// Writers set the slot without freeing it, so a slot reused across calls leaked the earlier
+// message, and a call that couldn't copy its own left the earlier text behind.
+test "clearFailure frees and nulls a slot's message and accepts no slot" {
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, &failure);
+    try testing.expectEqual(null, failure);
+    clearFailure(testing.allocator, null);
 }

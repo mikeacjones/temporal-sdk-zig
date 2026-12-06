@@ -2,6 +2,15 @@
 //!
 //! Requests and responses are serialized protobuf bytes; typed calls are built on top of
 //! `call`. A connection is safe to use from many threads and must not outlive its runtime.
+//!
+//! The `failure: ?*?[]u8` slot that `connect` takes belongs to the caller, who sets it to null
+//! before the first call and frees it when done. It must be null or hold memory from the same
+//! `gpa` passed to the call. `connect` frees what the slot holds and sets it to null before
+//! doing anything else, so after the call the slot holds this call's message or null: never an
+//! earlier call's text, also when the call succeeded, returned `error.OutOfMemory` or
+//! `error.InvalidOptions` before reaching the core, or could not copy the core's message. This
+//! is the same contract as `Worker.zig`'s. `call`'s `?*?RpcFailure` slot is different; see
+//! `call`.
 
 const Connection = @This();
 
@@ -219,8 +228,10 @@ pub const ConnectError = error{ OutOfMemory, InvalidOptions, ConnectFailed };
 
 /// Connects and checks the server (GetSystemInfo). Waits without cancellation, because the
 /// core reads `options` until it calls back. On `error.ConnectFailed`, `failure` (if given)
-/// receives the core's message, allocated with `gpa`.
+/// receives the core's message, allocated with `gpa`. `failure` is cleared on entry (see the
+/// module doc comment).
 pub fn connect(gpa: Allocator, io: Io, runtime: Runtime, options: Options, failure: ?*?[]u8) ConnectError!Connection {
+    bytes.clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var core: CoreOptions = undefined;
@@ -568,6 +579,12 @@ pub const CallError = error{ OutOfMemory, InvalidOptions, Canceled, RpcFailed };
 /// returns the serialized response, allocated with `gpa`. On `error.RpcFailed`, `failure`
 /// (if given) receives the last attempt's status. Canceling the calling task cancels the
 /// call in the core, or the wait between two attempts.
+///
+/// `failure` is not cleared on entry, unlike the `?*?[]u8` slots of this module: it must be
+/// null when passed, and `call` never frees what it holds. It is written only when
+/// `error.RpcFailed` is returned, and the caller frees it with `RpcFailure.deinit` and `gpa`.
+/// When the status cannot be copied, `call` returns `error.OutOfMemory` and leaves the slot
+/// untouched.
 pub fn call(
     conn: Connection,
     gpa: Allocator,
@@ -881,6 +898,18 @@ test "an invalid URL fails to connect with the core's message" {
     defer if (failure) |f| testing.allocator.free(f);
     try testing.expectError(error.ConnectFailed, connect(testing.allocator, testing.io, rt, .{ .target_url = "not a url", .identity = "test" }, &failure));
     try testing.expect(failure != null and failure.?.len > 0);
+}
+
+// `connect` set the slot without freeing it, so a reused slot leaked the earlier message.
+test "a failed connect replaces a reused failure slot's message without a leak" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    const earlier = "an earlier failure";
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, earlier);
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.ConnectFailed, connect(testing.allocator, testing.io, rt, .{ .target_url = "not a url", .identity = "test" }, &failure));
+    try testing.expect(failure != null and failure.?.len > 0);
+    try testing.expect(!std.mem.eql(u8, failure.?, earlier));
 }
 
 test "connection options reach the core's C structs" {
