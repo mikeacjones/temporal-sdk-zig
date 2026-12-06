@@ -185,8 +185,10 @@ pub fn notifyStop(r: *ActivityRunner) void {
 ///   reason wins) and nothing was allocated; the attempt's supervisor cancels its task on
 ///   the supervisor's own thread.
 /// - S4: `Link.complete` for a task token is called only after the attempt's task has ended,
-///   or when it never started; no link call for that token follows it. A failed or canceled
-///   attempt's latest heartbeat details are handed to `Link.heartbeat` before it.
+///   or when it never started; no link call for that token follows it. When the completion
+///   sent is a failure or a cancel, for whatever reason, the attempt's latest heartbeat
+///   details not yet handed to `Link.heartbeat` are handed to it first: the core reports the
+///   last details it was handed with a failure, and flushes them before a cancel.
 /// - S5: when `drain` returns, every task received on the queue has been completed and
 ///   released.
 /// - S6: a supervisor the Io has no thread for gives a retryable `no_thread_failure_type`
@@ -562,12 +564,6 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
     // Out of memory anywhere below, the task is still completed, as a retryable failure from
     // stack memory: the core holds its slot until it is. The defer above frees `run` after.
     var result = outcome catch return reportOutOfMemory(q, run);
-    // The core reports the last details it was handed with a failure, and flushes them before
-    // a cancel; it drops them on success. Only an attempt that heartbeated has any pending.
-    if (result.status) |status| switch (status) {
-        .failed, .cancelled => run.heartbeats.flush(),
-        .completed, .will_complete_async => {},
-    };
     if (r.options.encode_failure_attributes) failure_mod.encodeAttributes(result_pb.ActivityExecutionResult, &result, a) catch
         return reportOutOfMemory(q, run);
     payload_pass.encodeMessage(result_pb.ActivityExecutionResult, &result, r.pipeline(), a, r.options.io, run.resultCodecContext(), &.{}) catch |err| {
@@ -586,11 +582,18 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
     var encoded: Io.Writer.Allocating = .init(a);
     (proto.coresdk.self.ActivityTaskCompletion{ .task_token = run.task_token, .result = result }).encode(&encoded.writer, a) catch
         return reportOutOfMemory(q, run);
+    // Decided by the status sent, which encoding may have turned into a failure.
+    if (result.status) |status| switch (status) {
+        .failed, .cancelled => run.heartbeats.flush(),
+        .completed, .will_complete_async => {},
+    };
     sendActivityCompletion(q, encoded.written());
 }
 
-/// Fails `run`'s task as retryable after running out of memory reporting its result.
-fn reportOutOfMemory(q: *Queue, run: *const RunningActivity) void {
+/// Fails `run`'s task as retryable after running out of memory reporting its result, after
+/// flushing its heartbeats (which may fail for want of memory too).
+fn reportOutOfMemory(q: *Queue, run: *RunningActivity) void {
+    run.heartbeats.flush();
     q.runner.logger().err("Out of memory reporting an activity; failing it as retryable so the server retries it", .{ .ActivityID = run.start.activity_id });
     failActivityOutOfMemory(q, run.task_token, "the worker ran out of memory reporting activity {s}", .{run.start.activity_id}, "the worker ran out of memory reporting the activity");
 }
