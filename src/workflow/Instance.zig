@@ -166,6 +166,9 @@ sessions: std.ArrayList(*workflow.Session) = .empty,
 args: []const converter.Payload = &.{},
 /// The start header (InitializeWorkflow's headers), sorted by name. Arena memory.
 header: converter.Header = .{},
+/// `header` and `propagated` came from `Options.start_header` in `create`, so `initialize`
+/// neither replaces nor extracts them again.
+header_from_options: bool = false,
 propagators: []const propagation.ContextPropagator = &.{},
 /// What the propagators extracted from `header`, injected again into outgoing commands.
 /// Arena memory.
@@ -796,6 +799,11 @@ pub const Options = struct {
     propagators: []const propagation.ContextPropagator = &.{},
     /// Supply the run's interceptors at initialization. Borrowed: must outlive the instance.
     interceptors: []const interceptor.Worker = &.{},
+    /// The run's start header, already decoded by the payload codecs. Set, `create` copies it
+    /// into the run and extracts `propagated` from it there, and `initialize` uses those
+    /// instead of InitializeWorkflow's headers, so the propagators run once for the start.
+    /// Null: `initialize` takes the header from InitializeWorkflow. Borrowed for `create` only.
+    start_header: ?converter.Header = null,
     /// What the workflow's metrics handler records through. Borrowed: must outlive the
     /// instance.
     metrics: metrics_mod.Handler = .noop,
@@ -840,6 +848,14 @@ pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) !*In
     inst.metrics_during_replay = options.metrics_during_replay;
     inst.propagated = .init(inst.arena());
     inst.converter_context = .{ .values = &inst.propagated, .namespace = inst.namespace };
+    if (options.start_header) |h| {
+        // Copied before extracting: a propagator's values may point into the header.
+        var w: converter.HeaderWriter = .init(inst.arena());
+        for (h.fields) |f| try w.put(try inst.arena().dupe(u8, f.name), try f.value.dupe(inst.arena()));
+        inst.header = w.header();
+        try propagation.extractAll(inst.propagators, inst.arena(), inst.header, &inst.propagated, "the workflow start");
+        inst.header_from_options = true;
+    }
     return inst;
 }
 
@@ -2384,8 +2400,10 @@ fn initialize(inst: *Instance, init: *const act_pb.InitializeWorkflow, run_id: [
     const args = try a.alloc(converter.Payload, init.arguments.items.len);
     for (init.arguments.items, args) |p, *d| d.* = try p.dupe(a);
     inst.args = args;
-    inst.header = try .fromEntries(a, init.headers.items);
-    try propagation.extractAll(inst.propagators, a, inst.header, &inst.propagated, "the workflow start");
+    if (!inst.header_from_options) {
+        inst.header = try .fromEntries(a, init.headers.items);
+        try propagation.extractAll(inst.propagators, a, inst.header, &inst.propagated, "the workflow start");
+    }
     inst.converter_context.workflow_id = inst.info.workflow_id;
     inst.converter_context.workflow_type = inst.info.workflow_type;
     if (init.propagated_nexus_serialization_context) |n| inst.result_context = try inst.propagatedContext(n);
@@ -3028,7 +3046,9 @@ fn signalWithContext(inst: *Instance, target: SignalTarget, context: ?*const con
         .execution => |e| .{ e.workflow_id, e.run_id, false },
         .child => |id| .{ id, "", true },
     };
-    const conv = context orelse inst.contextWith(.{ .workflow_id = workflow_id, .workflow_type = "" }) catch |err| return .{ .ctx = &inst.ctx, .state = err };
+    // As in `sendSignalExternal`: a signal to the run's own workflow ID is decoded by this run.
+    const own = !child and std.mem.eql(u8, workflow_id, inst.info.workflow_id);
+    const conv = context orelse inst.contextWith(.{ .workflow_id = workflow_id, .workflow_type = if (own) inst.info.workflow_type else "" }) catch |err| return .{ .ctx = &inst.ctx, .state = err };
     const out = inst.outgoing(conv, args) catch |err| return .{ .ctx = &inst.ctx, .state = err };
     return inst.outboundNext().signalExternalWorkflow(.{
         .signal_name = signal_name,
@@ -13225,6 +13245,47 @@ test "signal external: the codec context of a signal names its target, and of a 
         const cmds = commandsOf(try inst.activate(&try initActivation(a, "CancelOther", .{@as([]const u8, "target")}), a));
         try testing.expectEqual(@as(u32, 1), cmds[0].variant.?.request_cancel_external_workflow_execution.seq);
         try testing.expect(inst.signalExternalCodecContext(1) == null);
+    }
+}
+
+/// A signal argument whose payload names the workflow ID and type it was converted with.
+const SelfSignalTest = struct {
+    const Tagged = struct {
+        pub fn toPayloadWithContext(_: Tagged, out: Allocator, context: *const converter.Context) error{OutOfMemory}!converter.Payload {
+            return converter.toPayload(out, try std.fmt.allocPrint(out, "{s}/{s}", .{ context.workflow_id, context.workflow_type }));
+        }
+        pub fn fromPayloadWithContext(_: Allocator, _: *const converter.Context, _: converter.Payload) converter.DecodeError!Tagged {
+            return .{};
+        }
+    };
+    const Tag = workflow.SignalDef("tag", fn (Tagged) void);
+
+    fn send(ctx: *workflow.Context, workflow_id: []const u8) !void {
+        _ = ctx.signalExternalWorkflow(Tag, workflow_id, "", .{Tagged{}});
+        try ctx.sleep(.fromSeconds(60), .{});
+    }
+    const Send = workflow.Def("SelfSignaler", send);
+};
+
+test "signal external: a signal to the run's own workflow ID converts its arguments with the run's type, as its codec context has" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "wf-1", "\"wf-1/SelfSignaler\"" },
+        .{ "other", "\"other/\"" },
+    }) |case| {
+        const target, const want = case;
+        const inst = try create(testing.allocator, SelfSignalTest.Send.registered, .{});
+        defer inst.destroy();
+        const cmds = commandsOf(try inst.activate(&try initActivation(a, "SelfSignaler", .{target}), a));
+        const signal = for (cmds) |c| {
+            if (c.variant.? == .signal_external_workflow_execution) break c.variant.?.signal_external_workflow_execution;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(want, signal.args.items[0].data);
+        const context = inst.signalExternalCodecContext(signal.seq).?;
+        try testing.expectEqualStrings(target, context.workflow_id);
+        try testing.expectEqualStrings(if (std.mem.eql(u8, target, "wf-1")) "SelfSignaler" else "", context.workflow_type);
     }
 }
 

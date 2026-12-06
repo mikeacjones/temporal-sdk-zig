@@ -1732,33 +1732,41 @@ pub const WorkflowRunner = struct {
         return .{ .completion = .{ .bytes = out.buffered(), .fallback = true } };
     }
 
-    /// Decodes `act`'s payloads with the codecs, in the context of its run: `cached` if the
-    /// run is cached. A run that isn't cached yet starts with this activation: its start
-    /// header is decoded first, without propagated values, so the rest is decoded with the
-    /// values the propagators extract from it, the same ones the workflow will see.
-    fn decodeActivation(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, cached: ?*const Instance, a: Allocator, io: Io) converter.CodecError!void {
-        try r.decodeActivationPayloads(act, cached, a, io);
+    /// The InitializeWorkflow job of a run's first activation, with its headers decoded.
+    const StartJob = struct {
+        index: usize,
+        headers: std.ArrayList(act_pb.InitializeWorkflow.HeadersEntry),
+    };
+
+    /// Decodes the start header of the InitializeWorkflow job at `index` with the codecs, in
+    /// the context of the run's ID and type and without propagated values: those come from
+    /// this header. The job itself is left as it is.
+    fn decodeStartHeader(r: *WorkflowRunner, act: *const act_pb.WorkflowActivation, index: usize, a: Allocator, io: Io) converter.CodecError!StartJob {
+        const init = &act.jobs.items[index].variant.?.initialize_workflow;
+        var headers = init.headers;
+        if (r.codecs.len > 0) try converter.decodeMessage(@TypeOf(headers), &headers, r.codecs, a, io, &.{ .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type });
+        return .{ .index = index, .headers = headers };
+    }
+
+    /// Decodes `act`'s payloads with the codecs, in the context of `inst`'s run. For the run's
+    /// first activation, `start` is its InitializeWorkflow job with the header already decoded
+    /// (`decodeStartHeader`) and `inst` was created with that header, so the rest is decoded
+    /// with the values the propagators extracted from it, the same ones the workflow sees.
+    fn decodeActivation(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, inst: *const Instance, start: ?StartJob, a: Allocator, io: Io) converter.CodecError!void {
+        try r.decodeActivationPayloads(act, inst, start, a, io);
         try failure_mod.decodeAttributes(act_pb.WorkflowActivation, act, a);
     }
 
-    fn decodeActivationPayloads(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, cached: ?*const Instance, a: Allocator, io: Io) converter.CodecError!void {
+    fn decodeActivationPayloads(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, inst: *const Instance, start: ?StartJob, a: Allocator, io: Io) converter.CodecError!void {
         if (r.codecs.len == 0) return;
-        if (cached) |inst| return codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.codecs, a, io, &runCodecContext(r.namespace, inst), .decode);
-        const index = for (act.jobs.items, 0..) |job, i| {
-            if (job.variant) |v| if (v == .initialize_workflow) break i;
-        } else return converter.decodeMessage(act_pb.WorkflowActivation, act, r.codecs, a, io, &.{ .namespace = r.namespace });
-        const init = &act.jobs.items[index].variant.?.initialize_workflow;
-        var context: converter.Context = .{ .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type };
-        var headers = init.headers;
-        try converter.decodeMessage(@TypeOf(headers), &headers, r.codecs, a, io, &context);
-        const values = try a.create(propagation.Values);
-        values.* = .init(a);
-        try propagation.extractAll(r.propagators, a, try .fromEntries(a, headers.items), values, "the workflow start");
-        context.values = values;
+        const s = start orelse return codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.codecs, a, io, &runCodecContext(r.namespace, inst), .decode);
+        const init = &act.jobs.items[s.index].variant.?.initialize_workflow;
+        // The run's info is set by the activation itself, so its identity comes from the job.
+        const context: converter.Context = .{ .values = &inst.propagated, .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type };
         init.headers = .empty;
         try converter.decodeMessage(act_pb.WorkflowActivation, act, r.codecs, a, io, &context);
         // Decoding copied the jobs; the header goes back into the copy.
-        act.jobs.items[index].variant.?.initialize_workflow.headers = headers;
+        act.jobs.items[s.index].variant.?.initialize_workflow.headers = s.headers;
     }
 
     /// Encodes the completion's payloads: an activity's, local activity's or child's start
@@ -1814,15 +1822,22 @@ pub const WorkflowRunner = struct {
         };
 
         const cached = r.acquire(act.run_id, io) catch return .{ .completion = try r.busyFailure(a, act.run_id) };
+        var start: ?StartJob = null;
         const inst = cached orelse blk: {
-            const init = for (act.jobs.items) |job| {
-                if (job.variant) |v| if (v == .initialize_workflow) break v.initialize_workflow;
+            const index = for (act.jobs.items, 0..) |job, i| {
+                if (job.variant) |v| if (v == .initialize_workflow) break i;
             } else return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "activation for a workflow run that is not cached and has no InitializeWorkflow job") };
+            const init = act.jobs.items[index].variant.?.initialize_workflow;
             const entry = r.workflows.get(init.workflow_type) orelse r.dynamic_workflow orelse {
                 const known = try registeredNames(a, r.workflows.*);
                 return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
             };
-            break :blk r.insert(act.run_id, init, entry, io) catch |err| switch (err) {
+            // Before the run exists, so a failure here leaves nothing cached.
+            start = r.decodeStartHeader(&act, index, a, io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled, error.CodecFailed => return .{ .completion = try decodeFailure(r.sdkLog(), a, act.run_id, err) },
+            };
+            break :blk r.insert(act.run_id, init, try .fromEntries(a, start.?.headers.items), entry, io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.RunBusy => return .{ .completion = try r.busyFailure(a, act.run_id) },
             };
@@ -1831,10 +1846,9 @@ pub const WorkflowRunner = struct {
         var abandoned = false;
         defer if (!abandoned) r.release(act.run_id, io);
 
-        r.decodeActivation(&act, cached, a, io) catch |err| switch (err) {
+        r.decodeActivation(&act, inst, start, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // The task fails and is retried; the workflow never sees undecoded payloads.
-            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err})) },
+            error.Canceled, error.CodecFailed => return .{ .completion = try decodeFailure(r.sdkLog(), a, act.run_id, err) },
         };
         const activated = switch (r.activateWatched(inst, &act, a, io, sender)) {
             .returned => |result| result,
@@ -2043,7 +2057,9 @@ pub const WorkflowRunner = struct {
 
     /// Creates an instance for a new run and caches it, busy. The instance is created outside
     /// the lock.
-    fn insert(r: *WorkflowRunner, run_id: []const u8, init: act_pb.InitializeWorkflow, entry: workflow.Registered, io: Io) error{ OutOfMemory, RunBusy }!*Instance {
+    /// `start_header` is the run's start header, decoded by the codecs; the instance extracts
+    /// the propagated values from it.
+    fn insert(r: *WorkflowRunner, run_id: []const u8, init: act_pb.InitializeWorkflow, start_header: converter.Header, entry: workflow.Registered, io: Io) error{ OutOfMemory, RunBusy }!*Instance {
         const inst = try Instance.create(r.gpa, entry, .{
             .task_queue = r.task_queue,
             .namespace = r.namespace,
@@ -2059,6 +2075,7 @@ pub const WorkflowRunner = struct {
             .metrics = r.metrics,
             .metrics_during_replay = r.metrics_during_replay,
             .send_versioning_behavior = r.send_versioning_behavior,
+            .start_header = start_header,
         });
         errdefer inst.destroy();
         const key = try r.gpa.dupe(u8, run_id);
@@ -2199,6 +2216,12 @@ fn commandCodecContext(inst: *const Instance, cmd: *const proto.coresdk.workflow
 /// The codec context of a cached run: its identity and the values `ctx.propagated()` returns.
 fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Context {
     return .{ .values = &inst.propagated, .namespace = namespace, .workflow_id = inst.info.workflow_id, .workflow_type = inst.info.workflow_type };
+}
+
+/// The task failure for an activation whose payloads the codecs could not decode. The task
+/// fails and is retried; the workflow never sees undecoded payloads.
+fn decodeFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, err: converter.CodecError) !done_pb.WorkflowActivationCompletion {
+    return taskFailure(sdk_log, a, run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err}));
 }
 
 fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
@@ -6266,6 +6289,116 @@ test "the workflow runner hands codecs the run's propagated values and identity"
     for (want, recorder.calls.items) |w, got| try testing.expectEqualStrings(w, got);
     // The workflow saw the header decoded once, not dropped by the two-step decode.
     try testing.expectEqualStrings("acme", runner.runs.get("run-1").?.inst.propagated.get(ContextRecordingCodec.tenant).?);
+}
+
+/// `HeaderPropagator(ContextRecordingCodec.tenant)`, counting its extractions. Used from one
+/// thread.
+const CountingPropagator = struct {
+    extracts: usize = 0,
+
+    fn propagator(c: *CountingPropagator) propagation.ContextPropagator {
+        return .{ .ptr = c, .vtable = &.{ .inject = inject, .extract = extract } };
+    }
+
+    fn inject(_: ?*anyopaque, arena: Allocator, values: *const propagation.Values, header: *converter.HeaderWriter) error{OutOfMemory}!void {
+        return propagation.HeaderPropagator(ContextRecordingCodec.tenant).propagator.inject(arena, values, header);
+    }
+
+    fn extract(ptr: ?*anyopaque, arena: Allocator, header: converter.Header, values: *propagation.Values) converter.DecodeError!void {
+        const c: *CountingPropagator = @ptrCast(@alignCast(ptr.?));
+        c.extracts += 1;
+        return propagation.HeaderPropagator(ContextRecordingCodec.tenant).propagator.extract(arena, header, values);
+    }
+};
+
+test "the workflow runner extracts a run's start header once on its first activation, with or without codecs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, CodecContextTest.Echo.workflow_name, CodecContextTest.Echo.registered);
+
+    for ([_]bool{ false, true }) |with_codecs| {
+        var recorder: ContextRecordingCodec = .{ .arena = a };
+        const codecs = [_]converter.PayloadCodec{recorder.codec()};
+        var counter: CountingPropagator = .{};
+        const propagators = [_]propagation.ContextPropagator{counter.propagator()};
+        var runner: WorkflowRunner = .{
+            .gpa = testing.allocator,
+            .workflows = &workflows,
+            .task_queue = "tq",
+            .namespace = "ns",
+            .stack_size = 256 * 1024,
+            .codecs = if (with_codecs) &codecs else &.{},
+            .propagators = &propagators,
+        };
+        defer runner.deinit();
+
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+        init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
+        try init.headers.append(a, .{ .key = "tenant", .value = try converter.toPayload(a, @as([]const u8, "acme")) });
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try act.encode(&bytes.writer, a);
+
+        const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+        try testing.expect(completion.status.?.successful.commands.items[0].variant.? == .complete_workflow_execution);
+        try testing.expectEqual(@as(usize, 1), counter.extracts);
+        const inst = runner.runs.get("run-1").?.inst;
+        try testing.expectEqualStrings("acme", inst.propagated.get(ContextRecordingCodec.tenant).?);
+        try testing.expectEqualStrings("acme", (try inst.header.value([]const u8, a, "tenant")).?);
+        if (with_codecs) {
+            // The arguments were decoded with the values the run extracted.
+            try testing.expectEqualStrings("decode tenant=acme ns/Echo/wf-1", recorder.calls.items[1]);
+        } else {
+            try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
+        }
+    }
+}
+
+test "the workflow runner fails the task and caches nothing when the codecs cannot decode a new run's start header" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, CodecContextTest.Echo.workflow_name, CodecContextTest.Echo.registered);
+    const Failing = struct {
+        fn decode(_: *anyopaque, _: Allocator, _: Io, _: []const converter.Payload) converter.CodecError![]converter.Payload {
+            return error.CodecFailed;
+        }
+        fn encode(_: *anyopaque, arena_: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+            return arena_.dupe(converter.Payload, payloads);
+        }
+    };
+    const codecs = [_]converter.PayloadCodec{.{ .ptr = undefined, .vtable = &.{ .encode = Failing.encode, .decode = Failing.decode } }};
+    var counter: CountingPropagator = .{};
+    const propagators = [_]propagation.ContextPropagator{counter.propagator()};
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .codecs = &codecs,
+        .propagators = &propagators,
+    };
+    defer runner.deinit();
+
+    var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+    try init.headers.append(a, .{ .key = "tenant", .value = try converter.toPayload(a, @as([]const u8, "acme")) });
+    var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+    var bytes: Io.Writer.Allocating = .init(a);
+    try act.encode(&bytes.writer, a);
+
+    const completion = (try runner.handle(bytes.written(), a, testing.io)).completion;
+    const failure = completion.status.?.failed.failure.?;
+    try testing.expectEqualStrings("decoding the workflow activation's payloads with the client's codecs failed: CodecFailed", failure.message);
+    try testing.expectEqual(@as(usize, 0), counter.extracts);
+    try testing.expect(runner.runs.get("run-1") == null);
 }
 
 const HeaderCodecTest = struct {

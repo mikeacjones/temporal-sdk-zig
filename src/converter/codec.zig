@@ -58,6 +58,26 @@ pub const Context = struct {
     /// can't decode it.
     /// A child that continues as new under another workflow type encodes its last result with
     /// the new type, while its parent decodes it with the type it started.
+    ///
+    /// A client's activity call by task token (`completeActivity`, `failActivity`,
+    /// `reportActivityCancellation`, `recordActivityHeartbeat`) carries the workflow ID and
+    /// type and the activity ID and type, as the activity's worker had them, only when the
+    /// token holds all four. Otherwise it carries the namespace alone: current servers write
+    /// no workflow type into the token, a standalone activity's token has no workflow ID, and
+    /// the token's format is the server's own. A codec that keys on the activity must then
+    /// accept the namespace-only context for those calls, or the activity must be completed
+    /// with the `...ById` calls, whose `client.ActivityId` can name every field.
+    ///
+    /// A schedule's start action carries the action's workflow ID and type when the schedule
+    /// is created, described or updated; an update that changes them encodes the action's
+    /// header fields that were stored encoded again with the new ones. The schedule's own
+    /// memo carries the namespace alone, since an update doesn't send it again. A schedule
+    /// created by an SDK version before this one had its action coded with the namespace
+    /// alone, so a codec that checks the context reads it only if it also accepts that one.
+    /// The server adds a time to the ID of each workflow a schedule starts, so its worker
+    /// decodes the arguments with another workflow ID than the schedule encoded them with: a
+    /// codec keyed on the workflow type works for scheduled starts, one keyed on the workflow
+    /// ID does not.
     workflow_id: []const u8 = "",
     /// The type of the workflow, when the call names it (a start, a workflow's activations,
     /// an activity's task, a child's payloads as for `workflow_id`). A client's `...ById`

@@ -522,6 +522,257 @@ test "a schedule description's id stays valid after its handle is freed" {
     try testing.expectEqual(@as(usize, 1), server.callCount());
 }
 
+/// Records, for each payload its codec methods get, the direction and the context's
+/// namespace, workflow ID and type. Used from the test's thread.
+const ScheduleContextCodec = struct {
+    arena: Allocator,
+    calls: std.ArrayList([]const u8) = .empty,
+
+    fn codec(r: *ScheduleContextCodec) converter.PayloadCodec {
+        return .{ .ptr = r, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        try record(ptr, "encode", context, payloads.len);
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        try record(ptr, "decode", context, payloads.len);
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn record(ptr: *anyopaque, what: []const u8, context: *const converter.Context, n: usize) error{OutOfMemory}!void {
+        const r: *ScheduleContextCodec = @ptrCast(@alignCast(ptr));
+        for (0..n) |_| try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}/{s}/{s}", .{ what, context.namespace, context.workflow_id, context.workflow_type }));
+    }
+
+    /// Checks that every recorded call is `want`, and that there were `count` of them; clears the record.
+    fn expectAll(r: *ScheduleContextCodec, count: usize, want: []const u8) !void {
+        for (r.calls.items) |got| try testing.expectEqualStrings(want, got);
+        try testing.expectEqual(count, r.calls.items.len);
+        r.calls.clearRetainingCapacity();
+    }
+};
+
+test "schedule calls code the action's arguments with the action's workflow ID and type, and the schedule's memo with the namespace alone, both ways" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var recorder: ScheduleContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{recorder.codec()};
+
+    const action = try schedule.startWorkflowByName(a, "Report", .{@as([]const u8, "daily")}, .{ .id = "report", .task_queue = "reports" });
+    const memo = try converter.toFields(a, .{ .owner = @as([]const u8, "ops") });
+    var described: wfs.DescribeScheduleResponse = .{
+        .schedule = try (schedule.Schedule{ .action = action, .spec = .{} }).toProto(a, null),
+        .conflict_token = "token-1",
+    };
+    var memo_proto: common.Memo = .{};
+    for (memo) |f| try memo_proto.fields.append(a, .{ .key = f.name, .value = f.value });
+    described.memo = memo_proto;
+    var list: wfs.ListSchedulesResponse = .{};
+    try list.schedules.append(a, .{ .schedule_id = "nightly", .memo = memo_proto, .info = .{ .workflow_type = .{ .name = "Report" } } });
+    const described_bytes = try encodeMessage(a, described);
+    const answers = [_]Answer{
+        .{ .rpc = "CreateSchedule", .proto = try encodeMessage(a, wfs.CreateScheduleResponse{}) },
+        .{ .rpc = "DescribeSchedule", .proto = described_bytes },
+        .{ .rpc = "DescribeSchedule", .proto = described_bytes },
+        .{ .rpc = "UpdateSchedule", .proto = try encodeMessage(a, wfs.UpdateScheduleResponse{}) },
+        .{ .rpc = "ListSchedules", .proto = try encodeMessage(a, list) },
+    };
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .namespace = "ns", .codecs = &codecs });
+    defer c.close();
+    var server: Server = .{ .answers = &answers };
+    try connectToServer(&c, &server);
+
+    // Create: the memo, then the argument.
+    var handle = try c.createSchedule("nightly", .{ .schedule = .{ .action = action, .spec = .{} }, .memo = memo });
+    defer handle.deinit();
+    try testing.expectEqualStrings("encode ns//", recorder.calls.items[0]);
+    try testing.expectEqualStrings("encode ns/report/Report", recorder.calls.items[1]);
+    try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
+    recorder.calls.clearRetainingCapacity();
+
+    // Describe: each decoded with the context it was written with.
+    const d = try handle.describe(a);
+    try testing.expectEqualStrings("ops", (try d.memoValue([]const u8, a, "owner")).?);
+    try testing.expectEqualStrings("decode ns//", recorder.calls.items[0]);
+    try testing.expectEqualStrings("decode ns/report/Report", recorder.calls.items[1]);
+    try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
+    recorder.calls.clearRetainingCapacity();
+
+    // Update: the described schedule is decoded with its action's identity, the sent one
+    // encoded with the changed action's. The update doesn't send the memo.
+    try handle.update({}, struct {
+        fn f(_: void, arena: Allocator, desc: *schedule.Description) !?schedule.Update {
+            var s = desc.schedule;
+            s.action = try schedule.startWorkflowByName(arena, "Summary", .{@as([]const u8, "weekly")}, .{ .id = "summary", .task_queue = "reports" });
+            return .{ .schedule = s };
+        }
+    }.f);
+    try testing.expectEqualStrings("decode ns//", recorder.calls.items[0]);
+    try testing.expectEqualStrings("decode ns/report/Report", recorder.calls.items[1]);
+    try testing.expectEqualStrings("encode ns/summary/Summary", recorder.calls.items[2]);
+    try testing.expectEqual(@as(usize, 3), recorder.calls.items.len);
+    recorder.calls.clearRetainingCapacity();
+
+    // List: an entry's memo, as described.
+    var it = try c.listSchedules(.{});
+    defer it.deinit();
+    const entry = (try it.next(a)).?;
+    try testing.expectEqualStrings("Report", entry.workflow_type);
+    try recorder.expectAll(1, "decode ns//");
+}
+
+/// A codec that keys what it encodes on the context's workflow type, as one that picks an
+/// encryption key by workflow type would: decoding with another type fails.
+const TypeKeyedCodec = struct {
+    const encoding = "test/type-keyed";
+
+    fn codec() converter.PayloadCodec {
+        return .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+    }
+
+    fn encode(_: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.alloc(converter.Payload, payloads.len);
+        for (payloads, out) |p, *o| {
+            var serialized: std.Io.Writer.Allocating = .init(arena);
+            serialized.writer.writeAll(context.workflow_type) catch return error.OutOfMemory;
+            serialized.writer.writeByte(0) catch return error.OutOfMemory;
+            p.encode(&serialized.writer, arena) catch return error.OutOfMemory;
+            o.* = try converter.payloadWithEncoding(arena, encoding, serialized.written());
+        }
+        return out;
+    }
+
+    fn decode(_: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.dupe(converter.Payload, payloads);
+        for (out) |*p| {
+            if (!std.mem.eql(u8, converter.encodingOf(p.*) orelse "", encoding)) continue;
+            const nul = std.mem.indexOfScalar(u8, p.data, 0) orelse return error.CodecFailed;
+            if (!std.mem.eql(u8, p.data[0..nul], context.workflow_type)) return error.CodecFailed;
+            var reader: std.Io.Reader = .fixed(p.data[nul + 1 ..]);
+            p.* = converter.Payload.decode(&reader, arena) catch return error.CodecFailed;
+        }
+        return out;
+    }
+};
+
+test "a schedule whose update changes its action's workflow type can still be described with a codec keyed on the workflow type" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const codecs = [_]converter.PayloadCodec{TypeKeyedCodec.codec()};
+
+    // The server below keeps the schedule as the requests send it: the memo as created,
+    // unless an update sends another.
+    var answers = [_]Answer{
+        .{ .rpc = "CreateSchedule", .proto = try encodeMessage(a, wfs.CreateScheduleResponse{}) },
+        .{ .rpc = "DescribeSchedule", .proto = "" },
+        .{ .rpc = "UpdateSchedule", .proto = try encodeMessage(a, wfs.UpdateScheduleResponse{}) },
+        .{ .rpc = "DescribeSchedule", .proto = "" },
+    };
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .namespace = "ns", .codecs = &codecs });
+    defer c.close();
+    var server: Server = .{ .answers = &answers, .record = a };
+    try connectToServer(&c, &server);
+
+    var handle = try c.createSchedule("nightly", .{
+        .schedule = .{
+            .action = try schedule.startWorkflowByName(a, "Report", .{@as([]const u8, "daily")}, .{ .id = "report", .task_queue = "reports" }),
+            .spec = .{},
+        },
+        .memo = try converter.toFields(a, .{ .owner = @as([]const u8, "ops") }),
+    });
+    defer handle.deinit();
+    var created_reader: std.Io.Reader = .fixed(server.request(0).?);
+    const created = try wfs.CreateScheduleRequest.decode(&created_reader, a);
+    server.mutex.lockUncancelable(testing.io);
+    answers[1].proto = try encodeMessage(a, wfs.DescribeScheduleResponse{ .schedule = created.schedule, .memo = created.memo, .conflict_token = "token-1" });
+    server.mutex.unlock(testing.io);
+
+    try handle.update({}, struct {
+        fn f(_: void, arena: Allocator, desc: *schedule.Description) !?schedule.Update {
+            var s = desc.schedule;
+            s.action = try schedule.startWorkflowByName(arena, "ReportV2", .{@as([]const u8, "daily")}, .{ .id = "report", .task_queue = "reports" });
+            return .{ .schedule = s };
+        }
+    }.f);
+    var updated_reader: std.Io.Reader = .fixed(server.request(2).?);
+    const updated = try wfs.UpdateScheduleRequest.decode(&updated_reader, a);
+    server.mutex.lockUncancelable(testing.io);
+    answers[3].proto = try encodeMessage(a, wfs.DescribeScheduleResponse{ .schedule = updated.schedule, .memo = updated.memo orelse created.memo, .conflict_token = "token-2" });
+    server.mutex.unlock(testing.io);
+
+    const d = try handle.describe(a);
+    try testing.expectEqualStrings("ReportV2", d.schedule.action.start_workflow.workflow_type);
+    try testing.expectEqualStrings("ops", (try d.memoValue([]const u8, a, "owner")).?);
+}
+
+test "a schedule update re-encodes a stored encoded header field with the new action's identity, and sends it back as stored when the identity stays" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const codecs = [_]converter.PayloadCodec{TypeKeyedCodec.codec()};
+
+    // As stored: "secret" encoded under the workflow type Report, "plain" as written.
+    const secret = try converter.toPayload(a, @as([]const u8, "s3cr3t"));
+    const encoded = (try TypeKeyedCodec.encode(undefined, a, testing.io, &.{ .workflow_type = "Report" }, &.{secret}))[0];
+    var stored = try (schedule.Schedule{ .action = try schedule.startWorkflowByName(a, "Report", .{}, .{ .id = "report", .task_queue = "reports" }), .spec = .{} }).toProto(a, null);
+    var header: common.Header = .{};
+    try header.fields.append(a, .{ .key = "plain", .value = try converter.toPayload(a, @as([]const u8, "open")) });
+    try header.fields.append(a, .{ .key = "secret", .value = encoded });
+    stored.action.?.start_workflow.?.header = header;
+    const described = try encodeMessage(a, wfs.DescribeScheduleResponse{ .schedule = stored, .conflict_token = "token-1" });
+    const update_answer: Answer = .{ .rpc = "UpdateSchedule", .proto = try encodeMessage(a, wfs.UpdateScheduleResponse{}) };
+    const answers = [_]Answer{ .{ .rpc = "DescribeSchedule", .proto = described }, update_answer, .{ .rpc = "DescribeSchedule", .proto = described }, update_answer };
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .namespace = "ns", .codecs = &codecs });
+    defer c.close();
+    var server: Server = .{ .answers = &answers, .record = a };
+    try connectToServer(&c, &server);
+    var handle = try c.getScheduleHandle("nightly");
+    defer handle.deinit();
+
+    const Change = struct {
+        fn retype(_: void, arena: Allocator, desc: *schedule.Description) !?schedule.Update {
+            var s = desc.schedule;
+            var sw = s.action.start_workflow;
+            sw.workflow_type = "ReportV2";
+            s.action = .{ .start_workflow = sw };
+            _ = arena;
+            return .{ .schedule = s };
+        }
+        fn pause(_: void, _: Allocator, desc: *schedule.Description) !?schedule.Update {
+            var s = desc.schedule;
+            s.state.paused = true;
+            return .{ .schedule = s };
+        }
+        fn sentHeader(arena: Allocator, bytes: []const u8) !common.Header {
+            var reader: std.Io.Reader = .fixed(bytes);
+            const req = try wfs.UpdateScheduleRequest.decode(&reader, arena);
+            return req.schedule.?.action.?.start_workflow.?.header.?;
+        }
+        fn field(h: common.Header, key: []const u8) !converter.Payload {
+            for (h.fields.items) |e| if (std.mem.eql(u8, e.key, key)) return e.value.?;
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    // Another workflow type: "secret" is encoded again under it; "plain" stays as written.
+    try handle.update({}, Change.retype);
+    const retyped = try Change.sentHeader(a, server.request(1).?);
+    try testing.expectEqual(@as(usize, 2), retyped.fields.items.len);
+    try testing.expectEqualStrings("\"open\"", (try Change.field(retyped, "plain")).data);
+    const again = (try TypeKeyedCodec.decode(undefined, a, testing.io, &.{ .workflow_type = "ReportV2" }, &.{try Change.field(retyped, "secret")}))[0];
+    try testing.expectEqualStrings("\"s3cr3t\"", again.data);
+
+    // The same identity: "secret" goes back exactly as stored.
+    try handle.update({}, Change.pause);
+    const kept = try Change.sentHeader(a, server.request(3).?);
+    try testing.expectEqualStrings(encoded.data, (try Change.field(kept, "secret")).data);
+}
+
 // ---------------------------------------------------------------- reconnect
 
 test "reconnect of a connected client gives up within rpc_timeout and keeps its connection" {
