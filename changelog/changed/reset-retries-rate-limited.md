@@ -1,0 +1,1 @@
+`Client.resetWorkflow` now retries a reset the server refused with RESOURCE_EXHAUSTED, with `Options.retry`'s policy (waiting at least about a second, as other rate-limited calls do); after any other failure it is still sent once, and `RpcOptions.retry = true` no longer makes it retry UNAVAILABLE or other failures after which the server may already have reset the workflow.

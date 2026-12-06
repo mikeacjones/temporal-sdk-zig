@@ -58,6 +58,27 @@ pub const Context = struct {
     /// can't decode it.
     /// A child that continues as new under another workflow type encodes its last result with
     /// the new type, while its parent decodes it with the type it started.
+    ///
+    /// A client's activity call by task token (`completeActivity`, `failActivity`,
+    /// `reportActivityCancellation`, `recordActivityHeartbeat`) carries the workflow ID and
+    /// type and the activity ID and type, as the activity's worker had them, only when the
+    /// token holds all four. Otherwise it carries the namespace alone: current servers write
+    /// no workflow type into the token, a standalone activity's token has no workflow ID, and
+    /// the token's format is the server's own. A codec that keys on the activity must then
+    /// accept the namespace-only context for those calls, or the activity must be completed
+    /// with the `...ById` calls, whose `client.ActivityId` can name every field.
+    ///
+    /// A schedule's start action carries the action's workflow ID and type when the schedule
+    /// is created, described or updated; an update that changes them encodes the action's
+    /// header fields that were stored encoded again with the new ones. The schedule's own
+    /// memo carries the namespace alone, since an update that changes the action need not send
+    /// it again. A schedule
+    /// created by an SDK version before this one had its action coded with the namespace
+    /// alone, so a codec that checks the context reads it only if it also accepts that one.
+    /// The server adds a time to the ID of each workflow a schedule starts, so its worker
+    /// decodes the arguments with another workflow ID than the schedule encoded them with: a
+    /// codec keyed on the workflow type works for scheduled starts, one keyed on the workflow
+    /// ID does not.
     workflow_id: []const u8 = "",
     /// The type of the workflow, when the call names it (a start, a workflow's activations,
     /// an activity's task, a child's payloads as for `workflow_id`). A client's `...ById`
@@ -110,43 +131,74 @@ pub const CodecContext = Context;
 /// called from several threads at once, never from workflow code; `io` is the client's or
 /// worker's.
 ///
-/// A codec that needs to know whose payloads it transforms also sets `encodeWithContext`
-/// and `decodeWithContext`, which the client and workers call instead with a
-/// `Context`. `encode` and `decode` remain required: they serve calls with no context,
-/// such as the codec server's.
+/// A codec that needs to know whose payloads it transforms sets `encodeWithContext` and
+/// `decodeWithContext`, which the client and workers call with a `Context`. A codec may set
+/// the plain form, the context form, or both, for each direction: `encode` without a plain
+/// entry calls `encodeWithContext` with an empty `Context` (calls with no context, such as the
+/// codec server's, get one), and `encodeWithContext` without a context entry calls the plain
+/// one; the same for decode. `isComplete` tells whether both directions are set;
+/// `client.Options.codecs` rejects a codec that is not.
 pub const PayloadCodec = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        encode: *const fn (ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload,
-        decode: *const fn (ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload,
-        /// Used instead of `encode` when the caller has a context; `context` is borrowed for
-        /// the call.
+        /// Used for calls without a context, or for every call when `encodeWithContext` is
+        /// null.
+        encode: ?*const fn (ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload = null,
+        /// Used for calls without a context, or for every call when `decodeWithContext` is
+        /// null.
+        decode: ?*const fn (ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload = null,
+        /// Used instead of `encode` when the caller has a context, and with an empty context
+        /// when it has none and `encode` is null; `context` is borrowed for the call.
         encodeWithContext: ?*const fn (ptr: *anyopaque, arena: Allocator, io: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload = null,
-        /// Used instead of `decode` when the caller has a context; `context` is borrowed for
-        /// the call.
+        /// Used instead of `decode` when the caller has a context, and with an empty context
+        /// when it has none and `decode` is null; `context` is borrowed for the call.
         decodeWithContext: ?*const fn (ptr: *anyopaque, arena: Allocator, io: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload = null,
     };
 
-    pub fn encode(c: PayloadCodec, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload {
-        return c.vtable.encode(c.ptr, arena, io, payloads);
+    /// True when the codec can encode (`encode` or `encodeWithContext` is set) and can decode
+    /// (`decode` or `decodeWithContext` is set).
+    pub fn isComplete(c: PayloadCodec) bool {
+        return (c.vtable.encode != null or c.vtable.encodeWithContext != null) and
+            (c.vtable.decode != null or c.vtable.decodeWithContext != null);
     }
 
+    /// `encode` from the vtable, or `encodeWithContext` with an empty `Context`.
+    /// `error.CodecFailed`, logged, for a codec with neither.
+    pub fn encode(c: PayloadCodec, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload {
+        if (c.vtable.encode) |f| return f(c.ptr, arena, io, payloads);
+        if (c.vtable.encodeWithContext) |f| return f(c.ptr, arena, io, &.{}, payloads);
+        return missing("encode");
+    }
+
+    /// `decode` from the vtable, or `decodeWithContext` with an empty `Context`.
+    /// `error.CodecFailed`, logged, for a codec with neither.
     pub fn decode(c: PayloadCodec, arena: Allocator, io: Io, payloads: []const Payload) CodecError![]Payload {
-        return c.vtable.decode(c.ptr, arena, io, payloads);
+        if (c.vtable.decode) |f| return f(c.ptr, arena, io, payloads);
+        if (c.vtable.decodeWithContext) |f| return f(c.ptr, arena, io, &.{}, payloads);
+        return missing("decode");
     }
 
     /// `encodeWithContext` from the vtable, or `encode` for a codec without one.
+    /// `error.CodecFailed`, logged, for a codec with neither.
     pub fn encodeWithContext(c: PayloadCodec, arena: Allocator, io: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
         if (c.vtable.encodeWithContext) |f| return f(c.ptr, arena, io, context, payloads);
-        return c.vtable.encode(c.ptr, arena, io, payloads);
+        if (c.vtable.encode) |f| return f(c.ptr, arena, io, payloads);
+        return missing("encode");
     }
 
     /// `decodeWithContext` from the vtable, or `decode` for a codec without one.
+    /// `error.CodecFailed`, logged, for a codec with neither.
     pub fn decodeWithContext(c: PayloadCodec, arena: Allocator, io: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
         if (c.vtable.decodeWithContext) |f| return f(c.ptr, arena, io, context, payloads);
-        return c.vtable.decode(c.ptr, arena, io, payloads);
+        if (c.vtable.decode) |f| return f(c.ptr, arena, io, payloads);
+        return missing("decode");
+    }
+
+    fn missing(comptime direction: []const u8) CodecError {
+        log.warn("payload codec has neither " ++ direction ++ " nor " ++ direction ++ "WithContext; set one of them in its PayloadCodec.VTable", .{});
+        return error.CodecFailed;
     }
 };
 
@@ -1374,4 +1426,142 @@ test "visitPayloads calls visitHeaderField for each header field of a request, a
     try testing.expectEqual(@as(usize, 3), names.items.len);
     for (names.items, [_][]const u8{ "a", "b", "c" }) |got, want| try testing.expectEqualStrings(want, got);
     try testing.expectEqual(@as(usize, 2), others);
+}
+
+/// Tags each payload it encodes with the workflow ID of the context it was given, or "plain"
+/// when its plain `encode` was called; decoding removes the tag and records it in `seen`.
+const IdentityCodec = struct {
+    const tag = "test-identity";
+    seen: []const u8 = "",
+
+    const context_only: VTable = .{ .encodeWithContext = encodeWithContext, .decodeWithContext = decodeWithContext };
+    const plain_only: VTable = .{ .encode = encode, .decode = decode };
+    const neither: VTable = .{};
+    const encode_only: VTable = .{ .encode = encode, .encodeWithContext = encodeWithContext };
+    const VTable = PayloadCodec.VTable;
+
+    fn codec(t: *IdentityCodec, vtable: *const VTable) PayloadCodec {
+        return .{ .ptr = t, .vtable = vtable };
+    }
+
+    fn tagged(arena: Allocator, payloads: []const Payload, value: []const u8) CodecError![]Payload {
+        const out = try arena.dupe(Payload, payloads);
+        for (out) |*p| {
+            var metadata = try p.metadata.clone(arena);
+            try metadata.append(arena, .{ .key = tag, .value = value });
+            p.metadata = metadata;
+        }
+        return out;
+    }
+
+    fn untagged(ptr: *anyopaque, arena: Allocator, payloads: []const Payload) CodecError![]Payload {
+        const t: *IdentityCodec = @ptrCast(@alignCast(ptr));
+        const out = try arena.dupe(Payload, payloads);
+        for (out) |*p| {
+            var metadata: std.ArrayList(Payload.MetadataEntry) = .empty;
+            for (p.metadata.items) |m| {
+                if (std.mem.eql(u8, m.key, tag)) t.seen = m.value else try metadata.append(arena, m);
+            }
+            p.metadata = metadata;
+        }
+        return out;
+    }
+
+    fn encode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const Payload) CodecError![]Payload {
+        return tagged(arena, payloads, "plain");
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, _: Io, payloads: []const Payload) CodecError![]Payload {
+        const out = try untagged(ptr, arena, payloads);
+        const t: *IdentityCodec = @ptrCast(@alignCast(ptr));
+        t.seen = try std.fmt.allocPrint(arena, "plain decode of {s}", .{t.seen});
+        return out;
+    }
+
+    fn encodeWithContext(_: *anyopaque, arena: Allocator, _: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
+        return tagged(arena, payloads, try std.fmt.allocPrint(arena, "context '{s}'", .{context.workflow_id}));
+    }
+
+    fn decodeWithContext(ptr: *anyopaque, arena: Allocator, _: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
+        const out = try untagged(ptr, arena, payloads);
+        const t: *IdentityCodec = @ptrCast(@alignCast(ptr));
+        t.seen = try std.fmt.allocPrint(arena, "{s} decoded in context '{s}'", .{ t.seen, context.workflow_id });
+        return out;
+    }
+
+    fn tagOf(p: Payload) ?[]const u8 {
+        for (p.metadata.items) |m| if (std.mem.eql(u8, m.key, tag)) return m.value;
+        return null;
+    }
+};
+
+test "a codec that sets only the context entries serves plain encode and decode with an empty Context" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var identity: IdentityCodec = .{};
+    const c = identity.codec(&IdentityCodec.context_only);
+    try testing.expect(c.isComplete());
+    const input = [_]Payload{try converter.toPayload(a, @as(i64, 7))};
+
+    const plain = try c.encode(a, testing.io, &input);
+    try testing.expectEqualStrings("context ''", IdentityCodec.tagOf(plain[0]).?);
+    const back = try c.decode(a, testing.io, plain);
+    try testing.expectEqualStrings("context '' decoded in context ''", identity.seen);
+    try testing.expectEqual(@as(i64, 7), try converter.fromPayload(i64, a, back[0]));
+
+    const context: Context = .{ .workflow_id = "wf" };
+    const with = try c.encodeWithContext(a, testing.io, &context, &input);
+    try testing.expectEqualStrings("context 'wf'", IdentityCodec.tagOf(with[0]).?);
+    _ = try c.decodeWithContext(a, testing.io, &context, with);
+    try testing.expectEqualStrings("context 'wf' decoded in context 'wf'", identity.seen);
+
+    // Through the chain functions, with and without a context.
+    const chain = [_]PayloadCodec{c};
+    const chained = try encodePayloads(&chain, a, testing.io, &input);
+    try testing.expectEqualStrings("context ''", IdentityCodec.tagOf(chained[0]).?);
+    const chained_back = try decodePayloads(&chain, a, testing.io, chained);
+    try testing.expectEqual(@as(?[]const u8, null), IdentityCodec.tagOf(chained_back[0]));
+    const chained_with = try encodePayloadsWithContext(&chain, a, testing.io, &context, &input);
+    try testing.expectEqualStrings("context 'wf'", IdentityCodec.tagOf(chained_with[0]).?);
+}
+
+test "a codec that sets only the plain entries serves the context calls" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var identity: IdentityCodec = .{};
+    const c = identity.codec(&IdentityCodec.plain_only);
+    try testing.expect(c.isComplete());
+    const input = [_]Payload{try converter.toPayload(a, @as(i64, 7))};
+    const context: Context = .{ .workflow_id = "wf" };
+
+    const encoded = try c.encodeWithContext(a, testing.io, &context, &input);
+    try testing.expectEqualStrings("plain", IdentityCodec.tagOf(encoded[0]).?);
+    _ = try c.decodeWithContext(a, testing.io, &context, encoded);
+    try testing.expectEqualStrings("plain decode of plain", identity.seen);
+    try testing.expectEqualStrings("plain", IdentityCodec.tagOf((try c.encode(a, testing.io, &input))[0]).?);
+}
+
+test "a codec missing a direction is incomplete and fails that direction with CodecFailed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var identity: IdentityCodec = .{};
+    const input = [_]Payload{try converter.toPayload(a, @as(i64, 7))};
+    const context: Context = .{};
+
+    const neither = identity.codec(&IdentityCodec.neither);
+    try testing.expect(!neither.isComplete());
+    try testing.expectError(error.CodecFailed, neither.encode(a, testing.io, &input));
+    try testing.expectError(error.CodecFailed, neither.decode(a, testing.io, &input));
+    try testing.expectError(error.CodecFailed, neither.encodeWithContext(a, testing.io, &context, &input));
+    try testing.expectError(error.CodecFailed, neither.decodeWithContext(a, testing.io, &context, &input));
+    try testing.expectError(error.CodecFailed, decodePayloads(&.{neither}, a, testing.io, &input));
+
+    const encode_only = identity.codec(&IdentityCodec.encode_only);
+    try testing.expect(!encode_only.isComplete());
+    _ = try encode_only.encode(a, testing.io, &input);
+    try testing.expectError(error.CodecFailed, encode_only.decode(a, testing.io, &input));
+    try testing.expectError(error.CodecFailed, encode_only.decodeWithContext(a, testing.io, &context, &input));
 }

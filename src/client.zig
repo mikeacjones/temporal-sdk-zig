@@ -381,6 +381,18 @@ fn startConnecting(logger: log_mod.Logger, gpa: Allocator, io: Io, runtime: brid
     };
 }
 
+/// Rejects a codec that cannot encode or cannot decode (`PayloadCodec.isComplete`). Fills
+/// `rejection` when it returns `error.InvalidOptions`.
+fn codecsRejection(codecs: []const converter.PayloadCodec, rejection: *Rejection) error{InvalidOptions}!void {
+    for (codecs, 0..) |c, i| {
+        if (c.isComplete()) continue;
+        if (c.vtable.encode == null and c.vtable.encodeWithContext == null)
+            return rejection.reject("Options.codecs[{d}] sets neither encode nor encodeWithContext", .{i});
+        if (c.vtable.decode == null and c.vtable.decodeWithContext == null)
+            return rejection.reject("Options.codecs[{d}] sets neither decode nor decodeWithContext", .{i});
+    }
+}
+
 /// The bridge's options for `options`, with the TLS files read into `arena`.
 fn connectionBridgeOptions(arena: Allocator, io: Io, identity: []const u8, options: ConnectionOptions, rejection: *Rejection) error{ OutOfMemory, InvalidOptions }!bridge.Connection.Options {
     try headersRejection(options.headers, rejection);
@@ -831,6 +843,10 @@ pub const Client = struct {
             sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
+        codecsRejection(options.codecs, &rejection) catch |err| {
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
+            return err;
+        };
 
         const logger = sdk_log.sink;
         var core_log_sink: ?*log_mod.Sink = null;
@@ -958,9 +974,9 @@ pub const Client = struct {
     /// outcome, and following history with `wait_new_event`. Cancel the calling task to stop
     /// those. Null keeps `Options.rpc_timeout`.
     ///
-    /// `options.retry`, when set, decides for each call whether sdk-core retries it with
-    /// `Options.retry`'s policy. `true` makes a workflow reset retry too, which can reset the
-    /// workflow twice when the transport fails after the server applied the first attempt.
+    /// `options.retry`, when set, decides for each call whether it is retried with
+    /// `Options.retry`'s policy. Even with `true`, a workflow reset is retried only after
+    /// RESOURCE_EXHAUSTED, which says the server did not apply it.
     ///
     /// `options.metadata` and `options.binary_metadata` are sent with each call, the
     /// long-polls included, along with `Options.headers` (as `updateHeaders` last set them)
@@ -1029,7 +1045,7 @@ pub const Client = struct {
             else => error.RpcFailed,
         };
         defer c.releaseConnection(connection);
-        const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, c.callDeadlineMs()), &failure) catch |err| switch (err) {
+        const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, null, c.callDeadlineMs()), &failure) catch |err| switch (err) {
             error.RpcFailed, error.InvalidOptions => {
                 const f = failure orelse {
                     c.sdkLog().print(.warn, "checking the health of " ++ health_service ++ " failed: {t}", .{err});
@@ -1079,7 +1095,8 @@ pub const Client = struct {
     /// `Options.rpc_timeout`, else sdk-core's default for the method; it applies to every
     /// method alike, long-polls included. The call makes one attempt unless a view sets
     /// `RpcOptions.retry`, and sends a view's metadata with the client's headers and API key.
-    /// Canceling the calling task cancels the call and returns `error.Canceled`.
+    /// Even then, a workflow service `ResetWorkflowExecution` is retried only after
+    /// RESOURCE_EXHAUSTED, as `Client.resetWorkflow` is. Canceling the calling task cancels the call and returns `error.Canceled`.
     ///
     /// A request with a protobuf `string` field, at any depth, that is not valid UTF-8 is not
     /// sent: the call returns `error.InvalidArgument`, and the failure (code
@@ -1126,7 +1143,7 @@ pub const Client = struct {
         defer if (bridge_failure) |f| f.deinit(c.gpa);
         const deadline_ms = c.callDeadlineMs();
         const started = Io.Timestamp.now(c.io, .awake);
-        const bytes = connection.call(c.gpa, c.io, service, method, encoded.written(), c.callOptions(false, deadline_ms), &bridge_failure) catch |err| switch (err) {
+        const bytes = connection.call(c.gpa, c.io, service, method, encoded.written(), c.callOptions(false, if (service == .workflow) noRetryOn(method) else null, deadline_ms), &bridge_failure) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.InvalidOptions => {
                 const message = "sdk-core rejected the call's metadata";
@@ -2017,10 +2034,12 @@ pub const Client = struct {
     /// logged. An event ID the server refuses (not at a workflow task's boundary, or beyond
     /// the history), or a post-reset change it refuses (such as a pin to a version no worker
     /// has polled with), is `error.RpcFailed`; refusals are logged as warnings with the
-    /// server's reason. The reset request is sent once, without the automatic retries other
-    /// calls get. A transport failure is `error.RpcFailed` too, and after it the reset may
-    /// or may not have happened: before resetting again, describe the base run, whose
-    /// `raw.workflow_extended_info.reset_run_id` names the new run once it has been reset.
+    /// server's reason. The reset request is retried, with `Options.retry`'s policy, only
+    /// after RESOURCE_EXHAUSTED, which says the server did not apply it; after any other
+    /// failure it is sent once. A transport failure is `error.RpcFailed` too, and after it
+    /// the reset may or may not have happened: before resetting again, describe the base
+    /// run, whose `raw.workflow_extended_info.reset_run_id` names the new run once it has
+    /// been reset.
     pub fn resetWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, options: ResetOptions) ResetError![]const u8 {
         if (options.target) |target| {
             if (options.workflow_task_finish_event_id != 0) {
@@ -2256,12 +2275,13 @@ pub const Client = struct {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const context = c.completionContext(null, task_token, options.nexus_context);
         _ = try c.activityRpc(wfs.RespondActivityTaskCompletedResponse, "RespondActivityTaskCompleted", wfs.RespondActivityTaskCompletedRequest{
             .namespace = c.namespace,
             .task_token = task_token,
-            .result = try resultPayloads(a, &c.completionContext(null, options.nexus_context), result),
+            .result = try resultPayloads(a, &context, result),
             .identity = c.identity,
-        }, a, .{ .nexus = options.nexus_context });
+        }, a, tokenCoding(context));
     }
 
     /// `completeActivity` for the activity `id`.
@@ -2274,7 +2294,7 @@ pub const Client = struct {
             .workflow_id = id.workflow_id,
             .run_id = id.run_id,
             .activity_id = id.activity_id,
-            .result = try resultPayloads(a, &c.completionContext(id, id.nexus_context), result),
+            .result = try resultPayloads(a, &c.completionContext(id, "", id.nexus_context), result),
             .identity = c.identity,
         }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
     }
@@ -2292,13 +2312,14 @@ pub const Client = struct {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const context = c.completionContext(null, task_token, options.nexus_context);
         _ = try c.activityRpc(wfs.RespondActivityTaskFailedResponse, "RespondActivityTaskFailed", wfs.RespondActivityTaskFailedRequest{
             .namespace = c.namespace,
             .task_token = task_token,
-            .failure = try c.sentFailure(a, &c.completionContext(null, options.nexus_context), try failure_mod.application(a, f)),
+            .failure = try c.sentFailure(a, &context, try failure_mod.application(a, f)),
             .identity = c.identity,
             .last_heartbeat_details = try lastHeartbeatPayloads(a, options.last_heartbeat_details),
-        }, a, .{ .nexus = options.nexus_context });
+        }, a, tokenCoding(context));
     }
 
     /// `failActivity` for the activity `id`. `failActivityByIdWithOptions` with `.{}`.
@@ -2318,7 +2339,7 @@ pub const Client = struct {
             .workflow_id = id.workflow_id,
             .run_id = id.run_id,
             .activity_id = id.activity_id,
-            .failure = try c.sentFailure(a, &c.completionContext(id, nexus), try failure_mod.application(a, f)),
+            .failure = try c.sentFailure(a, &c.completionContext(id, "", nexus), try failure_mod.application(a, f)),
             .identity = c.identity,
             .last_heartbeat_details = try lastHeartbeatPayloads(a, options.last_heartbeat_details),
         }, a, .{ .nexus = nexus, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
@@ -2347,12 +2368,13 @@ pub const Client = struct {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const context = c.completionContext(null, task_token, options.nexus_context);
         _ = try c.activityRpc(wfs.RespondActivityTaskCanceledResponse, "RespondActivityTaskCanceled", wfs.RespondActivityTaskCanceledRequest{
             .namespace = c.namespace,
             .task_token = task_token,
-            .details = try detailPayloads(a, &c.completionContext(null, options.nexus_context), details),
+            .details = try detailPayloads(a, &context, details),
             .identity = c.identity,
-        }, a, .{ .nexus = options.nexus_context });
+        }, a, tokenCoding(context));
     }
 
     /// `reportActivityCancellation` for the activity `id`.
@@ -2365,7 +2387,7 @@ pub const Client = struct {
             .workflow_id = id.workflow_id,
             .run_id = id.run_id,
             .activity_id = id.activity_id,
-            .details = try detailPayloads(a, &c.completionContext(id, id.nexus_context), details),
+            .details = try detailPayloads(a, &c.completionContext(id, "", id.nexus_context), details),
             .identity = c.identity,
         }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
     }
@@ -2386,12 +2408,13 @@ pub const Client = struct {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const context = c.completionContext(null, task_token, options.nexus_context);
         const response = try c.activityRpc(wfs.RecordActivityTaskHeartbeatResponse, "RecordActivityTaskHeartbeat", wfs.RecordActivityTaskHeartbeatRequest{
             .namespace = c.namespace,
             .task_token = task_token,
-            .details = try detailPayloads(a, &c.completionContext(null, options.nexus_context), details),
+            .details = try detailPayloads(a, &context, details),
             .identity = c.identity,
-        }, a, .{ .nexus = options.nexus_context });
+        }, a, tokenCoding(context));
         return .{ .cancel_requested = response.cancel_requested, .paused = response.activity_paused, .reset = response.activity_reset };
     }
 
@@ -2405,18 +2428,97 @@ pub const Client = struct {
             .workflow_id = id.workflow_id,
             .run_id = id.run_id,
             .activity_id = id.activity_id,
-            .details = try detailPayloads(a, &c.completionContext(id, id.nexus_context), details),
+            .details = try detailPayloads(a, &c.completionContext(id, "", id.nexus_context), details),
             .identity = c.identity,
         }, a, .{ .nexus = id.nexus_context, .workflow_type = id.workflow_type, .activity_type = id.activity_type });
         return .{ .cancel_requested = response.cancel_requested, .paused = response.activity_paused, .reset = response.activity_reset };
     }
 
     /// The converter context of an activity completion or heartbeat: `nexus` alone with the
-    /// namespace when set, otherwise the one `id` names (null for a task token's). Borrows
-    /// both.
-    fn completionContext(c: *const Client, id: ?ActivityId, nexus: ?converter.NexusContext) converter.Context {
+    /// namespace when set, otherwise the one `id` names, or with `id` null the identity
+    /// `task_token` carries (`taskTokenContext`). Borrows all three.
+    ///
+    /// A token's identity is used only when it holds all four fields, so the context equals
+    /// the one the activity's worker had and the workflow's worker decodes the result with.
+    /// Otherwise (a server that writes no workflow type, a standalone activity's token, a
+    /// token this client can't read) the context is the namespace alone: a partial identity
+    /// would match neither side.
+    fn completionContext(c: *const Client, id: ?ActivityId, task_token: []const u8, nexus: ?converter.NexusContext) converter.Context {
         if (nexus) |n| return .{ .namespace = c.namespace, .nexus = n };
-        return if (id) |i| c.activityIdContext(i) else .{ .namespace = c.namespace };
+        if (id) |i| return c.activityIdContext(i);
+        const t = taskTokenContext(task_token);
+        if (t.workflow_id.len == 0 or t.workflow_type.len == 0 or t.activity_id.len == 0 or t.activity_type.len == 0) return .{ .namespace = c.namespace };
+        return .{ .namespace = c.namespace, .workflow_id = t.workflow_id, .workflow_type = t.workflow_type, .activity_id = t.activity_id, .activity_type = t.activity_type };
+    }
+
+    /// How a task token call codes its request: with the context its payloads were converted
+    /// with (`completionContext`), so the codecs see what the converters saw.
+    fn tokenCoding(context: converter.Context) CallCoding {
+        return .{ .nexus = context.nexus, .workflow_id = context.workflow_id, .workflow_type = context.workflow_type, .activity_id = context.activity_id, .activity_type = context.activity_type };
+    }
+
+    /// The workflow and activity a task token names. Slices of the token.
+    const TokenIdentity = struct {
+        workflow_id: []const u8 = "",
+        workflow_type: []const u8 = "",
+        activity_id: []const u8 = "",
+        activity_type: []const u8 = "",
+    };
+
+    /// Reads the identity from an activity task token. The token is the server's
+    /// `temporal.server.api.token.v1.Task` in protobuf wire format, which is not a public
+    /// contract: fields 2 (workflow ID), 6 (activity ID), 7 (workflow type) and 8 (activity
+    /// type). A token that is not well-formed wire data, or one of those fields with another
+    /// wire type or not UTF-8, gives all four empty. Never fails or allocates.
+    fn taskTokenContext(task_token: []const u8) TokenIdentity {
+        var out: TokenIdentity = .{};
+        var i: usize = 0;
+        while (i < task_token.len) {
+            const key = readVarint(task_token, &i) orelse return .{};
+            const slot: ?*[]const u8 = switch (key >> 3) {
+                0 => return .{},
+                2 => &out.workflow_id,
+                6 => &out.activity_id,
+                7 => &out.workflow_type,
+                8 => &out.activity_type,
+                else => null,
+            };
+            const wire_type: u3 = @truncate(key);
+            if (slot != null and wire_type != 2) return .{};
+            const skip: u64 = switch (wire_type) {
+                0 => {
+                    _ = readVarint(task_token, &i) orelse return .{};
+                    continue;
+                },
+                1 => 8,
+                2 => readVarint(task_token, &i) orelse return .{},
+                5 => 4,
+                else => return .{},
+            };
+            if (skip > task_token.len - i) return .{};
+            const bytes = task_token[i..][0..@intCast(skip)];
+            i += bytes.len;
+            if (slot) |field| {
+                if (!std.unicode.utf8ValidateSlice(bytes)) return .{};
+                field.* = bytes;
+            }
+        }
+        return out;
+    }
+
+    /// The base-128 varint at `bytes[i.*..]`, advancing `i`; null when it runs past the end or
+    /// is longer than 10 bytes.
+    fn readVarint(bytes: []const u8, i: *usize) ?u64 {
+        var value: u64 = 0;
+        var shift: u7 = 0;
+        while (shift < 70) : (shift += 7) {
+            if (i.* >= bytes.len) return null;
+            const b = bytes[i.*];
+            i.* += 1;
+            value |= @as(u64, b & 0x7f) << @intCast(@min(shift, 63));
+            if (b & 0x80 == 0) return value;
+        }
+        return null;
     }
 
     fn activityRpc(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, coding: CallCoding) ActivityCompletionError!Response {
@@ -3082,9 +3184,11 @@ pub const Client = struct {
 
     /// Sends the query named `query_type` with the tuple `args` to a workflow, for a caller
     /// with no `workflow.QueryDef`, and returns the handler's result undecoded: decode it
-    /// with `get(T, arena)`. The value is absent when the server returns no result payload,
-    /// as for a handler that returns nothing. The payload lives in `arena`. Otherwise
-    /// behaves as `queryWorkflow`, `error.DeadlineExceeded` included.
+    /// with `get(T, arena)`. The value is absent (`hasValue()` is false) only when the worker
+    /// sent no result payload, which workers in other languages may do. A handler that
+    /// returns nothing (void) in this SDK still answers with a `binary/null` payload: the
+    /// value is present, and `get(?T, arena)` decodes it as null. The payload lives in
+    /// `arena`. Otherwise behaves as `queryWorkflow`, `error.DeadlineExceeded` included.
     pub fn queryWorkflowByName(c: *Client, query_type: []const u8, arena: Allocator, workflow_id: []const u8, run_id: []const u8, args: anytype) QueryError!converter.EncodedValue {
         return c.queryWorkflowByNameWithOptions(query_type, arena, workflow_id, run_id, args, .{});
     }
@@ -3510,6 +3614,45 @@ pub const Client = struct {
         if (comptime @hasField(Request, "activity_id") and @FieldType(Request, "activity_id") == []const u8) context.activity_id = r.activity_id;
     }
 
+    /// Fills `context` with the identity of the workflow `s`'s action starts: its workflow ID
+    /// and type.
+    fn scheduleIdentity(s: ?proto.temporal.api.schedule.v1.Schedule, context: *converter.Context) void {
+        const action = (s orelse return).action orelse return;
+        const start = action.start_workflow orelse return;
+        context.workflow_id = start.workflow_id;
+        if (start.workflow_type) |t| context.workflow_type = t.name;
+    }
+
+    /// Whether `T` is a request or response that carries a schedule (`codeScheduleMessage`).
+    fn carriesSchedule(comptime T: type) bool {
+        return @hasField(T, "schedule") and @FieldType(T, "schedule") == ?proto.temporal.api.schedule.v1.Schedule;
+    }
+
+    /// Codes a message that carries a schedule: the schedule, whose start action holds its
+    /// payloads, with the action's workflow ID and type (`scheduleIdentity`), and the rest,
+    /// the schedule's own memo, with `base`. Every call that writes or reads a schedule codes
+    /// it so. The memo keeps `base` because an update that changes the action need not send it
+    /// again: coded with the action's identity, it could no longer be read after the change.
+    fn codeScheduleMessage(c: *Client, comptime T: type, msg: *T, arena: Allocator, base: *const converter.Context, header_fields: []const []const u8, comptime direction: enum { encode, decode }) converter.CodecError!void {
+        if (c.codecs.len == 0) return;
+        var context = base.*;
+        scheduleIdentity(msg.schedule, &context);
+        var sched = msg.schedule;
+        msg.schedule = null;
+        const Schedule = proto.temporal.api.schedule.v1.Schedule;
+        switch (direction) {
+            .encode => {
+                try codec_pass.encodeMessageWithHeaderFields(T, msg, c.codecs, arena, c.io, base, &.{});
+                if (sched) |*x| try codec_pass.encodeMessageWithHeaderFields(Schedule, x, c.codecs, arena, c.io, &context, header_fields);
+            },
+            .decode => {
+                try converter.decodeMessage(T, msg, c.codecs, arena, c.io, base);
+                if (sched) |*x| try converter.decodeMessage(Schedule, x, c.codecs, arena, c.io, &context);
+            },
+        }
+        msg.schedule = sched;
+    }
+
     fn carriesHeader(comptime Request: type) bool {
         return @hasField(Request, "header") or Request == wfs.QueryWorkflowRequest or Request == wfs.UpdateWorkflowExecutionRequest;
     }
@@ -3573,17 +3716,27 @@ pub const Client = struct {
 
     /// The bridge's options for one call: `timeout_ms`, and the metadata of a view from
     /// `withRpcOptions`, which sdk-core sends in place of the connection's headers for the
-    /// same key. The view's `retry`, when set, replaces `retry`.
-    fn callOptions(c: *const Client, retry: bool, timeout_ms: u32) bridge.Connection.CallOptions {
-        const o = c.rpc_options orelse return .{ .retry = retry, .timeout_ms = timeout_ms };
-        return .{ .retry = o.retry orelse retry, .timeout_ms = timeout_ms, .metadata = o.metadata, .binary_metadata = o.binary_metadata };
+    /// same key. The view's `retry`, when set, replaces `retry`; `no_retry_on` applies
+    /// whenever the call is retried.
+    fn callOptions(c: *const Client, retry: bool, no_retry_on: ?*const fn (u32, []const u8) bool, timeout_ms: u32) bridge.Connection.CallOptions {
+        const o = c.rpc_options orelse return .{ .retry = retry, .no_retry_on = no_retry_on, .timeout_ms = timeout_ms };
+        return .{ .retry = o.retry orelse retry, .no_retry_on = no_retry_on, .timeout_ms = timeout_ms, .metadata = o.metadata, .binary_metadata = o.binary_metadata };
     }
 
-    /// Whether the core retries a failed call. Not a reset: an attempt the server applied
-    /// before the transport failed would be applied again, and the server doesn't
+    /// The failures of `method` that are returned instead of retried, whatever the status.
+    /// For a reset, every failure but the server's rate limiting: an attempt the server
+    /// applied before the call failed would be applied again, and the server doesn't
     /// deduplicate resets.
-    fn callRetries(comptime method: []const u8) bool {
-        return !std.mem.eql(u8, method, "ResetWorkflowExecution");
+    fn noRetryOn(comptime method: []const u8) ?*const fn (u32, []const u8) bool {
+        return if (comptime std.mem.eql(u8, method, "ResetWorkflowExecution")) resetMayHaveBeenApplied else null;
+    }
+
+    /// Whether a reset that failed with `status_code` and `message` may have been applied.
+    /// Only RESOURCE_EXHAUSTED (8) says the server refused it, unless the message is the
+    /// client's own rejection of an answer too large. UNAVAILABLE could come before or after
+    /// the request was sent: sdk-core's C API gives only the status, so it counts as applied.
+    fn resetMayHaveBeenApplied(status_code: u32, message: []const u8) bool {
+        return status_code != 8 or bridge.Connection.messageTooLarge(message);
     }
 
     /// Sends the request to the server: the end of the interceptor chain. When `status` is
@@ -3600,7 +3753,9 @@ pub const Client = struct {
         var codec_context: converter.Context = .{ .values = values orelse &propagation.Values.empty, .namespace = c.namespace, .nexus = coding.nexus };
         if (coding.nexus == null) {
             requestIdentity(@TypeOf(request), &request, &codec_context);
+            if (coding.workflow_id.len > 0) codec_context.workflow_id = coding.workflow_id;
             if (coding.workflow_type.len > 0) codec_context.workflow_type = coding.workflow_type;
+            if (coding.activity_id.len > 0) codec_context.activity_id = coding.activity_id;
             if (coding.activity_type.len > 0) codec_context.activity_type = coding.activity_type;
         }
         return c.sendInContext(Response, method, request, arena, status, &codec_context, header_fields, response_codecs, coding.history);
@@ -3626,7 +3781,11 @@ pub const Client = struct {
     fn sendInContext(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*?RpcStatus, codec_context: *const converter.Context, header_fields: []const []const u8, response_codecs: ResponseCodecs, history: ?*HistoryContexts) RpcError!Response {
         var coded = request;
         if (c.encode_failure_attributes) try failure_mod.encodeAttributes(@TypeOf(coded), &coded, arena);
-        codec_pass.encodeMessageWithHeaderFields(@TypeOf(coded), &coded, c.codecs, arena, c.io, codec_context, header_fields) catch |err| {
+        const encoded_payloads = if (comptime carriesSchedule(@TypeOf(coded)))
+            c.codeScheduleMessage(@TypeOf(coded), &coded, arena, codec_context, header_fields, .encode)
+        else
+            codec_pass.encodeMessageWithHeaderFields(@TypeOf(coded), &coded, c.codecs, arena, c.io, codec_context, header_fields);
+        encoded_payloads catch |err| {
             if (err == error.CodecFailed) c.sdkLog().print(.warn, "{s} failed: encoding its payloads with the client's codecs failed", .{method});
             return err;
         };
@@ -3643,7 +3802,7 @@ pub const Client = struct {
         coded.encode(&encoded.writer, arena) catch return error.OutOfMemory;
         var failure: ?bridge.Connection.RpcFailure = null;
         defer if (failure) |f| f.deinit(c.gpa);
-        const call_options = c.callOptions(callRetries(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
+        const call_options = c.callOptions(true, noRetryOn(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
         // A failed first connection was logged by `currentConnection`.
         const connection = c.acquireConnection() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -3696,9 +3855,12 @@ pub const Client = struct {
         /// For a GetWorkflowExecutionHistory call, the contexts collected from the pages of
         /// the same history read before this one.
         history: ?*HistoryContexts = null,
-        /// The workflow type and activity type of a `...ById` activity call, whose request
-        /// has no field for them. Empty leaves what the request's fields give.
+        /// The identity of a call whose request has no field for it: the workflow and
+        /// activity types of a `...ById` activity call, what a task token names, and a
+        /// schedule action's workflow ID and type. Empty leaves what the request's fields give.
+        workflow_id: []const u8 = "",
         workflow_type: []const u8 = "",
+        activity_id: []const u8 = "",
         activity_type: []const u8 = "",
     };
 
@@ -3803,6 +3965,7 @@ pub const Client = struct {
             for (own.items) |o| response.pending_nexus_operations.items[o.index] = o.operation;
             return;
         }
+        if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
         return converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
     }
 
@@ -4255,12 +4418,12 @@ pub const RpcOptions = struct {
     /// gRPC binary headers sent with each call: names end in "-bin", and values are any
     /// bytes (gRPC sends them base64-encoded).
     binary_metadata: []const bridge.bytes.MetadataEntry = &.{},
-    /// Whether sdk-core retries a call that fails with a retryable status, with the
-    /// connection's retry policy (`Options.retry`). Null keeps each call's own choice: the
-    /// client's operations retry (a workflow reset does not), and `Client.callService` makes
-    /// one attempt. Set, it replaces that choice for every call made with these options:
-    /// `true` makes a workflow reset retry too, which can reset the workflow twice when the
-    /// transport fails after the server applied the first attempt.
+    /// Whether a call that fails with a retryable status is retried, with the connection's
+    /// retry policy (`Options.retry`). Null keeps each call's own choice: the client's
+    /// operations retry, and `Client.callService` makes one attempt. Set, it replaces that
+    /// choice for every call made with these options. A workflow reset that is retried is
+    /// retried only after RESOURCE_EXHAUSTED, the server's refusal: after any other failure
+    /// the server may have applied it, and a second attempt would reset the workflow again.
     retry: ?bool = null,
     /// Set to the error a client interceptor refused a call of this view with
     /// (`interceptor.ClientCall.refuse`); the call itself returns `error.RpcFailed`. Never
@@ -4601,7 +4764,8 @@ pub const ResetError = error{
     Canceled,
     /// The server refused, such as an event ID that isn't at a workflow task's boundary or
     /// is beyond the history; logged as a warning with its reason. Also a transport failure,
-    /// which isn't retried: the reset may have happened (see `Client.resetWorkflow`).
+    /// which isn't retried: the reset may have happened (see `Client.resetWorkflow`). Also
+    /// RESOURCE_EXHAUSTED once the retries `Options.retry` allows ran out.
     RpcFailed,
     /// No such workflow or run.
     NotFound,
@@ -6103,7 +6267,7 @@ pub const ScheduleHandle = struct {
             else => |e| return e,
         };
         const stored_header = startHeader(response.schedule);
-        converter.decodeMessage(wfs.DescribeScheduleResponse, &response, c.codecs, a, c.io, &.{ .namespace = c.namespace }) catch |err| {
+        c.codeScheduleMessage(wfs.DescribeScheduleResponse, &response, a, &.{ .namespace = c.namespace }, &.{}, .decode) catch |err| {
             if (err == error.CodecFailed) c.sdkLog().print(.warn, "DescribeSchedule failed: decoding the response's payloads with the client's codecs failed", .{});
             return err;
         };
@@ -6115,12 +6279,24 @@ pub const ScheduleHandle = struct {
         const lifted_header = description.schedule.action.start_workflow.header.fields;
         const changes: schedule.Update = (try f(context, a, &description)) orelse return;
         var sent = try changes.schedule.toProto(a, description.raw.schedule);
+        // A field stored encoded was encoded with the action's identity. When the update keeps
+        // it, the field goes back as stored; when it changes it, the field is encoded again
+        // with the new identity, which the next describe decodes it with.
+        var stored_identity: converter.Context = .{};
+        var sent_identity: converter.Context = .{};
+        Client.scheduleIdentity(response.schedule, &stored_identity);
+        Client.scheduleIdentity(sent, &sent_identity);
+        const same_identity = std.mem.eql(u8, stored_identity.workflow_id, sent_identity.workflow_id) and
+            std.mem.eql(u8, stored_identity.workflow_type, sent_identity.workflow_type);
+        const header_fields: []const []const u8 = if (same_identity) &.{} else try described.encodedKeys(a);
         if (sent.action) |*action| if (action.start_workflow) |*sw| {
             // An action header left as described sends `raw`'s, which the callback may have
             // changed in place.
             const header = changes.schedule.action.start_workflow.header.fields;
             if (header.len == lifted_header.len and (header.len == 0 or header.ptr == lifted_header.ptr)) sw.header = startHeader(description.raw.schedule);
-            if (sw.header) |hd| sw.header = try described.restore(a, hd);
+            if (same_identity) if (sw.header) |hd| {
+                sw.header = try described.restore(a, hd);
+            };
         };
         var memo: ?proto.temporal.api.common.v1.Memo = null;
         if (changes.memo) |fields| {
@@ -6130,7 +6306,7 @@ pub const ScheduleHandle = struct {
             memo = m;
         }
         var status: ?Client.RpcStatus = null;
-        _ = c.rpcWithStatus(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
+        _ = c.rpcCallCoded(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
             .namespace = c.namespace,
             .schedule_id = h.id,
             .schedule = sent,
@@ -6139,7 +6315,7 @@ pub const ScheduleHandle = struct {
             .request_id = try uuid(a, c.io),
             .search_attributes = if (changes.search_attributes) |updates| try search_attributes.toProto(a, updates, .start) else null,
             .memo = memo,
-        }, a, &status) catch |err| return updateError(c.sdkLog(), err, status, h.id);
+        }, a, &status, null, null, header_fields, .decode, .{}) catch |err| return updateError(c.sdkLog(), err, status, h.id);
     }
 
     /// Maps a failed UpdateSchedule: a stale conflict token is `error.ScheduleConflict`;
@@ -6198,6 +6374,29 @@ pub const ScheduleHandle = struct {
                 if (std.mem.eql(u8, d.key, e.key) and std.mem.eql(u8, s.key, e.key) and std.mem.eql(u8, dv, bytes)) return s;
             }
             return e;
+        }
+
+        /// The keys of the fields that were stored encoded (stored and described differ),
+        /// sorted, without repeats.
+        fn encodedKeys(h: StoredHeader, a: Allocator) error{OutOfMemory}![]const []const u8 {
+            var keys: std.ArrayList([]const u8) = .empty;
+            for (h.described, h.stored) |d, s| {
+                const stored_bytes: ?[]const u8 = if (s.value) |v| try serialized(a, v) else null;
+                const same = if (d.value) |dv| (if (stored_bytes) |sv| std.mem.eql(u8, dv, sv) else false) else stored_bytes == null;
+                if (!same) try keys.append(a, d.key);
+            }
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            var n: usize = 0;
+            for (keys.items) |k| {
+                if (n > 0 and std.mem.eql(u8, keys.items[n - 1], k)) continue;
+                keys.items[n] = k;
+                n += 1;
+            }
+            return keys.items[0..n];
         }
 
         fn serialized(a: Allocator, p: converter.Payload) error{OutOfMemory}![]const u8 {
@@ -8996,6 +9195,38 @@ test "default options send what the client always sent" {
     }
 }
 
+fn noPayloads(_: *anyopaque, _: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+    return @constCast(payloads);
+}
+
+fn noPayloadsWithContext(_: *anyopaque, _: Allocator, _: Io, _: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+    return @constCast(payloads);
+}
+
+test "Options.codecs rejects a codec that cannot encode or cannot decode" {
+    var r: Rejection = .{};
+    const plain: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encode = noPayloads, .decode = noPayloads } };
+    const context_only: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = noPayloadsWithContext, .decodeWithContext = noPayloadsWithContext } };
+    const mixed: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encode = noPayloads, .decodeWithContext = noPayloadsWithContext } };
+    const no_encode: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .decode = noPayloads, .decodeWithContext = noPayloadsWithContext } };
+    const no_decode: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = noPayloadsWithContext } };
+    const neither: converter.PayloadCodec = .{ .ptr = undefined, .vtable = &.{} };
+    try codecsRejection(&.{ plain, context_only, mixed }, &r);
+    try expectRejected(codecsRejection(&.{ plain, no_encode }, &r), &r, "Options.codecs[1] sets neither encode nor encodeWithContext");
+    try expectRejected(codecsRejection(&.{no_decode}, &r), &r, "Options.codecs[0] sets neither decode nor decodeWithContext");
+    try expectRejected(codecsRejection(&.{ context_only, mixed, neither }, &r), &r, "Options.codecs[2] sets neither encode nor encodeWithContext");
+
+    // Client.init and Client.connect reject it before connecting, and log why.
+    var sink: @import("worker/test_support.zig").RecordingSink = .{};
+    defer sink.deinit();
+    try testing.expectError(error.InvalidOptions, Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .codecs = &.{no_decode} }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "creating a client for 127.0.0.1:1 failed: Options.codecs[0] sets neither decode nor decodeWithContext", &.{}));
+    try testing.expectError(error.InvalidOptions, Client.connect(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .codecs = &.{neither} }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "connecting to 127.0.0.1:1 failed: Options.codecs[0] sets neither encode nor encodeWithContext", &.{}));
+    var ok = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = &.{context_only} });
+    ok.close();
+}
+
 test "Options.worker_heartbeat_interval reaches the client's sdk-core runtime" {
     const cases = [_]struct { interval: ?Duration, ms: u64 }{
         .{ .interval = .zero, .ms = 0 },
@@ -9100,10 +9331,15 @@ test "calls that wait on the server get no rpc timeout" {
     try testing.expectEqual(t, Client.callTimeoutMs(wfs.StartWorkflowExecutionRequest, "StartWorkflowExecution", &.{}, t));
 }
 
-test "a reset is sent once; other calls are retried" {
-    try testing.expect(!Client.callRetries("ResetWorkflowExecution"));
+test "a reset is retried only after the server's rate limiting; other calls are left to sdk-core" {
+    const reset = Client.noRetryOn("ResetWorkflowExecution").?;
+    try testing.expect(!reset(8, "namespace rate limit exceeded"));
+    try testing.expect(reset(8, "grpc: received message larger than max (5000 vs. 4000)"));
+    try testing.expect(reset(8, "grpc: message after decompression larger than max (5000 vs. 4000)"));
+    try testing.expect(reset(8, "grpc: received message after decompression larger than max (5000 vs. 4000)"));
+    for ([_]u32{ 0, 1, 2, 4, 10, 11, 13, 14, 15 }) |status| try testing.expect(reset(status, ""));
     inline for ([_][]const u8{ "StartWorkflowExecution", "TerminateWorkflowExecution", "UpdateWorkflowExecutionOptions", "SignalWorkflowExecution" }) |method| {
-        try testing.expect(Client.callRetries(method));
+        try testing.expect(Client.noRetryOn(method) == null);
     }
 }
 
@@ -10398,6 +10634,125 @@ const TypedTagged = struct {
         return .{};
     }
 };
+
+/// A task token as the server writes one (`temporal.server.api.token.v1.Task`): the
+/// namespace ID (1), workflow ID (2), run ID (3), scheduled event ID (4, a varint), activity ID
+/// (6), workflow type (7) and activity type (8). Field 8 is written before 7, as the format allows.
+fn testTaskToken(a: Allocator) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const strings = [_]struct { u8, []const u8 }{ .{ 1, "ns-id" }, .{ 2, "wf-tok" }, .{ 3, "run-1" }, .{ 6, "act-tok" }, .{ 8, "Charge" }, .{ 7, "Checkout" } };
+    for (strings, 0..) |f, i| {
+        try out.appendSlice(a, &.{ f[0] << 3 | 2, @intCast(f[1].len) });
+        try out.appendSlice(a, f[1]);
+        // The scheduled event ID 300, a two-byte varint, after the run ID.
+        if (i == 2) try out.appendSlice(a, &.{ 4 << 3, 0xac, 0x02 });
+    }
+    return out.items;
+}
+
+test "taskTokenContext reads the workflow and activity identity of a server task token, and nothing from any other token" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const token = try testTaskToken(a);
+    const t = Client.taskTokenContext(token);
+    try testing.expectEqualStrings("wf-tok", t.workflow_id);
+    try testing.expectEqualStrings("Checkout", t.workflow_type);
+    try testing.expectEqualStrings("act-tok", t.activity_id);
+    try testing.expectEqualStrings("Charge", t.activity_type);
+
+    // Fixed-width fields are skipped.
+    const fixed = try std.mem.concat(a, u8, &.{ &.{ 9 << 3 | 1, 1, 2, 3, 4, 5, 6, 7, 8, 10 << 3 | 5, 1, 2, 3, 4 }, token });
+    try testing.expectEqualStrings("wf-tok", Client.taskTokenContext(fixed).workflow_id);
+
+    const empty: Client.TokenIdentity = .{};
+    const bad = [_][]const u8{
+        "",
+        "token",
+        "\xff\xff\xff",
+        token[0 .. token.len - 1], // truncated inside the last field
+        &.{ 2 << 3 | 2, 50, 'a' }, // a length beyond the end
+        &.{ 2 << 3, 1 }, // the workflow ID as a varint
+        &.{ 7 << 3 | 2, 2, 0xc3, 0x28 }, // a workflow type that is not UTF-8
+        &.{ 0, 1 }, // field number 0
+        &.{ 9 << 3 | 3, 0 }, // a group
+        &.{ 9 << 3 | 1, 1, 2 }, // a fixed64 cut short
+        &.{ 9 << 3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 }, // an 11-byte varint
+    };
+    for (bad) |b| try testing.expectEqualDeep(empty, Client.taskTokenContext(b));
+    // A good token followed by garbage gives nothing either.
+    try testing.expectEqualDeep(empty, Client.taskTokenContext(try std.mem.concat(a, u8, &.{ token, &.{0xff} })));
+}
+
+test "the task token activity calls give the converters and the codecs the identity a complete token carries, the namespace alone otherwise, and a Nexus context when set" {
+    // The failed connections are logged as warnings.
+    testing.log_level = .err;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const SeenFailure = struct {
+        var last: [96]u8 = undefined;
+        var len: usize = 0;
+        fn toFailure(_: *anyopaque, fa: Allocator, context: *const converter.Context, _: ?anyerror, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            const text = try TypedContextCodec.describeContext(fa, context);
+            @memcpy(last[0..text.len], text);
+            len = text.len;
+            return f;
+        }
+        fn fromFailure(_: *anyopaque, _: Allocator, _: *const converter.Context, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            return f;
+        }
+    };
+    var recording: TypedContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{recording.codec()};
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .namespace = "ns",
+        .codecs = &codecs,
+        .failure_converter = .{ .ptr = undefined, .vtable = &.{ .toFailure = SeenFailure.toFailure, .fromFailure = SeenFailure.fromFailure } },
+    });
+    defer c.close();
+    const token = try testTaskToken(a);
+    const tagged: TypedTagged = .{};
+    const full = "ns/wf-tok/Checkout/Charge/act-tok";
+
+    try testing.expectError(error.RpcFailed, c.completeActivity(token, tagged));
+    try testing.expectError(error.RpcFailed, c.reportActivityCancellation(token, tagged));
+    try testing.expect(c.recordActivityHeartbeat(token, tagged) == error.RpcFailed);
+    try testing.expectEqual(@as(usize, 3), recording.calls.items.len);
+    // The codecs got the context the converter hook got.
+    for (recording.calls.items) |call| try testing.expectEqualStrings(full ++ " \"" ++ full ++ "\"", call);
+    recording.calls.clearRetainingCapacity();
+    try testing.expectError(error.RpcFailed, c.failActivity(token, .{ .message = "no" }));
+    try testing.expectEqualStrings(full, SeenFailure.last[0..SeenFailure.len]);
+    try testing.expectEqual(@as(usize, 0), recording.calls.items.len);
+
+    // A Nexus context still wins over the token.
+    const n: converter.NexusContext = .{ .endpoint = "ep", .service = "svc", .operation = "op" };
+    try testing.expectError(error.RpcFailed, c.completeActivityWithOptions(token, tagged, .{ .nexus_context = n }));
+    try testing.expectError(error.RpcFailed, c.failActivityWithOptions(token, .{ .message = "no" }, .{ .nexus_context = n }));
+    const with_nexus = "ns//// nexus=ep/svc/op";
+    try testing.expectEqualStrings(with_nexus ++ " \"" ++ with_nexus ++ "\"", recording.calls.items[0]);
+    try testing.expectEqualStrings(with_nexus, SeenFailure.last[0..SeenFailure.len]);
+    recording.calls.clearRetainingCapacity();
+
+    // A token without the workflow type, as current servers write it, or without the workflow
+    // ID, as a standalone activity's: the namespace alone, not a partial identity.
+    for ([_][]const u8{ &.{ 2 << 3 | 2, 2, 'w', 'f', 6 << 3 | 2, 1, '1', 8 << 3 | 2, 3, 'A', 'c', 't' }, &.{ 6 << 3 | 2, 1, '1', 8 << 3 | 2, 3, 'A', 'c', 't' } }) |partial| {
+        try testing.expectError(error.RpcFailed, c.completeActivity(partial, tagged));
+        try testing.expectError(error.RpcFailed, c.failActivity(partial, .{ .message = "no" }));
+        try testing.expectEqualStrings("ns//// \"ns////\"", recording.calls.items[0]);
+        try testing.expectEqualStrings("ns////", SeenFailure.last[0..SeenFailure.len]);
+        recording.calls.clearRetainingCapacity();
+    }
+
+    // A token that isn't the server's format: the namespace alone.
+    try testing.expectError(error.RpcFailed, c.completeActivity("opaque-token", tagged));
+    try testing.expectError(error.RpcFailed, c.failActivity("opaque-token", .{ .message = "no" }));
+    try testing.expectEqualStrings("ns//// \"ns////\"", recording.calls.items[0]);
+    try testing.expectEqualStrings("ns////", SeenFailure.last[0..SeenFailure.len]);
+}
 
 test "the by-ID activity calls give the converters and the codecs the workflow and activity types the ID names, unless a Nexus context is set" {
     // The failed connections are logged as warnings.
