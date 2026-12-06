@@ -1858,3 +1858,44 @@ test "a heartbeat whose send failed in external storage is sent again when its w
     try expectCanceled(try s.h.recorder.completion(1), "token-1", "activity canceled: canceled");
     try testing.expectEqual(1, s.h.recorder.heartbeats.items.len);
 }
+
+/// A pass-through codec that fails to encode any payload holding "unencodable".
+const ResultRefusingCodec = struct {
+    fn codec() converter.PayloadCodec {
+        return .{ .ptr = undefined, .vtable = &.{ .encode = encode, .decode = pass } };
+    }
+
+    fn encode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "unencodable") != null) return error.CodecFailed;
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn pass(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    /// Heartbeats a burst in one window, then returns a result the codec refuses.
+    fn burstThenUnencodable(c: *activity.Context) ![]const u8 {
+        Bursts.burst(c);
+        return "unencodable result";
+    }
+    const BurstThenUnencodable = activity.Def("BurstThenUnencodable", burstThenUnencodable);
+};
+
+test "an attempt whose result can't be encoded after a burst of heartbeats hands its latest details over before the failure" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try h.activities.put(h.arena.allocator(), ResultRefusingCodec.BurstThenUnencodable.activity_name, ResultRefusingCodec.BurstThenUnencodable.registered);
+    const codecs = [_]converter.PayloadCodec{ResultRefusingCodec.codec()};
+    h.runner.options.codecs = &codecs;
+    const start = try h.start("token-1", ResultRefusingCodec.BurstThenUnencodable);
+    h.queue.receive(start.task());
+    h.queue.drain();
+    // The attempt ends as a failure, which carries the last details the link was handed, so
+    // the latest must reach the link before it, as for an activity that fails itself.
+    _ = try expectFailed(try h.recorder.completion(1), "token-1", "PayloadCodecFailed", false);
+    const before = h.recorder.heartbeats_before.items[0];
+    try testing.expect(before >= 1);
+    try Bursts.expectDetail(null, h.recorder.heartbeats.items[before - 1], Bursts.last_beat);
+}
