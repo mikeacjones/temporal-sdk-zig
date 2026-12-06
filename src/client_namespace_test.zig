@@ -44,7 +44,9 @@ test "a client for another namespace shares the runtime and the connection and c
     var recorder: bridge.metric.TestRecorder = .init(testing.allocator);
     defer recorder.deinit();
     var marker: u8 = 0;
-    var codecs: [1]converter.PayloadCodec = undefined;
+    // Client.init checks each codec's vtable (PayloadCodec.isComplete), so this one is real.
+    const zlib: converter.ZlibCodec = .{};
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
     var propagators: [1]propagation.ContextPropagator = undefined;
     var client_interceptors: [1]interceptor.Client = undefined;
     var worker_interceptors: [1]interceptor.Worker = undefined;

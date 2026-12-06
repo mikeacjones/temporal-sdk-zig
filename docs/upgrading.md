@@ -63,3 +63,21 @@ defer client.releaseConnection(conn);
 // ... another thread, or later code, calls client.reconnect(...)
 const bytes = try conn.call(gpa, io, .workflow, "GetSystemInfo", "", .{}, null);
 ```
+
+### `PayloadCodec.VTable.encode` and `decode` are optional
+
+`converter.PayloadCodec.VTable.encode` and `decode` are optional function pointers, so a codec can set only `encodeWithContext` and `decodeWithContext`. Vtable initializers such as `.{ .encode = encode, .decode = decode }` compile unchanged. Code that called the vtable's fields directly no longer compiles: call the codec's methods, which also fall back to the other form when one is not set.
+
+Before:
+
+```zig
+const encoded = try codec.vtable.encode(codec.ptr, arena, io, payloads);
+```
+
+After:
+
+```zig
+const encoded = try codec.encode(arena, io, payloads);
+```
+
+A codec that only delegated its plain functions to the context ones can drop them: without `encode`, `PayloadCodec.encode` calls `encodeWithContext` with an empty `converter.Context`, and the same for `decode`. `Client.connect` and `Client.init` return `error.InvalidOptions` for a codec in `Options.codecs` that sets neither `encode` nor `encodeWithContext`, or neither `decode` nor `decodeWithContext`.

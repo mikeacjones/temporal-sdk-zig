@@ -34,7 +34,7 @@ pub const HandleError = error{ OutOfMemory, Canceled, ReadFailed, WriteFailed, H
 /// paths, and 405 for other methods. Borrows `codecs`; safe to use from several threads at
 /// once, as the codecs are.
 pub const CodecHandler = struct {
-    codecs: []const codec.PayloadCodec,
+    codecs: []const converter.PayloadCodec,
     options: CodecHandlerOptions,
 
     /// Answers one request received from a `std.http.Server`. Request and response memory
@@ -97,7 +97,7 @@ pub const CodecHandler = struct {
 };
 
 /// A handler that serves `codecs` (borrowed) over HTTP; see `CodecHandler`.
-pub fn codecHandler(codecs: []const codec.PayloadCodec, options: CodecHandlerOptions) CodecHandler {
+pub fn codecHandler(codecs: []const converter.PayloadCodec, options: CodecHandlerOptions) CodecHandler {
     return .{ .codecs = codecs, .options = options };
 }
 
@@ -174,4 +174,60 @@ test "the codec handler answers preflight, unknown paths, and bad bodies" {
     const no_cors = codecHandler(&.{}, .{});
     const plain = try exchange(no_cors, a, try post(a, "/encode", "{\"payloads\":[]}"));
     try testing.expect(std.mem.indexOf(u8, plain, "access-control") == null);
+}
+
+/// Encodes by tagging each payload with the context's workflow ID; sets only the context
+/// entries, so the handler reaches it through `PayloadCodec.encode` with an empty context.
+const ContextOnlyCodec = struct {
+    fn codec() converter.PayloadCodec {
+        return .{ .ptr = undefined, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+    }
+
+    fn encode(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.dupe(converter.Payload, payloads);
+        for (out) |*p| {
+            var metadata = try p.metadata.clone(arena);
+            try metadata.append(arena, .{ .key = "test-workflow-id", .value = try std.fmt.allocPrint(arena, "<{s}>", .{context.workflow_id}) });
+            p.metadata = metadata;
+        }
+        return out;
+    }
+
+    fn decode(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const out = try arena.dupe(converter.Payload, payloads);
+        for (out) |*p| {
+            var metadata: std.ArrayList(converter.Payload.MetadataEntry) = .empty;
+            for (p.metadata.items) |m| {
+                if (!std.mem.eql(u8, m.key, "test-workflow-id")) {
+                    try metadata.append(arena, m);
+                } else if (!std.mem.eql(u8, m.value, try std.fmt.allocPrint(arena, "<{s}>", .{context.workflow_id}))) return error.CodecFailed;
+            }
+            p.metadata = metadata;
+        }
+        return out;
+    }
+};
+
+test "the codec handler serves a codec that sets only the context entries" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = codecHandler(&.{ContextOnlyCodec.codec()}, .{});
+
+    var original: Payloads = .{};
+    try original.payloads.append(a, try converter.toPayload(a, @as([]const u8, "hello")));
+    const encoded = try exchange(h, a, try post(a, "/encode", try protojson.encode(a, original)));
+    try testing.expect(std.mem.startsWith(u8, encoded, "HTTP/1.1 200 OK\r\n"));
+    const encoded_list = (try protojson.decode(Payloads, a, bodyOf(encoded))).payloads.items;
+    var tag: ?[]const u8 = null;
+    for (encoded_list[0].metadata.items) |m| if (std.mem.eql(u8, m.key, "test-workflow-id")) {
+        tag = m.value;
+    };
+    try testing.expectEqualStrings("<>", tag.?);
+
+    const decoded = try exchange(h, a, try post(a, "/decode", bodyOf(encoded)));
+    try testing.expect(std.mem.startsWith(u8, decoded, "HTTP/1.1 200 OK\r\n"));
+    const decoded_list = (try protojson.decode(Payloads, a, bodyOf(decoded))).payloads.items;
+    try testing.expectEqual(@as(usize, 1), decoded_list[0].metadata.items.len);
+    try testing.expectEqualStrings("hello", try converter.fromPayload([]const u8, a, decoded_list[0]));
 }

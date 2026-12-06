@@ -53,6 +53,24 @@ test "converter: values round-trip through payloads" {
     try testing.expectEqualStrings("json/protobuf", converter.encodingOf(proto_json).?);
 }
 
+test "converter: a RawValue passes a payload through unconverted" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // example: converter-raw-value
+    // A payload in an encoding this converter doesn't know, from another SDK or a tool.
+    var payload = try converter.payloadWithEncoding(arena, "binary/custom", &.{ 0x00, 0xff });
+    try payload.metadata.append(arena, .{ .key = "trace", .value = "t-1" });
+
+    const sent = try converter.toPayload(arena, converter.RawValue{ .payload = payload }); // as it is
+    const received = try converter.fromPayload(converter.RawValue, arena, sent); // a copy, as received
+    try testing.expectEqualStrings("binary/custom", converter.encodingOf(received.payload).?);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0xff }, received.payload.data);
+    // end-example
+    try testing.expectEqual(payload.data.ptr, sent.data.ptr);
+}
+
 // example: converter-context-hooks
 /// Records the workflow it was sent for, and refuses to decode for another.
 const Ticket = struct {
@@ -172,8 +190,6 @@ const EndpointKeyCodec = struct {
 
     fn codec(c: *const EndpointKeyCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(c), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -207,14 +223,6 @@ const EndpointKeyCodec = struct {
             if (!std.mem.eql(u8, key, keyFor(context))) return error.CodecFailed;
         }
         return out;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
-    }
-
-    fn decode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return decodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 };
 // end-example

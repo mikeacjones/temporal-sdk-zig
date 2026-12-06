@@ -198,7 +198,7 @@ fn readRun(ctx: *activity.Context, workflow_id: []const u8, run_id: []const u8) 
     const options: client_mod.StartWorkflowOptions = .{
         .id = workflow_id,
         .task_queue = if (started.task_queue) |q| q.name else "",
-        .task_timeout = if (started.workflow_task_timeout) |t| .fromNanoseconds(@as(i96, t.seconds) * std.time.ns_per_s + t.nanos) else null,
+        .task_timeout = temporal.converter.durationFromProto(started.workflow_task_timeout),
     };
 
     var trips: std.ArrayList(trip_workflow.TripEvent) = .empty;

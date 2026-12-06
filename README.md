@@ -348,7 +348,7 @@ Notes:
 - Every call made through the view sends its options: workflow start, signal, query, update, describe, list and count, cancel, terminate and reset, history, schedules, worker deployments, standalone activities, asynchronous activity completion and heartbeats, `checkHealth`, `callService`, and the calls of the handles and iterators the view returns.
 - A view is for single calls: build workers on the client, not on a view. A worker built on a view keeps the view, so `ctx.client()` in its activities and Nexus handlers returns the view and their calls send its timeout and metadata; on a client from `Client.init` that hasn't connected yet, the worker's first connection waits only as long as the view's timeout.
 - `RpcOptions.timeout` replaces `Options.rpc_timeout` for each call (null keeps it). A query (`queryWorkflow` and its variants) that runs out returns `error.DeadlineExceeded`, unlogged, so a query that no worker answered in time can be told apart from other failures; a `callService` call that runs out returns `error.DeadlineExceeded` too, logged as a warning unless its `failure` is given; any other call that runs out fails with `error.RpcFailed`, logged with gRPC status 1 ("Timeout expired") or 4 (DEADLINE_EXCEEDED). As with `rpc_timeout`, calls that long-poll aren't limited by it: waiting for a workflow's or an activity's result with `get`, for an update to reach its stage or its outcome, and following history with `wait_new_event`. Cancel the calling task to stop those.
-- `RpcOptions.retry`, when set, decides for every call through the view whether sdk-core retries it with the connection's retry policy (`Options.retry`). Null keeps each call's own choice: the client's operations retry, a workflow reset and `callService` don't. `retry = true` makes a reset retry too, which can reset the workflow twice.
+- `RpcOptions.retry`, when set, decides for every call through the view whether it is retried with the connection's retry policy (`Options.retry`). Null keeps each call's own choice: the client's operations retry and `callService` doesn't. A workflow reset is retried only after RESOURCE_EXHAUSTED, even with `retry = true`, and `retry = false` sends it once.
 - `metadata` (ASCII) and `binary_metadata` (names ending in `-bin`, any bytes) are sent along with `Options.headers` and the API key, the long-polls included; for a name in both, the view's value is sent, and an `authorization` entry replaces the API key's. `withRpcOptions` returns `error.InvalidOptions`, logged, for a timeout that isn't positive or a name or value gRPC can't send.
 - The view borrows the client and the options' slices, which must outlive it and the handles it returns. It owns nothing: `close` on it does nothing. `forNamespace` on a view returns a full client without the view's options; a view of a client from `forNamespace` works in that client's namespace.
 
@@ -769,7 +769,7 @@ Notes:
 - A running base run ends terminated, as does the workflow's current run; a closed base run stays as it was. `WorkflowRun.get` on a handle that names the base run's ID, such as one `executeWorkflow` returned, doesn't follow the reset: it returns `error.WorkflowTerminated` (or the run's own result if it had closed). A handle made with an empty run ID reads the latest run when `get` runs, so it gets the new run's result.
 - Signals, updates, and Nexus events recorded after the reset point are reapplied to the new run unless `ResetOptions.reapply_exclude` excludes them. Don't rely on `request_id` to deduplicate: a repeated request may reset again.
 - `ResetOptions.post_reset_operations` are applied by the server to the new run, in order, as part of the reset. Each is a `WorkflowExecutionOptionsChanges` that must change something, or the reset is `error.InvalidOptions`. A change the server refuses, such as a pin to a version no worker has polled with, fails the reset with `error.RpcFailed`. There is no post-reset signal: no server release applies one, so signal the new run after `resetWorkflow` returns.
-- A reset is sent once, without the automatic retries other calls get, unless it is made through a view whose `RpcOptions.retry` is `true`, which retries it and can reset twice. The calls a target makes before it are ordinary calls and retry. A transport failure of the reset is `error.RpcFailed` too, and after it the reset may or may not have happened: before resetting again, describe the base run, whose `raw.workflow_extended_info.reset_run_id` names the new run once it has been reset.
+- A reset is retried with the connection's retry policy only after RESOURCE_EXHAUSTED, the server's refusal under load, which says it was not applied; after any other failure, UNAVAILABLE included, it is sent once, since the server may have applied it and does not deduplicate resets. A view whose `RpcOptions.retry` is `false` sends it once in every case. The calls a target makes before it are ordinary calls and retry. A transport failure of the reset is `error.RpcFailed` too, and after it the reset may or may not have happened: before resetting again, describe the base run, whose `raw.workflow_extended_info.reset_run_id` names the new run once it has been reset.
 - In `WorkflowExecutionOptionsChanges`, `null` leaves an option as it is, `.remove` clears the override, and `.set` replaces it; changing nothing is `error.InvalidOptions`. A pin (`.set = .{ .pinned = version }`) needs a worker of that version to have polled the workflow's task queue, or it is `error.RpcFailed`; auto-upgrade needs none. A closed workflow is `error.NotFound`.
 - `priority` replaces the workflow's priority and fairness as a whole, and `.{}` puts them back to the server's defaults. It needs server 1.30 or later. `WorkflowExecutionOptions.priority` reads it back, null when every field is at its default.
 - The server's refusals are logged as warnings with its reason.
@@ -2172,6 +2172,24 @@ Notes:
 - `fromPayload` returns `error.UnknownEncoding` for a payload with no `encoding` or with one the converter doesn't handle, which for a protobuf message type is anything but `binary/null` and the two protobuf encodings.
 - It returns `error.InvalidPayload` for `binary/null` into a type that isn't `void` or optional, `binary/plain` into anything but `converter.Bytes` or a byte slice, and JSON or protobuf data that doesn't parse as the type.
 
+`converter.RawValue` holds a payload that should travel unconverted, such as one in an encoding only the other end understands. As a workflow, activity, signal, query or update argument or result, encoding sends its `payload` as it is, with no JSON step, and decoding keeps the payload as it arrived, whatever its encoding, or none; payload codecs still apply on the wire.
+
+<!-- example: converter-raw-value -->
+```zig
+// A payload in an encoding this converter doesn't know, from another SDK or a tool.
+var payload = try converter.payloadWithEncoding(arena, "binary/custom", &.{ 0x00, 0xff });
+try payload.metadata.append(arena, .{ .key = "trace", .value = "t-1" });
+
+const sent = try converter.toPayload(arena, converter.RawValue{ .payload = payload }); // as it is
+const received = try converter.fromPayload(converter.RawValue, arena, sent); // a copy, as received
+try testing.expectEqualStrings("binary/custom", converter.encodingOf(received.payload).?);
+try testing.expectEqualSlices(u8, &.{ 0x00, 0xff }, received.payload.data);
+```
+
+- Encoding borrows: the payload sent is `payload` itself, its metadata and data included, not a copy. On a client it must stay valid until the call returns. In workflow code the commands are sent after the workflow yields, so it must live as long as the run: allocate it with `ctx.allocator()`, or pass on a `RawValue` the run received. Decoding copies the metadata and data into the arena passed in, as for other decoded values.
+- `?converter.RawValue` decodes a `binary/null` payload as null and any other as a value.
+- Only an argument or a result is passed through. A `RawValue` inside a struct or another value is not supported: it is written as JSON of the payload's internals and does not decode back.
+
 A type that needs to know what its value is for, such as one that picks its encoding by namespace or by workflow, declares `toPayloadWithContext` and `fromPayloadWithContext` instead. They receive a `converter.Context`: the namespace, the workflow ID and type, for an activity's values the activity type and ID, and the propagated values, which is also what payload codecs receive.
 
 <!-- example: converter-context-hooks -->
@@ -2247,6 +2265,8 @@ Notes:
 - `decode` accepts an enum by full name, by number, or by the short name older exports write (`Normal`, `WorkflowExecutionStarted`). Fields the type doesn't know are skipped, and an enum name that matches no value decodes as zero. Anything else that doesn't parse is `error.InvalidProtoJson`.
 - The result lives in the arena passed in and borrows nothing from the text. Messages inside a `google.protobuf.Any` keep their bytes-map values as base64 text and their short enum names unresolved.
 
+Durations and times in protobuf messages, such as a history event's `workflow_task_timeout` or `event_time`, are `google.protobuf.Duration` and `google.protobuf.Timestamp`. `converter.durationFromProto` and `converter.timestampFromProto` return them as `std.Io.Duration` and `std.Io.Timestamp`, exactly and without failing; `converter.durationToProto` and `converter.timestampToProto` go the other way and return `error.OutOfRange` for a value beyond protobuf's range (about ±10,000 years, and 0001-01-01 to 9999-12-31). Each passes null through.
+
 #### Payload codecs
 
 A `converter.PayloadCodec` transforms payloads after encoding and before decoding, to compress or encrypt them. Set codecs with `client.Options.codecs`; the client and every worker on it apply them. `converter.ZlibCodec` compresses each payload that compression makes smaller and leaves the others as they were, unless `always_encode` is set.
@@ -2273,6 +2293,7 @@ Notes:
 - A codec returns as many payloads as it was given and passes through payloads it didn't encode. It runs on many threads at once, never in workflow code.
 - Header fields skip the codecs on the way out unless the propagator that writes them sets `encode_fields` (see [Context propagation](#context-propagation)); fields an interceptor or other code writes into a header are sent as written. On the way in every header field goes through the codecs' decode, so a codec's `decode` must return a payload it didn't encode unchanged: a codec that fails on one fails the workflow task, activity task, or client call that carries it.
 - `encodeWithContext` and `decodeWithContext` give a codec the call's `converter.Context`: namespace, workflow, activity, Nexus operation, and propagated values. On the workflow's worker a codec gets the run's context, except for an activity's, local activity's or child's arguments and results, which carry the activity's type and ID or the child's workflow ID and type, as on the worker that runs it, and a Nexus operation's payloads (see the next paragraph). A signal to another workflow carries the target's workflow ID, and for a signal through a child's handle the child's type, as the receiving worker decodes it; a workflow's signal to its own workflow ID carries its own type too. Any other signal sent by workflow ID has an empty type, which the sender can't know.
+- A codec sets `encode` and `decode`, `encodeWithContext` and `decodeWithContext`, or both pairs. Without the plain entries, calls that have no context (the codec server's, `converter.encodePayloads`) reach the context ones with an empty `converter.Context`. `Client.connect` and `Client.init` reject a codec that sets neither form for a direction (`error.InvalidOptions`).
 - `converter.codecHandler(codecs, options)` serves `POST /encode` and `/decode` for the Temporal Web UI and CLI. It doesn't authenticate callers. A client or worker can call such a server with a [Remote codec client](#remote-codec-client).
 
 Experimental: a Nexus operation's payloads carry `converter.Context.nexus`, a `converter.NexusContext` with the endpoint the caller called through and the service and operation, so a codec can pick a key per endpoint. Both sides see the same context: the caller's operation input, summary, result and failure, and the handler's input, synchronous result and failure, carry `nexus` and the local namespace and propagated values, with the workflow and activity fields empty. The payload converter's context hooks and the failure converter get the same context.
@@ -2286,8 +2307,6 @@ const EndpointKeyCodec = struct {
 
     fn codec(c: *const EndpointKeyCodec) converter.PayloadCodec {
         return .{ .ptr = @constCast(c), .vtable = &.{
-            .encode = encode,
-            .decode = decode,
             .encodeWithContext = encodeWithContext,
             .decodeWithContext = decodeWithContext,
         } };
@@ -2321,14 +2340,6 @@ const EndpointKeyCodec = struct {
             if (!std.mem.eql(u8, key, keyFor(context))) return error.CodecFailed;
         }
         return out;
-    }
-
-    fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return encodeWithContext(ptr, arena, io, &.{}, payloads);
-    }
-
-    fn decode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        return decodeWithContext(ptr, arena, io, &.{}, payloads);
     }
 };
 ```
