@@ -670,8 +670,10 @@ pub const ParentClosePolicy = enum { terminate, abandon, request_cancel };
 /// sent as the longest one it can; a negative one is sent as it is.
 pub const ChildWorkflowOptions = struct {
     /// Empty generates a UUID from the workflow's seeded randomness, the same on replay.
+    /// Must be valid UTF-8: otherwise the future returns `error.InvalidOptions` (logged).
     id: []const u8 = "",
     /// Empty runs the child on the parent's task queue.
+    /// Must be valid UTF-8: otherwise the future returns `error.InvalidOptions` (logged).
     task_queue: []const u8 = "",
     /// Limits the child's whole chain of runs (retries, cron runs, continue-as-new).
     execution_timeout: ?Duration = null,
@@ -798,6 +800,7 @@ pub const InitialVersioningBehavior = enum {
 /// sent as the longest one it can; a negative one is sent as it is.
 pub const ContinueAsNewOptions = struct {
     /// Empty continues on this run's task queue.
+    /// Must be valid UTF-8: otherwise `continueAsNew` returns `error.InvalidOptions` (logged).
     task_queue: []const u8 = "",
     /// Limits the new run. Null keeps this run's run timeout.
     run_timeout: ?Duration = null,
@@ -1087,12 +1090,13 @@ pub const Context = struct {
     /// earlier request. The error from a signal handler fails the workflow and from an update
     /// handler rejects the update, like any other error.
     ///
-    /// `error.InvalidSearchAttribute` means `options.search_attributes` holds a value the
-    /// server can't index; the run doesn't continue as new. Any other error is one a workflow
-    /// outbound interceptor's `continueAsNew` returned, unchanged; no continue-as-new is
-    /// recorded then, so returning it fails the workflow (or the task, per
-    /// `workflow_task_failure_errors`) like any other error. On success the result is
-    /// `error.ContinueAsNew`.
+    /// `error.InvalidOptions` means `options.task_queue`, or the workflow type given by name
+    /// or by an interceptor, is not valid UTF-8; the worker logs which. `error.InvalidSearchAttribute`
+    /// means `options.search_attributes` holds a value the server can't index. Any other error
+    /// is one a workflow outbound interceptor's `continueAsNew` returned, unchanged. After any
+    /// of these no continue-as-new is recorded, so returning the error fails the workflow (or
+    /// the task, per `workflow_task_failure_errors`) like any other error. On success the
+    /// result is `error.ContinueAsNew`.
     pub fn continueAsNew(ctx: *Context, comptime Workflow: type, options: ContinueAsNewOptions, args: Workflow.Args) anyerror {
         if (ctx.instance.requestContinueAsNew(Workflow.workflow_name, options, args)) |_| return error.ContinueAsNew else |err| return err;
     }
@@ -1105,7 +1109,8 @@ pub const Context = struct {
     ///     return ctx.continueAsNewByName(ctx.info().workflow_type, .{}, .{ count + 1 });
     ///
     /// Return the error this gives back from the workflow function; everything else is as for
-    /// `continueAsNew`, and workflow outbound interceptors see both alike.
+    /// `continueAsNew`, and workflow outbound interceptors see both alike. A `workflow_type`
+    /// that is not valid UTF-8 returns `error.InvalidOptions` (logged).
     pub fn continueAsNewByName(ctx: *Context, workflow_type: []const u8, options: ContinueAsNewOptions, args: anytype) anyerror {
         const name = if (workflow_type.len == 0) ctx.info().workflow_type else workflow_type;
         if (ctx.instance.requestContinueAsNew(name, options, args)) |_| return error.ContinueAsNew else |err| return err;
@@ -1499,7 +1504,8 @@ pub const Context = struct {
     }
 
     /// Starts a child workflow by its type name, decoding its result as `Result`. `args` is a
-    /// tuple of argument values.
+    /// tuple of argument values. `workflow_type` must be non-empty and valid UTF-8: otherwise
+    /// the future returns `error.InvalidOptions` (logged) and no child is started.
     pub fn executeChildWorkflowByName(ctx: *Context, comptime Result: type, workflow_type: []const u8, options: ChildWorkflowOptions, args: anytype) ChildWorkflowFuture(Result) {
         return .{ .ctx = ctx, .state = ctx.instance.executeChildWorkflow(workflow_type, options, args).state };
     }
