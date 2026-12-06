@@ -2067,7 +2067,7 @@ const GreetingCard = workflow.Def("greeting_card", greetingCard);
 
 Notes:
 - `createSession` returns `error.SessionCreationFailed` when the session didn't open: no host took it within `creation_timeout`, or the host stopped or refused it as full (failure type `SessionWorkerFull`: a full host stops taking new sessions, so this comes mostly from `recreateSession`). Returning the error fails the workflow with the session's creation failure. A timeout that isn't positive returns `error.InvalidOptions` (logged), and canceling the waiting coroutine `error.Canceled`.
-- `max_concurrent_sessions` (1000, must be positive) bounds a host's open sessions; session activities get their own slot pool.
+- `max_concurrent_sessions` (1000, must be positive) bounds a host's open sessions, recreated ones included; session activities get their own slot pool. A host with no room polls the shared queue no more, so new sessions open on hosts with room. The one exception: a poll already waiting when recreated sessions filled the host may still take a new session and refuse it with `SessionWorkerFull`.
 - A session fails when its host stops, goes silent past `heartbeat_timeout`, or exceeds `execution_timeout`; activities scheduled in it then return `error.SessionFailed`.
 - `recreateSession` opens a new session on an earlier session's host, by its `info().task_queue`.
 

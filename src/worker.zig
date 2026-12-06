@@ -446,11 +446,14 @@ pub const SlotReservation = bridge.slot_supplier.Reservation;
 /// both pools' activities at once.
 pub const SessionWorkerOptions = struct {
     /// How many sessions this worker holds open at once, recreated ones included; must be
-    /// positive. A full worker stops taking new sessions from the shared queue, and refuses a
-    /// session recreated on its own queue with a non-retryable `SessionWorkerFull` failure.
+    /// positive. A full worker stops polling the shared queue for new sessions, so another
+    /// worker with room takes them, and refuses a session recreated on its own queue with a
+    /// non-retryable `SessionWorkerFull` failure.
     ///
-    /// Known limit: a worker filled by recreated sessions still takes new sessions from the
-    /// shared queue and refuses them the same way, even when another worker has room.
+    /// The worker takes a slot before it polls. A new session delivered to a poll already
+    /// waiting when recreated sessions filled the worker is still refused with
+    /// `SessionWorkerFull`; after that refusal the worker polls the shared queue no more until
+    /// it has room.
     ///
     /// `std.math.maxInt(usize)` means no limit; the host queue's slot count saturates.
     max_concurrent_sessions: usize = 1000,
@@ -984,9 +987,15 @@ pub const Worker = struct {
         var core_count: usize = 1;
         defer for (activity_cores[1..core_count]) |c| if (finalized) c.core.deinit() else w.freeUnpolledCore(c.core, c.task_queue, session_task_types);
         if (w.options.sessions) |o| {
-            host = try SessionHost.init(w, o.max_concurrent_sessions);
-            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, sessionSlots(activitySlotBase(w.options), o.max_concurrent_sessions)) |queue, slots| {
-                activity_cores[core_count] = .{ .task_queue = queue, .core = try w.createCore(created_on, sessionCoreOptions(core_options, queue, slots), &message) };
+            host = try SessionHost.init(w, o.max_concurrent_sessions, maxPollers(core_options.activity_task_pollers));
+            // The creation queue takes a slot only while the host has room for a session,
+            // recreated ones included; the host queue has a fixed pool.
+            const suppliers = [_]bridge.Worker.Options.SlotSupplier{
+                .{ .custom = host.?.slotSupplier() },
+                .{ .fixed = sessionSlots(activitySlotBase(w.options), o.max_concurrent_sessions)[1] },
+            };
+            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, suppliers) |queue, supplier| {
+                activity_cores[core_count] = .{ .task_queue = queue, .core = try w.createCore(created_on, sessionCoreOptions(core_options, queue, supplier), &message) };
                 core_count += 1;
             }
         }
@@ -1133,9 +1142,18 @@ pub const Worker = struct {
         for (cores) |other| other.core.initiateShutdown();
     }
 
+    /// The most polls `p` opens at once.
+    fn maxPollers(p: bridge.Worker.Options.PollerBehavior) usize {
+        return switch (p) {
+            .simple_maximum => |m| m,
+            .autoscaling => |a| a.maximum,
+        };
+    }
+
     /// The activity slots of the session queue and of the host queue, which runs session
     /// activities beside the main queue's own pool. Saturates, so "unlimited" counts can't
-    /// overflow; the bridge lowers them to what the core takes.
+    /// overflow; the bridge lowers them to what the core takes. The session queue's count is
+    /// the host's cap, which its custom supplier (`SessionHost.slotSupplier`) enforces.
     fn sessionSlots(max_activities: usize, max_sessions: usize) [2]usize {
         return .{ max_sessions, max_activities +| max_sessions };
     }
@@ -1415,18 +1433,18 @@ pub const Worker = struct {
     }
 
     /// The core options of a session queue: activities only, unversioned so a rollout can't
-    /// strand a host's sessions, with `slots` activity slots. The heartbeat throttling of the
+    /// strand a host's sessions, with `slots` for its activity slots. The heartbeat throttling of the
     /// worker's own queue applies; its per-second limits don't.
     /// A session queue's core polls only remote activities.
     const session_task_types: bridge.Worker.Options.TaskTypes = .{ .workflows = false, .remote_activities = true, .local_activities = false, .nexus = false };
 
-    fn sessionCoreOptions(main: bridge.Worker.Options, task_queue: []const u8, slots: usize) bridge.Worker.Options {
+    fn sessionCoreOptions(main: bridge.Worker.Options, task_queue: []const u8, slots: bridge.Worker.Options.SlotSupplier) bridge.Worker.Options {
         return .{
             .namespace = main.namespace,
             .task_queue = task_queue,
             .identity_override = main.identity_override,
             .max_cached_workflows = main.max_cached_workflows,
-            .tuner = .{ .activity = .{ .fixed = slots } },
+            .tuner = .{ .activity = slots },
             .task_types = session_task_types,
             .default_heartbeat_throttle_interval_ms = main.default_heartbeat_throttle_interval_ms,
             .max_heartbeat_throttle_interval_ms = main.max_heartbeat_throttle_interval_ms,
@@ -3194,6 +3212,12 @@ fn completeNexusTask(w: *Worker, core: bridge.Worker, completion: []const u8, lo
 
 /// The sessions a worker holds open (`Options.sessions`), for one `run`. Its two activities
 /// run on the worker's activity threads; `mutex` guards `open`.
+///
+/// It is also the creation queue's slot supplier (`slotSupplier`): a slot is granted only
+/// while `creation_permits + recreated < max_sessions`, so a host filled by recreated
+/// sessions stops polling the shared queue. The supplier's functions run on the core's
+/// threads, so its state has a lock of its own, `slots_mutex`, which needs no `Io`. Lock
+/// order: `mutex`, then `slots_mutex`.
 const SessionHost = struct {
     gpa: Allocator,
     io: Io,
@@ -3204,15 +3228,39 @@ const SessionHost = struct {
     host_queue: []u8,
     host_name: []u8,
     mutex: Io.Mutex = .init,
-    /// The open sessions by ID (keys owned), each with the event its creation activity waits
-    /// on until the session completes.
-    open: std.StringHashMapUnmanaged(*Io.Event) = .empty,
+    /// The open sessions by ID (keys owned).
+    open: std.StringHashMapUnmanaged(Open) = .empty,
+
+    /// Guards the fields below it.
+    slots_mutex: std.atomic.Mutex = .unlocked,
+    /// Creation-queue slots granted and not released: polls in flight and sessions created
+    /// from the shared queue.
+    creation_permits: usize = 0,
+    /// Open sessions whose creation activity came on `host_queue`.
+    recreated: usize = 0,
+    /// The creation queue's reservations waiting for room, oldest first. Preallocated to
+    /// the queue's poller count, so `reserve` normally doesn't allocate.
+    pending: std.ArrayList(SlotReservation) = .empty,
+    /// The next permit's ID; never 0.
+    next_permit: usize = 1,
+
+    const Open = struct {
+        /// Set when the session completes; its creation activity waits on it.
+        done: *Io.Event,
+        /// Whether its creation activity came on `host_queue` (counted in `recreated`).
+        recreated: bool,
+    };
+
+    /// The most reservations `pending` holds without allocating.
+    const max_preallocated_pending = 1024;
 
     const Create = activity.Def(Instance.session_create_activity_type, create);
     const Complete = activity.Def(Instance.session_complete_activity_type, complete);
     const Opened = workflow.SignalDef(Instance.session_opened_signal, fn (Instance.SessionOpened) void);
 
-    fn init(w: *Worker, max_sessions: usize) error{OutOfMemory}!SessionHost {
+    /// `max_pollers`: the creation queue's most polls at once, each of which holds a
+    /// reservation while it waits for a slot.
+    fn init(w: *Worker, max_sessions: usize, max_pollers: usize) error{OutOfMemory}!SessionHost {
         var name_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
         const host_name = try w.gpa.dupe(u8, std.posix.gethostname(&name_buf) catch "unknown-host");
         errdefer w.gpa.free(host_name);
@@ -3221,13 +3269,17 @@ const SessionHost = struct {
         var scratch: std.heap.ArenaAllocator = .init(w.gpa);
         defer scratch.deinit();
         const host_queue = try std.fmt.allocPrint(w.gpa, "{s}@{s}@{s}", .{ w.task_queue, host_name, try client_mod.uuid(scratch.allocator(), w.io) });
-        return .{ .gpa = w.gpa, .io = w.io, .max_sessions = max_sessions, .creation_queue = creation_queue, .host_queue = host_queue, .host_name = host_name };
+        errdefer w.gpa.free(host_queue);
+        const pending: std.ArrayList(SlotReservation) = try .initCapacity(w.gpa, @min(max_pollers, max_preallocated_pending));
+        return .{ .gpa = w.gpa, .io = w.io, .max_sessions = max_sessions, .creation_queue = creation_queue, .host_queue = host_queue, .host_name = host_name, .pending = pending };
     }
 
+    /// Only after both session cores are freed: reservations still pending are dead then.
     fn deinit(h: *SessionHost) void {
         var it = h.open.keyIterator();
         while (it.next()) |k| h.gpa.free(k.*);
         h.open.deinit(h.gpa);
+        h.pending.deinit(h.gpa);
         h.gpa.free(h.creation_queue);
         h.gpa.free(h.host_queue);
         h.gpa.free(h.host_name);
@@ -3298,8 +3350,19 @@ const SessionHost = struct {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         const kv = h.open.fetchRemove(session_id) orelse return;
-        kv.value.set(h.io);
+        kv.value.done.set(h.io);
+        h.closed(kv);
+    }
+
+    /// Forgets a session removed from `open`; a recreated one's room goes to the creation
+    /// queue. Called under `mutex`.
+    fn closed(h: *SessionHost, kv: std.StringHashMapUnmanaged(Open).KV) void {
         h.gpa.free(kv.key);
+        if (!kv.value.recreated) return;
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        h.recreated -= 1;
+        h.grantPending();
     }
 
     fn take(h: *SessionHost, ctx: *activity.Context, session_id: []const u8, done: *Io.Event) !void {
@@ -3320,13 +3383,117 @@ const SessionHost = struct {
             h.open.removeByPtr(gop.key_ptr);
             return err;
         };
-        gop.value_ptr.* = done;
+        const recreated = std.mem.eql(u8, ctx.info().task_queue, h.host_queue);
+        gop.value_ptr.* = .{ .done = done, .recreated = recreated };
+        if (recreated) {
+            h.lockSlots();
+            defer h.slots_mutex.unlock();
+            h.recreated += 1;
+        }
     }
 
     fn release(h: *SessionHost, session_id: []const u8) void {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        if (h.open.fetchRemove(session_id)) |kv| h.gpa.free(kv.key);
+        if (h.open.fetchRemove(session_id)) |kv| h.closed(kv);
+    }
+
+    // The creation queue's slot supplier. These run on the core's threads (and on a worker
+    // thread calling into the core) and take only `slots_mutex`.
+
+    fn slotSupplier(h: *SessionHost) CustomSlotSupplier {
+        return .{ .ptr = h, .vtable = &slot_vtable };
+    }
+
+    const slot_vtable: CustomSlotSupplier.VTable = .{
+        .reserve = reserveSlot,
+        .cancelReserve = cancelReserveSlot,
+        .tryReserve = tryReserveSlot,
+        .markUsed = markSlotUsed,
+        .release = releaseSlot,
+        .availableSlots = availableSlots,
+    };
+
+    fn fromPtr(ptr: ?*anyopaque) *SessionHost {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn lockSlots(h: *SessionHost) void {
+        while (!h.slots_mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Whether the grant rule lets another creation slot out. Under `slots_mutex`.
+    fn hasRoom(h: *const SessionHost) bool {
+        return h.creation_permits +| h.recreated < h.max_sessions;
+    }
+
+    /// A fresh permit, counted. Under `slots_mutex`, with `hasRoom`.
+    fn grant(h: *SessionHost) SlotPermit {
+        h.creation_permits += 1;
+        const id = h.next_permit;
+        h.next_permit +%= 1;
+        if (h.next_permit == 0) h.next_permit = 1;
+        return @fromBackingInt(id);
+    }
+
+    /// Completes waiting reservations, oldest first, while the rule allows. Under
+    /// `slots_mutex`, which serializes `complete` with `cancelReserveSlot`.
+    fn grantPending(h: *SessionHost) void {
+        while (h.pending.items.len > 0 and h.hasRoom()) {
+            const r = h.pending.orderedRemove(0);
+            const permit = h.grant();
+            // false: the core gave the reservation up first, so the slot wasn't taken.
+            if (!r.complete(permit)) h.creation_permits -= 1;
+        }
+    }
+
+    fn reserveSlot(ptr: ?*anyopaque, _: SlotReserveContext, reservation: SlotReservation) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        if (h.pending.items.len == 0 and h.hasRoom()) {
+            const permit = h.grant();
+            if (!reservation.complete(permit)) h.creation_permits -= 1;
+            return;
+        }
+        // Beyond the preallocated room: a failed allocation drops the reservation, so that
+        // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
+        h.pending.append(h.gpa, reservation) catch {};
+    }
+
+    fn cancelReserveSlot(ptr: ?*anyopaque, reservation: SlotReservation) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        for (h.pending.items, 0..) |r, i| if (r.eql(reservation)) {
+            _ = h.pending.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn tryReserveSlot(ptr: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        if (h.pending.items.len > 0 or !h.hasRoom()) return null;
+        return h.grant();
+    }
+
+    fn markSlotUsed(_: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {}
+
+    fn releaseSlot(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        h.creation_permits -= 1;
+        h.grantPending();
+    }
+
+    fn availableSlots(ptr: ?*anyopaque) ?usize {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        return h.max_sessions -| (h.creation_permits +| h.recreated);
     }
 };
 
@@ -3906,6 +4073,33 @@ test "a session worker with no session slots is rejected before it starts" {
     try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
 }
 
+test "a session host grants creation slots only while recreated sessions leave room" {
+    var host: SessionHost = .{ .gpa = testing.allocator, .io = testing.io, .max_sessions = 2, .creation_queue = &.{}, .host_queue = &.{}, .host_name = &.{} };
+    defer host.open.deinit(testing.allocator);
+    const supplier = host.slotSupplier();
+    const ctx: SlotReserveContext = .{ .slot_type = .activity, .task_queue = "q__temporal_sessions", .worker_identity = "w", .worker_build_id = "", .is_sticky = false };
+    const available = supplier.vtable.availableSlots.?;
+
+    const first = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expectEqual(1, available(supplier.ptr));
+    // A recreated session takes the other slot: no more creation slots.
+    try host.open.put(testing.allocator, try testing.allocator.dupe(u8, "recreated"), .{ .done = undefined, .recreated = true });
+    host.recreated = 1;
+    try testing.expectEqual(null, supplier.vtable.tryReserve(supplier.ptr, ctx));
+    try testing.expectEqual(0, available(supplier.ptr));
+    // Releasing the creation slot makes room for one, not two.
+    supplier.vtable.release(supplier.ptr, first, null);
+    const second = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expect(second != first);
+    try testing.expectEqual(null, supplier.vtable.tryReserve(supplier.ptr, ctx));
+    // The recreated session ending makes room again.
+    host.release("recreated");
+    try testing.expectEqual(0, host.recreated);
+    try testing.expectEqual(1, available(supplier.ptr));
+    _ = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expectEqual(0, available(supplier.ptr));
+}
+
 test "session slot counts saturate instead of overflowing" {
     const max = std.math.maxInt(usize);
     try testing.expectEqual([2]usize{ 3, 103 }, Worker.sessionSlots(100, 3));
@@ -4106,7 +4300,7 @@ test "poller behaviors and the poll ratio reach the core options of all three po
     try testing.expectEqual(0.5, core.nonsticky_to_sticky_poll_ratio);
 
     // Session queues poll the way the main queue polls activities.
-    const session = Worker.sessionCoreOptions(core, "q@host", 42);
+    const session = Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 42 });
     try testing.expectEqual(core.activity_task_pollers, session.activity_task_pollers);
 
     // A simple maximum overrides the legacy field too.
@@ -4182,7 +4376,7 @@ test "session queues get the heartbeat throttling but not the per-second limits"
     };
     const registered: Worker.Registered = .{ .workflows = false, .activities = true, .nexus = false };
     try Worker.checkOptions(.{}, options, "q", registered);
-    const session = Worker.sessionCoreOptions(Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered), "q@host", 42);
+    const session = Worker.sessionCoreOptions(Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered), "q@host", .{ .fixed = 42 });
     try testing.expectEqualStrings("ns", session.namespace);
     try testing.expectEqualStrings("q@host", session.task_queue);
     try testing.expectEqualStrings("id-1", session.identity_override);
@@ -4204,7 +4398,7 @@ test "session queues fail oversized payloads as the worker's own queue does" {
         try Worker.checkOptions(.{}, options, "q", registered);
         const core = Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered);
         try testing.expectEqual(!fail, core.disable_payload_error_limit);
-        try testing.expectEqual(!fail, Worker.sessionCoreOptions(core, "q@host", 1).disable_payload_error_limit);
+        try testing.expectEqual(!fail, Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 1 }).disable_payload_error_limit);
     }
 }
 
@@ -4334,7 +4528,7 @@ test "Worker.init applies the client's plugins, then its own, once per name, and
         try testing.expectEqualStrings(expected.version, got.version);
     }
     try testing.expectEqualStrings("id-ab", core.identity_override);
-    const session = Worker.sessionCoreOptions(core, "q@host", 1);
+    const session = Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 1 });
     try testing.expectEqual(core.plugins.ptr, session.plugins.ptr);
     try testing.expectEqual(core.plugins.len, session.plugins.len);
 
