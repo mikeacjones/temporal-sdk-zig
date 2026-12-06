@@ -27,6 +27,9 @@ pub const Connection = @import("bridge/Connection.zig");
 /// A core worker: polls tasks and takes completions as serialized protobuf.
 pub const Worker = @import("bridge/Worker.zig");
 
+/// Custom slot suppliers and their adapter to the core's callbacks.
+pub const slot_supplier = @import("bridge/slot_supplier.zig");
+
 test {
     _ = bytes;
     _ = @import("bridge/completion.zig");
@@ -35,6 +38,7 @@ test {
     _ = EphemeralServer;
     _ = Connection;
     _ = Worker;
+    _ = slot_supplier;
 }
 
 /// Writes one line per `TemporalCore*` struct and union in the C header: its size, alignment,

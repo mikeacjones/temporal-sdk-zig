@@ -48,6 +48,8 @@ We pin release tags only, never a branch. The .NET SDK uses the same C bridge, s
 
    The `src/bridge_abi.txt` diff shows every struct whose size or field offsets moved. Each one needs a matching change in the code that builds or reads it.
 
+   Re-check that the core still never calls a custom slot supplier's `free` callback (`crates/sdk-core-c-bridge/src/worker.rs`: `Drop for CustomSlotSupplierCallbacks`, and how the core holds the callbacks). `src/bridge/slot_supplier.zig` sets `free` to a function that only counts its calls, because `bridge.Worker` owns and frees the adapter itself; if the core starts calling `free`, ownership must move to it, and the test "a worker whose custom activity supplier grants one slot runs two activities one after the other" in `src/worker.zig`, which expects no call, fails.
+
 5. Run `zig build test` (it rebuilds the core with cargo) and the integration tests against a dev server.
 
 6. Commit the submodule move, `CORE_VERSION`, the regenerated code and the bridge changes together, with the old and new tags in the commit message.
