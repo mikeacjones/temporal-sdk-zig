@@ -82,6 +82,9 @@ pub const Options = struct {
     /// How many Nexus requests (starts and cancels of operations) the worker handles at
     /// once, each on its own task. Only used with a registered Nexus service.
     max_concurrent_nexus_task_executions: usize = 100,
+    /// The slot suppliers that decide how many tasks of each kind run at once. Null: fixed
+    /// suppliers of the four `max_concurrent_*_executions` options, which a tuner replaces.
+    tuner: ?Tuner = null,
     /// How many workflow task polls the worker keeps open at once, split between the task
     /// queue and the worker's sticky queue by `nonsticky_to_sticky_poll_ratio`. Must be at
     /// least 2 while the cache is on (`max_cached_workflows` above 0). Ignored when
@@ -354,6 +357,41 @@ pub const PollerBehavior = union(enum) {
         initial: usize = 5,
     };
 };
+
+/// The slot supplier of each kind of task (`Options.tuner`). A poll for a task is opened, and
+/// an eager task taken, only once its supplier has granted a slot.
+pub const Tuner = struct {
+    workflow: SlotSupplier = .{ .fixed = 100 },
+    activity: SlotSupplier = .{ .fixed = 100 },
+    local_activity: SlotSupplier = .{ .fixed = 100 },
+    nexus: SlotSupplier = .{ .fixed = 100 },
+};
+
+/// How the slots of one kind of task are handed out.
+pub const SlotSupplier = union(enum) {
+    /// At most this many tasks at once.
+    fixed: usize,
+    /// The SDK asks this supplier for each slot. Borrowed: `ptr` and `vtable` must stay
+    /// valid until `Worker.run` returns. Its functions run on sdk-core's threads, or inside
+    /// the SDK's calls into sdk-core, concurrently, never as tasks of the worker's `Io`, and
+    /// must not block (`CustomSlotSupplier.VTable`
+    /// says what they may do). A supplier given for several kinds is called for each, and
+    /// tells them apart by `SlotReserveContext.slot_type`.
+    custom: CustomSlotSupplier,
+};
+
+/// A slot supplier of the program's own: a pointer and a `CustomSlotSupplier.VTable`.
+pub const CustomSlotSupplier = bridge.slot_supplier.Supplier;
+/// The kind of task a slot is for.
+pub const SlotType = bridge.slot_supplier.SlotType;
+/// What a reservation is for (`CustomSlotSupplier.VTable.reserve`, `tryReserve`).
+pub const SlotReserveContext = bridge.slot_supplier.ReserveContext;
+/// What a granted slot runs (`CustomSlotSupplier.VTable.markUsed`, `release`).
+pub const SlotInfo = bridge.slot_supplier.SlotInfo;
+/// The supplier's ID of a granted slot; never 0.
+pub const SlotPermit = bridge.slot_supplier.Permit;
+/// A pending reservation, completed with `SlotReservation.complete`.
+pub const SlotReservation = bridge.slot_supplier.Reservation;
 
 /// How a worker hosts sessions (`Options.sessions`).
 ///
@@ -1058,7 +1096,12 @@ pub const Worker = struct {
             .versioning = versioning,
             .identity_override = o.identity,
             .max_cached_workflows = o.max_cached_workflows,
-            .tuner = .{
+            .tuner = if (o.tuner) |t| .{
+                .workflow = coreSlotSupplier(t.workflow),
+                .activity = coreSlotSupplier(t.activity),
+                .local_activity = coreSlotSupplier(t.local_activity),
+                .nexus = coreSlotSupplier(t.nexus),
+            } else .{
                 .workflow = .{ .fixed = o.max_concurrent_workflow_task_executions },
                 .activity = .{ .fixed = o.max_concurrent_activity_executions },
                 .local_activity = .{ .fixed = o.max_concurrent_local_activity_executions },
@@ -1089,6 +1132,13 @@ pub const Worker = struct {
             .graceful_shutdown_period_ms = millis(o.graceful_shutdown_period),
             .nondeterminism_as_workflow_fail = o.nondeterminism_fails_workflow,
             .disable_payload_error_limit = !o.fail_oversized_payloads,
+        };
+    }
+
+    fn coreSlotSupplier(s: SlotSupplier) bridge.Worker.Options.SlotSupplier {
+        return switch (s) {
+            .fixed => |n| .{ .fixed = n },
+            .custom => |supplier| .{ .custom = supplier },
         };
     }
 
@@ -3908,6 +3958,14 @@ const LocalOnlyTest = struct {
     }
     const TwoLocal = workflow.Def("TwoLocal", twoLocal);
 
+    fn twoRemote(ctx: *workflow.Context) ![]const u8 {
+        const options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
+        const a = ctx.executeActivity(Track, options, .{"a"});
+        const b = ctx.executeActivity(Track, options, .{"b"});
+        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try a.get(), try b.get() });
+    }
+    const TwoRemote = workflow.Def("TwoRemote", twoRemote);
+
     /// Runs `Track` as a local activity, then as a regular one, and reports how each ended.
     fn localThenRemote(ctx: *workflow.Context) ![]const u8 {
         const local = try ctx.executeLocalActivity(Track, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"local"}).get();
@@ -3964,6 +4022,270 @@ test "one local activity slot runs local activities one at a time" {
     defer testing.allocator.free(result);
     try testing.expectEqualStrings("Hello a! Hello b!", result);
     try testing.expectEqual(1, LocalOnlyTest.most_active.load(.acquire));
+}
+
+/// An activity slot supplier with one slot. A freed slot goes to the oldest waiting
+/// reservation, unless `hold` is set, which leaves waiting reservations for the core to cancel.
+const OneSlotSupplier = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    free: bool = true,
+    hold: bool = false,
+    next_permit: usize = 1,
+    pending: [16]SlotReservation = undefined,
+    pending_len: usize = 0,
+    granted: usize = 0,
+    reserved: usize = 0,
+    canceled: usize = 0,
+    used: usize = 0,
+    released: usize = 0,
+    /// Set by a callback that saw something the test must fail on.
+    wrong: ?[]const u8 = null,
+
+    const vtable: CustomSlotSupplier.VTable = .{
+        .reserve = reserve,
+        .cancelReserve = cancelReserve,
+        .tryReserve = tryReserve,
+        .markUsed = markUsed,
+        .release = release,
+        .availableSlots = availableSlots,
+    };
+
+    fn supplier(s: *OneSlotSupplier) CustomSlotSupplier {
+        return .{ .ptr = s, .vtable = &vtable };
+    }
+
+    fn of(ptr: ?*anyopaque) *OneSlotSupplier {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn lock(s: *OneSlotSupplier) void {
+        while (!s.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn check(s: *OneSlotSupplier, ctx: SlotReserveContext) void {
+        if (ctx.slot_type != .activity) s.wrong = "a reservation for another slot type";
+        if (!std.mem.eql(u8, ctx.task_queue, "custom-slots")) s.wrong = "a reservation for another task queue";
+    }
+
+    /// Takes the free slot; the caller holds the lock.
+    fn take(s: *OneSlotSupplier) SlotPermit {
+        s.free = false;
+        s.granted += 1;
+        defer s.next_permit += 1;
+        return @fromBackingInt(@intCast(s.next_permit));
+    }
+
+    fn reserve(ptr: ?*anyopaque, ctx: SlotReserveContext, reservation: SlotReservation) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.check(ctx);
+        s.reserved += 1;
+        if (s.free and !s.hold) {
+            const permit: SlotPermit = @fromBackingInt(@intCast(s.next_permit));
+            if (reservation.complete(permit)) _ = s.take();
+            return;
+        }
+        if (s.pending_len == s.pending.len) {
+            s.wrong = "more waiting reservations than the test expects";
+            return;
+        }
+        s.pending[s.pending_len] = reservation;
+        s.pending_len += 1;
+    }
+
+    fn cancelReserve(ptr: ?*anyopaque, reservation: SlotReservation) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.canceled += 1;
+        for (s.pending[0..s.pending_len], 0..) |p, i| if (p.eql(reservation)) {
+            std.mem.copyForwards(SlotReservation, s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
+            s.pending_len -= 1;
+            return;
+        };
+    }
+
+    fn tryReserve(ptr: ?*anyopaque, ctx: SlotReserveContext) ?SlotPermit {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.check(ctx);
+        return if (s.free and !s.hold) s.take() else null;
+    }
+
+    fn markUsed(ptr: ?*anyopaque, _: SlotPermit, info: SlotInfo) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.used += 1;
+        if (info != .activity or !std.mem.eql(u8, info.activity.activity_type, "Track")) s.wrong = "markUsed for another activity";
+    }
+
+    fn release(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.released += 1;
+        s.free = true;
+        while (s.free and !s.hold and s.pending_len > 0) {
+            const next = s.pending[0];
+            std.mem.copyForwards(SlotReservation, s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
+            s.pending_len -= 1;
+            // false: the core canceled it first; its cancelReserve finds it gone.
+            if (next.complete(@fromBackingInt(@intCast(s.next_permit)))) _ = s.take();
+        }
+    }
+
+    fn availableSlots(ptr: ?*anyopaque) ?usize {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        return @intFromBool(s.free);
+    }
+
+    fn waiting(s: *OneSlotSupplier) usize {
+        s.lock();
+        defer s.mutex.unlock();
+        return s.pending_len;
+    }
+};
+
+test "a worker whose custom activity supplier grants one slot runs two activities one after the other" {
+    LocalOnlyTest.active.store(0, .release);
+    LocalOnlyTest.most_active.store(0, .release);
+    const free_calls_before = bridge.slot_supplier.free_calls.load(.seq_cst);
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var slots: OneSlotSupplier = .{};
+    {
+        var w = try Worker.init(testing.allocator, testing.io, &client, "custom-slots", .{ .tuner = .{ .activity = .{ .custom = slots.supplier() } } });
+        defer w.deinit();
+        try w.registerWorkflow(LocalOnlyTest.TwoRemote);
+        try w.registerActivity(LocalOnlyTest.Track);
+        var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+        var stopped = false;
+        defer if (!stopped) {
+            w.stop();
+            running.await(testing.io) catch {};
+        };
+        try w.waitUntilRunning();
+
+        var run = try client.executeWorkflow(LocalOnlyTest.TwoRemote, .{ .task_queue = "custom-slots" }, .{});
+        defer run.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqualStrings("Hello a! Hello b!", try run.get(arena.allocator()));
+
+        // The poller that holds the slot polls on; the other waits for a slot. Shutdown must
+        // cancel that reservation, so freed slots go to no one from here on.
+        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(30));
+        while (slots.waiting() == 0) {
+            if (deadline.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds <= 0) return error.TestNoWaitingReservation;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+        {
+            slots.lock();
+            defer slots.mutex.unlock();
+            slots.hold = true;
+        }
+        w.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+
+    // The worker has stopped: no callback runs any more, so the counts are final.
+    try testing.expectEqual(null, slots.wrong);
+    try testing.expectEqual(1, LocalOnlyTest.most_active.load(.acquire));
+    try testing.expectEqual(2, slots.used);
+    try testing.expect(slots.granted >= 2);
+    try testing.expectEqual(slots.granted, slots.released);
+    try testing.expect(slots.canceled >= 1);
+    try testing.expectEqual(0, slots.pending_len);
+    try testing.expectEqual(free_calls_before, bridge.slot_supplier.free_calls.load(.seq_cst));
+}
+
+// A client forwards sdk-core's logs by default (`core_log_level`), and its runtime then
+// keeps a freed core worker until the client closes. The worker's slot supplier adapters
+// were allocated from the Worker's allocator and kept with it, so a Worker's allocator still
+// held memory after `deinit`, freed only at `Client.close`: an allocator that ends with the
+// Worker (an arena, one checked for leaks) is then freed through after it is gone.
+/// A `FailingAllocator` behind a lock, for a Worker's allocator, which several threads use
+/// at once. The lock is a spin lock: the counters are all it guards.
+const LockedFailing = struct {
+    failing: std.testing.FailingAllocator,
+    mutex: std.atomic.Mutex = .unlocked,
+
+    fn allocator(l: *LockedFailing) Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn lock(ctx: *anyopaque) *LockedFailing {
+        const l: *LockedFailing = @ptrCast(@alignCast(ctx));
+        while (!l.mutex.tryLock()) std.atomic.spinLoopHint();
+        return l;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        l.failing.allocator().rawFree(memory, alignment, ra);
+    }
+};
+
+test "a worker with a custom slot supplier holds none of its allocator's memory after deinit" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var slots: OneSlotSupplier = .{};
+    // Behind a lock: the poll loops free their cells on different threads, and an unlocked
+    // FailingAllocator's counters lose updates then (a poll cell's 96 bytes under load).
+    var locked: LockedFailing = .{ .failing = .init(testing.allocator, .{}) };
+    const failing = &locked.failing;
+    {
+        var w = try Worker.init(locked.allocator(), testing.io, &client, "custom-slots", .{ .tuner = .{ .activity = .{ .custom = slots.supplier() } } });
+        defer w.deinit();
+        try w.registerWorkflow(LocalOnlyTest.TwoRemote);
+        try w.registerActivity(LocalOnlyTest.Track);
+        var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+        var stopped = false;
+        defer if (!stopped) {
+            w.stop();
+            running.await(testing.io) catch {};
+        };
+        try w.waitUntilRunning();
+        w.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }
 
 test "a worker that doesn't poll activity tasks runs its activities only as local activities" {
