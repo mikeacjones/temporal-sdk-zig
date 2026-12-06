@@ -2614,7 +2614,18 @@ pub fn requestContinueAsNew(inst: *Instance, workflow_type: []const u8, options:
 /// Records the ContinueAsNewWorkflowExecution command to send if the workflow function returns
 /// error.ContinueAsNew, replacing any earlier request. `args` and `header` are arena memory;
 /// `workflow_type` is copied.
-fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8) sa.EncodeError!void {
+fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: workflow.ContinueAsNewOptions, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8) (sa.EncodeError || error{InvalidOptions})!void {
+    // Core refuses every completion carrying a command with a string that isn't UTF-8, so the
+    // run would make no progress until its timeout. Checked here, after the interceptors ran.
+    const fields = .{ .WorkflowType = workflow_type, .TaskQueue = options.task_queue };
+    if (!std.unicode.utf8ValidateSlice(workflow_type)) {
+        inst.logger.warn("continueAsNewByName: the workflow type is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
+    if (!std.unicode.utf8ValidateSlice(options.task_queue)) {
+        inst.logger.warn("continueAsNew: ContinueAsNewOptions.task_queue is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
     const a = inst.arena();
     var cmd: cmd_pb.ContinueAsNewWorkflowExecution = .{
         // Copied: a name given at run time (or by an interceptor) may not outlive the call.
@@ -3537,6 +3548,20 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
     if (workflow_type.len == 0) {
         inst.logger.warn("executeChildWorkflowByName: the child workflow type is empty", .{ .ChildWorkflowID = options.id });
         return error.InvalidOptions;
+    }
+    // Core refuses every completion carrying a command with a string that isn't UTF-8, so the
+    // run would make no progress until its timeout. Checked before anything is drawn or
+    // allocated, so a refused start leaves later commands and IDs as they would have been.
+    const fields = .{ .ChildWorkflowID = options.id, .WorkflowType = workflow_type };
+    if (!std.unicode.utf8ValidateSlice(workflow_type)) {
+        inst.logger.warn("executeChildWorkflowByName: the child workflow type is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    }
+    inline for (.{ "id", "task_queue" }) |name| {
+        if (!std.unicode.utf8ValidateSlice(@field(options, name))) {
+            inst.logger.warn("executeChildWorkflow: ChildWorkflowOptions." ++ name ++ " is not valid UTF-8", fields);
+            return error.InvalidOptions;
+        }
     }
     const a = inst.arena();
     const state = try a.create(ChildState);
@@ -12326,6 +12351,32 @@ test "child workflow: an empty workflow type returns error.InvalidOptions from g
     try testing.expectEqualStrings("InvalidOptions", done[0].variant.?.fail_workflow_execution.failure.?.message);
 }
 
+test "child workflow: a workflow type, ID or task queue that isn't UTF-8 returns error.InvalidOptions and starts nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const by_name = ctx.executeChildWorkflowByName([]const u8, "Kid\xff", .{}, .{"x"});
+            if (by_name.get()) |_| return "started" else |err| if (err != error.InvalidOptions) return @errorName(err);
+            const futures = [_]workflow.ChildWorkflowFuture([]const u8){
+                ctx.executeChildWorkflow(ChildWf.Kid, .{ .id = "bad\xff" }, .{"x"}),
+                ctx.executeChildWorkflow(ChildWf.Kid, .{ .task_queue = "\xc3" }, .{"x"}),
+            };
+            for (futures) |f| if (f.get()) |_| return "started" else |err| if (err != error.InvalidOptions) return @errorName(err);
+            return "all invalid";
+        }
+        const Def = workflow.Def("InvalidUtf8Child", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8Child", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"all invalid\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    // A refused start takes no sequence number.
+    try testing.expectEqual(@as(u32, 1), inst.next_child_seq);
+}
+
 // Nexus operations. No handler runs here: the tests resolve the operations as the core does.
 const NexusWf = struct {
     const nexus_mod = @import("../nexus.zig");
@@ -13609,6 +13660,44 @@ test "continue-as-new: an empty memo option sends the current memo, and a memo e
         try testing.expectEqual(@as(usize, 0), inst.memo.len);
         try testing.expectEqual(@as(usize, 0), cmds[1].variant.?.continue_as_new_workflow_execution.memo.items.len);
     }
+}
+
+test "continue-as-new: a workflow type that isn't UTF-8 returns error.InvalidOptions and records nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const err = ctx.continueAsNewByName("T\xff", .{}, .{@as(u32, 1)});
+            return if (err == error.InvalidOptions) "refused" else @errorName(err);
+        }
+        const Def = workflow.Def("InvalidUtf8ContinueType", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8ContinueType", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"refused\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    try testing.expect(inst.continue_as_new == null);
+}
+
+test "continue-as-new: a task queue that isn't UTF-8 returns error.InvalidOptions and records nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const err = ctx.continueAsNew(Def, .{ .task_queue = "\xc3" }, .{});
+            return if (err == error.InvalidOptions) "refused" else @errorName(err);
+        }
+        const Def = workflow.Def("InvalidUtf8ContinueQueue", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "InvalidUtf8ContinueQueue", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings("\"refused\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+    try testing.expect(inst.continue_as_new == null);
 }
 
 test "continue-as-new: error.ContinueAsNew without ctx.continueAsNew fails the workflow saying so" {

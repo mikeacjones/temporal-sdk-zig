@@ -342,7 +342,8 @@ pub const WorkflowOutbound = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
-    /// What `continueAsNew` can fail with: `error.OutOfMemory`, `error.InvalidSearchAttribute`,
+    /// What `continueAsNew` can fail with: `error.OutOfMemory`, `error.InvalidOptions` (the
+    /// workflow type or `options.task_queue` is not valid UTF-8), `error.InvalidSearchAttribute`,
     /// or an error of the interceptor's own, which `ctx.continueAsNew` and
     /// `continueAsNewByName` return unchanged without recording the request.
     pub const ContinueAsNewError = anyerror;
