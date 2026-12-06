@@ -1787,7 +1787,10 @@ pub const Context = struct {
     /// Signals that arrived before this call are buffered, and each starts its handler
     /// coroutine here, in arrival order. Called from workflow code, those handlers have each
     /// run until they returned or first blocked before this returns, so code after the call
-    /// sees their effects; no other ready coroutine runs in between. When replaying a
+    /// sees their effects; no other ready coroutine runs in between. Called from a struct
+    /// workflow's `init`, the signals delivered with the start are the exception: their
+    /// handlers have not run when this returns, and run after `init` returns, after the
+    /// declared handlers' held runs, in registration order (see `Def`). When replaying a
     /// history recorded before handlers ran at registration, they run once the caller
     /// blocks, as they did then. A signal whose arguments don't decode as the handler's
     /// parameters is dropped with a warning.
@@ -1861,8 +1864,9 @@ pub const Context = struct {
     /// the dynamic handler for the signals that arrive afterwards.
     ///
     /// Signals buffered before this call, of any name, start the handler here in arrival
-    /// order, and run before this returns as in `setSignalHandler`. A handler registered for a signal's name later still takes that name's later
-    /// signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
+    /// order, and run before this returns as in `setSignalHandler` (with its exception for a
+    /// struct workflow's `init`). A handler registered for a signal's name later still takes
+    /// that name's later signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
     /// that doesn't decode is the handler's error to handle or return.
     ///
     ///     fn onSignal(s: *State, name: []const u8, args: temporal.converter.EncodedValues) !void {
@@ -1902,7 +1906,10 @@ pub const Context = struct {
     /// Signals of that name buffered before this call are in the channel, in arrival order,
     /// when this returns, so `len` and `tryReceive` see them; later ones arrive as they are
     /// delivered. (When replaying a history recorded before that was so, they reach it
-    /// once the calling coroutine blocks.)
+    /// once the calling coroutine blocks.) Called from a struct workflow's `init`, the
+    /// channel is empty when this returns: the signals delivered with the start reach it
+    /// after `init` returns, after the declared handlers' held runs, in registration order
+    /// (see `Def`).
     ///
     /// The channel takes the place of the signal's handler, the same way registering a
     /// handler replaces the one before it; `setSignalHandler` or `removeSignalHandler` for
@@ -2970,14 +2977,17 @@ pub const DefOptions = struct {
 /// one. A handler that `init` registers (with a `Context` setter or `signalChannel`) for a
 /// signal or update delivered with the start doesn't run before the registration returns,
 /// as it would elsewhere: it is held with the declared handlers and runs after `init`
-/// returns, after the declared handlers' held runs, in registration order. Without `init`, they run when `run` first blocks or returns, so `run` can finish
-/// setting up `W` first. `init` is called in the workflow's coroutine after the inbound
-/// interceptors, with the arguments `run` gets; it may call what `run` may and should return
-/// without blocking (held handlers wait for it). Its error fails the workflow as `run`'s
-/// would, and `run` is not called. Handler methods take no `Context`: a handler that logs,
-/// runs an activity, or allocates reads a `*Context` field that `init` (or `run`, before it
-/// first blocks) sets. `init` and `run` may call the `Context` setters too, with `self` as
-/// the context; registering a declared name again replaces its handler.
+/// returns, after the declared handlers' held runs, in registration order. Such an update
+/// is still validated and accepted at the registration, so its validator sees `init`'s
+/// state up to that call. Without `init`, the held handlers run when `run` first blocks or
+/// returns, so `run` can finish setting up `W` first. `init` is called in the workflow's
+/// coroutine after the inbound interceptors, with the arguments `run` gets; it may call
+/// what `run` may and should return without blocking (held handlers wait for it). Its error
+/// fails the workflow as `run`'s would, and `run` is not called. Handler methods take no
+/// `Context`: a handler that logs, runs an activity, or allocates reads a `*Context` field
+/// that `init` (or `run`, before it first blocks) sets. `init` and `run` may call the
+/// `Context` setters too, with `self` as the context; registering a declared name again
+/// replaces its handler.
 pub fn Def(comptime name: []const u8, comptime definition: anytype) type {
     return DefWithOptions(name, definition, .{});
 }
