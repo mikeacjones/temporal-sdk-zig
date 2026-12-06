@@ -1264,6 +1264,18 @@ pub const Worker = struct {
                 return error.InvalidOptions;
             }
         }
+        // The single-workflow-slot rule of `checkOptions`, for the tuner's workflow supplier:
+        // with the cache on, a sticky or normal-queue poll holding the only slot leaves the
+        // other queue's tasks waiting. A custom supplier's count is its own to keep.
+        const workflow_slots: ?usize = switch (t.workflow) {
+            .fixed => |n| n,
+            .resource_based => |r| r.maximum_slots,
+            .custom => null,
+        };
+        if (workflow_slots) |n| if (o.max_cached_workflows > 0 and n == 1) {
+            sdk_log.print(.warn, "worker for task queue {f}: tuner.workflow allows {d} slot; it must allow at least 2 while max_cached_workflows is above 0", .{ log_mod.escaped(task_queue), n });
+            return error.InvalidOptions;
+        };
         var resource_based: ?[]const u8 = null;
         inline for (comptime std.enums.values(SlotType)) |slot_type| {
             const name = "tuner." ++ @tagName(slot_type);
@@ -4308,6 +4320,9 @@ test "worker options reject invalid tuners and a tuner with a max_concurrent_*_e
         .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = std.math.nan(f64), .target_cpu_usage = 0.5 }, .activity = .{ .resource_based = .{} } } },
         .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = std.math.inf(f64) }, .activity = .{ .resource_based = .{} } } },
         .{ .tuner = .{ .resource_targets = targets, .local_activity = .{ .resource_based = .{ .minimum_slots = 0 } } } },
+        // One workflow slot while the cache is on, as for max_concurrent_workflow_task_executions.
+        .{ .tuner = .{ .workflow = .{ .fixed = 1 } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 1 } } } },
     };
     for (invalid) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, options, "q", all));
 
@@ -4316,6 +4331,8 @@ test "worker options reject invalid tuners and a tuner with a max_concurrent_*_e
         .{ .max_concurrent_activity_executions = 5 },
         .{ .tuner = .{}, .max_concurrent_activity_task_pollers = 5 },
         .{ .tuner = .{ .activity = .{ .fixed = 1 } } },
+        .{ .tuner = .{ .workflow = .{ .fixed = 1 } }, .max_cached_workflows = 0 },
+        .{ .tuner = .{ .workflow = .{ .fixed = 2 } } },
         .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0, .target_cpu_usage = 1 }, .workflow = .{ .resource_based = .{ .minimum_slots = 5, .maximum_slots = 5, .ramp_throttle = .zero } } } },
         .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } } } },
     };
@@ -4510,7 +4527,6 @@ test "invalid worker options are rejected before the worker starts" {
     try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
 }
 
-<<<<<<< HEAD
 const PluginTest = struct {
     /// What the hooks did, in order: "<tag> configure", "<tag> in", "<tag> out".
     trace: std.ArrayList(u8) = .empty,
@@ -4660,7 +4676,8 @@ test "run runs inside the plugins' runWorker hooks, the first outermost, and a h
     defer arena.deinit();
     const records = try recorder.records(arena.allocator());
     try testing.expectEqualStrings("running the worker for task queue q failed: plugin \"a\" called next.run() a second time in its runWorker; call it at most once", records[records.len - 1].message);
-=======
+}
+
 test "a zero slot count is rejected, and a count of one is accepted" {
     inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
         // Registration does not matter: a 0 is refused even for a kind of task the worker
@@ -4713,7 +4730,6 @@ test "a single workflow slot is refused while the cache is on" {
             try testing.expectEqual(0, sink.records.items.len);
         }
     }
->>>>>>> 337f23e5c629224949b198d3c74a609f4b4fc730
 }
 
 test "run returns InvalidOptions for an invalid option, before it uses the client" {
