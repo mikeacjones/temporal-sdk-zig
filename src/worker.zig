@@ -41,6 +41,7 @@ const client_mod = @import("client.zig");
 const propagation = @import("propagation.zig");
 const interceptor = @import("interceptor.zig");
 const metrics_mod = @import("metrics.zig");
+const Plugin = @import("Plugin.zig");
 const Instance = @import("workflow/Instance.zig");
 const Scheduler = @import("workflow/Scheduler.zig");
 const CancelBlockingAllocator = @import("CancelBlockingAllocator.zig");
@@ -89,6 +90,11 @@ pub const Options = struct {
     /// once, each on its own task. Only used with a registered Nexus service, but must be
     /// positive either way; `run` returns `error.InvalidOptions` for 0.
     max_concurrent_nexus_task_executions: usize = 100,
+    /// The slot suppliers that decide how many tasks of each kind run at once (`Tuner`).
+    /// Null: fixed suppliers of the four `max_concurrent_*_executions` options, which a tuner
+    /// replaces: with a tuner, those four must keep their defaults, or `run` returns
+    /// `error.InvalidOptions`, logged.
+    tuner: ?Tuner = null,
     /// How many workflow task polls the worker keeps open at once, split between the task
     /// queue and the worker's sticky queue by `nonsticky_to_sticky_poll_ratio`. Must be at
     /// least 2 while the cache is on (`max_cached_workflows` above 0). Ignored when
@@ -314,6 +320,14 @@ pub const Options = struct {
     /// they must outlive the worker. Called concurrently from workflow and activity threads
     /// and Nexus handler tasks.
     interceptors: []const interceptor.Worker = &.{},
+    /// Plugins (`temporal.Plugin`) of this worker, applied after the client's
+    /// (`client.Options.plugins`): `Worker.init` calls each one's `configureWorker` on these
+    /// options, and `run` runs inside their `runWorker` hooks. A plugin whose name is already
+    /// among the client's or an earlier one here is skipped, with a warning. Borrowed until
+    /// `Worker.init` returns, which copies the list, names and versions included; the
+    /// Worker's own `options.plugins` is then its whole list (`Worker.plugins`). Each
+    /// plugin's `ptr` must outlive the Worker.
+    plugins: []const Plugin = &.{},
     /// Makes this worker a version of a Worker Deployment (see `temporal.deployment`). Null
     /// leaves it unversioned.
     deployment: ?DeploymentOptions = null,
@@ -366,19 +380,93 @@ pub const PollerBehavior = union(enum) {
     };
 };
 
+/// The slot supplier of each kind of task (`Options.tuner`). A poll for a task is opened, and
+/// an eager task taken, only once its supplier has granted a slot. Kinds may differ: a
+/// tuner that mixes them is a composite tuner.
+pub const Tuner = struct {
+    /// While `max_cached_workflows` is above 0, a `fixed` count or `resource_based.maximum_slots`
+    /// of 1 is refused, as `max_concurrent_workflow_task_executions = 1` is.
+    workflow: SlotSupplier = .{ .fixed = 100 },
+    /// Also sizes the slot pool of session activities (`Options.sessions`), which the host
+    /// queue runs beside this one: a `fixed` count or a `resource_based.maximum_slots`, plus
+    /// `max_concurrent_sessions`, as fixed slots; 100 plus it for a `custom` supplier, which
+    /// is not asked for session activities.
+    activity: SlotSupplier = .{ .fixed = 100 },
+    local_activity: SlotSupplier = .{ .fixed = 100 },
+    nexus: SlotSupplier = .{ .fixed = 100 },
+    /// The memory and CPU targets every `resource_based` supplier of this tuner shares.
+    /// Required when any supplier is `resource_based`; must be null otherwise.
+    resource_targets: ?ResourceTargets = null,
+};
+
+/// How the slots of one kind of task are handed out.
+pub const SlotSupplier = union(enum) {
+    /// At most this many tasks at once; must be positive.
+    fixed: usize,
+    /// Slots follow the host's memory and CPU use (`Tuner.resource_targets`): a new slot is
+    /// handed out while both are below their targets.
+    resource_based: ResourceBasedSlots,
+    /// The SDK asks this supplier for each slot. Borrowed: `ptr` and `vtable` must stay
+    /// valid until `Worker.run` returns. Its functions run on sdk-core's threads, or inside
+    /// the SDK's calls into sdk-core, concurrently, never as tasks of the worker's `Io`, and
+    /// must not block (`CustomSlotSupplier.VTable`
+    /// says what they may do). A supplier given for several kinds is called for each, and
+    /// tells them apart by `SlotReserveContext.slot_type`.
+    custom: CustomSlotSupplier,
+};
+
+/// The bounds of a `resource_based` slot supplier.
+pub const ResourceBasedSlots = struct {
+    /// Slots handed out whatever the usage. Null: 5 for workflow tasks, 1 for activities,
+    /// local activities and Nexus tasks. Must not be above `maximum_slots`, and must be at
+    /// least 1 for local activities, whose slots a stopping worker waits for.
+    minimum_slots: ?usize = null,
+    /// Slots never handed out beyond, whatever the usage; must be positive.
+    maximum_slots: usize = 500,
+    /// The least wait between new slots above the minimum, so the usage a slot's task
+    /// causes shows before the next is handed out. Null: zero for workflow tasks, 50 ms for
+    /// the others. Must not be negative; counted in whole milliseconds.
+    ramp_throttle: ?Io.Duration = null,
+};
+
+/// The host usage `resource_based` slot suppliers aim for.
+pub const ResourceTargets = struct {
+    /// System memory use to aim for, from 0 to 1.
+    target_memory_usage: f64,
+    /// System CPU use to aim for, from 0 to 1.
+    target_cpu_usage: f64,
+};
+
+/// A slot supplier of the program's own: a pointer and a `CustomSlotSupplier.VTable`.
+pub const CustomSlotSupplier = bridge.slot_supplier.Supplier;
+/// The kind of task a slot is for.
+pub const SlotType = bridge.slot_supplier.SlotType;
+/// What a reservation is for (`CustomSlotSupplier.VTable.reserve`, `tryReserve`).
+pub const SlotReserveContext = bridge.slot_supplier.ReserveContext;
+/// What a granted slot runs (`CustomSlotSupplier.VTable.markUsed`, `release`).
+pub const SlotInfo = bridge.slot_supplier.SlotInfo;
+/// The supplier's ID of a granted slot; never 0.
+pub const SlotPermit = bridge.slot_supplier.Permit;
+/// A pending reservation, completed with `SlotReservation.complete`.
+pub const SlotReservation = bridge.slot_supplier.Reservation;
+
 /// How a worker hosts sessions (`Options.sessions`).
 ///
 /// Session activities run on the host queue with a slot pool of their own,
-/// `max_concurrent_activity_executions + max_concurrent_sessions` slots, separate from the
-/// main task queue's `max_concurrent_activity_executions`: one host may run both pools'
-/// activities at once.
+/// `max_concurrent_activity_executions + max_concurrent_sessions` fixed slots (with a tuner,
+/// its activity supplier's count in place of `max_concurrent_activity_executions`; see
+/// `Tuner.activity`), separate from the main task queue's activity slots: one host may run
+/// both pools' activities at once.
 pub const SessionWorkerOptions = struct {
     /// How many sessions this worker holds open at once, recreated ones included; must be
-    /// positive. A full worker stops taking new sessions from the shared queue, and refuses a
-    /// session recreated on its own queue with a non-retryable `SessionWorkerFull` failure.
+    /// positive. A full worker stops polling the shared queue for new sessions, so another
+    /// worker with room takes them, and refuses a session recreated on its own queue with a
+    /// non-retryable `SessionWorkerFull` failure.
     ///
-    /// Known limit: a worker filled by recreated sessions still takes new sessions from the
-    /// shared queue and refuses them the same way, even when another worker has room.
+    /// The worker takes a slot before it polls. A new session delivered to a poll already
+    /// waiting when recreated sessions filled the worker is still refused with
+    /// `SessionWorkerFull`; after that refusal the worker polls the shared queue no more until
+    /// it has room.
     ///
     /// `std.math.maxInt(usize)` means no limit; the host queue's slot count saturates.
     max_concurrent_sessions: usize = 1000,
@@ -457,16 +545,73 @@ pub const Worker = struct {
     interceptors: []const interceptor.Worker = &.{},
     /// The sessions this worker holds, while `run` is active with `options.sessions`.
     session_host: ?*SessionHost = null,
+    /// The plugins this worker applied: its client's (`client.Client.plugins`), then
+    /// `options.plugins`, the first of each name. Owned, in `plugin_arena`.
+    plugins: []const Plugin = &.{},
+    /// Each of `plugins`' name and version, as `run` reports them to sdk-core.
+    plugin_infos: []const bridge.Worker.Options.Plugin = &.{},
+    /// Holds `plugins`, `plugin_infos` and what the plugins' `configureWorker` allocated for
+    /// `options`.
+    plugin_arena: std.heap.ArenaAllocator,
     /// Unused and always null. The read of the executable's debug info (`warmDebugInfo`)
     /// belongs to the process, not to the worker that starts it (`DebugInfoRead`); the field
     /// stays so that the Worker's public fields don't change.
     debug_info_read: ?std.Thread = null,
 
-    pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{OutOfMemory}!Worker {
-        return .{ .gpa = gpa, .io = io, .client = client, .task_queue = try gpa.dupe(u8, task_queue), .options = options };
+    /// A worker for `task_queue` on `client`, which must outlive it. Applies the plugins
+    /// (`Options.plugins`): `error.InvalidOptions` or `error.OutOfMemory` from one's
+    /// `configureWorker` is returned, logged with the plugin's name. The options themselves
+    /// are checked by `run`.
+    pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{ OutOfMemory, InvalidOptions }!Worker {
+        const queue = try gpa.dupe(u8, task_queue);
+        errdefer gpa.free(queue);
+        var w: Worker = .{ .gpa = gpa, .io = io, .client = client, .task_queue = queue, .options = options, .plugin_arena = .init(gpa) };
+        if (client.plugins.len == 0 and options.plugins.len == 0) return w;
+        errdefer w.plugin_arena.deinit();
+        try w.applyPlugins();
+        return w;
+    }
+
+    /// Sets `plugins` and `plugin_infos`, and `options` to what the plugins' `configureWorker`
+    /// hooks make of it.
+    fn applyPlugins(w: *Worker) Plugin.ConfigureError!void {
+        const arena = w.plugin_arena.allocator();
+        const given = [_][]const Plugin{ w.client.plugins, w.options.plugins };
+        var plugins: std.ArrayList(Plugin) = try .initCapacity(arena, given[0].len + given[1].len);
+        for (given) |list| for (list) |p| {
+            const repeated = for (plugins.items) |kept| {
+                if (std.mem.eql(u8, kept.name, p.name)) break true;
+            } else false;
+            if (repeated) {
+                w.logger().print(.warn, "worker for task queue {f}: plugin \"{f}\" is given more than once (on the client or the worker); only the first is applied", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name) });
+                continue;
+            }
+            var copy = p;
+            copy.name = try arena.dupe(u8, p.name);
+            copy.version = try arena.dupe(u8, p.version);
+            plugins.appendAssumeCapacity(copy);
+        };
+        w.plugins = plugins.items;
+        const infos = try arena.alloc(bridge.Worker.Options.Plugin, plugins.items.len);
+        for (plugins.items, infos) |p, *info| info.* = .{ .name = p.name, .version = p.version };
+        w.plugin_infos = infos;
+
+        var options = w.options;
+        for (w.plugins) |p| {
+            const configure = p.configureWorker orelse continue;
+            options.plugins = w.plugins;
+            configure(p.ptr, arena, w.task_queue, &options) catch |err| {
+                const failed_log: log_mod.Logger = .{ .sink = options.logger orelse w.client.logger };
+                failed_log.print(.err, "creating the worker for task queue {f} failed: plugin \"{f}\" returned error.{t} from configureWorker", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name), err });
+                return err;
+            };
+        }
+        options.plugins = w.plugins;
+        w.options = options;
     }
 
     pub fn deinit(w: *Worker) void {
+        w.plugin_arena.deinit();
         w.workflows.deinit(w.gpa);
         w.activities.deinit(w.gpa);
         w.nexus_services.deinit(w.gpa);
@@ -696,7 +841,7 @@ pub const Worker = struct {
     /// Use `runInBackground` to schedule a run and then wait for that run's startup.
     pub fn run(w: *Worker) RunError!void {
         w.reserveRun();
-        return w.runReserved();
+        return w.runWithPlugins();
     }
 
     /// Reserves a new run before scheduling it on the Worker's Io. After this returns,
@@ -709,7 +854,7 @@ pub const Worker = struct {
     /// to end the run, then await the future on the Worker's Io for its result.
     pub fn runInBackground(w: *Worker) Io.ConcurrentError!Io.Future(RunError!void) {
         w.reserveRun();
-        return io_tasks.concurrent(w.io, runReserved, .{w}) catch |err| {
+        return io_tasks.concurrent(w.io, runWithPlugins, .{w}) catch |err| {
             _ = w.settleStart(false);
             return err;
         };
@@ -726,6 +871,51 @@ pub const Worker = struct {
         w.run_generation += 1;
         w.start_changed.broadcast(w.io);
     }
+
+    /// `runReserved` inside the plugins' `runWorker` hooks, the first outermost. A run that
+    /// no hook let through to `runReserved` is settled here as failed to start.
+    fn runWithPlugins(w: *Worker) RunError!void {
+        var chain: RunChain = .{ .w = w };
+        const result = chain.from(0);
+        if (!chain.reached) _ = w.settleStart(false);
+        return result;
+    }
+
+    /// One run's way through the `runWorker` hooks.
+    const RunChain = struct {
+        w: *Worker,
+        /// Set when `runReserved` is entered, which settles the start itself.
+        reached: bool = false,
+
+        /// Runs the hooks of `w.plugins[start..]`, then `runReserved`.
+        fn from(chain: *RunChain, start: usize) RunError!void {
+            for (chain.w.plugins[start..], start..) |p, i| {
+                const hook = p.runWorker orelse continue;
+                var link: Link = .{ .chain = chain, .index = i + 1, .plugin = p.name };
+                return hook(p.ptr, chain.w, .{ .ctx = &link, .call = Link.call });
+            }
+            chain.reached = true;
+            return chain.w.runReserved();
+        }
+
+        /// The `Plugin.Next` one hook is given.
+        const Link = struct {
+            chain: *RunChain,
+            index: usize,
+            plugin: []const u8,
+            called: bool = false,
+
+            fn call(ctx: *anyopaque) RunError!void {
+                const link: *Link = @ptrCast(@alignCast(ctx));
+                if (link.called) {
+                    link.chain.w.logger().print(.err, "running the worker for task queue {f} failed: plugin \"{f}\" called next.run() a second time in its runWorker; call it at most once", .{ log_mod.escaped(link.chain.w.task_queue), log_mod.escaped(link.plugin) });
+                    return error.InvalidOptions;
+                }
+                link.called = true;
+                return link.chain.from(link.index);
+            }
+        };
+    };
 
     fn runReserved(w: *Worker) RunError!void {
         var start_settled = false;
@@ -744,7 +934,7 @@ pub const Worker = struct {
         // activities, workflows, signal handlers and updates stay empty until a later `run`
         // starts the read or something else calls `failure.addressesText`.
         if (w.readsDebugInfo()) DebugInfoRead.start();
-        var core_options = coreOptions(w.options, w.client.namespace, w.task_queue, strategy, registered);
+        var core_options = w.mainCoreOptions(strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
         defer w.gpa.free(nondeterminism_types);
         core_options.nondeterminism_as_workflow_fail_for_types = nondeterminism_types;
@@ -810,9 +1000,15 @@ pub const Worker = struct {
         var core_count: usize = 1;
         defer for (activity_cores[1..core_count]) |c| if (finalized) c.core.deinit() else w.freeUnpolledCore(c.core, c.task_queue, session_task_types);
         if (w.options.sessions) |o| {
-            host = try SessionHost.init(w, o.max_concurrent_sessions);
-            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, sessionSlots(w.options.max_concurrent_activity_executions, o.max_concurrent_sessions)) |queue, slots| {
-                activity_cores[core_count] = .{ .task_queue = queue, .core = try w.createCore(created_on, sessionCoreOptions(core_options, queue, slots), &message) };
+            host = try SessionHost.init(w, o.max_concurrent_sessions, maxPollers(core_options.activity_task_pollers));
+            // The creation queue takes a slot only while the host has room for a session,
+            // recreated ones included; the host queue has a fixed pool.
+            const suppliers = [_]bridge.Worker.Options.SlotSupplier{
+                .{ .custom = host.?.slotSupplier() },
+                .{ .fixed = sessionSlots(activitySlotBase(w.options), o.max_concurrent_sessions)[1] },
+            };
+            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, suppliers) |queue, supplier| {
+                activity_cores[core_count] = .{ .task_queue = queue, .core = try w.createCore(created_on, sessionCoreOptions(core_options, queue, supplier), &message) };
                 core_count += 1;
             }
         }
@@ -959,9 +1155,18 @@ pub const Worker = struct {
         for (cores) |other| other.core.initiateShutdown();
     }
 
+    /// The most polls `p` opens at once.
+    fn maxPollers(p: bridge.Worker.Options.PollerBehavior) usize {
+        return switch (p) {
+            .simple_maximum => |m| m,
+            .autoscaling => |a| a.maximum,
+        };
+    }
+
     /// The activity slots of the session queue and of the host queue, which runs session
     /// activities beside the main queue's own pool. Saturates, so "unlimited" counts can't
-    /// overflow; the bridge lowers them to what the core takes.
+    /// overflow; the bridge lowers them to what the core takes. The session queue's count is
+    /// the host's cap, which its custom supplier (`SessionHost.slotSupplier`) enforces.
     fn sessionSlots(max_activities: usize, max_sessions: usize) [2]usize {
         return .{ max_sessions, max_activities +| max_sessions };
     }
@@ -1050,6 +1255,81 @@ pub const Worker = struct {
             sdk_log.print(.warn, "worker for task queue {f}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), ratio });
             return error.InvalidOptions;
         }
+        if (o.tuner) |t| try checkTuner(sdk_log, o, t, task_queue);
+    }
+
+    fn checkTuner(sdk_log: log_mod.Logger, o: Options, t: Tuner, task_queue: []const u8) error{InvalidOptions}!void {
+        const defaults: Options = .{};
+        inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+            if (@field(o, name) != @field(defaults, name)) {
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {d} and tuner is set, which replaces it; leave " ++ name ++ " at its default ({d}) and set the slots in tuner, or drop tuner", .{ log_mod.escaped(task_queue), @field(o, name), @field(defaults, name) });
+                return error.InvalidOptions;
+            }
+        }
+        // The single-workflow-slot rule of `checkOptions`, for the tuner's workflow supplier:
+        // with the cache on, a sticky or normal-queue poll holding the only slot leaves the
+        // other queue's tasks waiting. A custom supplier's count is its own to keep.
+        const workflow_slots: ?usize = switch (t.workflow) {
+            .fixed => |n| n,
+            .resource_based => |r| r.maximum_slots,
+            .custom => null,
+        };
+        if (workflow_slots) |n| if (o.max_cached_workflows > 0 and n == 1) {
+            sdk_log.print(.warn, "worker for task queue {f}: tuner.workflow allows {d} slot; it must allow at least 2 while max_cached_workflows is above 0", .{ log_mod.escaped(task_queue), n });
+            return error.InvalidOptions;
+        };
+        var resource_based: ?[]const u8 = null;
+        inline for (comptime std.enums.values(SlotType)) |slot_type| {
+            const name = "tuner." ++ @tagName(slot_type);
+            switch (@field(t, @tagName(slot_type))) {
+                .fixed => |n| if (n == 0) {
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".fixed is 0; it must be positive", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                },
+                .resource_based => |r| {
+                    resource_based = name;
+                    if (r.maximum_slots == 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.maximum_slots is 0; it must be positive", .{log_mod.escaped(task_queue)});
+                        return error.InvalidOptions;
+                    }
+                    const minimum = resourceMinimumSlots(r, slot_type);
+                    // Shutdown doesn't cancel a local activity's reservation: the core waits
+                    // for its grant, which a supplier over its targets gives only below the
+                    // minimum. Without one, `run` would never return after `stop`.
+                    if (slot_type == .local_activity and minimum == 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.minimum_slots is 0; it must be at least 1, or a worker stopped while the host is over its targets waits forever for a local activity's slot", .{log_mod.escaped(task_queue)});
+                        return error.InvalidOptions;
+                    }
+                    if (minimum > r.maximum_slots) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.minimum_slots is {d}{s}; it must not be above maximum_slots ({d})", .{ log_mod.escaped(task_queue), minimum, if (r.minimum_slots == null) " (the default)" else "", r.maximum_slots });
+                        return error.InvalidOptions;
+                    }
+                    if (r.ramp_throttle) |d| if (d.nanoseconds < 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.ramp_throttle is {f}; it must not be negative", .{ log_mod.escaped(task_queue), d });
+                        return error.InvalidOptions;
+                    };
+                },
+                .custom => {},
+            }
+        }
+        const targets = t.resource_targets orelse {
+            if (resource_based) |name| {
+                sdk_log.print(.warn, "worker for task queue {f}: {s} is resource_based, and tuner.resource_targets is null; set the memory and CPU targets", .{ log_mod.escaped(task_queue), name });
+                return error.InvalidOptions;
+            }
+            return;
+        };
+        if (resource_based == null) {
+            sdk_log.print(.warn, "worker for task queue {f}: tuner.resource_targets is set, and no supplier of the tuner is resource_based; drop the targets or make a supplier resource_based", .{log_mod.escaped(task_queue)});
+            return error.InvalidOptions;
+        }
+        inline for (.{ "target_memory_usage", "target_cpu_usage" }) |name| {
+            const v: f64 = @field(targets, name);
+            if (!(v >= 0 and v <= 1)) {
+                sdk_log.print(.warn, "worker for task queue {f}: tuner.resource_targets." ++ name ++ " is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), v });
+                return error.InvalidOptions;
+            }
+        }
     }
 
     fn checkPollerBehavior(sdk_log: log_mod.Logger, behavior: PollerBehavior, comptime name: []const u8, task_queue: []const u8) error{InvalidOptions}!void {
@@ -1086,7 +1366,12 @@ pub const Worker = struct {
             .versioning = versioning,
             .identity_override = o.identity,
             .max_cached_workflows = o.max_cached_workflows,
-            .tuner = .{
+            .tuner = if (o.tuner) |t| .{
+                .workflow = coreSlotSupplier(t, .workflow),
+                .activity = coreSlotSupplier(t, .activity),
+                .local_activity = coreSlotSupplier(t, .local_activity),
+                .nexus = coreSlotSupplier(t, .nexus),
+            } else .{
                 .workflow = .{ .fixed = o.max_concurrent_workflow_task_executions },
                 .activity = .{ .fixed = o.max_concurrent_activity_executions },
                 .local_activity = .{ .fixed = o.max_concurrent_local_activity_executions },
@@ -1120,6 +1405,52 @@ pub const Worker = struct {
         };
     }
 
+    /// `coreOptions` of the worker's own options, with its plugins' names and versions.
+    fn mainCoreOptions(w: *const Worker, versioning: bridge.Worker.Options.Versioning, registered: Registered) bridge.Worker.Options {
+        var o = coreOptions(w.options, w.client.namespace, w.task_queue, versioning, registered);
+        o.plugins = w.plugin_infos;
+        return o;
+    }
+
+    /// The core supplier of `slot_type`'s member of `t`, with a resource-based one's defaults
+    /// resolved and the tuner's targets copied in (the core rejects differing targets).
+    fn coreSlotSupplier(t: Tuner, comptime slot_type: SlotType) bridge.Worker.Options.SlotSupplier {
+        return switch (@field(t, @tagName(slot_type))) {
+            .fixed => |n| .{ .fixed = n },
+            .resource_based => |r| .{
+                .resource_based = .{
+                    .minimum_slots = resourceMinimumSlots(r, slot_type),
+                    .maximum_slots = r.maximum_slots,
+                    .ramp_throttle_ms = millis(r.ramp_throttle orelse resourceRampThrottle(slot_type)),
+                    // checkOptions requires the targets with a resource-based supplier.
+                    .target_memory_usage = t.resource_targets.?.target_memory_usage,
+                    .target_cpu_usage = t.resource_targets.?.target_cpu_usage,
+                },
+            },
+            .custom => |supplier| .{ .custom = supplier },
+        };
+    }
+
+    fn resourceMinimumSlots(r: ResourceBasedSlots, slot_type: SlotType) usize {
+        return r.minimum_slots orelse if (slot_type == .workflow) 5 else 1;
+    }
+
+    fn resourceRampThrottle(slot_type: SlotType) Io.Duration {
+        return if (slot_type == .workflow) .zero else .fromMilliseconds(50);
+    }
+
+    /// The main queue's activity slots that the session host queue's pool starts from
+    /// (`sessionSlots`): the tuner's fixed count or resource-based maximum, 100 for a custom
+    /// supplier, and `max_concurrent_activity_executions` without a tuner.
+    fn activitySlotBase(o: Options) usize {
+        const t = o.tuner orelse return o.max_concurrent_activity_executions;
+        return switch (t.activity) {
+            .fixed => |n| n,
+            .resource_based => |r| r.maximum_slots,
+            .custom => 100,
+        };
+    }
+
     /// `behavior` when set, else a simple maximum of the legacy `max_concurrent_*` field.
     fn corePollerBehavior(behavior: ?PollerBehavior, legacy_maximum: usize) bridge.Worker.Options.PollerBehavior {
         return switch (behavior orelse return .{ .simple_maximum = legacy_maximum }) {
@@ -1144,24 +1475,25 @@ pub const Worker = struct {
     }
 
     /// The core options of a session queue: activities only, unversioned so a rollout can't
-    /// strand a host's sessions, with `slots` activity slots. The heartbeat throttling of the
+    /// strand a host's sessions, with `slots` for its activity slots. The heartbeat throttling of the
     /// worker's own queue applies; its per-second limits don't.
     /// A session queue's core polls only remote activities.
     const session_task_types: bridge.Worker.Options.TaskTypes = .{ .workflows = false, .remote_activities = true, .local_activities = false, .nexus = false };
 
-    fn sessionCoreOptions(main: bridge.Worker.Options, task_queue: []const u8, slots: usize) bridge.Worker.Options {
+    fn sessionCoreOptions(main: bridge.Worker.Options, task_queue: []const u8, slots: bridge.Worker.Options.SlotSupplier) bridge.Worker.Options {
         return .{
             .namespace = main.namespace,
             .task_queue = task_queue,
             .identity_override = main.identity_override,
             .max_cached_workflows = main.max_cached_workflows,
-            .tuner = .{ .activity = .{ .fixed = slots } },
+            .tuner = .{ .activity = slots },
             .task_types = session_task_types,
             .default_heartbeat_throttle_interval_ms = main.default_heartbeat_throttle_interval_ms,
             .max_heartbeat_throttle_interval_ms = main.max_heartbeat_throttle_interval_ms,
             .activity_task_pollers = main.activity_task_pollers,
             .graceful_shutdown_period_ms = main.graceful_shutdown_period_ms,
             .disable_payload_error_limit = main.disable_payload_error_limit,
+            .plugins = main.plugins,
         };
     }
 
@@ -2945,6 +3277,12 @@ fn completeNexusTask(w: *Worker, core: bridge.Worker, completion: []const u8, lo
 
 /// The sessions a worker holds open (`Options.sessions`), for one `run`. Its two activities
 /// run on the worker's activity threads; `mutex` guards `open`.
+///
+/// It is also the creation queue's slot supplier (`slotSupplier`): a slot is granted only
+/// while `creation_permits + recreated < max_sessions`, so a host filled by recreated
+/// sessions stops polling the shared queue. The supplier's functions run on the core's
+/// threads, so its state has a lock of its own, `slots_mutex`, which needs no `Io`. Lock
+/// order: `mutex`, then `slots_mutex`.
 const SessionHost = struct {
     gpa: Allocator,
     io: Io,
@@ -2955,15 +3293,39 @@ const SessionHost = struct {
     host_queue: []u8,
     host_name: []u8,
     mutex: Io.Mutex = .init,
-    /// The open sessions by ID (keys owned), each with the event its creation activity waits
-    /// on until the session completes.
-    open: std.StringHashMapUnmanaged(*Io.Event) = .empty,
+    /// The open sessions by ID (keys owned).
+    open: std.StringHashMapUnmanaged(Open) = .empty,
+
+    /// Guards the fields below it.
+    slots_mutex: std.atomic.Mutex = .unlocked,
+    /// Creation-queue slots granted and not released: polls in flight and sessions created
+    /// from the shared queue.
+    creation_permits: usize = 0,
+    /// Open sessions whose creation activity came on `host_queue`.
+    recreated: usize = 0,
+    /// The creation queue's reservations waiting for room, oldest first. Preallocated to
+    /// the queue's poller count, so `reserve` normally doesn't allocate.
+    pending: std.ArrayList(SlotReservation) = .empty,
+    /// The next permit's ID; never 0.
+    next_permit: usize = 1,
+
+    const Open = struct {
+        /// Set when the session completes; its creation activity waits on it.
+        done: *Io.Event,
+        /// Whether its creation activity came on `host_queue` (counted in `recreated`).
+        recreated: bool,
+    };
+
+    /// The most reservations `pending` holds without allocating.
+    const max_preallocated_pending = 1024;
 
     const Create = activity.Def(Instance.session_create_activity_type, create);
     const Complete = activity.Def(Instance.session_complete_activity_type, complete);
     const Opened = workflow.SignalDef(Instance.session_opened_signal, fn (Instance.SessionOpened) void);
 
-    fn init(w: *Worker, max_sessions: usize) error{OutOfMemory}!SessionHost {
+    /// `max_pollers`: the creation queue's most polls at once, each of which holds a
+    /// reservation while it waits for a slot.
+    fn init(w: *Worker, max_sessions: usize, max_pollers: usize) error{OutOfMemory}!SessionHost {
         var name_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
         const host_name = try w.gpa.dupe(u8, std.posix.gethostname(&name_buf) catch "unknown-host");
         errdefer w.gpa.free(host_name);
@@ -2972,13 +3334,17 @@ const SessionHost = struct {
         var scratch: std.heap.ArenaAllocator = .init(w.gpa);
         defer scratch.deinit();
         const host_queue = try std.fmt.allocPrint(w.gpa, "{s}@{s}@{s}", .{ w.task_queue, host_name, try client_mod.uuid(scratch.allocator(), w.io) });
-        return .{ .gpa = w.gpa, .io = w.io, .max_sessions = max_sessions, .creation_queue = creation_queue, .host_queue = host_queue, .host_name = host_name };
+        errdefer w.gpa.free(host_queue);
+        const pending: std.ArrayList(SlotReservation) = try .initCapacity(w.gpa, @min(max_pollers, max_preallocated_pending));
+        return .{ .gpa = w.gpa, .io = w.io, .max_sessions = max_sessions, .creation_queue = creation_queue, .host_queue = host_queue, .host_name = host_name, .pending = pending };
     }
 
+    /// Only after both session cores are freed: reservations still pending are dead then.
     fn deinit(h: *SessionHost) void {
         var it = h.open.keyIterator();
         while (it.next()) |k| h.gpa.free(k.*);
         h.open.deinit(h.gpa);
+        h.pending.deinit(h.gpa);
         h.gpa.free(h.creation_queue);
         h.gpa.free(h.host_queue);
         h.gpa.free(h.host_name);
@@ -3049,8 +3415,19 @@ const SessionHost = struct {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         const kv = h.open.fetchRemove(session_id) orelse return;
-        kv.value.set(h.io);
+        kv.value.done.set(h.io);
+        h.closed(kv);
+    }
+
+    /// Forgets a session removed from `open`; a recreated one's room goes to the creation
+    /// queue. Called under `mutex`.
+    fn closed(h: *SessionHost, kv: std.StringHashMapUnmanaged(Open).KV) void {
         h.gpa.free(kv.key);
+        if (!kv.value.recreated) return;
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        h.recreated -= 1;
+        h.grantPending();
     }
 
     fn take(h: *SessionHost, ctx: *activity.Context, session_id: []const u8, done: *Io.Event) !void {
@@ -3071,13 +3448,117 @@ const SessionHost = struct {
             h.open.removeByPtr(gop.key_ptr);
             return err;
         };
-        gop.value_ptr.* = done;
+        const recreated = std.mem.eql(u8, ctx.info().task_queue, h.host_queue);
+        gop.value_ptr.* = .{ .done = done, .recreated = recreated };
+        if (recreated) {
+            h.lockSlots();
+            defer h.slots_mutex.unlock();
+            h.recreated += 1;
+        }
     }
 
     fn release(h: *SessionHost, session_id: []const u8) void {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        if (h.open.fetchRemove(session_id)) |kv| h.gpa.free(kv.key);
+        if (h.open.fetchRemove(session_id)) |kv| h.closed(kv);
+    }
+
+    // The creation queue's slot supplier. These run on the core's threads (and on a worker
+    // thread calling into the core) and take only `slots_mutex`.
+
+    fn slotSupplier(h: *SessionHost) CustomSlotSupplier {
+        return .{ .ptr = h, .vtable = &slot_vtable };
+    }
+
+    const slot_vtable: CustomSlotSupplier.VTable = .{
+        .reserve = reserveSlot,
+        .cancelReserve = cancelReserveSlot,
+        .tryReserve = tryReserveSlot,
+        .markUsed = markSlotUsed,
+        .release = releaseSlot,
+        .availableSlots = availableSlots,
+    };
+
+    fn fromPtr(ptr: ?*anyopaque) *SessionHost {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn lockSlots(h: *SessionHost) void {
+        while (!h.slots_mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    /// Whether the grant rule lets another creation slot out. Under `slots_mutex`.
+    fn hasRoom(h: *const SessionHost) bool {
+        return h.creation_permits +| h.recreated < h.max_sessions;
+    }
+
+    /// A fresh permit, counted. Under `slots_mutex`, with `hasRoom`.
+    fn grant(h: *SessionHost) SlotPermit {
+        h.creation_permits += 1;
+        const id = h.next_permit;
+        h.next_permit +%= 1;
+        if (h.next_permit == 0) h.next_permit = 1;
+        return @fromBackingInt(id);
+    }
+
+    /// Completes waiting reservations, oldest first, while the rule allows. Under
+    /// `slots_mutex`, which serializes `complete` with `cancelReserveSlot`.
+    fn grantPending(h: *SessionHost) void {
+        while (h.pending.items.len > 0 and h.hasRoom()) {
+            const r = h.pending.orderedRemove(0);
+            const permit = h.grant();
+            // false: the core gave the reservation up first, so the slot wasn't taken.
+            if (!r.complete(permit)) h.creation_permits -= 1;
+        }
+    }
+
+    fn reserveSlot(ptr: ?*anyopaque, _: SlotReserveContext, reservation: SlotReservation) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        if (h.pending.items.len == 0 and h.hasRoom()) {
+            const permit = h.grant();
+            if (!reservation.complete(permit)) h.creation_permits -= 1;
+            return;
+        }
+        // Beyond the preallocated room: a failed allocation drops the reservation, so that
+        // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
+        h.pending.append(h.gpa, reservation) catch {};
+    }
+
+    fn cancelReserveSlot(ptr: ?*anyopaque, reservation: SlotReservation) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        for (h.pending.items, 0..) |r, i| if (r.eql(reservation)) {
+            _ = h.pending.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn tryReserveSlot(ptr: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        if (h.pending.items.len > 0 or !h.hasRoom()) return null;
+        return h.grant();
+    }
+
+    fn markSlotUsed(_: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {}
+
+    fn releaseSlot(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        h.creation_permits -= 1;
+        h.grantPending();
+    }
+
+    fn availableSlots(ptr: ?*anyopaque) ?usize {
+        const h = fromPtr(ptr);
+        h.lockSlots();
+        defer h.slots_mutex.unlock();
+        return h.max_sessions -| (h.creation_permits +| h.recreated);
     }
 };
 
@@ -3224,6 +3705,7 @@ const no_thread_failure_type = ActivityRunner.no_thread_failure_type;
 fn undefinedClient() client_mod.Client {
     var c: client_mod.Client = undefined;
     c.logger = .std_log;
+    c.plugins = &.{};
     return c;
 }
 
@@ -3656,6 +4138,33 @@ test "a session worker with no session slots is rejected before it starts" {
     try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
 }
 
+test "a session host grants creation slots only while recreated sessions leave room" {
+    var host: SessionHost = .{ .gpa = testing.allocator, .io = testing.io, .max_sessions = 2, .creation_queue = &.{}, .host_queue = &.{}, .host_name = &.{} };
+    defer host.open.deinit(testing.allocator);
+    const supplier = host.slotSupplier();
+    const ctx: SlotReserveContext = .{ .slot_type = .activity, .task_queue = "q__temporal_sessions", .worker_identity = "w", .worker_build_id = "", .is_sticky = false };
+    const available = supplier.vtable.availableSlots.?;
+
+    const first = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expectEqual(1, available(supplier.ptr));
+    // A recreated session takes the other slot: no more creation slots.
+    try host.open.put(testing.allocator, try testing.allocator.dupe(u8, "recreated"), .{ .done = undefined, .recreated = true });
+    host.recreated = 1;
+    try testing.expectEqual(null, supplier.vtable.tryReserve(supplier.ptr, ctx));
+    try testing.expectEqual(0, available(supplier.ptr));
+    // Releasing the creation slot makes room for one, not two.
+    supplier.vtable.release(supplier.ptr, first, null);
+    const second = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expect(second != first);
+    try testing.expectEqual(null, supplier.vtable.tryReserve(supplier.ptr, ctx));
+    // The recreated session ending makes room again.
+    host.release("recreated");
+    try testing.expectEqual(0, host.recreated);
+    try testing.expectEqual(1, available(supplier.ptr));
+    _ = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expectEqual(0, available(supplier.ptr));
+}
+
 test "session slot counts saturate instead of overflowing" {
     const max = std.math.maxInt(usize);
     try testing.expectEqual([2]usize{ 3, 103 }, Worker.sessionSlots(100, 3));
@@ -3737,6 +4246,110 @@ test "default worker options give the core its own defaults" {
     try testing.expectEqual(bridge.Worker.Options.TaskTypes{ .workflows = true, .local_activities = true, .remote_activities = true, .nexus = false }, core.task_types);
 }
 
+test "a tuner's fixed, resource-based and custom suppliers reach the core options" {
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
+    const custom: CustomSlotSupplier = OneSlotSupplier.unused;
+
+    const fixed: Options = .{ .tuner = .{ .workflow = .{ .fixed = 7 }, .activity = .{ .fixed = 8 } } };
+    try Worker.checkOptions(.{}, fixed, "q", all);
+    const fixed_core = Worker.coreOptions(fixed, "ns", "q", .{ .none = .{} }, all);
+    try testing.expectEqual(7, fixed_core.tuner.workflow.fixed);
+    try testing.expectEqual(8, fixed_core.tuner.activity.fixed);
+    try testing.expectEqual(100, fixed_core.tuner.local_activity.fixed);
+    try testing.expectEqual(100, fixed_core.tuner.nexus.fixed);
+
+    // Unset bounds take each slot type's defaults; every supplier gets the tuner's targets.
+    const targets: ResourceTargets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 };
+    const resource: Options = .{ .tuner = .{
+        .resource_targets = targets,
+        .workflow = .{ .resource_based = .{} },
+        .activity = .{ .resource_based = .{} },
+        .local_activity = .{ .resource_based = .{ .minimum_slots = 3, .maximum_slots = 30, .ramp_throttle = .fromMilliseconds(1500) } },
+        .nexus = .{ .resource_based = .{ .ramp_throttle = .zero } },
+    } };
+    try Worker.checkOptions(.{}, resource, "q", all);
+    const resource_core = Worker.coreOptions(resource, "ns", "q", .{ .none = .{} }, all);
+    const R = @FieldType(bridge.Worker.Options.SlotSupplier, "resource_based");
+    try testing.expectEqual(R{ .minimum_slots = 5, .maximum_slots = 500, .ramp_throttle_ms = 0, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.workflow.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 500, .ramp_throttle_ms = 50, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.activity.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 3, .maximum_slots = 30, .ramp_throttle_ms = 1500, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.local_activity.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 500, .ramp_throttle_ms = 0, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.nexus.resource_based);
+
+    // Composite: a different kind per slot type.
+    const composite: Options = .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = 0.6 },
+        .workflow = .{ .fixed = 10 },
+        .activity = .{ .resource_based = .{ .maximum_slots = 40 } },
+        .local_activity = .{ .custom = custom },
+    } };
+    try Worker.checkOptions(.{}, composite, "q", all);
+    const composite_core = Worker.coreOptions(composite, "ns", "q", .{ .none = .{} }, all);
+    try testing.expectEqual(10, composite_core.tuner.workflow.fixed);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 40, .ramp_throttle_ms = 50, .target_memory_usage = 0.5, .target_cpu_usage = 0.6 }, composite_core.tuner.activity.resource_based);
+    try testing.expectEqual(custom.vtable, composite_core.tuner.local_activity.custom.vtable);
+    try testing.expectEqual(custom.ptr, composite_core.tuner.local_activity.custom.ptr);
+    try testing.expectEqual(100, composite_core.tuner.nexus.fixed);
+}
+
+test "the session host queue's activity slots start from the tuner's activity supplier" {
+    try testing.expectEqual(100, Worker.activitySlotBase(.{}));
+    try testing.expectEqual(12, Worker.activitySlotBase(.{ .max_concurrent_activity_executions = 12 }));
+    try testing.expectEqual(7, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .fixed = 7 } } }));
+    try testing.expectEqual(40, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .resource_based = .{ .maximum_slots = 40 } } } }));
+    try testing.expectEqual(100, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .custom = OneSlotSupplier.unused } } }));
+}
+
+test "worker options reject invalid tuners and a tuner with a max_concurrent_*_executions option" {
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
+    const targets: ResourceTargets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 };
+    const invalid = [_]Options{
+        .{ .tuner = .{}, .max_concurrent_workflow_task_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_local_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_nexus_task_executions = 5 },
+        .{ .tuner = .{ .workflow = .{ .fixed = 0 } } },
+        .{ .tuner = .{ .nexus = .{ .fixed = 0 } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .maximum_slots = 0 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 6, .maximum_slots = 5 } } } },
+        // The workflow default minimum, 5, is above the maximum.
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .maximum_slots = 4 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .local_activity = .{ .resource_based = .{ .ramp_throttle = .fromMilliseconds(-1) } } } },
+        .{ .tuner = .{ .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = targets } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .fixed = 3 }, .workflow = .{ .custom = OneSlotSupplier.unused } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 1.5, .target_cpu_usage = 0.5 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = -0.1 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = std.math.nan(f64), .target_cpu_usage = 0.5 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = std.math.inf(f64) }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = targets, .local_activity = .{ .resource_based = .{ .minimum_slots = 0 } } } },
+        // One workflow slot while the cache is on, as for max_concurrent_workflow_task_executions.
+        .{ .tuner = .{ .workflow = .{ .fixed = 1 } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 1 } } } },
+    };
+    for (invalid) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, options, "q", all));
+
+    const valid = [_]Options{
+        // Without a tuner the executions options are free; the poller counts are free either way.
+        .{ .max_concurrent_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_activity_task_pollers = 5 },
+        .{ .tuner = .{ .activity = .{ .fixed = 1 } } },
+        .{ .tuner = .{ .workflow = .{ .fixed = 1 } }, .max_cached_workflows = 0 },
+        .{ .tuner = .{ .workflow = .{ .fixed = 2 } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0, .target_cpu_usage = 1 }, .workflow = .{ .resource_based = .{ .minimum_slots = 5, .maximum_slots = 5, .ramp_throttle = .zero } } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } } } },
+    };
+    for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
+}
+
+test "a worker with a tuner and a max_concurrent_*_executions option refuses to run" {
+    var client = undefinedClient(); // rejected before the client is used; only its logger is read
+    var w = try Worker.init(testing.allocator, testing.io, &client, "tuned", .{ .tuner = .{}, .max_concurrent_activity_executions = 10 });
+    defer w.deinit();
+    try w.registerActivity(HelloTest.Greet);
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+}
+
 test "poller behaviors and the poll ratio reach the core options of all three poller kinds" {
     const autoscaling: PollerBehavior = .{ .autoscaling = .{ .minimum = 2, .maximum = 20, .initial = 4 } };
     const options: Options = .{
@@ -3757,7 +4370,7 @@ test "poller behaviors and the poll ratio reach the core options of all three po
     try testing.expectEqual(0.5, core.nonsticky_to_sticky_poll_ratio);
 
     // Session queues poll the way the main queue polls activities.
-    const session = Worker.sessionCoreOptions(core, "q@host", 42);
+    const session = Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 42 });
     try testing.expectEqual(core.activity_task_pollers, session.activity_task_pollers);
 
     // A simple maximum overrides the legacy field too.
@@ -3833,7 +4446,7 @@ test "session queues get the heartbeat throttling but not the per-second limits"
     };
     const registered: Worker.Registered = .{ .workflows = false, .activities = true, .nexus = false };
     try Worker.checkOptions(.{}, options, "q", registered);
-    const session = Worker.sessionCoreOptions(Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered), "q@host", 42);
+    const session = Worker.sessionCoreOptions(Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered), "q@host", .{ .fixed = 42 });
     try testing.expectEqualStrings("ns", session.namespace);
     try testing.expectEqualStrings("q@host", session.task_queue);
     try testing.expectEqualStrings("id-1", session.identity_override);
@@ -3855,7 +4468,7 @@ test "session queues fail oversized payloads as the worker's own queue does" {
         try Worker.checkOptions(.{}, options, "q", registered);
         const core = Worker.coreOptions(options, "ns", "q", .{ .none = .{} }, registered);
         try testing.expectEqual(!fail, core.disable_payload_error_limit);
-        try testing.expectEqual(!fail, Worker.sessionCoreOptions(core, "q@host", 1).disable_payload_error_limit);
+        try testing.expectEqual(!fail, Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 1 }).disable_payload_error_limit);
     }
 }
 
@@ -3914,6 +4527,157 @@ test "invalid worker options are rejected before the worker starts" {
     };
     for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
     try Worker.checkOptions(.{}, .{ .poll_activity_tasks = false }, "q", .{ .workflows = false, .activities = false, .nexus = true });
+}
+
+const PluginTest = struct {
+    /// What the hooks did, in order: "<tag> configure", "<tag> in", "<tag> out".
+    trace: std.ArrayList(u8) = .empty,
+    trace_buf: [64]u8 = undefined,
+
+    fn init(t: *PluginTest) void {
+        t.trace = .initBuffer(&t.trace_buf);
+    }
+
+    const Hooked = struct {
+        test_state: *PluginTest,
+        tag: u8,
+        call_next: u8 = 1,
+        refuse: ?Plugin.ConfigureError = null,
+
+        fn configure(ptr: ?*anyopaque, arena: Allocator, _: []const u8, options: *Options) Plugin.ConfigureError!void {
+            const h: *Hooked = @ptrCast(@alignCast(ptr.?));
+            h.test_state.trace.appendAssumeCapacity(h.tag);
+            if (h.refuse) |err| return err;
+            // Each hook sees what the one before it left.
+            options.identity = try std.fmt.allocPrint(arena, "{s}{c}", .{ options.identity, h.tag });
+        }
+
+        fn runWorker(ptr: ?*anyopaque, _: *Worker, next: Plugin.Next) Worker.RunError!void {
+            const h: *Hooked = @ptrCast(@alignCast(ptr.?));
+            h.test_state.trace.appendAssumeCapacity(h.tag);
+            defer h.test_state.trace.appendAssumeCapacity(std.ascii.toUpper(h.tag));
+            if (h.call_next == 0) return error.ConnectFailed;
+            var result = next.run();
+            for (1..h.call_next) |_| result = next.run();
+            return result;
+        }
+
+        fn plugin(h: *Hooked, name: []const u8) Plugin {
+            return .{ .name = name, .version = "v", .ptr = h, .configureWorker = configure, .runWorker = runWorker };
+        }
+    };
+};
+
+test "Worker.init applies the client's plugins, then its own, once per name, and the core options carry every name and version" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b' };
+    var c: PluginTest.Hooked = .{ .test_state = &t, .tag = 'c' };
+    var client = undefinedClient();
+    client.namespace = @constCast("ns");
+    const client_plugins = [_]Plugin{ a.plugin("a"), .{ .name = "info-only", .version = "9.9" } };
+    client.plugins = &client_plugins;
+    var b_name = "b".*;
+    const own = [_]Plugin{ b.plugin(&b_name), c.plugin("a"), b.plugin("b") };
+    var w = try Worker.init(testing.allocator, testing.io, &client, "q", .{ .identity = "id-", .plugins = &own });
+    defer w.deinit();
+    b_name = "x".*; // copied
+
+    try testing.expectEqualStrings("ab", t.trace.items);
+    try testing.expectEqualStrings("id-ab", w.options.identity);
+    try testing.expectEqual(@as(usize, 3), w.plugins.len);
+    try testing.expectEqual(w.plugins.ptr, w.options.plugins.ptr);
+
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = false };
+    const core = w.mainCoreOptions(.{ .none = .{} }, all);
+    const want = [_]bridge.Worker.Options.Plugin{ .{ .name = "a", .version = "v" }, .{ .name = "info-only", .version = "9.9" }, .{ .name = "b", .version = "v" } };
+    try testing.expectEqual(want.len, core.plugins.len);
+    for (want, core.plugins) |expected, got| {
+        try testing.expectEqualStrings(expected.name, got.name);
+        try testing.expectEqualStrings(expected.version, got.version);
+    }
+    try testing.expectEqualStrings("id-ab", core.identity_override);
+    const session = Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 1 });
+    try testing.expectEqual(core.plugins.ptr, session.plugins.ptr);
+    try testing.expectEqual(core.plugins.len, session.plugins.len);
+
+    // Without plugins the core options report none.
+    var bare = undefinedClient();
+    bare.namespace = @constCast("ns");
+    var plain = try Worker.init(testing.allocator, testing.io, &bare, "q", .{});
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 0), plain.mainCoreOptions(.{ .none = .{} }, all).plugins.len);
+}
+
+test "Worker.init returns a plugin's configureWorker error and frees what the plugins allocated" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b', .refuse = error.InvalidOptions };
+    var c: PluginTest.Hooked = .{ .test_state = &t, .tag = 'c' };
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = undefinedClient();
+    client.logger = recorder.sink();
+    const plugins = [_]Plugin{ a.plugin("a"), b.plugin("b"), c.plugin("c") };
+    try testing.expectError(error.InvalidOptions, Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins }));
+    try testing.expectEqualStrings("ab", t.trace.items);
+    b.refuse = error.OutOfMemory;
+    try testing.expectError(error.OutOfMemory, Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins }));
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), records.len);
+    try testing.expectEqualStrings("creating the worker for task queue q failed: plugin \"b\" returned error.InvalidOptions from configureWorker", records[0].message);
+    try testing.expectEqualStrings("creating the worker for task queue q failed: plugin \"b\" returned error.OutOfMemory from configureWorker", records[1].message);
+}
+
+test "run runs inside the plugins' runWorker hooks, the first outermost, and a hook that skips next fails the start" {
+    var t: PluginTest = .{};
+    t.init();
+    var a: PluginTest.Hooked = .{ .test_state = &t, .tag = 'a' };
+    var b: PluginTest.Hooked = .{ .test_state = &t, .tag = 'b' };
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = undefinedClient(); // the run is refused before the client is used
+    client.logger = recorder.sink();
+    const plugins = [_]Plugin{ a.plugin("a"), .{ .name = "no hooks" }, b.plugin("b") };
+    // An invalid option: `run` itself returns InvalidOptions before it uses the client.
+    var w = try Worker.init(testing.allocator, testing.io, &client, "q", .{ .plugins = &plugins, .workflow_stack_size = 0 });
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    t.trace.clearRetainingCapacity();
+
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+
+    // In the background too.
+    t.trace.clearRetainingCapacity();
+    var running = try w.runInBackground();
+    try testing.expectError(error.InvalidOptions, running.await(testing.io));
+    try testing.expectEqualStrings("abBA", t.trace.items);
+
+    // A hook that returns without calling next: nothing runs, the start is settled as failed.
+    t.trace.clearRetainingCapacity();
+    b.call_next = 0;
+    try testing.expectError(error.ConnectFailed, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+
+    // A second call of next runs nothing more.
+    t.trace.clearRetainingCapacity();
+    b.call_next = 1;
+    a.call_next = 2;
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectEqualStrings("abBA", t.trace.items);
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqualStrings("running the worker for task queue q failed: plugin \"a\" called next.run() a second time in its runWorker; call it at most once", records[records.len - 1].message);
 }
 
 test "a zero slot count is rejected, and a count of one is accepted" {
@@ -4016,6 +4780,14 @@ const LocalOnlyTest = struct {
     }
     const TwoLocal = workflow.Def("TwoLocal", twoLocal);
 
+    fn twoRemote(ctx: *workflow.Context) ![]const u8 {
+        const options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
+        const a = ctx.executeActivity(Track, options, .{"a"});
+        const b = ctx.executeActivity(Track, options, .{"b"});
+        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try a.get(), try b.get() });
+    }
+    const TwoRemote = workflow.Def("TwoRemote", twoRemote);
+
     /// Runs `Track` as a local activity, then as a regular one, and reports how each ended.
     fn localThenRemote(ctx: *workflow.Context) ![]const u8 {
         const local = try ctx.executeLocalActivity(Track, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"local"}).get();
@@ -4072,6 +4844,367 @@ test "one local activity slot runs local activities one at a time" {
     defer testing.allocator.free(result);
     try testing.expectEqualStrings("Hello a! Hello b!", result);
     try testing.expectEqual(1, LocalOnlyTest.most_active.load(.acquire));
+}
+
+/// An activity slot supplier with one slot. A freed slot goes to the oldest waiting
+/// reservation, unless `hold` is set, which leaves waiting reservations for the core to cancel.
+const OneSlotSupplier = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    free: bool = true,
+    hold: bool = false,
+    next_permit: usize = 1,
+    pending: [16]SlotReservation = undefined,
+    pending_len: usize = 0,
+    granted: usize = 0,
+    reserved: usize = 0,
+    canceled: usize = 0,
+    used: usize = 0,
+    released: usize = 0,
+    /// Set by a callback that saw something the test must fail on.
+    wrong: ?[]const u8 = null,
+
+    /// A supplier never called, for tests that only translate options.
+    const unused: CustomSlotSupplier = .{ .ptr = null, .vtable = &vtable };
+
+    const vtable: CustomSlotSupplier.VTable = .{
+        .reserve = reserve,
+        .cancelReserve = cancelReserve,
+        .tryReserve = tryReserve,
+        .markUsed = markUsed,
+        .release = release,
+        .availableSlots = availableSlots,
+    };
+
+    fn supplier(s: *OneSlotSupplier) CustomSlotSupplier {
+        return .{ .ptr = s, .vtable = &vtable };
+    }
+
+    fn of(ptr: ?*anyopaque) *OneSlotSupplier {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn lock(s: *OneSlotSupplier) void {
+        while (!s.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn check(s: *OneSlotSupplier, ctx: SlotReserveContext) void {
+        if (ctx.slot_type != .activity) s.wrong = "a reservation for another slot type";
+        if (!std.mem.eql(u8, ctx.task_queue, "custom-slots")) s.wrong = "a reservation for another task queue";
+    }
+
+    /// Takes the free slot; the caller holds the lock.
+    fn take(s: *OneSlotSupplier) SlotPermit {
+        s.free = false;
+        s.granted += 1;
+        defer s.next_permit += 1;
+        return @fromBackingInt(@intCast(s.next_permit));
+    }
+
+    fn reserve(ptr: ?*anyopaque, ctx: SlotReserveContext, reservation: SlotReservation) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.check(ctx);
+        s.reserved += 1;
+        if (s.free and !s.hold) {
+            const permit: SlotPermit = @fromBackingInt(@intCast(s.next_permit));
+            if (reservation.complete(permit)) _ = s.take();
+            return;
+        }
+        if (s.pending_len == s.pending.len) {
+            s.wrong = "more waiting reservations than the test expects";
+            return;
+        }
+        s.pending[s.pending_len] = reservation;
+        s.pending_len += 1;
+    }
+
+    fn cancelReserve(ptr: ?*anyopaque, reservation: SlotReservation) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.canceled += 1;
+        for (s.pending[0..s.pending_len], 0..) |p, i| if (p.eql(reservation)) {
+            std.mem.copyForwards(SlotReservation, s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
+            s.pending_len -= 1;
+            return;
+        };
+    }
+
+    fn tryReserve(ptr: ?*anyopaque, ctx: SlotReserveContext) ?SlotPermit {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.check(ctx);
+        return if (s.free and !s.hold) s.take() else null;
+    }
+
+    fn markUsed(ptr: ?*anyopaque, _: SlotPermit, info: SlotInfo) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.used += 1;
+        if (info != .activity or !std.mem.eql(u8, info.activity.activity_type, "Track")) s.wrong = "markUsed for another activity";
+    }
+
+    fn release(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        s.released += 1;
+        s.free = true;
+        while (s.free and !s.hold and s.pending_len > 0) {
+            const next = s.pending[0];
+            std.mem.copyForwards(SlotReservation, s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
+            s.pending_len -= 1;
+            // false: the core canceled it first; its cancelReserve finds it gone.
+            if (next.complete(@fromBackingInt(@intCast(s.next_permit)))) _ = s.take();
+        }
+    }
+
+    fn availableSlots(ptr: ?*anyopaque) ?usize {
+        const s = of(ptr);
+        s.lock();
+        defer s.mutex.unlock();
+        return @intFromBool(s.free);
+    }
+
+    fn waiting(s: *OneSlotSupplier) usize {
+        s.lock();
+        defer s.mutex.unlock();
+        return s.pending_len;
+    }
+};
+
+test "a worker whose custom activity supplier grants one slot runs two activities one after the other" {
+    LocalOnlyTest.active.store(0, .release);
+    LocalOnlyTest.most_active.store(0, .release);
+    const free_calls_before = bridge.slot_supplier.free_calls.load(.seq_cst);
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var slots: OneSlotSupplier = .{};
+    {
+        var w = try Worker.init(testing.allocator, testing.io, &client, "custom-slots", .{ .tuner = .{ .activity = .{ .custom = slots.supplier() } } });
+        defer w.deinit();
+        try w.registerWorkflow(LocalOnlyTest.TwoRemote);
+        try w.registerActivity(LocalOnlyTest.Track);
+        var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+        var stopped = false;
+        defer if (!stopped) {
+            w.stop();
+            running.await(testing.io) catch {};
+        };
+        try w.waitUntilRunning();
+
+        var run = try client.executeWorkflow(LocalOnlyTest.TwoRemote, .{ .task_queue = "custom-slots" }, .{});
+        defer run.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqualStrings("Hello a! Hello b!", try run.get(arena.allocator()));
+
+        // The poller that holds the slot polls on; the other waits for a slot. Shutdown must
+        // cancel that reservation, so freed slots go to no one from here on.
+        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(30));
+        while (slots.waiting() == 0) {
+            if (deadline.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds <= 0) return error.TestNoWaitingReservation;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+        {
+            slots.lock();
+            defer slots.mutex.unlock();
+            slots.hold = true;
+        }
+        w.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+
+    // The worker has stopped: no callback runs any more, so the counts are final.
+    try testing.expectEqual(null, slots.wrong);
+    try testing.expectEqual(1, LocalOnlyTest.most_active.load(.acquire));
+    try testing.expectEqual(2, slots.used);
+    try testing.expect(slots.granted >= 2);
+    try testing.expectEqual(slots.granted, slots.released);
+    try testing.expect(slots.canceled >= 1);
+    try testing.expectEqual(0, slots.pending_len);
+    try testing.expectEqual(free_calls_before, bridge.slot_supplier.free_calls.load(.seq_cst));
+}
+
+// A client forwards sdk-core's logs by default (`core_log_level`), and its runtime then
+// keeps a freed core worker until the client closes. The worker's slot supplier adapters
+// were allocated from the Worker's allocator and kept with it, so a Worker's allocator still
+// held memory after `deinit`, freed only at `Client.close`: an allocator that ends with the
+// Worker (an arena, one checked for leaks) is then freed through after it is gone.
+/// A `FailingAllocator` behind a lock, for a Worker's allocator, which several threads use
+/// at once. The lock is a spin lock: the counters are all it guards.
+const LockedFailing = struct {
+    failing: std.testing.FailingAllocator,
+    mutex: std.atomic.Mutex = .unlocked,
+
+    fn allocator(l: *LockedFailing) Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn lock(ctx: *anyopaque) *LockedFailing {
+        const l: *LockedFailing = @ptrCast(@alignCast(ctx));
+        while (!l.mutex.tryLock()) std.atomic.spinLoopHint();
+        return l;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        return l.failing.allocator().rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const l = lock(ctx);
+        defer l.mutex.unlock();
+        l.failing.allocator().rawFree(memory, alignment, ra);
+    }
+};
+
+test "a worker with a resource-based activity supplier runs a workflow and its activity" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    // Whatever the host's load, the minimum slot is handed out, so the activity runs.
+    var w = try Worker.init(testing.allocator, testing.io, &client, "resource-slots", .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0.9, .target_cpu_usage = 0.9 },
+        .workflow = .{ .fixed = 10 },
+        .activity = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 20 } },
+    } });
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try w.registerActivity(HelloTest.Greet);
+    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+    var stopped = false;
+    defer if (!stopped) {
+        w.stop();
+        running.await(testing.io) catch {};
+    };
+    try w.waitUntilRunning();
+
+    var run = try client.executeWorkflow(HelloTest.Hello, .{ .task_queue = "resource-slots" }, .{"Temporal"});
+    defer run.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("Hello Temporal!", try run.get(arena.allocator()));
+    w.stop();
+    stopped = true;
+    try running.await(testing.io);
+}
+
+const ResourceLocalActivityTest = struct {
+    fn greetLocally(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        return ctx.executeLocalActivity(HelloTest.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
+    }
+    const GreetLocally = workflow.Def("GreetLocally", greetLocally);
+
+    const Run = struct {
+        result: Worker.RunError!void = {},
+        done: Io.Event = .unset,
+        fn run(r: *@This(), worker: *Worker) void {
+            r.result = worker.run();
+            r.done.set(testing.io);
+        }
+    };
+};
+
+// sdk-core does not cancel a local activity's slot reservation at shutdown: it waits for the
+// supplier to grant it. A resource-based supplier with no minimum slots grants nothing while
+// the host is above its targets, so a worker stopped with a local activity waiting for a slot
+// never returns from `run`. Targets of 0 keep this host above them for the whole test. Fixed
+// either by rejecting such a supplier in `checkOptions` or by `run` returning after `stop`.
+test "a worker stopped while a resource-based supplier without minimum slots holds back a local activity returns from run" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var w = try Worker.init(testing.allocator, testing.io, &client, "resource-local-min0", .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0, .target_cpu_usage = 0 },
+        .local_activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } },
+    } });
+    defer w.deinit();
+    try w.registerWorkflow(ResourceLocalActivityTest.GreetLocally);
+    try w.registerActivity(HelloTest.Greet);
+    var r: ResourceLocalActivityTest.Run = .{};
+    var future = try testing.io.concurrent(ResourceLocalActivityTest.Run.run, .{ &r, &w });
+    defer future.await(testing.io);
+    w.waitUntilRunning() catch {
+        // Rejected before polling: what a fix in checkOptions does.
+        r.done.waitUncancelable(testing.io);
+        return testing.expectError(error.InvalidOptions, r.result);
+    };
+
+    var run = try client.executeWorkflow(ResourceLocalActivityTest.GreetLocally, .{ .task_queue = "resource-local-min0" }, .{"Temporal"});
+    defer run.deinit();
+    // The workflow task heartbeats while its local activity waits for a slot: once a task has
+    // completed, the reservation is pending in the core.
+    try PurgeTest.waitForFirstTask(&client, run.id, run.run_id);
+    w.stop();
+    r.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }) catch |err| switch (err) {
+        // The core waits for the slot forever, and nothing can free what the run holds.
+        error.Timeout => std.debug.panic("Worker.run did not return within 30 s of stop while a resource-based local activity supplier held back a slot", .{}),
+        error.Canceled => |e| return e,
+    };
+    try r.result;
+}
+
+test "a worker with a custom slot supplier holds none of its allocator's memory after deinit" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var slots: OneSlotSupplier = .{};
+    // Behind a lock: the poll loops free their cells on different threads, and an unlocked
+    // FailingAllocator's counters lose updates then (a poll cell's 96 bytes under load).
+    var locked: LockedFailing = .{ .failing = .init(testing.allocator, .{}) };
+    const failing = &locked.failing;
+    {
+        var w = try Worker.init(locked.allocator(), testing.io, &client, "custom-slots", .{ .tuner = .{ .activity = .{ .custom = slots.supplier() } } });
+        defer w.deinit();
+        try w.registerWorkflow(LocalOnlyTest.TwoRemote);
+        try w.registerActivity(LocalOnlyTest.Track);
+        var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+        var stopped = false;
+        defer if (!stopped) {
+            w.stop();
+            running.await(testing.io) catch {};
+        };
+        try w.waitUntilRunning();
+        w.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }
 
 test "a worker that doesn't poll activity tasks runs its activities only as local activities" {

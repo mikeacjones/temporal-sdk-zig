@@ -31,6 +31,7 @@ const bytes = @import("bytes.zig");
 const Runtime = @import("Runtime.zig");
 const Connection = @import("Connection.zig");
 const Completion = @import("completion.zig").Completion;
+const slot_supplier = @import("slot_supplier.zig");
 const handToCore = @import("tsan.zig").handToCore;
 const takeFromCore = @import("tsan.zig").takeFromCore;
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,9 @@ const Io = std.Io;
 
 ptr: *c.TemporalCoreWorker,
 runtime: Runtime,
+/// The adapters of the tuner's custom suppliers, by `slot_supplier.SlotType` (workflow,
+/// activity, local activity, Nexus). Owned: `deinit` frees them after the core worker.
+slot_suppliers: [4]?*slot_supplier.Adapter = @splat(null),
 
 /// Core-level worker options. The public worker API maps its options onto these.
 pub const Options = struct {
@@ -100,7 +104,8 @@ pub const Options = struct {
             target_memory_usage: f64,
             target_cpu_usage: f64,
         },
-        custom: *const c.TemporalCoreCustomSlotSupplierCallbacks,
+        /// Called on the core's threads until `deinit` (see `slot_supplier.Supplier`).
+        custom: slot_supplier.Supplier,
     };
 
     pub const TaskTypes = struct {
@@ -126,16 +131,27 @@ pub fn init(gpa: Allocator, connection: Connection, options: Options, failure: ?
     clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const core = try coreOptions(arena_state.allocator(), options);
+    const adapters = try createAdapters(options.tuner);
+    // Until the core has a worker that may call them.
+    var adapters_owned = true;
+    defer if (adapters_owned) destroyAdapters(adapters);
+    const core = try coreOptions(arena_state.allocator(), options, adapters);
 
     const result = c.temporal_core_worker_new(connection.ptr, &core);
     if (bytes.Owned.take(connection.runtime.ptr, result.fail)) |fail| {
         defer fail.deinit();
-        if (result.worker) |w| connection.runtime.release(.{ .worker = w });
+        if (result.worker) |w| {
+            adapters_owned = false;
+            (Worker{ .ptr = w, .runtime = connection.runtime, .slot_suppliers = adapters }).deinit();
+        }
         if (failure) |f| f.* = fail.dupe(gpa) catch null;
         return error.WorkerInitFailed;
     }
-    return .{ .ptr = result.worker orelse return error.WorkerInitFailed, .runtime = connection.runtime };
+    adapters_owned = false;
+    return .{ .ptr = result.worker orelse {
+        destroyAdapters(adapters);
+        return error.WorkerInitFailed;
+    }, .runtime = connection.runtime, .slot_suppliers = adapters };
 }
 
 /// A worker that replays histories instead of polling a server, plus the handle histories
@@ -167,22 +183,51 @@ pub fn initReplayer(gpa: Allocator, runtime: Runtime, options: Options, failure:
     clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const core = try coreOptions(arena_state.allocator(), options);
+    const adapters = try createAdapters(options.tuner);
+    var adapters_owned = true;
+    defer if (adapters_owned) destroyAdapters(adapters);
+    const core = try coreOptions(arena_state.allocator(), options, adapters);
     const result = c.temporal_core_worker_replayer_new(runtime.ptr, &core);
     if (bytes.Owned.take(runtime.ptr, result.fail)) |fail| {
         defer fail.deinit();
-        if (result.worker) |w| runtime.release(.{ .worker = w });
+        if (result.worker) |w| {
+            adapters_owned = false;
+            (Worker{ .ptr = w, .runtime = runtime, .slot_suppliers = adapters }).deinit();
+        }
         if (result.worker_replay_pusher) |p| c.temporal_core_worker_replay_pusher_free(p);
         if (failure) |f| f.* = fail.dupe(gpa) catch null;
         return error.WorkerInitFailed;
     }
+    adapters_owned = false;
     return .{
-        .worker = .{ .ptr = result.worker orelse return error.WorkerInitFailed, .runtime = runtime },
+        .worker = .{ .ptr = result.worker orelse {
+            destroyAdapters(adapters);
+            return error.WorkerInitFailed;
+        }, .runtime = runtime, .slot_suppliers = adapters },
         .pusher = result.worker_replay_pusher,
     };
 }
 
-fn coreOptions(arena: Allocator, options: Options) error{OutOfMemory}!c.TemporalCoreWorkerOptions {
+/// An adapter for each custom supplier of `tuner`, by slot type. On failure none is left.
+/// They come from `Runtime.kept_allocator`, not the caller's allocator: a forwarding runtime
+/// keeps them after `deinit`, until the runtime is freed, which may be after the caller's
+/// allocator has ended.
+fn createAdapters(tuner: Options.Tuner) error{OutOfMemory}![4]?*slot_supplier.Adapter {
+    var adapters: [4]?*slot_supplier.Adapter = @splat(null);
+    errdefer destroyAdapters(adapters);
+    for ([_]Options.SlotSupplier{ tuner.workflow, tuner.activity, tuner.local_activity, tuner.nexus }, &adapters) |s, *out| switch (s) {
+        .custom => |supplier| out.* = try slot_supplier.Adapter.create(Runtime.kept_allocator, supplier),
+        .fixed, .resource_based => {},
+    };
+    return adapters;
+}
+
+/// Frees adapters no core worker was given, or whose worker never existed.
+fn destroyAdapters(adapters: [4]?*slot_supplier.Adapter) void {
+    for (adapters) |a| if (a) |p| p.destroy();
+}
+
+fn coreOptions(arena: Allocator, options: Options, adapters: [4]?*slot_supplier.Adapter) error{OutOfMemory}!c.TemporalCoreWorkerOptions {
     var core: c.TemporalCoreWorkerOptions = std.mem.zeroes(c.TemporalCoreWorkerOptions);
     core.namespace_ = bytes.ref(options.namespace);
     core.task_queue = bytes.ref(options.task_queue);
@@ -207,10 +252,10 @@ fn coreOptions(arena: Allocator, options: Options) error{OutOfMemory}!c.Temporal
     core.identity_override = bytes.ref(options.identity_override);
     core.max_cached_workflows = options.max_cached_workflows;
     core.tuner = .{
-        .workflow_slot_supplier = slotSupplier(options.tuner.workflow),
-        .activity_slot_supplier = slotSupplier(options.tuner.activity),
-        .local_activity_slot_supplier = slotSupplier(options.tuner.local_activity),
-        .nexus_task_slot_supplier = slotSupplier(options.tuner.nexus),
+        .workflow_slot_supplier = slotSupplier(options.tuner.workflow, adapters[0]),
+        .activity_slot_supplier = slotSupplier(options.tuner.activity, adapters[1]),
+        .local_activity_slot_supplier = slotSupplier(options.tuner.local_activity, adapters[2]),
+        .nexus_task_slot_supplier = slotSupplier(options.tuner.nexus, adapters[3]),
     };
     core.task_types = .{
         .enable_workflows = options.task_types.workflows,
@@ -241,9 +286,13 @@ fn coreOptions(arena: Allocator, options: Options) error{OutOfMemory}!c.Temporal
 
 /// Frees the worker through `Runtime.release`, which keeps it until the runtime is freed if
 /// the runtime forwards logs. Call `finalizeShutdown` first if it was used: a kept worker
-/// that wasn't shut down stays registered with its client.
+/// that wasn't shut down stays registered with its client. Custom slot suppliers are
+/// detached first, so none is called once this returns, and their adapters are released
+/// after the worker, so they outlive it.
 pub fn deinit(w: Worker) void {
+    for (w.slot_suppliers) |a| if (a) |p| p.detach();
     w.runtime.release(.{ .worker = w.ptr });
+    for (w.slot_suppliers) |a| if (a) |p| w.runtime.release(.{ .slot_supplier = p });
 }
 
 /// Checks the namespace and task queue with the server. On `error.ValidationFailed`,
@@ -408,7 +457,8 @@ fn finishDone(gpa: Allocator, fail: ?bytes.Owned, failure: ?*?[]u8, comptime err
 /// counts mean "unlimited" just the same.
 pub const max_fixed_slots: usize = std.math.maxInt(usize) >> 3;
 
-fn slotSupplier(s: Options.SlotSupplier) c.TemporalCoreSlotSupplier {
+/// `adapter` is the custom supplier's (`createAdapters`); null for the other kinds.
+fn slotSupplier(s: Options.SlotSupplier, adapter: ?*slot_supplier.Adapter) c.TemporalCoreSlotSupplier {
     var out = std.mem.zeroes(c.TemporalCoreSlotSupplier);
     switch (s) {
         .fixed => |n| {
@@ -424,9 +474,9 @@ fn slotSupplier(s: Options.SlotSupplier) c.TemporalCoreSlotSupplier {
                 .tuner_options = .{ .target_memory_usage = r.target_memory_usage, .target_cpu_usage = r.target_cpu_usage },
             };
         },
-        .custom => |callbacks| {
+        .custom => {
             out.tag = c.TemporalCoreSlotSupplier_Custom;
-            out.unnamed_0.unnamed_2.custom = .{ ._0 = callbacks };
+            out.unnamed_0.unnamed_2.custom = .{ ._0 = adapter.?.callbacks() };
         },
     }
     return out;
@@ -474,10 +524,10 @@ fn decode(comptime T: type, data: []const u8, a: Allocator) !T {
 }
 
 test "a fixed slot count above the core's limit is lowered to it" {
-    const huge = slotSupplier(.{ .fixed = std.math.maxInt(usize) });
+    const huge = slotSupplier(.{ .fixed = std.math.maxInt(usize) }, null);
     try std.testing.expect(huge.tag == c.TemporalCoreSlotSupplier_FixedSize);
     try std.testing.expectEqual(max_fixed_slots, huge.unnamed_0.unnamed_0.fixed_size.num_slots);
-    try std.testing.expectEqual(5, slotSupplier(.{ .fixed = 5 }).unnamed_0.unnamed_0.fixed_size.num_slots);
+    try std.testing.expectEqual(5, slotSupplier(.{ .fixed = 5 }, null).unnamed_0.unnamed_0.fixed_size.num_slots);
 }
 
 test "non-default options land in the core's worker options" {
@@ -495,7 +545,7 @@ test "non-default options land in the core's worker options" {
         .max_task_queue_activities_per_second = 2.5,
         .graceful_shutdown_period_ms = 6000,
         .max_eager_activity_reservations_per_workflow_task = 0,
-    });
+    }, @splat(null));
     try testing.expectEqual(2500, core.sticky_queue_schedule_to_start_timeout_millis);
     try testing.expectEqual(9000, core.max_heartbeat_throttle_interval_millis);
     try testing.expectEqual(4000, core.default_heartbeat_throttle_interval_millis);
@@ -637,6 +687,39 @@ test "invalid worker options fail with the core's message" {
         .versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "1", .default_versioning_behavior = 99 } },
     }, &failure));
     try testing.expect(failure != null and failure.?.len > 0);
+}
+
+// The adapters `init` made for custom suppliers are freed when the core refuses the options;
+// testing.allocator reports a leak otherwise.
+test "a worker the core refuses frees its custom slot suppliers' adapters" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    defer testing.allocator.free(url);
+    const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
+    defer conn.deinit();
+
+    const Never = struct {
+        fn reserve(_: ?*anyopaque, _: slot_supplier.ReserveContext, _: slot_supplier.Reservation) void {}
+        fn cancelReserve(_: ?*anyopaque, _: slot_supplier.Reservation) void {}
+        fn tryReserve(_: ?*anyopaque, _: slot_supplier.ReserveContext) ?slot_supplier.Permit {
+            return null;
+        }
+        fn markUsed(_: ?*anyopaque, _: slot_supplier.Permit, _: slot_supplier.SlotInfo) void {}
+        fn release(_: ?*anyopaque, _: slot_supplier.Permit, _: ?slot_supplier.SlotInfo) void {}
+        const vtable: slot_supplier.Supplier.VTable = .{ .reserve = reserve, .cancelReserve = cancelReserve, .tryReserve = tryReserve, .markUsed = markUsed, .release = release };
+    };
+    const custom: Options.SlotSupplier = .{ .custom = .{ .ptr = null, .vtable = &Never.vtable } };
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.WorkerInitFailed, Worker.init(testing.allocator, conn, .{
+        .namespace = "default",
+        .task_queue = "q",
+        .versioning = .{ .deployment = .{ .deployment_name = "d", .build_id = "1", .default_versioning_behavior = 99 } },
+        .tuner = .{ .workflow = custom, .activity = custom },
+    }, &failure));
 }
 
 // Writers set the slot without freeing it, so a slot reused across calls leaked the earlier

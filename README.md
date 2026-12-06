@@ -64,7 +64,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Workflow memory limit](#workflow-memory-limit)
     - [Deadlock detection](#deadlock-detection)
     - [Poller behavior](#poller-behavior)
-    - [Tuners and poller behavior](#tuners-and-poller-behavior)
+    - [Tuning](#tuning)
     - [Plugins](#plugins)
   - [Data conversion](#data-conversion)
     - [Payloads](#payloads)
@@ -1989,7 +1989,7 @@ var w = try Worker.init(gpa, io, client, "greetings", .{
 
 Notes:
 - `max_concurrent_workflow_task_executions` (100, must be at least 1, and at least 2 while `max_cached_workflows` isn't 0): workflow activations processed at once. Activations of different runs run in parallel, each on its own thread; one run's activations run one at a time, possibly on different threads. Payload codecs, interceptors, and log sinks are therefore called concurrently. With the cache on the worker polls its task queue and its sticky queue, and each open poll holds a slot, so a single slot would leave one queue's tasks waiting until the sticky or execution timeout; `run` returns `error.InvalidOptions` for it, logged.
-- `max_concurrent_activity_executions` (100, must be at least 1): activities run at once, each on its own task. An attempt the worker's `std.Io` has no thread for fails with a retryable failure of type `NoThreadAvailable`, which the activity's retry policy retries. `max_concurrent_local_activity_executions` (100, must be at least 1): local activities run at once, a separate pool; a local activity waits for a slot up to its `schedule_to_start_timeout`.
+- `max_concurrent_activity_executions` (100, must be at least 1): activities run at once, each on its own task. An attempt the worker's `std.Io` has no thread for fails with a retryable failure of type `NoThreadAvailable`, which the activity's retry policy retries. `max_concurrent_local_activity_executions` (100, must be at least 1): local activities run at once, a separate pool; a local activity waits for a slot up to its `schedule_to_start_timeout`. A `tuner` replaces the four `max_concurrent_*_executions` options with slot suppliers of other kinds; see [Tuning](#tuning).
 - `max_concurrent_nexus_task_executions` (100, must be at least 1): Nexus requests (starts and cancels of operations) handled at once, each on its own task. Used only with a registered Nexus service, but checked either way.
 - `max_concurrent_workflow_task_pollers`, `max_concurrent_activity_task_pollers`, `max_concurrent_nexus_task_pollers` (2 each): polls in flight at once. Each must be at least 1, and the workflow pollers at least 2 while `max_cached_workflows` isn't 0; sdk-core rejects other values and `run` returns `error.WorkerInitFailed`, logged. The Nexus pollers are checked only with a registered Nexus service. The `*_task_poller_behavior` options replace them with a fixed maximum or autoscaling, and `nonsticky_to_sticky_poll_ratio` splits the workflow pollers; see [Poller behavior](#poller-behavior).
 - `max_cached_workflows` (1000): runs kept in memory between tasks. Over the limit the least recently used run is evicted and replayed from its history at its next task; 0 replays every task from the start. The cache belongs to the worker: each `Worker` has its own, and there is no process-wide size. `Worker.purgeWorkflowCache()` asks a running worker to evict every run it has cached and returns how many it asked for; the evictions are asynchronous and don't wait for a run's in-flight work, and each run's next task replays it from its history, so a local activity that hadn't completed when its run was evicted runs again (local activities must be idempotent). It returns 0 when the worker isn't running, and is safe from any thread except workflow code. `workflow_stack_size` (256 KiB): each coroutine's stack; at least `worker.min_workflow_stack_size` (64 KiB), or `run` returns `error.InvalidOptions`.
@@ -2067,7 +2067,7 @@ const GreetingCard = workflow.Def("greeting_card", greetingCard);
 
 Notes:
 - `createSession` returns `error.SessionCreationFailed` when the session didn't open: no host took it within `creation_timeout`, or the host stopped or refused it as full (failure type `SessionWorkerFull`: a full host stops taking new sessions, so this comes mostly from `recreateSession`). Returning the error fails the workflow with the session's creation failure. A timeout that isn't positive returns `error.InvalidOptions` (logged), and canceling the waiting coroutine `error.Canceled`.
-- `max_concurrent_sessions` (1000, must be positive) bounds a host's open sessions; session activities get their own slot pool.
+- `max_concurrent_sessions` (1000, must be positive) bounds a host's open sessions, recreated ones included; session activities get their own slot pool. A host with no room polls the shared queue no more, so new sessions open on hosts with room. The one exception: a poll already waiting when recreated sessions filled the host may still take a new session and refuse it with `SessionWorkerFull`.
 - A session fails when its host stops, goes silent past `heartbeat_timeout`, or exceeds `execution_timeout`; activities scheduled in it then return `error.SessionFailed`.
 - `recreateSession` opens a new session on an earlier session's host, by its `info().task_queue`.
 
@@ -2127,15 +2127,214 @@ Notes:
 - Session queues (`sessions`) poll with the activity behavior, so with autoscaling each scales on its own between the same bounds.
 - `run` returns `error.InvalidOptions`, and logs the option and why, before it polls, for a set behavior with a `simple_maximum` of 0, or an `autoscaling` with `minimum` 0, `maximum` below `minimum`, or `initial` outside `minimum` to `maximum`, whatever the worker registers; and for a `nonsticky_to_sticky_poll_ratio` outside 0 to 1, NaN included.
 
-#### Tuners and poller behavior
-<!-- stub: temporal-sdk-zig-d51.9.3 -->
-Not implemented yet.
-`worker.Options` is to take slot tuners (fixed, resource-based, composite, custom).
+#### Tuning
+
+A worker runs a task only in a slot its slot supplier has granted, and opens a poll for a task only once it has one. `worker.Options.tuner` (`worker.Tuner`) chooses the supplier of each kind of task, `workflow`, `activity`, `local_activity` and `nexus`, as a `worker.SlotSupplier`: `.fixed`, a set number of slots; `.resource_based`, slots handed out while the host's memory and CPU use stay below targets; or `.custom`, a supplier of the program's own. A tuner whose kinds differ is a composite tuner. There are no constructor functions: a tuner is a struct literal.
+
+<!-- example: worker-tuner -->
+```zig
+// Fixed: 20 activities at once; the other kinds keep 100 each.
+var fixed = try Worker.init(gpa, io, &client, "fixed", .{ .tuner = .{ .activity = .{ .fixed = 20 } } });
+defer fixed.deinit();
+
+// Resource-based: activity slots are handed out while the host stays under 80% memory
+// and 90% CPU, between the defaults of 1 and 500.
+var resource_based = try Worker.init(gpa, io, &client, "resource-based", .{ .tuner = .{
+    .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 },
+    .activity = .{ .resource_based = .{} },
+} });
+defer resource_based.deinit();
+
+// Composite: a different kind for each kind of task.
+var composite = try Worker.init(gpa, io, &client, "composite", .{ .tuner = .{
+    .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 },
+    .workflow = .{ .fixed = 50 },
+    .activity = .{ .resource_based = .{ .minimum_slots = 2, .maximum_slots = 200, .ramp_throttle = .fromMilliseconds(100) } },
+    .local_activity = .{ .resource_based = .{} },
+    .nexus = .{ .fixed = 10 },
+} });
+defer composite.deinit();
+```
+
+Notes:
+- Null (the default) keeps fixed suppliers of the four `max_concurrent_*_executions` options. With a tuner set, those four must keep their defaults (100): `run` returns `error.InvalidOptions`, logged with the option's name, otherwise. A member left out of the tuner is `.fixed = 100`. The `max_concurrent_*_task_pollers` and `*_task_poller_behavior` options still choose the polls (see [Poller behavior](#poller-behavior)).
+- Every `resource_based` supplier of a tuner aims for the same `resource_targets`: `target_memory_usage` and `target_cpu_usage`, each the share of the host's memory and CPU from 0 to 1. They are required when any supplier is resource-based, and must be null otherwise.
+- A `worker.ResourceBasedSlots` hands out `minimum_slots` whatever the usage (null: 5 for workflow tasks, 1 for the others), never more than `maximum_slots` (500), and above the minimum waits at least `ramp_throttle` between new slots (null: zero for workflow tasks, 50 ms for the others), so the load a new task brings shows before the next slot is handed out.
+- `run` returns `error.InvalidOptions`, logged, before it polls, for a `.fixed` of 0; a `workflow` supplier of a single slot (`.fixed = 1` or `resource_based.maximum_slots = 1`) while `max_cached_workflows` isn't 0, as for `max_concurrent_workflow_task_executions`; a `resource_based` with `maximum_slots` 0, a minimum (given or default) above `maximum_slots`, a negative `ramp_throttle`, or a `local_activity` minimum of 0 (a stopping worker waits for every local activity's slot, which a supplier over its targets grants only below the minimum); `resource_targets` missing with a resource-based supplier or set without one; and a target outside 0 to 1, NaN included.
+- Session activities (see [Sessions](#sessions-1)) run on the host queue in a fixed pool of the activity supplier's count plus `max_concurrent_sessions`: the `.fixed` count, the `resource_based.maximum_slots`, or 100 for a `.custom` supplier, which is not asked for session slots.
+
+A custom supplier is a `worker.CustomSlotSupplier`: a `ptr` and a `CustomSlotSupplier.VTable` of `reserve`, `cancelReserve`, `tryReserve`, `markUsed`, `release` and an optional `availableSlots`. This one hands out at most `limit` slots and keeps the reservations beyond them waiting:
+
+<!-- example: worker-custom-slot-supplier -->
+```zig
+const worker_api = temporal.worker;
+
+/// Hands out at most `limit` slots; reservations beyond them wait, first come first served.
+const Limited = struct {
+    limit: usize,
+    // A lock that needs no `Io`: the callbacks run on sdk-core's threads.
+    mutex: std.atomic.Mutex = .unlocked,
+    in_use: usize = 0,
+    next_permit: usize = 1,
+    // An activity reservation waits per open poll: room for up to 64 activity pollers
+    // (`reserve` drops a reservation beyond them, which stops its poll).
+    waiting: [64]worker_api.SlotReservation = undefined,
+    waiting_len: usize = 0,
+
+    const vtable: worker_api.CustomSlotSupplier.VTable = .{
+        .reserve = reserve,
+        .cancelReserve = cancelReserve,
+        .tryReserve = tryReserve,
+        .markUsed = markUsed,
+        .release = release,
+    };
+
+    fn supplier(self: *Limited) worker_api.CustomSlotSupplier {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn lock(ptr: ?*anyopaque) *Limited {
+        const self: *Limited = @ptrCast(@alignCast(ptr.?));
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        return self;
+    }
+
+    fn permit(self: *Limited) worker_api.SlotPermit {
+        defer self.next_permit += 1;
+        return @fromBackingInt(self.next_permit);
+    }
+
+    fn reserve(ptr: ?*anyopaque, _: worker_api.SlotReserveContext, reservation: worker_api.SlotReservation) void {
+        const self = lock(ptr);
+        defer self.mutex.unlock();
+        if (self.in_use < self.limit) {
+            // false: the core gave the reservation up first; cancelReserve follows.
+            if (reservation.complete(self.permit())) self.in_use += 1;
+        } else if (self.waiting_len < self.waiting.len) {
+            self.waiting[self.waiting_len] = reservation;
+            self.waiting_len += 1;
+        }
+    }
+
+    fn cancelReserve(ptr: ?*anyopaque, reservation: worker_api.SlotReservation) void {
+        const self = lock(ptr);
+        defer self.mutex.unlock();
+        for (self.waiting[0..self.waiting_len], 0..) |r, i| if (r.eql(reservation)) {
+            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[i .. self.waiting_len - 1], self.waiting[i + 1 .. self.waiting_len]);
+            self.waiting_len -= 1;
+            return;
+        };
+    }
+
+    fn tryReserve(ptr: ?*anyopaque, _: worker_api.SlotReserveContext) ?worker_api.SlotPermit {
+        const self = lock(ptr);
+        defer self.mutex.unlock();
+        if (self.in_use == self.limit) return null;
+        self.in_use += 1;
+        return self.permit();
+    }
+
+    fn markUsed(_: ?*anyopaque, _: worker_api.SlotPermit, _: worker_api.SlotInfo) void {}
+
+    fn release(ptr: ?*anyopaque, _: worker_api.SlotPermit, _: ?worker_api.SlotInfo) void {
+        const self = lock(ptr);
+        defer self.mutex.unlock();
+        self.in_use -= 1;
+        // Complete under the lock cancelReserve takes, so a reservation is never used after
+        // its cancel.
+        while (self.in_use < self.limit and self.waiting_len > 0) {
+            const next = self.waiting[0];
+            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[0 .. self.waiting_len - 1], self.waiting[1..self.waiting_len]);
+            self.waiting_len -= 1;
+            if (next.complete(self.permit())) self.in_use += 1;
+        }
+    }
+};
+```
+
+<!-- example: worker-custom-slot-supplier-use -->
+```zig
+// Must outlive the worker's run.
+var limited: Limited = .{ .limit = 2 };
+var w = try Worker.init(gpa, io, &client, "limited", .{ .tuner = .{ .activity = .{ .custom = limited.supplier() } } });
+defer w.deinit();
+```
+
+Notes:
+- The callbacks run on sdk-core's threads, or on an SDK thread inside one of its calls into sdk-core, concurrently with each other and never as tasks of the worker's `std.Io`. They must not block, must not take a lock that needs an `Io` (a `std.atomic.Mutex` is fine), and must not allocate from an allocator that isn't thread-safe.
+- `reserve` gets a `worker.SlotReservation`: grant the slot with `reservation.complete(permit)`, inside `reserve` or later from any thread. A `worker.SlotPermit` is any nonzero number the supplier picks, unique among its granted slots. `complete` returns false when sdk-core gave the reservation up first: the slot was not taken, and `cancelReserve` for it is running or on its way.
+- `cancelReserve` tells the supplier sdk-core gave a waiting reservation up (its poll stopped, or the worker is shutting down). A reservation is dead after `complete` returned true or `cancelReserve` for it returned, so call `complete` under the lock `cancelReserve` removes the reservation under, as `release` does above.
+- Shutdown cancels the reservations of polls but not those of local activities: sdk-core waits for a local activity's reservation to be granted. A supplier given for `local_activity` must eventually `complete` every reservation, or `Worker.run` does not return after `stop`.
+- `tryReserve` grants a slot at once or returns null, for eager activities and some sticky workflow tasks. `markUsed` says a granted slot now runs a task, described by a `worker.SlotInfo`; `release` frees it, with a null `SlotInfo` for a slot that never ran one. `availableSlots`, when given, reports free slots for sdk-core's metrics.
+- A `worker.SlotReserveContext` gives the `slot_type`, task queue, worker identity, build ID and whether the poll is sticky; a supplier given for several kinds tells them apart by `slot_type`. Its strings, and those of `SlotInfo`, are valid only during the callback.
+- The supplier's `ptr` and vtable must stay valid until `Worker.run` returns; no callback runs after that.
 
 #### Plugins
-<!-- stub: temporal-sdk-zig-d51.9.7 -->
-Not implemented yet.
-Plugins are to be registered on a client or worker, with hooks that configure its options and wrap `run`, and their names and versions reported to the server.
+
+A `temporal.Plugin` packages configuration that several clients or workers share, such as interceptors, codecs or options a library needs. It has a `name`, a `version`, a `ptr` passed to its hooks, and three optional hooks: `configureClient` changes a `client.Options` before the client checks it, `configureWorker` changes a `worker.Options` in `Worker.init`, and `runWorker` wraps each run of a worker.
+
+<!-- example: worker-plugins -->
+```zig
+/// Gives every client and worker it is on an identity, an activity interceptor, and a log
+/// line when a run ends.
+const Auditing = struct {
+    activities: std.atomic.Value(u64) = .init(0),
+
+    fn configureClient(_: ?*anyopaque, _: std.mem.Allocator, options: *temporal.client.Options) temporal.Plugin.ConfigureError!void {
+        if (options.identity.len == 0) options.identity = "audited";
+    }
+
+    fn configureWorker(ptr: ?*anyopaque, arena: std.mem.Allocator, _: []const u8, options: *temporal.worker.Options) temporal.Plugin.ConfigureError!void {
+        const self: *Auditing = @ptrCast(@alignCast(ptr.?));
+        const added = [_]temporal.interceptor.Worker{.from(Auditing, self)};
+        // Allocated from `arena`, which lives as long as the worker.
+        options.interceptors = try std.mem.concat(arena, temporal.interceptor.Worker, &.{ options.interceptors, &added });
+    }
+
+    fn wrapRun(_: ?*anyopaque, w: *Worker, next: temporal.Plugin.Next) Worker.RunError!void {
+        defer std.log.info("worker for {s} stopped", .{w.task_queue});
+        return next.run();
+    }
+
+    pub fn interceptActivity(self: *Auditing, ctx: *activity.Context) error{OutOfMemory}!temporal.interceptor.Activity {
+        _ = self.activities.fetchAdd(1, .monotonic); // from several activity threads at once
+        ctx.logger().info("audited activity", .{ .type = ctx.info().activity_type });
+        return .{};
+    }
+
+    fn plugin(self: *Auditing) temporal.Plugin {
+        return .{
+            .name = "acme.auditing",
+            .version = "1.0.0",
+            .ptr = self,
+            .configureClient = configureClient,
+            .configureWorker = configureWorker,
+            .runWorker = wrapRun,
+        };
+    }
+};
+```
+
+Give plugins to `client.Options.plugins`, which every worker on the client applies too, or to `worker.Options.plugins` for one worker:
+
+<!-- example: worker-plugins-use -->
+```zig
+var auditing: Auditing = .{};
+const plugins = [_]temporal.Plugin{auditing.plugin()};
+var client = try temporal.client.Client.init(gpa, io, .{ .plugins = &plugins });
+defer client.close();
+// Workers apply the client's plugins, then their own `worker.Options.plugins`.
+var w = try Worker.init(gpa, io, &client, "orders", .{});
+defer w.deinit();
+```
+
+Notes:
+- `Client.connect` and `Client.init` call the `configureClient` hooks in order, each on the options the one before it left, before checking them. `Worker.init` builds the worker's list, the client's plugins then `worker.Options.plugins`, skipping with a warning a plugin whose name is already in it, and calls the `configureWorker` hooks in that order. The options are still checked by `run`.
+- A hook allocates what the changed options point to from its `arena`, whose allocations live as long as the client (and the clients `forNamespace` makes from it) or the worker. Changing `options.plugins` in a hook has no effect.
+- A hook that returns `error.InvalidOptions` or `error.OutOfMemory` fails `connect`, `init` or `Worker.init` with that error, logged with the plugin's name. `Worker.init` returns `error.InvalidOptions` only for this.
+- `runWorker` hooks wrap `run` and the run `runInBackground` starts, the first plugin's outermost. A hook calls `next.run()` at most once and returns its result or an error of its own; a hook that returns without calling it runs nothing, and `waitUntilRunning` then reports the run as failed to start. A second call of `next.run()` returns `error.InvalidOptions`, logged.
+- `client.Options.plugins` and `worker.Options.plugins` are borrowed until `connect`, `init` or `Worker.init` returns: the list, names and versions are copied (`Client.plugins`, `Worker.plugins`). Each plugin's `ptr` must outlive its clients and workers. Hooks run on the calling thread, and a plugin on several clients or workers can be called concurrently.
+- Every plugin's name and version, hooks or not, is reported to the server with the worker, once per name.
 
 ### Data conversion
 
