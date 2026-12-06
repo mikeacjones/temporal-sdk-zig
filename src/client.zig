@@ -17,7 +17,8 @@
 //! a count out of range, or a runtime that can't be created. NOT_FOUND and ALREADY_EXISTS,
 //! which callers handle as outcomes, aren't logged. Calls that send or
 //! receive payloads return `error.CodecFailed`, also logged, when a payload codec
-//! (`Options.codecs`) fails.
+//! (`Options.codecs`) fails, and `error.StorageFailed`, logged, when an external storage
+//! driver (`Options.external_storage`) fails.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -25,8 +26,8 @@ const bridge = @import("bridge.zig");
 const proto = @import("proto.zig");
 const proto_time = @import("proto_time.zig");
 const converter = @import("converter.zig");
-/// For `encodeMessageWithHeaderFields`, which `converter` doesn't re-export.
-const codec_pass = @import("converter/codec.zig");
+/// The codec and external storage pass the client's calls use.
+const payload_pass = @import("converter/storage.zig");
 const nexus_system = @import("nexus/system.zig");
 const search_attributes = @import("search_attributes.zig");
 const failure_mod = @import("failure.zig");
@@ -79,6 +80,14 @@ pub const Options = struct {
     /// the codecs must outlive the client and its workers. Called concurrently: workers run
     /// them from the threads that process workflow activations and run activities.
     codecs: []const converter.PayloadCodec = &.{},
+    /// Experimental: external payload storage. After the codecs, each payload this client or
+    /// a worker on it sends whose encoded size is at or above
+    /// `payload_size_threshold` is stored by `drivers[0]` and replaced by a reference payload;
+    /// every reference received is resolved, before the codecs, by the driver it names.
+    /// Header fields are never stored. Null stores nothing and resolves nothing. Borrowed: the
+    /// drivers and their state must outlive the client and its workers. A driver failure is
+    /// `error.StorageFailed`, logged. See `converter.ExternalStorage`.
+    external_storage: ?converter.ExternalStorage = null,
     /// Move each outgoing failure's message and stack trace, and those of every cause in its
     /// chain, into its `encoded_attributes` before the codecs run, so a codec that encrypts
     /// payloads hides them too: the failure travels with the message "Encoded failure" and
@@ -397,6 +406,23 @@ fn codecsRejection(codecs: []const converter.PayloadCodec, rejection: *Rejection
             return rejection.reject("Options.codecs[{d}] sets neither encode nor encodeWithContext", .{i});
         if (c.vtable.decode == null and c.vtable.decodeWithContext == null)
             return rejection.reject("Options.codecs[{d}] sets neither decode nor decodeWithContext", .{i});
+    }
+}
+
+/// Rejects external storage without drivers, a driver without a name or type, and two
+/// drivers of one name. Fills `rejection` when it returns `error.InvalidOptions`.
+fn externalStorageRejection(external_storage: ?converter.ExternalStorage, rejection: *Rejection) error{InvalidOptions}!void {
+    const storage = external_storage orelse return;
+    if (storage.drivers.len == 0) return rejection.reject("Options.external_storage.drivers is empty", .{});
+    for (storage.drivers, 0..) |d, i| {
+        if (d.name.len == 0) return rejection.reject("Options.external_storage.drivers[{d}] has an empty name", .{i});
+        // The name is written into every reference as JSON text.
+        if (!std.unicode.utf8ValidateSlice(d.name)) return rejection.reject("Options.external_storage.drivers[{d}] has a name that is not valid UTF-8", .{i});
+        if (d.driver_type.len == 0) return rejection.reject("Options.external_storage.drivers[{d}] has an empty driver_type", .{i});
+        for (storage.drivers[0..i], 0..) |earlier, j| {
+            if (std.mem.eql(u8, earlier.name, d.name))
+                return rejection.reject("Options.external_storage.drivers[{d}] repeats the name \"{s}\" of drivers[{d}]", .{ i, d.name, j });
+        }
     }
 }
 
@@ -766,6 +792,9 @@ pub const Client = struct {
     identity: []u8,
     /// `Options.codecs`, borrowed.
     codecs: []const converter.PayloadCodec,
+    /// Experimental: `Options.external_storage`, whose drivers are borrowed; workers on this
+    /// client use it too.
+    external_storage: ?converter.ExternalStorage = null,
     /// `Options.encode_failure_attributes`.
     encode_failure_attributes: bool = false,
     /// `Options.failure_converter`, borrowed; workers on this client use it too.
@@ -880,6 +909,10 @@ pub const Client = struct {
             sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
             return err;
         };
+        externalStorageRejection(options.external_storage, &rejection) catch |err| {
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
+            return err;
+        };
 
         const logger = sdk_log.sink;
         var core_log_sink: ?*log_mod.Sink = null;
@@ -941,6 +974,7 @@ pub const Client = struct {
             .namespace = namespace,
             .identity = identity,
             .codecs = options.codecs,
+            .external_storage = options.external_storage,
             .encode_failure_attributes = options.encode_failure_attributes,
             .failure_converter = options.failure_converter,
             .logger = logger,
@@ -2012,7 +2046,7 @@ pub const Client = struct {
     /// Terminates a workflow execution: it stops at once, with no chance to clean up. An empty
     /// `run_id` targets the latest run. Returns `error.NotFound` if no such workflow exists
     /// or the run has closed. `terminateWorkflowWithOptions` attaches details.
-    pub fn terminateWorkflow(c: *Client, workflow_id: []const u8, run_id: []const u8, reason: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void {
+    pub fn terminateWorkflow(c: *Client, workflow_id: []const u8, run_id: []const u8, reason: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void {
         return c.terminateWorkflowWithOptions(workflow_id, run_id, reason, {}, .{});
     }
 
@@ -2247,7 +2281,7 @@ pub const Client = struct {
 
     /// Sends a request that changes `workflow_id`, logging the server's reason for a refusal
     /// as a warning: these are refused for ordinary mistakes the caller handles.
-    fn workflowChange(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, workflow_id: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!Response {
+    fn workflowChange(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, workflow_id: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!Response {
         var status: ?RpcStatus = null;
         return c.rpcWithStatus(Response, method, request, arena, &status) catch |err| switch (err) {
             error.AlreadyExists => error.InvalidResponse,
@@ -2265,7 +2299,7 @@ pub const Client = struct {
     /// canceled when the workflow returns `error.Canceled`. An empty `run_id` targets the
     /// latest run. Returns `error.NotFound` if no such workflow exists.
     /// `cancelWorkflowWithOptions` takes options.
-    pub fn cancelWorkflow(c: *Client, workflow_id: []const u8, run_id: []const u8, reason: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void {
+    pub fn cancelWorkflow(c: *Client, workflow_id: []const u8, run_id: []const u8, reason: []const u8) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void {
         return c.cancelWorkflowWithOptions(workflow_id, run_id, reason, .{});
     }
 
@@ -2297,7 +2331,7 @@ pub const Client = struct {
     /// status is stored in `rejected` (null without one, such as a transport error) for the
     /// caller to report, its message allocated from `arena`, as is everything the call
     /// allocates. Other errors are `cancelWorkflow`'s.
-    pub fn cancelNexusWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, rejected: *?RpcRejection) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void {
+    pub fn cancelNexusWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, rejected: *?RpcRejection) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void {
         var status: ?RpcStatus = null;
         rejected.* = null;
         _ = c.rpcWithStatus(wfs.RequestCancelWorkflowExecutionResponse, "RequestCancelWorkflowExecution", wfs.RequestCancelWorkflowExecutionRequest{
@@ -2931,7 +2965,7 @@ pub const Client = struct {
     /// rejection the server reports with `error.RpcFailed` isn't logged: its gRPC status is
     /// stored in `rejected` (null without one), its message allocated from `arena`, as is
     /// everything the call allocates. FAILED_PRECONDITION means the activity has closed.
-    pub fn cancelNexusActivity(c: *Client, arena: Allocator, activity_id: []const u8, run_id: []const u8, rejected: *?RpcRejection) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed }!void {
+    pub fn cancelNexusActivity(c: *Client, arena: Allocator, activity_id: []const u8, run_id: []const u8, rejected: *?RpcRejection) error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed }!void {
         var status: ?RpcStatus = null;
         rejected.* = null;
         _ = c.rpcWithStatus(wfs.RequestCancelActivityExecutionResponse, "RequestCancelActivityExecution", wfs.RequestCancelActivityExecutionRequest{
@@ -3698,8 +3732,13 @@ pub const Client = struct {
     /// the schedule's own memo, with `base`. Every call that writes or reads a schedule codes
     /// it so. The memo keeps `base` because an update that changes the action need not send it
     /// again: coded with the action's identity, it could no longer be read after the change.
-    fn codeScheduleMessage(c: *Client, comptime T: type, msg: *T, arena: Allocator, base: *const converter.Context, header_fields: []const []const u8, comptime direction: enum { encode, decode }) converter.CodecError!void {
-        if (c.codecs.len == 0) return;
+    ///
+    /// External storage stores payloads of the schedule's action only, never the schedule's
+    /// own memo: the server runs each schedule as a workflow of its own, on a worker with no
+    /// storage driver, which reads that memo, so a reference there would fail every one of
+    /// its tasks. Received, the memo is still resolved, for one another SDK stored.
+    fn codeScheduleMessage(c: *Client, comptime T: type, msg: *T, arena: Allocator, base: *const converter.Context, header_fields: []const []const u8, comptime direction: enum { encode, decode }) converter.StoredPayloadsError!void {
+        if (c.pipeline().isEmpty()) return;
         var context = base.*;
         scheduleIdentity(msg.schedule, &context);
         var sched = msg.schedule;
@@ -3707,12 +3746,12 @@ pub const Client = struct {
         const Schedule = proto.temporal.api.schedule.v1.Schedule;
         switch (direction) {
             .encode => {
-                try codec_pass.encodeMessageWithHeaderFields(T, msg, c.codecs, arena, c.io, base, &.{});
-                if (sched) |*x| try codec_pass.encodeMessageWithHeaderFields(Schedule, x, c.codecs, arena, c.io, &context, header_fields);
+                try payload_pass.encodeMessage(T, msg, .{ .codecs = c.codecs }, arena, c.io, base, &.{});
+                if (sched) |*x| try payload_pass.encodeMessage(Schedule, x, c.pipeline(), arena, c.io, &context, header_fields);
             },
             .decode => {
-                try converter.decodeMessage(T, msg, c.codecs, arena, c.io, base);
-                if (sched) |*x| try converter.decodeMessage(Schedule, x, c.codecs, arena, c.io, &context);
+                try payload_pass.decodeMessage(T, msg, c.pipeline(), arena, c.io, base);
+                if (sched) |*x| try payload_pass.decodeMessage(Schedule, x, c.pipeline(), arena, c.io, &context);
             },
         }
         msg.schedule = sched;
@@ -3841,6 +3880,19 @@ pub const Client = struct {
         return c.sendInContext(wfs.RecordActivityTaskHeartbeatResponse, "RecordActivityTaskHeartbeat", request, arena, null, context, &.{}, .decode, null);
     }
 
+    /// Whether the payloads of `Request` are kept by the server in a workflow of its own
+    /// (a Worker Deployment version's metadata) rather than read by this application's
+    /// workers. External storage never stores those: the server's own worker has no storage
+    /// driver. A schedule's memo is the other such payload (`codeScheduleMessage`).
+    fn serverKeepsPayloads(comptime Request: type) bool {
+        return Request == wfs.UpdateWorkerDeploymentVersionMetadataRequest;
+    }
+
+    /// The client's codecs and external storage, for a pass over a message. Points into `c`.
+    fn pipeline(c: *const Client) payload_pass.Pipeline {
+        return .{ .codecs = c.codecs, .storage = if (c.external_storage) |*s| s else null };
+    }
+
     /// `history` carries the Nexus contexts of a run's history across the pages of one
     /// reading of it (`HistoryContexts`); null reads the page alone.
     fn sendInContext(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*?RpcStatus, codec_context: *const converter.Context, header_fields: []const []const u8, response_codecs: ResponseCodecs, history: ?*HistoryContexts) RpcError!Response {
@@ -3849,9 +3901,10 @@ pub const Client = struct {
         const encoded_payloads = if (comptime carriesSchedule(@TypeOf(coded)))
             c.codeScheduleMessage(@TypeOf(coded), &coded, arena, codec_context, header_fields, .encode)
         else
-            codec_pass.encodeMessageWithHeaderFields(@TypeOf(coded), &coded, c.codecs, arena, c.io, codec_context, header_fields);
+            payload_pass.encodeMessage(@TypeOf(coded), &coded, if (comptime serverKeepsPayloads(@TypeOf(coded))) .{ .codecs = c.codecs } else c.pipeline(), arena, c.io, codec_context, header_fields);
         encoded_payloads catch |err| {
             if (err == error.CodecFailed) c.sdkLog().print(.warn, "{s} failed: encoding its payloads with the client's codecs failed", .{method});
+            if (err == error.StorageFailed) c.sdkLog().print(.warn, "{s} failed: storing its payloads in external storage failed", .{method});
             return err;
         };
         // As for a server's INVALID_ARGUMENT: sdk-core would refuse the request unnamed.
@@ -3906,6 +3959,7 @@ pub const Client = struct {
             c.decodeResponse(Response, arena, &response, codec_context);
         decoded catch |err| {
             if (err == error.CodecFailed) c.sdkLog().print(.warn, "{s} failed: decoding the response's payloads with the client's codecs failed", .{method});
+            if (err == error.StorageFailed) c.sdkLog().print(.warn, "{s} failed: retrieving the response's payloads from external storage failed", .{method});
             return err;
         };
         try failure_mod.decodeAttributes(Response, &response, arena);
@@ -3937,12 +3991,12 @@ pub const Client = struct {
     /// with the propagated Nexus context; every other event, and the rest of the response,
     /// with `base`. The contexts later events need are recorded in `history` (a page-local
     /// record when null) as their first events are read.
-    fn decodeHistoryResponse(c: *Client, arena: Allocator, response: *wfs.GetWorkflowExecutionHistoryResponse, base: *const converter.Context, history: ?*HistoryContexts) converter.CodecError!void {
-        if (c.codecs.len == 0) return;
+    fn decodeHistoryResponse(c: *Client, arena: Allocator, response: *wfs.GetWorkflowExecutionHistoryResponse, base: *const converter.Context, history: ?*HistoryContexts) converter.StoredPayloadsError!void {
+        if (c.pipeline().isEmpty()) return;
         var local: HistoryContexts = .{ .gpa = arena };
         const contexts = history orelse &local;
         if (response.propagated_nexus_serialization_context) |n| try contexts.setRunResult(n);
-        const page = if (response.history) |*h| h else return converter.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.codecs, arena, c.io, base);
+        const page = if (response.history) |*h| h else return payload_pass.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.pipeline(), arena, c.io, base);
         const events = try arena.dupe(HistoryEvent, page.events.items);
         page.events = .fromOwnedSlice(events);
         const Own = struct { index: usize, event: HistoryEvent };
@@ -3951,11 +4005,11 @@ pub const Client = struct {
             const n = (try contexts.contextOf(event)) orelse continue;
             const context: converter.Context = .{ .values = base.values, .namespace = base.namespace, .nexus = n };
             var copy = event.*;
-            try converter.decodeMessage(HistoryEvent, &copy, c.codecs, arena, c.io, &context);
+            try payload_pass.decodeMessage(HistoryEvent, &copy, c.pipeline(), arena, c.io, &context);
             try own.append(arena, .{ .index = i, .event = copy });
             event.* = .{};
         }
-        try converter.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.codecs, arena, c.io, base);
+        try payload_pass.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.pipeline(), arena, c.io, base);
         // Decoding copied the list, keeping its length and order; the events decoded alone go
         // back into the copy.
         for (own.items) |o| response.history.?.events.items[o.index] = o.event;
@@ -3968,26 +4022,26 @@ pub const Client = struct {
     /// response carries with them; a described workflow's pending Nexus operation (one on the system endpoint
     /// excepted) with the operation's Nexus context; everything else with `base`, the
     /// request's context.
-    fn decodeResponse(c: *Client, comptime Response: type, arena: Allocator, response: *Response, base: *const converter.Context) converter.CodecError!void {
-        if (c.codecs.len == 0) return;
+    fn decodeResponse(c: *Client, comptime Response: type, arena: Allocator, response: *Response, base: *const converter.Context) converter.StoredPayloadsError!void {
+        if (c.pipeline().isEmpty()) return;
         if (comptime Response == wfs.UpdateWorkflowExecutionResponse or Response == wfs.PollWorkflowExecutionUpdateResponse or Response == wfs.PollActivityExecutionResponse or Response == wfs.PollNexusOperationExecutionResponse) {
             // `outcome` holds the response's only payloads.
             const context = if (response.propagated_nexus_serialization_context) |p| propagatedContext(base, p) else base.*;
-            return converter.decodeMessage(Response, response, c.codecs, arena, c.io, &context);
+            return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, &context);
         }
         if (comptime Response == wfs.DescribeActivityExecutionResponse) {
-            const info = if (response.info) |*i| i else return converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
-            const p = info.propagated_nexus_serialization_context orelse return converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
+            const info = if (response.info) |*i| i else return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
+            const p = info.propagated_nexus_serialization_context orelse return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
             // The activity's worker encoded its heartbeat details and failure with the
             // propagated context; its starter encoded its summary with the activity's.
             var details = info.heartbeat_details;
             var last_failure = info.last_failure;
             info.heartbeat_details = null;
             info.last_failure = null;
-            try converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
+            try payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
             const context = propagatedContext(base, p);
-            if (details) |*d| try converter.decodeMessage(proto.temporal.api.common.v1.Payloads, d, c.codecs, arena, c.io, &context);
-            if (last_failure) |*f| try converter.decodeMessage(failure_mod.Failure, f, c.codecs, arena, c.io, &context);
+            if (details) |*d| try payload_pass.decodeMessage(proto.temporal.api.common.v1.Payloads, d, c.pipeline(), arena, c.io, &context);
+            if (last_failure) |*f| try payload_pass.decodeMessage(failure_mod.Failure, f, c.pipeline(), arena, c.io, &context);
             response.info.?.heartbeat_details = details;
             response.info.?.last_failure = last_failure;
             return;
@@ -4006,7 +4060,7 @@ pub const Client = struct {
                 try own.append(arena, .{ .index = i, .entry = copy });
                 entry.* = .{};
             }
-            try converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
+            try payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
             // Decoding copied the list, keeping its length and order; the entries decoded
             // alone go back into the copy.
             for (own.items) |o| response.responses.items[o.index] = o.entry;
@@ -4022,16 +4076,16 @@ pub const Client = struct {
                 if (std.mem.eql(u8, op.endpoint, nexus_system.endpoint)) continue;
                 const context: converter.Context = .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = op.endpoint, .service = op.service, .operation = op.operation } };
                 var copy = op.*;
-                try converter.decodeMessage(Pending, &copy, c.codecs, arena, c.io, &context);
+                try payload_pass.decodeMessage(Pending, &copy, c.pipeline(), arena, c.io, &context);
                 try own.append(arena, .{ .index = i, .operation = copy });
                 op.* = .{};
             }
-            try converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
+            try payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
             for (own.items) |o| response.pending_nexus_operations.items[o.index] = o.operation;
             return;
         }
         if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
-        return converter.decodeMessage(Response, response, c.codecs, arena, c.io, base);
+        return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
     }
 
     /// `base` with `nexus` set to `p`'s names and the workflow and activity fields empty.
@@ -4683,6 +4737,8 @@ pub const ActivityHeartbeatResult = struct {
 pub const ActivityCompletionError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -4695,6 +4751,8 @@ pub const ActivityCompletionError = error{
 pub const StartError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -4707,9 +4765,9 @@ pub const StartError = error{
     InvalidOptions,
 };
 
-pub const SignalError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed };
+pub const SignalError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed };
 
-pub const DescribeError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed };
+pub const DescribeError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed };
 
 pub const TerminateOptions = struct {
     /// Terminates only if the workflow's chain of runs started with the run of this ID; a
@@ -4740,11 +4798,14 @@ pub const CancelError = error{
     NotFound,
     InvalidResponse,
     CodecFailed,
+    StorageFailed,
 };
 
 pub const TerminateError = error{
     /// A payload codec (`Options.codecs`) failed encoding the details; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// The server refused; logged with its reason.
@@ -4825,6 +4886,8 @@ pub const ResetError = error{
     NoResetPoint,
     /// A payload codec failed encoding the request (logged), or an interceptor returned it.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// The server refused, such as an event ID that isn't at a workflow task's boundary or
@@ -4936,6 +4999,8 @@ pub const UpdateExecutionOptionsError = error{
     InvalidOptions,
     /// A payload codec failed encoding the request (logged), or an interceptor returned it.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// The server refused, such as a pin to a version whose workers haven't polled the
@@ -4962,6 +5027,8 @@ pub const CheckHealthError = error{
 pub const ListError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// Also an invalid query; the server's reason is logged with the query.
@@ -5189,6 +5256,8 @@ pub const StartActivityOptions = struct {
 pub const StartActivityError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// Also options or a server the call can't work with; the server's reason is logged.
@@ -5205,6 +5274,8 @@ pub const StartActivityError = error{
 pub const ActivityResultError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -5226,6 +5297,8 @@ pub const ActivityResultError = error{
 pub const ActivityError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -5790,6 +5863,8 @@ pub const StartNexusOperationOptions = struct {
 pub const StartNexusOperationError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// Also options or a server the call can't work with; the server's reason is logged.
@@ -5809,6 +5884,8 @@ pub const StartNexusOperationError = error{
 pub const NexusOperationResultError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -5833,6 +5910,8 @@ pub const NexusOperationResultError = error{
 pub const NexusOperationError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -6239,6 +6318,8 @@ pub const NexusOperationExecutionIterator = struct {
 pub const CreateScheduleError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// Also an invalid schedule; the server's reason is logged.
@@ -6254,6 +6335,8 @@ pub const CreateScheduleError = error{
 pub const ScheduleError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -6334,6 +6417,7 @@ pub const ScheduleHandle = struct {
         const stored_header = startHeader(response.schedule);
         c.codeScheduleMessage(wfs.DescribeScheduleResponse, &response, a, &.{ .namespace = c.namespace }, &.{}, .decode) catch |err| {
             if (err == error.CodecFailed) c.sdkLog().print(.warn, "DescribeSchedule failed: decoding the response's payloads with the client's codecs failed", .{});
+            if (err == error.StorageFailed) c.sdkLog().print(.warn, "DescribeSchedule failed: retrieving the response's payloads from external storage failed", .{});
             return err;
         };
         try failure_mod.decodeAttributes(wfs.DescribeScheduleResponse, &response, a);
@@ -6619,6 +6703,8 @@ pub const ScheduleIterator = struct {
 pub const WorkerDeploymentError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// The server refused; its reason is logged with the deployment, such as a version
@@ -6651,6 +6737,8 @@ pub const DescribeTaskQueueOptions = struct {
 pub const DescribeTaskQueueError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     /// The server refused; its reason is logged with the task queue and type.
@@ -7047,6 +7135,8 @@ pub const HistoryEvent = history_mod.HistoryEvent;
 pub const HistoryError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -7244,6 +7334,8 @@ pub const QueryRejectCondition = enum {
 pub const QueryError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -7370,6 +7462,8 @@ pub const PendingActivity = struct {
 pub const ResultError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -7576,11 +7670,13 @@ pub const UpdateOptions = struct {
     context: ?*const propagation.Values = null,
 };
 
-pub const UpdateError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed };
+pub const UpdateError = error{ OutOfMemory, Canceled, RpcFailed, NotFound, InvalidResponse, CodecFailed, StorageFailed };
 
 pub const UpdateWithStartError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -7598,6 +7694,8 @@ pub const UpdateWithStartError = error{
 pub const UpdateResultError = error{
     /// A payload codec (`Options.codecs`) failed; logged.
     CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
     OutOfMemory,
     Canceled,
     RpcFailed,
@@ -9290,6 +9388,47 @@ test "Options.codecs rejects a codec that cannot encode or cannot decode" {
     try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "connecting to 127.0.0.1:1 failed: Options.codecs[0] sets neither encode nor encodeWithContext", &.{}));
     var ok = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = &.{context_only} });
     ok.close();
+}
+
+fn noClaims(_: *anyopaque, _: Allocator, _: Io, _: *const converter.Context, _: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+    return error.StorageFailed;
+}
+
+fn noRetrieval(_: *anyopaque, _: Allocator, _: Io, _: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+    return error.StorageFailed;
+}
+
+test "Options.external_storage rejects no drivers, an empty name or type, and a repeated name" {
+    var r: Rejection = .{};
+    const vtable: converter.StorageDriver.VTable = .{ .store = noClaims, .retrieve = noRetrieval };
+    const a: converter.StorageDriver = .{ .name = "a", .driver_type = "t", .ptr = undefined, .vtable = &vtable };
+    const b: converter.StorageDriver = .{ .name = "b", .driver_type = "t", .ptr = undefined, .vtable = &vtable };
+    var unnamed = a;
+    unnamed.name = "";
+    var untyped = b;
+    untyped.driver_type = "";
+    try externalStorageRejection(null, &r);
+    try externalStorageRejection(.{ .drivers = &.{ a, b } }, &r);
+    try expectRejected(externalStorageRejection(.{ .drivers = &.{} }, &r), &r, "Options.external_storage.drivers is empty");
+    try expectRejected(externalStorageRejection(.{ .drivers = &.{ a, unnamed } }, &r), &r, "Options.external_storage.drivers[1] has an empty name");
+    try expectRejected(externalStorageRejection(.{ .drivers = &.{untyped} }, &r), &r, "Options.external_storage.drivers[0] has an empty driver_type");
+    var binary = b;
+    binary.name = "\xff";
+    try expectRejected(externalStorageRejection(.{ .drivers = &.{ a, binary } }, &r), &r, "Options.external_storage.drivers[1] has a name that is not valid UTF-8");
+    try expectRejected(externalStorageRejection(.{ .drivers = &.{ a, b, a } }, &r), &r, "Options.external_storage.drivers[2] repeats the name \"a\" of drivers[0]");
+
+    var sink: @import("worker/test_support.zig").RecordingSink = .{};
+    defer sink.deinit();
+    try testing.expectError(error.InvalidOptions, Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .external_storage = .{ .drivers = &.{} } }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "creating a client for 127.0.0.1:1 failed: Options.external_storage.drivers is empty", &.{}));
+    try testing.expectError(error.InvalidOptions, Client.connect(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .logger = sink.sink(), .external_storage = .{ .drivers = &.{ a, unnamed } } }));
+    try testing.expectEqual(@as(usize, 1), sink.countAt(.err, "connecting to 127.0.0.1:1 failed: Options.external_storage.drivers[1] has an empty name", &.{}));
+    var ok = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .external_storage = .{ .drivers = &.{a} } });
+    defer ok.close();
+    try testing.expectEqualStrings("a", ok.external_storage.?.drivers[0].name);
+    var other = try ok.forNamespace("other");
+    defer other.close();
+    try testing.expectEqualStrings("a", other.external_storage.?.drivers[0].name);
 }
 
 test "Options.worker_heartbeat_interval reaches the client's sdk-core runtime" {

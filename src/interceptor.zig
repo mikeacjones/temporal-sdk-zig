@@ -637,7 +637,7 @@ pub const NexusOperationOutbound = struct {
 /// (`error.RpcFailed` is reported as the server refusing it), or with an error of its own
 /// through `ClientCall.refuse`. See the client's operations for what each means to its
 /// caller.
-pub const ClientError = error{ OutOfMemory, Canceled, RpcFailed, AlreadyExists, NotFound, InvalidResponse, CodecFailed };
+pub const ClientError = error{ OutOfMemory, Canceled, RpcFailed, AlreadyExists, NotFound, InvalidResponse, CodecFailed, StorageFailed };
 
 /// One request a client sends to the server. Every client operation is made of these: one
 /// per operation (start, signal, query, describe, ...), or several for one that pages (list,
