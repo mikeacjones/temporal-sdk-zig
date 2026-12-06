@@ -326,7 +326,8 @@ pub const Options = struct {
     /// among the client's or an earlier one here is skipped, with a warning. Borrowed until
     /// `Worker.init` returns, which copies the list, names and versions included; the
     /// Worker's own `options.plugins` is then its whole list (`Worker.plugins`). Each
-    /// plugin's `ptr` must outlive the Worker.
+    /// plugin's `ptr` must outlive the Worker. A name or version that is not valid UTF-8
+    /// makes `Worker.init` return `error.InvalidOptions`.
     plugins: []const Plugin = &.{},
     /// Makes this worker a version of a Worker Deployment (see `temporal.deployment`). Null
     /// leaves it unversioned.
@@ -560,8 +561,10 @@ pub const Worker = struct {
 
     /// A worker for `task_queue` on `client`, which must outlive it. Applies the plugins
     /// (`Options.plugins`): `error.InvalidOptions` or `error.OutOfMemory` from one's
-    /// `configureWorker` is returned, logged with the plugin's name. The options themselves
-    /// are checked by `run`.
+    /// `configureWorker` is returned, logged with the plugin's name, and so is
+    /// `error.InvalidOptions` for a plugin (the client's or `Options.plugins`) whose name or
+    /// version is not valid UTF-8, before any hook runs. The options themselves are checked
+    /// by `run`.
     pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{ OutOfMemory, InvalidOptions }!Worker {
         const queue = try gpa.dupe(u8, task_queue);
         errdefer gpa.free(queue);
@@ -579,6 +582,12 @@ pub const Worker = struct {
         const given = [_][]const Plugin{ w.client.plugins, w.options.plugins };
         var plugins: std.ArrayList(Plugin) = try .initCapacity(arena, given[0].len + given[1].len);
         for (given) |list| for (list) |p| {
+            // sdk-core takes the name and version as Rust strings for the worker's heartbeats.
+            const not_utf8: ?[]const u8 = if (!std.unicode.utf8ValidateSlice(p.name)) "name" else if (!std.unicode.utf8ValidateSlice(p.version)) "version" else null;
+            if (not_utf8) |field| {
+                w.logger().print(.err, "creating the worker for task queue {f} failed: plugin \"{f}\" has a {s} that is not valid UTF-8", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name), field });
+                return error.InvalidOptions;
+            }
             const repeated = for (plugins.items) |kept| {
                 if (std.mem.eql(u8, kept.name, p.name)) break true;
             } else false;
@@ -5332,6 +5341,43 @@ test "a max_activities_per_second too small for the core's poll spacing is rejec
     try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
     awaited = true;
     try testing.expectError(error.InvalidOptions, running.await(testing.io));
+}
+
+// sdk-core reads the storage driver types it is told as Rust &str without checking them, so
+// a driver_type that is not UTF-8 was undefined behaviour in the core instead of an error.
+test "a storage driver type that is not UTF-8 makes run return InvalidOptions, with the field logged" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var memory: @import("testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    var driver = memory.driver();
+    driver.driver_type = "s3-\xff";
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{
+        .host_port = server.target,
+        .logger = recorder.sink(),
+        .external_storage = .{ .drivers = &.{driver} },
+    });
+    defer client.close();
+
+    var w = try Worker.init(testing.allocator, testing.io, &client, "storage-driver-type", .{});
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    var found = false;
+    for (records) |r| {
+        if (!std.mem.eql(u8, r.message, "creating the worker for task queue storage-driver-type failed: worker option storage_drivers[0] is not valid UTF-8")) continue;
+        try testing.expectEqual(log_mod.Level.err, r.level);
+        found = true;
+    }
+    try testing.expect(found);
 }
 
 test "the smallest max_activities_per_second accepted still runs the first activity" {

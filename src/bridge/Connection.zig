@@ -2,6 +2,15 @@
 //!
 //! Requests and responses are serialized protobuf bytes; typed calls are built on top of
 //! `call`. A connection is safe to use from many threads and must not outlive its runtime.
+//!
+//! The `failure: ?*?[]u8` slot that `connect` and `Connecting.start` take belongs to the
+//! caller, who sets it to null before the first call and frees it when done. It must be null
+//! or hold memory from the same `gpa` passed to the call. Each frees what the slot holds and
+//! sets it to null before doing anything else, so after the call the slot holds this call's
+//! message or null: never an earlier call's text, also when the call succeeded, returned
+//! `error.OutOfMemory` or `error.InvalidOptions` before reaching the core, or could not copy
+//! the core's message. This is the same contract as `Worker.zig`'s. `call`'s `?*?RpcFailure` slot is different; see
+//! `call`.
 
 const Connection = @This();
 
@@ -219,12 +228,17 @@ pub const ConnectError = error{ OutOfMemory, InvalidOptions, ConnectFailed };
 
 /// Connects and checks the server (GetSystemInfo). Waits without cancellation, because the
 /// core reads `options` until it calls back. On `error.ConnectFailed`, `failure` (if given)
-/// receives the core's message, allocated with `gpa`.
+/// receives the core's message, allocated with `gpa`. Returns `error.InvalidOptions` before
+/// reaching the core when a string in `options` is not valid UTF-8, with a message naming the
+/// field in `failure`, such as "connection option identity is not valid UTF-8", or when a
+/// metadata key contains a newline, with `failure` null. `failure` is cleared on entry (see
+/// the module doc comment).
 pub fn connect(gpa: Allocator, io: Io, runtime: Runtime, options: Options, failure: ?*?[]u8) ConnectError!Connection {
+    bytes.clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var core: CoreOptions = undefined;
-    try core.init(arena_state.allocator(), options);
+    try core.init(gpa, arena_state.allocator(), options, failure);
 
     const done = try Completion(ConnectResult).create(gpa, io, ConnectResult.free);
     // `onConnect` carries the runtime over into its result, for `ConnectResult.free`.
@@ -284,12 +298,16 @@ pub const Connecting = struct {
     const allocator = std.heap.smp_allocator;
 
     /// Starts connecting with `options` and checking the server (GetSystemInfo). Release
-    /// the reference it returns with `unref`.
-    pub fn start(gpa: Allocator, io: Io, runtime: Runtime, options: Options) error{ OutOfMemory, InvalidOptions }!*Connecting {
+    /// the reference it returns with `unref`. Returns `error.InvalidOptions` before reaching
+    /// the core when a string in `options` is not valid UTF-8, with a message naming the
+    /// field in `failure` (if given), or when a metadata key contains a newline, with
+    /// `failure` null. `failure` is cleared on entry (see the module doc comment).
+    pub fn start(gpa: Allocator, io: Io, runtime: Runtime, options: Options, failure: ?*?[]u8) error{ OutOfMemory, InvalidOptions }!*Connecting {
+        bytes.clearFailure(gpa, failure);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         var core: CoreOptions = undefined;
-        try core.init(arena_state.allocator(), options);
+        try core.init(gpa, arena_state.allocator(), options, failure);
         const self = try allocator.create(Connecting);
         self.* = .{ .io = io, .runtime = runtime, .retry = options.retry orelse .{} };
         handToCore(self);
@@ -431,8 +449,12 @@ const CoreOptions = struct {
     proxy: c.TemporalCoreClientHttpConnectProxyOptions,
     dns: c.TemporalCoreClientDnsLoadBalancingOptions,
 
-    /// Borrows the strings in `options`.
-    fn init(o: *CoreOptions, arena: Allocator, options: Options) error{ OutOfMemory, InvalidOptions }!void {
+    /// Borrows the strings in `options`. Returns `error.InvalidOptions` when a string the core
+    /// reads as text is not valid UTF-8 (`failure`, if given, receives a message naming the
+    /// field), or when a metadata key contains a newline (`failure` stays null). TLS PEM data
+    /// and binary metadata values may hold any bytes: the core reads them as bytes.
+    fn init(o: *CoreOptions, gpa: Allocator, arena: Allocator, options: Options, failure: ?*?[]u8) error{ OutOfMemory, InvalidOptions }!void {
+        try bytes.checkUtf8(gpa, "connection option", options, &.{ "binary_metadata[].value", "tls.server_root_ca_cert", "tls.client_cert", "tls.client_private_key" }, failure);
         const core = &o.connection;
         core.* = std.mem.zeroes(c.TemporalCoreConnectionOptions);
         core.target_url = bytes.ref(options.target_url);
@@ -568,6 +590,12 @@ pub const CallError = error{ OutOfMemory, InvalidOptions, Canceled, RpcFailed };
 /// returns the serialized response, allocated with `gpa`. On `error.RpcFailed`, `failure`
 /// (if given) receives the last attempt's status. Canceling the calling task cancels the
 /// call in the core, or the wait between two attempts.
+///
+/// `failure` is not cleared on entry, unlike the `?*?[]u8` slots of this module: it must be
+/// null when passed, and `call` never frees what it holds. It is written only when
+/// `error.RpcFailed` is returned, and the caller frees it with `RpcFailure.deinit` and `gpa`.
+/// When the status cannot be copied, `call` returns `error.OutOfMemory` and leaves the slot
+/// untouched.
 pub fn call(
     conn: Connection,
     gpa: Allocator,
@@ -883,6 +911,78 @@ test "an invalid URL fails to connect with the core's message" {
     try testing.expect(failure != null and failure.?.len > 0);
 }
 
+// `connect` set the slot without freeing it, so a reused slot leaked the earlier message.
+test "a failed connect replaces a reused failure slot's message without a leak" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    const earlier = "an earlier failure";
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, earlier);
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.ConnectFailed, connect(testing.allocator, testing.io, rt, .{ .target_url = "not a url", .identity = "test" }, &failure));
+    try testing.expect(failure != null and failure.?.len > 0);
+    try testing.expect(!std.mem.eql(u8, failure.?, earlier));
+}
+
+// sdk-core reads the connection's strings as Rust &str without checking them, so bytes that
+// are not UTF-8 were undefined behaviour in the core instead of an error here.
+test "connection options with a string that is not UTF-8 are refused with the field's path" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    // The URL is refused by the core too, but only after the strings are checked.
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, connect(testing.allocator, testing.io, rt, .{ .target_url = "not a url", .identity = "\xff" }, &failure));
+    try testing.expectEqualStrings("connection option identity is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+
+    try testing.expectError(error.InvalidOptions, Connecting.start(testing.allocator, testing.io, rt, .{
+        .target_url = "not a url",
+        .identity = "id",
+        .metadata = &.{ .{ .key = "a", .value = "b" }, .{ .key = "x-team", .value = "caf\xc3" } },
+    }, &failure));
+    try testing.expectEqualStrings("connection option metadata[1].value is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+
+    try testing.expectError(error.InvalidOptions, Connecting.start(testing.allocator, testing.io, rt, .{
+        .target_url = "not a url",
+        .identity = "id",
+        .tls = .{ .domain = "\xfe" },
+    }, &failure));
+    try testing.expectEqualStrings("connection option tls.domain is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+
+    // A newline in a metadata key is refused too, without a message; the earlier one is gone.
+    try testing.expectError(error.InvalidOptions, Connecting.start(testing.allocator, testing.io, rt, .{
+        .target_url = "not a url",
+        .identity = "id",
+        .metadata = &.{.{ .key = "a\nb", .value = "v" }},
+    }, &failure));
+    try testing.expectEqual(null, failure);
+}
+
+// The core reads TLS PEM data and binary header values as bytes, so they may hold any.
+test "binary metadata values and TLS data that are not UTF-8 reach the core" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var core: CoreOptions = undefined;
+    var failure: ?[]u8 = null;
+    try core.init(testing.allocator, arena.allocator(), .{
+        .target_url = "http://localhost:7233",
+        .identity = "идентификатор",
+        .binary_metadata = &.{.{ .key = "x-trace-bin", .value = "\xff\x00\xfe" }},
+        .tls = .{ .server_root_ca_cert = "\xff", .client_cert = "\xfe", .client_private_key = "\x80", .domain = "example.com" },
+    }, &failure);
+    try testing.expectEqual(null, failure);
+    try testing.expectEqualStrings("x-trace-bin\n\xff\x00\xfe", bytes.slice(core.connection.binary_metadata.data[0]));
+    try testing.expectEqualStrings("\xff", bytes.slice(core.tls.server_root_ca_cert));
+
+    // A binary key is still checked.
+    try testing.expectError(error.InvalidOptions, core.init(testing.allocator, arena.allocator(), .{
+        .target_url = "http://localhost:7233",
+        .identity = "id",
+        .binary_metadata = &.{.{ .key = "x-\xff-bin", .value = "v" }},
+    }, &failure));
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectEqualStrings("connection option binary_metadata[0].key is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+}
+
 test "connection options reach the core's C structs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -890,7 +990,7 @@ test "connection options reach the core's C structs" {
 
     // Defaults: keep-alive at the core's values, no retry options or proxy, the SDK's name.
     var core: CoreOptions = undefined;
-    try core.init(a, .{ .target_url = "http://localhost:7233", .identity = "id" });
+    try core.init(testing.allocator, a, .{ .target_url = "http://localhost:7233", .identity = "id" }, null);
     try testing.expectEqualStrings(default_client_name, bytes.slice(core.connection.client_name));
     try testing.expectEqualStrings(default_client_version, bytes.slice(core.connection.client_version));
     try testing.expectEqual(@as(u64, 30_000), core.connection.keep_alive_options.*.interval_millis);
@@ -901,7 +1001,7 @@ test "connection options reach the core's C structs" {
     try testing.expectEqual(@as(u64, 2 * 1024), core.connection.memo_warn_size);
 
     // Custom values, and null keep-alive.
-    try core.init(a, .{
+    try core.init(testing.allocator, a, .{
         .target_url = "http://localhost:7233",
         .identity = "id",
         .client_name = "wrapper",
@@ -911,7 +1011,7 @@ test "connection options reach the core's C structs" {
         .http_connect_proxy = .{ .target_host = "proxy.corp:3128", .username = "svc", .password = "pw" },
         .payloads_warn_size = 0,
         .memo_warn_size = 7,
-    });
+    }, null);
     try testing.expectEqual(@as(u64, 0), core.connection.payloads_warn_size);
     try testing.expectEqual(@as(u64, 7), core.connection.memo_warn_size);
     try testing.expectEqualStrings("wrapper", bytes.slice(core.connection.client_name));
@@ -929,7 +1029,7 @@ test "connection options reach the core's C structs" {
     try testing.expectEqualStrings("svc", bytes.slice(proxy.username));
     try testing.expectEqualStrings("pw", bytes.slice(proxy.password));
 
-    try core.init(a, .{ .target_url = "http://localhost:7233", .identity = "id", .keep_alive = .{ .interval_ms = 10_000, .timeout_ms = 2_000 } });
+    try core.init(testing.allocator, a, .{ .target_url = "http://localhost:7233", .identity = "id", .keep_alive = .{ .interval_ms = 10_000, .timeout_ms = 2_000 } }, null);
     try testing.expectEqual(@as(u64, 10_000), core.connection.keep_alive_options.*.interval_millis);
     try testing.expectEqual(@as(u64, 2_000), core.connection.keep_alive_options.*.timeout_millis);
 }
@@ -1053,10 +1153,10 @@ test "connection options pass a gRPC override to the core" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var core: CoreOptions = undefined;
-    try core.init(arena.allocator(), .{ .target_url = "http://localhost:7233", .identity = "id" });
+    try core.init(testing.allocator, arena.allocator(), .{ .target_url = "http://localhost:7233", .identity = "id" }, null);
     try testing.expect(core.connection.grpc_override_callback == null);
     var fake: FakeService = .{};
-    try core.init(arena.allocator(), .{ .target_url = "http://localhost:7233", .identity = "id", .grpc_override = &fake.override });
+    try core.init(testing.allocator, arena.allocator(), .{ .target_url = "http://localhost:7233", .identity = "id", .grpc_override = &fake.override }, null);
     try testing.expect(core.connection.grpc_override_callback == GrpcOverride.onRequest);
     try testing.expectEqual(@as(?*anyopaque, @ptrCast(&fake.override)), core.connection.grpc_override_callback_user_data);
 }

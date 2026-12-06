@@ -447,7 +447,7 @@ test "core logs still reach the client's logger after a worker that ran, or a fi
         const connecting = try bridge.Connection.Connecting.start(testing.allocator, testing.io, c.shared.runtime, .{
             .target_url = url,
             .identity = "core-logs-untaken",
-        });
+        }, null);
         connecting.waitUncancelable();
         // Connected, and the connection is left for `unref` to free.
         try testing.expect(connecting.conn != null);
