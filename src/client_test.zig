@@ -839,6 +839,16 @@ const Recorded = struct {
         try connectToServer(&r.client, &r.server);
     }
 
+    /// `start` with a client that runs `codecs`.
+    fn startWithCodecs(r: *Recorded, answers: []const Answer, codecs: []const converter.PayloadCodec) !void {
+        r.record_arena = .init(testing.allocator);
+        errdefer r.record_arena.deinit();
+        r.client = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = codecs });
+        errdefer r.client.close();
+        r.server = .{ .answers = answers, .record = r.record_arena.allocator() };
+        try connectToServer(&r.client, &r.server);
+    }
+
     fn deinit(r: *Recorded) void {
         r.client.close();
         // The arena's state is the server's, written under its mutex.
@@ -1152,6 +1162,89 @@ test "first and last workflow task targets read the history of the run the descr
         try testing.expectError(error.NoResetPoint, r.client.resetWorkflow(arena, "wf-raw", "", .{ .target = .last_workflow_task }));
         try testing.expectEqual(2, r.server.callCount());
     }
+}
+
+test "reset targets are found in a description and history holding payloads the codecs can't decode, which describeWorkflow and fetchHistory still fail on" {
+    testing.log_level = .err; // describeWorkflow's and fetchHistory's codec failures are logged as warnings.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var poisoned: common.Payload = .{ .data = "encrypted with a retired key" };
+    try poisoned.metadata.append(arena, .{ .key = "encoding", .value = "binary/poison" });
+    var poisoned_payloads: common.Payloads = .{};
+    try poisoned_payloads.payloads.append(arena, poisoned);
+    var memo: common.Memo = .{};
+    try memo.fields.append(arena, .{ .key = "note", .value = poisoned });
+    var reset_points: proto.temporal.api.workflow.v1.ResetPoints = .{};
+    try reset_points.points.append(arena, .{ .build_id = "b1", .run_id = "run-0", .first_workflow_task_completed_id = 4, .resettable = true });
+    const describe = try encodeMessage(arena, wfs.DescribeWorkflowExecutionResponse{ .workflow_execution_info = .{
+        .execution = .{ .workflow_id = "wf-poison", .run_id = "run-described" },
+        .status = .WORKFLOW_EXECUTION_STATUS_RUNNING,
+        .memo = memo,
+        .auto_reset_points = reset_points,
+    } });
+    // A poisoned payload on each page: the started event's input and the signal's.
+    const events = try arena.dupe(history_v1.HistoryEvent, try twoTaskEvents(arena));
+    events[0].attributes = .{ .workflow_execution_started_event_attributes = .{ .input = poisoned_payloads } };
+    events[9].attributes = .{ .workflow_execution_signaled_event_attributes = .{ .signal_name = "go", .input = poisoned_payloads } };
+    const page_1 = try historyPage(arena, events[0..5], "page-2");
+    const page_2 = try historyPage(arena, events[5..], "");
+    const reset = try resetResponse(arena);
+
+    const answers = [_]Answer{
+        // .build_id, latest run.
+        .{ .rpc = describe_rpc, .proto = describe },
+        .{ .rpc = reset_rpc, .proto = reset },
+        // .first_workflow_task, latest run: settled on the first page.
+        .{ .rpc = describe_rpc, .proto = describe },
+        .{ .rpc = history_rpc, .proto = page_1 },
+        .{ .rpc = reset_rpc, .proto = reset },
+        // .first_workflow_task, run-7.
+        .{ .rpc = history_rpc, .proto = page_1 },
+        .{ .rpc = reset_rpc, .proto = reset },
+        // .last_workflow_task, latest run, over two pages.
+        .{ .rpc = describe_rpc, .proto = describe },
+        .{ .rpc = history_rpc, .proto = page_1 },
+        .{ .rpc = history_rpc, .proto = page_2 },
+        .{ .rpc = reset_rpc, .proto = reset },
+        // .last_workflow_task, run-7, over two pages.
+        .{ .rpc = history_rpc, .proto = page_1 },
+        .{ .rpc = history_rpc, .proto = page_2 },
+        .{ .rpc = reset_rpc, .proto = reset },
+        // The public reads, which decode.
+        .{ .rpc = describe_rpc, .proto = describe },
+        .{ .rpc = history_rpc, .proto = page_1 },
+    };
+    const codecs = [_]converter.PayloadCodec{PoisonCodec.codec()};
+    var r: Recorded = undefined;
+    try r.startWithCodecs(&answers, &codecs);
+    defer r.deinit();
+    const c = &r.client;
+
+    const cases = [_]struct { client_mod.ResetTarget, []const u8, []const u8, i64, usize }{
+        .{ .{ .build_id = "b1" }, "", "run-0", 4, 2 },
+        .{ .first_workflow_task, "", "run-described", 4, 5 },
+        .{ .first_workflow_task, "run-7", "run-7", 4, 7 },
+        .{ .last_workflow_task, "", "run-described", 9, 11 },
+        .{ .last_workflow_task, "run-7", "run-7", 9, 14 },
+    };
+    for (cases) |case| {
+        const target, const run_id, const reset_run, const event_id, const calls = case;
+        try testing.expectEqualStrings("run-new", try c.resetWorkflow(arena, "wf-poison", run_id, .{ .target = target }));
+        try testing.expectEqual(calls, r.server.callCount());
+        const request = try r.request(wfs.ResetWorkflowExecutionRequest, arena, calls - 1);
+        try testing.expectEqualStrings(reset_run, request.workflow_execution.?.run_id);
+        try testing.expectEqual(event_id, request.workflow_task_finish_event_id);
+    }
+    // The second page is asked for with the first page's token, for the run being reset.
+    const second = try r.request(wfs.GetWorkflowExecutionHistoryRequest, arena, 9);
+    try testing.expectEqualStrings("page-2", second.next_page_token);
+    try testing.expectEqualStrings("run-described", second.execution.?.run_id);
+
+    try testing.expectError(error.CodecFailed, c.describeWorkflow(arena, "wf-poison", ""));
+    try testing.expectError(error.CodecFailed, c.fetchHistory(arena, "wf-poison", "run-7"));
+    try testing.expectEqual(answers.len, r.server.callCount());
 }
 
 test "resetPointEventId finds the first and last completed workflow task, falls back to the first task's started event, and finds the last at or before a time" {

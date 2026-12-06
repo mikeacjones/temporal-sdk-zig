@@ -1,0 +1,1 @@
+`Client.resetWorkflow` with a `ResetOptions.target` no longer fails with `error.CodecFailed` when the run's description or history holds a payload the client's codecs cannot decode, such as one encrypted with a retired key: finding the target reads no payload, so the codecs no longer run over it.

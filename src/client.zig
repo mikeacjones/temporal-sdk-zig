@@ -2075,6 +2075,10 @@ pub const Client = struct {
     /// the reset may or may not have happened: before resetting again, describe the base
     /// run, whose `raw.workflow_extended_info.reset_run_id` names the new run once it has
     /// been reset.
+    ///
+    /// A `target` is found without running the client's codecs over the description or
+    /// history it reads, so a run holding payloads they can't decode can still be reset by
+    /// target.
     pub fn resetWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, options: ResetOptions) ResetError![]const u8 {
         if (options.target) |target| {
             if (options.workflow_task_finish_event_id != 0) {
@@ -2133,21 +2137,24 @@ pub const Client = struct {
 
     /// Finds the reset point `target` names for run `run_id` of `workflow_id` (the latest
     /// run when empty), pinning the run: the returned run ID is never empty. Allocates the
-    /// run ID from `arena`; a history read goes through a scratch arena freed before it
-    /// returns, so a long history doesn't pile up in `arena`.
+    /// run ID from `arena`; history pages are read one at a time into a scratch arena freed
+    /// before it returns, so a long history doesn't pile up in `arena`. The description and
+    /// the history are read undecoded: finding a point reads only run IDs, reset points and
+    /// event types and IDs, so a payload the codecs can't decode (one encrypted with a
+    /// retired key) doesn't stop a run being reset.
     fn findResetPoint(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, target: ResetTarget) ResetError!ResetPoint {
         switch (target) {
             .build_id => |build_id| {
-                const d = try c.describeWorkflow(arena, workflow_id, run_id);
-                const info = d.raw.workflow_execution_info orelse return error.InvalidResponse; // describeWorkflow checked it.
+                const info = try c.describeUndecoded(arena, workflow_id, run_id);
+                const described = (info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{}).run_id;
                 const points = if (info.auto_reset_points) |p| p.points.items else &.{};
                 const p = for (points) |p| {
                     if (std.mem.eql(u8, p.build_id, build_id)) break p;
                 } else {
-                    c.sdkLog().print(.warn, "resetting workflow {f}: run {f} has no reset point for build ID {f}; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(d.run_id), log_mod.escaped(build_id) });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: run {f} has no reset point for build ID {f}; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(described), log_mod.escaped(build_id) });
                     return error.NoResetPoint;
                 };
-                const base = if (p.run_id.len > 0) p.run_id else d.run_id;
+                const base = if (p.run_id.len > 0) p.run_id else described;
                 if (!p.resettable) {
                     c.sdkLog().print(.warn, "resetting workflow {f}: the reset point of build ID {f} in run {f} isn't resettable; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(build_id), log_mod.escaped(base) });
                     return error.NoResetPoint;
@@ -2165,19 +2172,35 @@ pub const Client = struct {
                 return .{ .run_id = base, .event_id = p.first_workflow_task_completed_id };
             },
             .first_workflow_task, .last_workflow_task => {
-                const base = if (run_id.len > 0) run_id else (try c.describeWorkflow(arena, workflow_id, "")).run_id;
+                const base = if (run_id.len > 0) run_id else ((try c.describeUndecoded(arena, workflow_id, "")).execution orelse proto.temporal.api.common.v1.WorkflowExecution{}).run_id;
                 if (base.len == 0) {
                     c.sdkLog().print(.warn, "DescribeWorkflowExecution for workflow {f} returned no run ID", .{log_mod.escaped(workflow_id)});
                     return error.InvalidResponse;
                 }
                 var scan: ResetPointScan = .{ .point = if (target == .first_workflow_task) .first_workflow_task else .last_workflow_task };
-                var it = try c.historyIterator(workflow_id, base, .{});
-                defer it.deinit();
                 var scratch: std.heap.ArenaAllocator = .init(c.gpa);
                 defer scratch.deinit();
-                while (try it.next(scratch.allocator())) |event| {
-                    if (scan.add(event)) break;
+                // The token is copied out of each page before the scratch arena is reset.
+                var token: std.ArrayList(u8) = .empty;
+                defer token.deinit(c.gpa);
+                pages: while (true) {
+                    const response = c.rpcUndecoded(wfs.GetWorkflowExecutionHistoryResponse, "GetWorkflowExecutionHistory", wfs.GetWorkflowExecutionHistoryRequest{
+                        .namespace = c.namespace,
+                        .execution = .{ .workflow_id = workflow_id, .run_id = base },
+                        .next_page_token = token.items,
+                        .history_event_filter_type = .HISTORY_EVENT_FILTER_TYPE_ALL_EVENT,
+                        .skip_archival = true,
+                    }, scratch.allocator()) catch |err| switch (err) {
+                        error.AlreadyExists => return error.InvalidResponse,
+                        else => |e| return e,
+                    };
+                    if (response.history) |h| {
+                        for (h.events.items) |event| if (scan.add(event)) break :pages;
+                    }
+                    token.clearRetainingCapacity();
+                    try token.appendSlice(c.gpa, response.next_page_token);
                     _ = scratch.reset(.retain_capacity);
+                    if (token.items.len == 0) break;
                 }
                 const event_id = scan.result() orelse {
                     c.sdkLog().print(.warn, "resetting workflow {f}: run {f} has no workflow task to reset to; nothing was reset", .{ log_mod.escaped(workflow_id), log_mod.escaped(base) });
@@ -2680,18 +2703,25 @@ pub const Client = struct {
     /// activity's heartbeat details) doesn't fail the call, as it does `describeWorkflow`.
     /// Returns `error.NotFound` if no such workflow exists. The ID's memory comes from `arena`.
     pub fn latestRunId(c: *Client, arena: Allocator, workflow_id: []const u8) DescribeError![]const u8 {
+        const info = try c.describeUndecoded(arena, workflow_id, "");
+        return (info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{}).run_id;
+    }
+
+    /// The execution info of run `run_id` of `workflow_id` (the latest run when empty), from
+    /// DescribeWorkflowExecution, for internal callers that read no payload of it: the response
+    /// is not decoded by the codecs. Memory comes from `arena`.
+    fn describeUndecoded(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8) DescribeError!proto.temporal.api.workflow.v1.WorkflowExecutionInfo {
         const response = c.rpcUndecoded(wfs.DescribeWorkflowExecutionResponse, "DescribeWorkflowExecution", wfs.DescribeWorkflowExecutionRequest{
             .namespace = c.namespace,
-            .execution = .{ .workflow_id = workflow_id, .run_id = "" },
+            .execution = .{ .workflow_id = workflow_id, .run_id = run_id },
         }, arena) catch |err| switch (err) {
             error.AlreadyExists => return error.InvalidResponse,
             else => |e| return e,
         };
-        const info = response.workflow_execution_info orelse {
+        return response.workflow_execution_info orelse {
             c.sdkLog().print(.err, "DescribeWorkflowExecution for workflow {f} returned no execution info", .{log_mod.escaped(workflow_id)});
             return error.InvalidResponse;
         };
-        return (info.execution orelse proto.temporal.api.common.v1.WorkflowExecution{}).run_id;
     }
 
     /// Lists the workflow executions matching the visibility `query`, such as
