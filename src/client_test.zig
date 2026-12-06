@@ -3080,3 +3080,80 @@ test "NexusOperationHandle.get decodes with the namespace alone when neither the
     try testing.expectEqual(@as(usize, 1), f.failures.seen.items.len);
     try testing.expectEqualStrings("wf=", f.failures.seen.items[0]);
 }
+
+// ---------------------------------------------------------------- reset retries
+
+/// Resets wf-reset through a client view with `rpc_options` against `answers` and returns
+/// the new run's ID, with how many calls the server answered.
+fn resetAgainst(arena: Allocator, answers: []const Answer, rpc_options: client_mod.RpcOptions) !struct { result: client_mod.ResetError![]const u8, calls: usize } {
+    var c = try initClient();
+    defer c.close();
+    var server: Server = .{ .answers = answers };
+    try connectToServer(&c, &server);
+    var view = try c.withRpcOptions(rpc_options);
+    defer view.close();
+    const result = view.resetWorkflow(arena, "wf-reset", "run-1", .{ .workflow_task_finish_event_id = 3 });
+    return .{ .result = result, .calls = server.callCount() };
+}
+
+test "a reset is sent again after RESOURCE_EXHAUSTED, and once after DEADLINE_EXCEEDED, UNAVAILABLE or a response too large" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const reset_ok: Answer = .{ .rpc = reset_rpc, .proto = try encodeMessage(a, wfs.ResetWorkflowExecutionResponse{ .run_id = "run-2" }) };
+
+    // The retry after the server's rate limiting waits sdk-core's throttle delay, about 1 s.
+    const throttled = try resetAgainst(a, &.{ .{ .rpc = reset_rpc, .proto = "", .status_code = 8, .message = "namespace rate limit exceeded" }, reset_ok }, .{});
+    try testing.expectEqualStrings("run-2", try throttled.result);
+    try testing.expectEqual(@as(usize, 2), throttled.calls);
+
+    for ([_]Answer{
+        .{ .rpc = reset_rpc, .proto = "", .status_code = 4, .message = "context deadline exceeded" },
+        .{ .rpc = reset_rpc, .proto = "", .status_code = 14, .message = "connection reset by peer" },
+        .{ .rpc = reset_rpc, .proto = "", .status_code = 8, .message = "grpc: received message larger than max (5000 vs. 4000)" },
+    }) |failure| {
+        const once = try resetAgainst(a, &.{ failure, reset_ok }, .{});
+        try testing.expectError(error.RpcFailed, once.result);
+        try testing.expectEqual(@as(usize, 1), once.calls);
+    }
+
+    // `retry = true` doesn't make a reset retry UNAVAILABLE; `retry = false` stops the
+    // RESOURCE_EXHAUSTED retry.
+    const forced = try resetAgainst(a, &.{ .{ .rpc = reset_rpc, .proto = "", .status_code = 14, .message = "unavailable" }, reset_ok }, .{ .retry = true });
+    try testing.expectError(error.RpcFailed, forced.result);
+    try testing.expectEqual(@as(usize, 1), forced.calls);
+    const unretried = try resetAgainst(a, &.{ .{ .rpc = reset_rpc, .proto = "", .status_code = 8, .message = "namespace rate limit exceeded" }, reset_ok }, .{ .retry = false });
+    try testing.expectError(error.RpcFailed, unretried.result);
+    try testing.expectEqual(@as(usize, 1), unretried.calls);
+}
+
+test "a call other than a reset is still retried by sdk-core after UNAVAILABLE" {
+    var c = try initClient();
+    defer c.close();
+    var server: Server = .{ .answers = &.{
+        .{ .rpc = "TerminateWorkflowExecution", .proto = "", .status_code = 14, .message = "unavailable" },
+        .{ .rpc = "TerminateWorkflowExecution", .proto = "" },
+    } };
+    try connectToServer(&c, &server);
+    try c.terminateWorkflow("wf-reset", "run-1", "done");
+    try testing.expectEqual(@as(usize, 2), server.callCount());
+}
+
+test "callService sends a reset once after UNAVAILABLE through a view with retry = true" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const reset_ok: Answer = .{ .rpc = reset_rpc, .proto = try encodeMessage(a, wfs.ResetWorkflowExecutionResponse{ .run_id = "run-2" }) };
+    var c = try initClient();
+    defer c.close();
+    var server: Server = .{ .answers = &.{ .{ .rpc = reset_rpc, .proto = "", .status_code = 14, .message = "connection reset by peer" }, reset_ok } };
+    try connectToServer(&c, &server);
+    var view = try c.withRpcOptions(.{ .retry = true });
+    defer view.close();
+    var failure: ?client_mod.RpcFailure = null;
+    const result = view.callService(.workflow, reset_rpc, a, .{ .namespace = "default", .workflow_execution = .{ .workflow_id = "wf-reset", .run_id = "run-1" }, .workflow_task_finish_event_id = 3 }, &failure);
+    // README: "A workflow reset is retried only after RESOURCE_EXHAUSTED, even with
+    // `retry = true`": the server may have applied the first attempt.
+    try testing.expectEqual(@as(usize, 1), server.callCount());
+    try testing.expect(std.meta.isError(result));
+}

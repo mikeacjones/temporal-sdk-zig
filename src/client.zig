@@ -974,9 +974,9 @@ pub const Client = struct {
     /// outcome, and following history with `wait_new_event`. Cancel the calling task to stop
     /// those. Null keeps `Options.rpc_timeout`.
     ///
-    /// `options.retry`, when set, decides for each call whether sdk-core retries it with
-    /// `Options.retry`'s policy. `true` makes a workflow reset retry too, which can reset the
-    /// workflow twice when the transport fails after the server applied the first attempt.
+    /// `options.retry`, when set, decides for each call whether it is retried with
+    /// `Options.retry`'s policy. Even with `true`, a workflow reset is retried only after
+    /// RESOURCE_EXHAUSTED, which says the server did not apply it.
     ///
     /// `options.metadata` and `options.binary_metadata` are sent with each call, the
     /// long-polls included, along with `Options.headers` (as `updateHeaders` last set them)
@@ -1045,7 +1045,7 @@ pub const Client = struct {
             else => error.RpcFailed,
         };
         defer c.releaseConnection(connection);
-        const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, c.callDeadlineMs()), &failure) catch |err| switch (err) {
+        const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, null, c.callDeadlineMs()), &failure) catch |err| switch (err) {
             error.RpcFailed, error.InvalidOptions => {
                 const f = failure orelse {
                     c.sdkLog().print(.warn, "checking the health of " ++ health_service ++ " failed: {t}", .{err});
@@ -1095,7 +1095,8 @@ pub const Client = struct {
     /// `Options.rpc_timeout`, else sdk-core's default for the method; it applies to every
     /// method alike, long-polls included. The call makes one attempt unless a view sets
     /// `RpcOptions.retry`, and sends a view's metadata with the client's headers and API key.
-    /// Canceling the calling task cancels the call and returns `error.Canceled`.
+    /// Even then, a workflow service `ResetWorkflowExecution` is retried only after
+    /// RESOURCE_EXHAUSTED, as `Client.resetWorkflow` is. Canceling the calling task cancels the call and returns `error.Canceled`.
     ///
     /// A request with a protobuf `string` field, at any depth, that is not valid UTF-8 is not
     /// sent: the call returns `error.InvalidArgument`, and the failure (code
@@ -1142,7 +1143,7 @@ pub const Client = struct {
         defer if (bridge_failure) |f| f.deinit(c.gpa);
         const deadline_ms = c.callDeadlineMs();
         const started = Io.Timestamp.now(c.io, .awake);
-        const bytes = connection.call(c.gpa, c.io, service, method, encoded.written(), c.callOptions(false, deadline_ms), &bridge_failure) catch |err| switch (err) {
+        const bytes = connection.call(c.gpa, c.io, service, method, encoded.written(), c.callOptions(false, if (service == .workflow) noRetryOn(method) else null, deadline_ms), &bridge_failure) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.InvalidOptions => {
                 const message = "sdk-core rejected the call's metadata";
@@ -2033,10 +2034,12 @@ pub const Client = struct {
     /// logged. An event ID the server refuses (not at a workflow task's boundary, or beyond
     /// the history), or a post-reset change it refuses (such as a pin to a version no worker
     /// has polled with), is `error.RpcFailed`; refusals are logged as warnings with the
-    /// server's reason. The reset request is sent once, without the automatic retries other
-    /// calls get. A transport failure is `error.RpcFailed` too, and after it the reset may
-    /// or may not have happened: before resetting again, describe the base run, whose
-    /// `raw.workflow_extended_info.reset_run_id` names the new run once it has been reset.
+    /// server's reason. The reset request is retried, with `Options.retry`'s policy, only
+    /// after RESOURCE_EXHAUSTED, which says the server did not apply it; after any other
+    /// failure it is sent once. A transport failure is `error.RpcFailed` too, and after it
+    /// the reset may or may not have happened: before resetting again, describe the base
+    /// run, whose `raw.workflow_extended_info.reset_run_id` names the new run once it has
+    /// been reset.
     pub fn resetWorkflow(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, options: ResetOptions) ResetError![]const u8 {
         if (options.target) |target| {
             if (options.workflow_task_finish_event_id != 0) {
@@ -3609,17 +3612,27 @@ pub const Client = struct {
 
     /// The bridge's options for one call: `timeout_ms`, and the metadata of a view from
     /// `withRpcOptions`, which sdk-core sends in place of the connection's headers for the
-    /// same key. The view's `retry`, when set, replaces `retry`.
-    fn callOptions(c: *const Client, retry: bool, timeout_ms: u32) bridge.Connection.CallOptions {
-        const o = c.rpc_options orelse return .{ .retry = retry, .timeout_ms = timeout_ms };
-        return .{ .retry = o.retry orelse retry, .timeout_ms = timeout_ms, .metadata = o.metadata, .binary_metadata = o.binary_metadata };
+    /// same key. The view's `retry`, when set, replaces `retry`; `no_retry_on` applies
+    /// whenever the call is retried.
+    fn callOptions(c: *const Client, retry: bool, no_retry_on: ?*const fn (u32, []const u8) bool, timeout_ms: u32) bridge.Connection.CallOptions {
+        const o = c.rpc_options orelse return .{ .retry = retry, .no_retry_on = no_retry_on, .timeout_ms = timeout_ms };
+        return .{ .retry = o.retry orelse retry, .no_retry_on = no_retry_on, .timeout_ms = timeout_ms, .metadata = o.metadata, .binary_metadata = o.binary_metadata };
     }
 
-    /// Whether the core retries a failed call. Not a reset: an attempt the server applied
-    /// before the transport failed would be applied again, and the server doesn't
+    /// The failures of `method` that are returned instead of retried, whatever the status.
+    /// For a reset, every failure but the server's rate limiting: an attempt the server
+    /// applied before the call failed would be applied again, and the server doesn't
     /// deduplicate resets.
-    fn callRetries(comptime method: []const u8) bool {
-        return !std.mem.eql(u8, method, "ResetWorkflowExecution");
+    fn noRetryOn(comptime method: []const u8) ?*const fn (u32, []const u8) bool {
+        return if (comptime std.mem.eql(u8, method, "ResetWorkflowExecution")) resetMayHaveBeenApplied else null;
+    }
+
+    /// Whether a reset that failed with `status_code` and `message` may have been applied.
+    /// Only RESOURCE_EXHAUSTED (8) says the server refused it, unless the message is the
+    /// client's own rejection of an answer too large. UNAVAILABLE could come before or after
+    /// the request was sent: sdk-core's C API gives only the status, so it counts as applied.
+    fn resetMayHaveBeenApplied(status_code: u32, message: []const u8) bool {
+        return status_code != 8 or bridge.Connection.messageTooLarge(message);
     }
 
     /// Sends the request to the server: the end of the interceptor chain. When `status` is
@@ -3685,7 +3698,7 @@ pub const Client = struct {
         coded.encode(&encoded.writer, arena) catch return error.OutOfMemory;
         var failure: ?bridge.Connection.RpcFailure = null;
         defer if (failure) |f| f.deinit(c.gpa);
-        const call_options = c.callOptions(callRetries(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
+        const call_options = c.callOptions(true, noRetryOn(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
         // A failed first connection was logged by `currentConnection`.
         const connection = c.acquireConnection() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -4301,12 +4314,12 @@ pub const RpcOptions = struct {
     /// gRPC binary headers sent with each call: names end in "-bin", and values are any
     /// bytes (gRPC sends them base64-encoded).
     binary_metadata: []const bridge.bytes.MetadataEntry = &.{},
-    /// Whether sdk-core retries a call that fails with a retryable status, with the
-    /// connection's retry policy (`Options.retry`). Null keeps each call's own choice: the
-    /// client's operations retry (a workflow reset does not), and `Client.callService` makes
-    /// one attempt. Set, it replaces that choice for every call made with these options:
-    /// `true` makes a workflow reset retry too, which can reset the workflow twice when the
-    /// transport fails after the server applied the first attempt.
+    /// Whether a call that fails with a retryable status is retried, with the connection's
+    /// retry policy (`Options.retry`). Null keeps each call's own choice: the client's
+    /// operations retry, and `Client.callService` makes one attempt. Set, it replaces that
+    /// choice for every call made with these options. A workflow reset that is retried is
+    /// retried only after RESOURCE_EXHAUSTED, the server's refusal: after any other failure
+    /// the server may have applied it, and a second attempt would reset the workflow again.
     retry: ?bool = null,
     /// Set to the error a client interceptor refused a call of this view with
     /// (`interceptor.ClientCall.refuse`); the call itself returns `error.RpcFailed`. Never
@@ -4647,7 +4660,8 @@ pub const ResetError = error{
     Canceled,
     /// The server refused, such as an event ID that isn't at a workflow task's boundary or
     /// is beyond the history; logged as a warning with its reason. Also a transport failure,
-    /// which isn't retried: the reset may have happened (see `Client.resetWorkflow`).
+    /// which isn't retried: the reset may have happened (see `Client.resetWorkflow`). Also
+    /// RESOURCE_EXHAUSTED once the retries `Options.retry` allows ran out.
     RpcFailed,
     /// No such workflow or run.
     NotFound,
@@ -8839,10 +8853,15 @@ test "calls that wait on the server get no rpc timeout" {
     try testing.expectEqual(t, Client.callTimeoutMs(wfs.StartWorkflowExecutionRequest, "StartWorkflowExecution", &.{}, t));
 }
 
-test "a reset is sent once; other calls are retried" {
-    try testing.expect(!Client.callRetries("ResetWorkflowExecution"));
+test "a reset is retried only after the server's rate limiting; other calls are left to sdk-core" {
+    const reset = Client.noRetryOn("ResetWorkflowExecution").?;
+    try testing.expect(!reset(8, "namespace rate limit exceeded"));
+    try testing.expect(reset(8, "grpc: received message larger than max (5000 vs. 4000)"));
+    try testing.expect(reset(8, "grpc: message after decompression larger than max (5000 vs. 4000)"));
+    try testing.expect(reset(8, "grpc: received message after decompression larger than max (5000 vs. 4000)"));
+    for ([_]u32{ 0, 1, 2, 4, 10, 11, 13, 14, 15 }) |status| try testing.expect(reset(status, ""));
     inline for ([_][]const u8{ "StartWorkflowExecution", "TerminateWorkflowExecution", "UpdateWorkflowExecutionOptions", "SignalWorkflowExecution" }) |method| {
-        try testing.expect(Client.callRetries(method));
+        try testing.expect(Client.noRetryOn(method) == null);
     }
 }
 
