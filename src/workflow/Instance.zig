@@ -2060,6 +2060,7 @@ fn startHandler(inst: *Instance, run: *HandlerRun) error{OutOfMemory}!void {
         inst.logger.warn("starting a handler coroutine failed", .{ .HandlerName = run.name, .error_name = err });
         return error.OutOfMemory;
     };
+    run.task.inherited = run.propagated;
     inst.handlers.appendAssumeCapacity(run);
 }
 
@@ -2199,16 +2200,21 @@ fn handlerPropagated(inst: *Instance, a: Allocator, header: converter.Header, co
 }
 
 /// `Context.propagated`: the values of the query handler or update validator running now,
-/// else those of the calling signal or update handler's message, else the run's.
+/// else those the calling coroutine inherited: a signal or update handler's message's, also
+/// in a coroutine started with `io.async`, `io.concurrent` or a `Group` by that handler or by
+/// a coroutine it started, fixed when that coroutine started; else the run's (the workflow
+/// function, the coroutines it started, and a handler whose message carried none).
 pub fn currentPropagated(inst: *Instance) *const propagation.Values {
     if (inst.readOnly()) |r| return r.propagated orelse &inst.propagated;
-    if (inst.currentHandler()) |run| if (run.propagated) |p| return p;
+    if (inst.wio.currentInherited()) |p| return @ptrCast(@alignCast(p));
     return &inst.propagated;
 }
 
 /// The handler run executing now, or null in the workflow function, the coroutines it
 /// started, and outside any coroutine. A coroutine that a handler starts with `io.async` or a
-/// `Group` isn't matched: its failure details go to the workflow function's.
+/// `Group` isn't matched: its failure details go to the workflow function's and its
+/// `currentUpdate` is null. It does inherit the handler's propagated values (see
+/// `currentPropagated`).
 fn currentHandler(inst: *Instance) ?*HandlerRun {
     const fiber = inst.sched.currentFiber() orelse return null;
     for (inst.handlers.items) |run| if (run.task.fiber == fiber) return run;
