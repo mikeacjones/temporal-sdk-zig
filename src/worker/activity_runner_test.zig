@@ -1611,6 +1611,13 @@ const Bursts = struct {
     }
 };
 
+/// On a failed check, cancels the attempt `token` waiting for it, so the harness's drain
+/// returns.
+fn cancelOnFailure(h: *Harness, token: []const u8) void {
+    const cancel = h.cancel(token, .CANCELLED) catch @panic("out of memory");
+    h.queue.receive(cancel.task());
+}
+
 /// A runner whose external storage stores every payload in `memory`.
 const StoringHarness = struct {
     h: Harness,
@@ -1657,6 +1664,7 @@ test "an activity heartbeating many times in one window and then canceled hands 
     defer s.deinit();
     const start = try s.h.start("token-1", Bursts.ThenWait);
     s.h.queue.receive(start.task());
+    errdefer cancelOnFailure(&s.h, "token-1");
     try Probe.started.waitTimeout(testing.io, patience);
     const cancel = try s.h.cancel("token-1", .CANCELLED);
     s.h.queue.receive(cancel.task());
@@ -1691,6 +1699,7 @@ test "a heartbeat held back in a window is sent when the window ends, while the 
     h.runner.options.default_heartbeat_throttle_interval = .fromMilliseconds(20);
     const start = try h.start("token-1", Bursts.TwiceThenWait);
     h.queue.receive(start.task());
+    errdefer cancelOnFailure(&h, "token-1");
     try Probe.started.waitTimeout(testing.io, patience);
     try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(1), "one");
     try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(2), "two");
@@ -1770,6 +1779,7 @@ test "an attempt with a heartbeat timeout throttles its heartbeats to 80% of it,
         .heartbeat_timeout = .{ .nanos = 50 * std.time.ns_per_ms },
     } } });
     h.queue.receive(start.task());
+    errdefer cancelOnFailure(&h, "token-1");
     try Probe.started.waitTimeout(testing.io, patience);
     // Within the default 30 s window it would wait for the cancel.
     try Bursts.expectDetail(null, try h.recorder.nthHeartbeat(2), "two");
