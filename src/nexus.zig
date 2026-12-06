@@ -686,6 +686,10 @@ pub const Context = struct {
     /// Applied to the input before decoding and to a synchronous result after encoding:
     /// the client's (`client.Options.codecs`). Borrowed.
     codecs: []const converter.PayloadCodec = &.{},
+    /// Experimental: the client's external storage (`client.Options.external_storage`),
+    /// which stores the output after the codecs and resolves the input before them. Its
+    /// drivers are borrowed.
+    external_storage: ?converter.ExternalStorage = null,
     /// Set by `fail`, `failCanceled`, and `handlerError`, and reported when the handler
     /// returns the error they gave back.
     pending: ?union(enum) { operation: OperationError, handler: HandlerError } = null,
@@ -1126,10 +1130,14 @@ fn Implementation(comptime service: []const u8, comptime Op: type, comptime func
         fn encodeOutput(ctx: *Context, value: Op.Output) StartResult {
             const a = ctx.arena;
             const payload = converter.toPayloadWithContext(a, &ctx.converterContext(), value) catch return outOfMemory(what);
-            if (ctx.codecs.len == 0) return .{ .succeeded = .{ .result = payload, .links = ctx.response_links_.items } };
-            const encoded = converter.encodePayloadsWithContext(ctx.codecs, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| return .{ .handler_error = .{
+            if (ctx.codecs.len == 0 and ctx.external_storage == null) return .{ .succeeded = .{ .result = payload, .links = ctx.response_links_.items } };
+            const storage = if (ctx.external_storage) |*s| s else null;
+            const encoded = converter.encodeStoredPayloads(ctx.codecs, storage, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| return .{ .handler_error = .{
                 .type = .internal,
-                .message = std.fmt.allocPrint(a, "{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": encoding its output with the client's codecs failed",
+                .message = if (err == error.StorageFailed)
+                    what ++ ": storing its output in external storage failed: StorageFailed"
+                else
+                    std.fmt.allocPrint(a, "{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": encoding its output with the client's codecs failed",
             } };
             return .{ .succeeded = .{ .result = encoded[0], .links = ctx.response_links_.items } };
         }
@@ -1146,9 +1154,13 @@ fn decodeInput(comptime T: type, comptime what: []const u8, ctx: *Context, input
         failed.* = .{ .type = .bad_request, .message = what ++ " takes an input of type " ++ @typeName(T) ++ ", but the request carries none", .retry = .non_retryable };
         return error.Failed;
     };
-    if (ctx.codecs.len > 0) {
-        const decoded = converter.decodePayloadsWithContext(ctx.codecs, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
-            failed.* = .{ .type = .internal, .message = std.fmt.allocPrint(a, "{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": decoding its input with the client's codecs failed" };
+    if (ctx.codecs.len > 0 or ctx.external_storage != null) {
+        const storage = if (ctx.external_storage) |*s| s else null;
+        const decoded = converter.decodeStoredPayloads(ctx.codecs, storage, .resolve, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
+            failed.* = .{ .type = .internal, .message = if (err == error.StorageFailed)
+                what ++ ": retrieving its input from external storage failed: StorageFailed"
+            else
+                std.fmt.allocPrint(a, "{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": decoding its input with the client's codecs failed" };
             return error.Failed;
         };
         payload = decoded[0];

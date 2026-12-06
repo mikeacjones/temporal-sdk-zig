@@ -15,6 +15,7 @@ const std = @import("std");
 const proto = @import("../proto.zig");
 const proto_time = @import("../proto_time.zig");
 const converter = @import("../converter.zig");
+const payload_pass = @import("../converter/storage.zig");
 const failure_mod = @import("../failure.zig");
 const log_mod = @import("../log.zig");
 const activity = @import("../activity.zig");
@@ -49,6 +50,8 @@ pub const Options = struct {
     io: Io,
     namespace: []const u8,
     codecs: []const converter.PayloadCodec = &.{},
+    /// Experimental: drivers borrowed; see `client.Options.external_storage`.
+    external_storage: ?converter.ExternalStorage = null,
     propagators: []const propagation.ContextPropagator = &.{},
     failure_converter: ?converter.FailureConverter = null,
     encode_failure_attributes: bool = false,
@@ -207,6 +210,11 @@ pub const Queue = struct {
         q.group.await(q.runner.options.io) catch {};
     }
 };
+
+/// The client's codecs and external storage. Points into `r`.
+fn pipeline(r: *const ActivityRunner) payload_pass.Pipeline {
+    return .{ .codecs = r.options.codecs, .storage = if (r.options.external_storage) |*s| s else null };
+}
 
 /// A logger with no context fields on the runner's sink, for its own records.
 fn logger(r: *const ActivityRunner) log_mod.Logger {
@@ -512,13 +520,17 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
     var result = outcome catch return reportOutOfMemory(q, run);
     if (r.options.encode_failure_attributes) failure_mod.encodeAttributes(result_pb.ActivityExecutionResult, &result, a) catch
         return reportOutOfMemory(q, run);
-    converter.encodeMessage(result_pb.ActivityExecutionResult, &result, r.options.codecs, a, r.options.io, run.resultCodecContext()) catch |err| {
+    payload_pass.encodeMessage(result_pb.ActivityExecutionResult, &result, r.pipeline(), a, r.options.io, run.resultCodecContext(), &.{}) catch |err| {
         if (err == error.OutOfMemory) return reportOutOfMemory(q, run);
-        // Report a failure without the payloads that couldn't be encoded.
+        // Report a failure without the payloads that couldn't be encoded or stored.
+        const stored = err == error.StorageFailed;
         result = .{ .status = .{ .failed = .{ .failure = failure_mod.application(a, .{
-            .message = std.fmt.allocPrint(a, "encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err }) catch
+            .message = (if (stored)
+                std.fmt.allocPrint(a, "storing the result of activity {s} in external storage failed: StorageFailed", .{run.start.activity_id})
+            else
+                std.fmt.allocPrint(a, "encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err })) catch
                 return reportOutOfMemory(q, run),
-            .type = "PayloadCodecFailed",
+            .type = if (stored) "PayloadStorageFailed" else "PayloadCodecFailed",
         }) catch return reportOutOfMemory(q, run) } } };
     };
     var encoded: Io.Writer.Allocating = .init(a);
@@ -582,8 +594,11 @@ const Heartbeats = struct {
         heartbeat.details.appendSlice(a, details) catch return;
         // Runs with cancels blocked (`activity.Context.heartbeat`): a codec waiting here can't
         // take the activity's cancel.
-        converter.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.options.codecs, a, h.r.options.io, h.codec_context) catch |err| {
-            h.r.logger().print(.warn, "recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
+        payload_pass.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.pipeline(), a, h.r.options.io, h.codec_context, &.{}) catch |err| {
+            if (err == error.StorageFailed)
+                h.r.logger().print(.warn, "recording an activity heartbeat failed: storing its details in external storage failed: {t}", .{err})
+            else
+                h.r.logger().print(.warn, "recording an activity heartbeat failed: encoding its details with the client's codecs failed: {t}", .{err});
             return;
         };
         var encoded: Io.Writer.Allocating = .init(a);
@@ -634,6 +649,10 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         error.Canceled, error.CodecFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
             .message = try std.fmt.allocPrint(a, "decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
             .type = "PayloadCodecFailed",
+        }) } } },
+        error.StorageFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+            .message = try std.fmt.allocPrint(a, "retrieving the input of activity {s} from external storage failed: StorageFailed", .{start.activity_id}),
+            .type = "PayloadStorageFailed",
         }) } } },
     };
     // The payload converter sees what the codecs see, propagated values included.
@@ -791,12 +810,12 @@ fn activityNexusContext(start: *const task_pb.Start) ?converter.NexusContext {
 /// Decodes the activity's header, extracts its propagated values into `run.ctx`, and decodes
 /// the rest of its Start task with them in `run.codec_context`, except the previous attempt's
 /// heartbeat details, decoded apart with `run.resultCodecContext()`, as they were encoded.
-fn decodeActivityStart(r: *ActivityRunner, run: *RunningActivity) converter.CodecError!void {
+fn decodeActivityStart(r: *ActivityRunner, run: *RunningActivity) converter.StoredPayloadsError!void {
     const a = run.arena.allocator();
     const start = &run.start;
-    const codecs = r.options.codecs;
+    const codecs = r.pipeline();
     const io = r.options.io;
-    try converter.decodeMessage(@TypeOf(start.header_fields), &start.header_fields, codecs, a, io, &run.codec_context);
+    try payload_pass.decodeMessage(@TypeOf(start.header_fields), &start.header_fields, codecs, a, io, &run.codec_context);
     run.ctx.header_ = try .fromEntries(a, start.header_fields.items);
     try propagation.extractAll(r.options.propagators, a, run.ctx.header_, &run.ctx.propagated_, "an activity task");
     run.codec_context.values = &run.ctx.propagated_;
@@ -805,13 +824,13 @@ fn decodeActivityStart(r: *ActivityRunner, run: *RunningActivity) converter.Code
     start.header_fields = .empty;
     defer start.header_fields = header_fields;
     if (run.result_codec_context.nexus != null) {
-        try converter.decodeMessage(@TypeOf(start.heartbeat_details), &start.heartbeat_details, codecs, a, io, &run.result_codec_context);
+        try payload_pass.decodeMessage(@TypeOf(start.heartbeat_details), &start.heartbeat_details, codecs, a, io, &run.result_codec_context);
         const heartbeat_details = start.heartbeat_details;
         start.heartbeat_details = .empty;
         defer start.heartbeat_details = heartbeat_details;
-        return converter.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
+        return payload_pass.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
     }
-    try converter.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
+    try payload_pass.decodeMessage(task_pb.Start, start, codecs, a, io, &run.codec_context);
 }
 
 /// The end of an activity's inbound interceptor chain: the registered activity itself.

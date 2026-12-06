@@ -6,7 +6,8 @@
 //! Covered:
 //! - converter.toPayload, converter.fromPayload, converter.toPayloads,
 //!   converter.fromPayloads, converter.toFields, converter.fieldValue,
-//!   converter.Header.fromEntries, converter.Header.toEntries, converter.HeaderWriter.put
+//!   converter.Header.fromEntries, converter.Header.toEntries, converter.HeaderWriter.put,
+//!   converter.StorageReference.encode, converter.StorageReference.decode
 //! - failure.fromError, failure.application, failure.copyChain, failure.encodeAttributes,
 //!   failure.decodeAttributes
 //! - history.fromJson
@@ -174,6 +175,28 @@ test "converter.fieldValue" {
     defer arena.deinit();
     const fields = try converter.toFields(arena.allocator(), .{ .label = "nightly", .order = order });
     try alloc_failures.run("converter.fieldValue", .arena, fieldValueOrder, .{@as([]const converter.Field, fields)});
+}
+
+const storage_claim_entries = [_]converter.StorageClaim.Entry{ .{ .key = "bucket", .value = "b" }, .{ .key = "key", .value = "k" } };
+const storage_reference: converter.StorageReference = .{ .driver_name = "memory", .claim = .{ .data = &storage_claim_entries }, .stored_size = 2048 };
+
+fn encodeStorageReference(a: Allocator, ref: converter.StorageReference) !converter.Payload {
+    return ref.encode(a);
+}
+
+fn decodeStorageReference(a: Allocator, p: converter.Payload) !converter.StorageReference {
+    return converter.StorageReference.decode(a, p);
+}
+
+test "converter.StorageReference.encode" {
+    try alloc_failures.run("converter.StorageReference.encode", .arena, encodeStorageReference, .{storage_reference});
+}
+
+test "converter.StorageReference.decode" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try storage_reference.encode(arena.allocator());
+    try alloc_failures.run("converter.StorageReference.decode", .arena, decodeStorageReference, .{p});
 }
 
 test "converter.Header.fromEntries" {

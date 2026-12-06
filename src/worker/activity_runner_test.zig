@@ -1492,3 +1492,49 @@ test "a standalone attempt's logs carry its activity fields and no empty workflo
     }
     try testing.expectEqual(2, checked);
 }
+
+test "an attempt whose payloads external storage can't retrieve or store fails as PayloadStorageFailed" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    const a = h.arena.allocator();
+    var memory: @import("../testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    h.runner.options.external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+
+    // The previous attempt's heartbeat details are a reference the driver can't retrieve.
+    const details = try a.alloc(converter.Payload, 1);
+    details[0] = try (converter.StorageReference{ .driver_name = "memory", .claim = .{ .data = &.{.{ .key = "key", .value = "0" }} } }).encode(a);
+    memory.setFailing(testing.io, .{ .retrieve = true });
+    const unretrievable = try h.polled(.{ .task_token = "token-1", .variant = .{ .start = .{
+        .activity_id = "act-1",
+        .activity_type = Probe.Done.activity_name,
+        .workflow_type = "Workflow",
+        .workflow_execution = .{ .workflow_id = "wf-1", .run_id = "run-1" },
+        .attempt = 2,
+        .heartbeat_details = .fromOwnedSlice(details),
+    } } });
+    h.queue.receive(unretrievable.task());
+    h.queue.drain();
+    const retrieve = try expectFailed(try h.recorder.completion(1), "token-1", "PayloadStorageFailed", false);
+    try testing.expectEqualStrings("retrieving the input of activity act-1 from external storage failed: StorageFailed", retrieve.message);
+    try testing.expectEqual(0, Probe.calls.load(.acquire));
+
+    memory.setFailing(testing.io, .{ .store = true });
+    const unstorable = try h.start("token-2", Probe.Done);
+    h.queue.receive(unstorable.task());
+    h.queue.drain();
+    const store = try expectFailed(try h.recorder.completion(2), "token-2", "PayloadStorageFailed", false);
+    try testing.expectEqualStrings("storing the result of activity act-1 in external storage failed: StorageFailed", store.message);
+
+    // With the driver working, the result goes out as a reference.
+    memory.setFailing(testing.io, .{});
+    const stored = try h.start("token-3", Probe.Done);
+    h.queue.receive(stored.task());
+    h.queue.drain();
+    const completion = try h.recorder.completion(3);
+    const result = completion.result.?.status.?.completed.result.?;
+    try testing.expect(converter.isStorageReference(result));
+    try testing.expectEqual(@as(usize, 1), memory.count(testing.io));
+}

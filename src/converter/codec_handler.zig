@@ -5,6 +5,7 @@
 const std = @import("std");
 const proto = @import("../proto.zig");
 const codec = @import("codec.zig");
+const storage = @import("storage.zig");
 const protojson = @import("../protojson.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -20,6 +21,11 @@ pub const CodecHandlerOptions = struct {
     allowed_origin: []const u8 = "",
     /// Larger request bodies are refused with 413.
     max_body_len: usize = 64 * 1024 * 1024,
+    /// Experimental: the application's external payload storage
+    /// (`client.Options.external_storage`). With it, `/encode` stores what the client would
+    /// store after the codecs, and `/decode` retrieves references before the codecs, unless
+    /// the query string holds `preserveStorageRefs=true`. Its drivers are borrowed.
+    external_storage: ?storage.ExternalStorage = null,
 };
 
 pub const HandleError = error{ OutOfMemory, Canceled, ReadFailed, WriteFailed, HttpExpectationFailed };
@@ -30,8 +36,14 @@ pub const HandleError = error{ OutOfMemory, Canceled, ReadFailed, WriteFailed, H
 /// `OPTIONS` requests get the CORS headers. The `X-Namespace` header the Web UI sends is
 /// ignored: the same codecs serve every namespace.
 ///
-/// Answers 400 for a body that isn't a payload list or that the codecs reject, 404 for other
-/// paths, and 405 for other methods. Borrows `codecs`; safe to use from several threads at
+/// With `CodecHandlerOptions.external_storage`, encoding stores the payloads at or above its
+/// threshold after the codecs and decoding retrieves references before them. A decode whose
+/// query string holds `preserveStorageRefs=true` (the value in any case) leaves every
+/// reference payload as it is and decodes only the others, with or without storage, and
+/// calls no driver: for tooling that shows where a payload is stored.
+///
+/// Answers 400 for a body that isn't a payload list or that the codecs or storage reject,
+/// 404 for other paths, and 405 for other methods. Borrows `codecs`; safe to use from several threads at
 /// once, as the codecs are.
 pub const CodecHandler = struct {
     codecs: []const converter.PayloadCodec,
@@ -71,12 +83,20 @@ pub const CodecHandler = struct {
             error.InvalidProtoJson => return respondText(request, .bad_request, "the body is not ProtoJSON of a payload list ({\"payloads\":[...]})", headers.items),
         }).payloads.items;
 
-        const result = (if (encode)
-            codec.encodePayloads(h.codecs, arena, io, payloads)
+        const references: storage.StorageReferences = if (preservesReferences(target)) .preserve else .resolve;
+        const external = if (h.options.external_storage) |*es| es else null;
+        // Without storage, a list with no reference is coded exactly as by the codecs alone;
+        // a reference then is reported, as no driver can resolve it.
+        const codecs_only = external == null and (encode or (references == .resolve and !anyReference(payloads)));
+        const result = (if (codecs_only)
+            (if (encode) codec.encodePayloads(h.codecs, arena, io, payloads) else codec.decodePayloads(h.codecs, arena, io, payloads))
+        else if (encode)
+            storage.encodeStoredPayloads(h.codecs, external, arena, io, &.{}, payloads)
         else
-            codec.decodePayloads(h.codecs, arena, io, payloads)) catch |err| switch (err) {
+            storage.decodeStoredPayloads(h.codecs, external, references, arena, io, &.{}, payloads)) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.CodecFailed => return respondText(request, .bad_request, if (encode) "encoding the payloads failed" else "decoding the payloads failed", headers.items),
+            error.StorageFailed => return respondText(request, .bad_request, if (encode) "storing the payloads failed" else "retrieving the payloads failed", headers.items),
         };
         const json = if (result.len == 0)
             "{\"payloads\":[]}"
@@ -84,6 +104,22 @@ pub const CodecHandler = struct {
             try protojson.encode(arena, Payloads{ .payloads = .fromOwnedSlice(result) });
         headers.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
         return request.respond(json, .{ .status = .ok, .extra_headers = headers.items });
+    }
+
+    fn anyReference(payloads: []const converter.Payload) bool {
+        for (payloads) |p| if (storage.isStorageReference(p)) return true;
+        return false;
+    }
+
+    /// Whether the query string of `target` holds `preserveStorageRefs=true`.
+    fn preservesReferences(target: []const u8) bool {
+        const start = std.mem.indexOfScalar(u8, target, '?') orelse return false;
+        var params = std.mem.splitScalar(u8, target[start + 1 ..], '&');
+        while (params.next()) |param| {
+            const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+            if (std.mem.eql(u8, param[0..eq], "preserveStorageRefs") and std.ascii.eqlIgnoreCase(param[eq + 1 ..], "true")) return true;
+        }
+        return false;
     }
 
     fn respondText(request: *http.Server.Request, status: http.Status, text: []const u8, cors: []const http.Header) HandleError!void {
@@ -230,4 +266,86 @@ test "the codec handler serves a codec that sets only the context entries" {
     const decoded_list = (try protojson.decode(Payloads, a, bodyOf(decoded))).payloads.items;
     try testing.expectEqual(@as(usize, 1), decoded_list[0].metadata.items.len);
     try testing.expectEqualStrings("hello", try converter.fromPayload([]const u8, a, decoded_list[0]));
+}
+
+/// Keeps payloads in a list from the test's arena; a claim's `i` is the index.
+const ListDriver = struct {
+    arena: Allocator,
+    stored: std.ArrayList(converter.Payload) = .empty,
+    retrieves: usize = 0,
+
+    fn driver(l: *ListDriver) storage.StorageDriver {
+        return .{ .name = "list", .driver_type = "list", .ptr = l, .vtable = &.{ .store = store, .retrieve = retrieve } };
+    }
+
+    fn store(ptr: *anyopaque, arena: Allocator, _: Io, _: *const converter.Context, payloads: []const converter.Payload) storage.StorageError![]storage.StorageClaim {
+        const l: *ListDriver = @ptrCast(@alignCast(ptr));
+        const claims = try arena.alloc(storage.StorageClaim, payloads.len);
+        for (payloads, claims) |p, *c| {
+            const entry = try arena.create(storage.StorageClaim.Entry);
+            entry.* = .{ .key = "i", .value = try std.fmt.allocPrint(arena, "{d}", .{l.stored.items.len}) };
+            try l.stored.append(l.arena, p);
+            c.* = .{ .data = entry[0..1] };
+        }
+        return claims;
+    }
+
+    fn retrieve(ptr: *anyopaque, arena: Allocator, _: Io, claims: []const storage.StorageClaim) storage.StorageError![]converter.Payload {
+        const l: *ListDriver = @ptrCast(@alignCast(ptr));
+        l.retrieves += 1;
+        const out = try arena.alloc(converter.Payload, claims.len);
+        for (claims, out) |c, *o| {
+            const i = std.fmt.parseInt(usize, c.get("i") orelse "", 10) catch return error.StorageFailed;
+            if (i >= l.stored.items.len) return error.StorageFailed;
+            o.* = l.stored.items[i];
+        }
+        return out;
+    }
+};
+
+test "the codec handler stores and retrieves with external storage, and preserves references when asked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: ListDriver = .{ .arena = a };
+    const zlib: codec.ZlibCodec = .{ .always_encode = true };
+    const h = codecHandler(&.{zlib.codec()}, .{ .external_storage = .{ .drivers = &.{list.driver()}, .payload_size_threshold = 0 } });
+
+    var original: Payloads = .{};
+    try original.payloads.append(a, try converter.toPayload(a, @as([]const u8, "hello")));
+    const encoded = try exchange(h, a, try post(a, "/encode", try protojson.encode(a, original)));
+    try testing.expect(std.mem.startsWith(u8, encoded, "HTTP/1.1 200 OK\r\n"));
+    const encoded_list = (try protojson.decode(Payloads, a, bodyOf(encoded))).payloads.items;
+    try testing.expect(storage.isStorageReference(encoded_list[0]));
+    // What was stored is the codec-encoded payload.
+    try testing.expectEqualStrings("binary/zlib", converter.encodingOf(list.stored.items[0]).?);
+
+    // Preserved: the reference comes back byte for byte and no driver is called, with the
+    // query value in any case.
+    const preserved = try exchange(h, a, try post(a, "/decode?x=1&preserveStorageRefs=TRUE", bodyOf(encoded)));
+    try testing.expect(std.mem.startsWith(u8, preserved, "HTTP/1.1 200 OK\r\n"));
+    const preserved_list = (try protojson.decode(Payloads, a, bodyOf(preserved))).payloads.items;
+    try testing.expectEqualSlices(u8, encoded_list[0].data, preserved_list[0].data);
+    try testing.expect(storage.isStorageReference(preserved_list[0]));
+    try testing.expectEqual(@as(usize, 0), list.retrieves);
+    // Without storage too.
+    const no_storage = codecHandler(&.{zlib.codec()}, .{});
+    const kept = try exchange(no_storage, a, try post(a, "/decode?preserveStorageRefs=true", bodyOf(encoded)));
+    try testing.expect(std.mem.startsWith(u8, kept, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(storage.isStorageReference((try protojson.decode(Payloads, a, bodyOf(kept))).payloads.items[0]));
+    // Without the query, a reference it cannot resolve is a 400.
+    try testing.expect(std.mem.startsWith(u8, try exchange(no_storage, a, try post(a, "/decode?preserveStorageRefs=false", bodyOf(encoded))), "HTTP/1.1 400 "));
+
+    const resolved = try exchange(h, a, try post(a, "/decode", bodyOf(encoded)));
+    try testing.expect(std.mem.startsWith(u8, resolved, "HTTP/1.1 200 OK\r\n"));
+    const resolved_list = (try protojson.decode(Payloads, a, bodyOf(resolved))).payloads.items;
+    try testing.expectEqualStrings("hello", try converter.fromPayload([]const u8, a, resolved_list[0]));
+    try testing.expectEqual(@as(usize, 1), list.retrieves);
+
+    // A reference the driver doesn't know is a 400.
+    var unknown = encoded_list[0];
+    unknown.data = "{\"driverName\":\"list\",\"claimData\":{\"i\":\"99\"}}";
+    var bad: Payloads = .{};
+    try bad.payloads.append(a, unknown);
+    try testing.expect(std.mem.startsWith(u8, try exchange(h, a, try post(a, "/decode", try protojson.encode(a, bad))), "HTTP/1.1 400 "));
 }
