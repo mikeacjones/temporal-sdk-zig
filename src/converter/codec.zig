@@ -71,7 +71,8 @@ pub const Context = struct {
     /// A schedule's start action carries the action's workflow ID and type when the schedule
     /// is created, described or updated; an update that changes them encodes the action's
     /// header fields that were stored encoded again with the new ones. The schedule's own
-    /// memo carries the namespace alone, since an update doesn't send it again. A schedule
+    /// memo carries the namespace alone, since an update that changes the action need not send
+    /// it again. A schedule
     /// created by an SDK version before this one had its action coded with the namespace
     /// alone, so a codec that checks the context reads it only if it also accepts that one.
     /// The server adds a time to the ID of each workflow a schedule starts, so its worker

@@ -3631,7 +3631,7 @@ pub const Client = struct {
     /// Codes a message that carries a schedule: the schedule, whose start action holds its
     /// payloads, with the action's workflow ID and type (`scheduleIdentity`), and the rest,
     /// the schedule's own memo, with `base`. Every call that writes or reads a schedule codes
-    /// it so. The memo keeps `base` because an update that changes the action doesn't send it
+    /// it so. The memo keeps `base` because an update that changes the action need not send it
     /// again: coded with the action's identity, it could no longer be read after the change.
     fn codeScheduleMessage(c: *Client, comptime T: type, msg: *T, arena: Allocator, base: *const converter.Context, header_fields: []const []const u8, comptime direction: enum { encode, decode }) converter.CodecError!void {
         if (c.codecs.len == 0) return;
@@ -6279,7 +6279,6 @@ pub const ScheduleHandle = struct {
         const lifted_header = description.schedule.action.start_workflow.header.fields;
         const changes: schedule.Update = (try f(context, a, &description)) orelse return;
         var sent = try changes.schedule.toProto(a, description.raw.schedule);
-<<<<<<< HEAD
         // A field stored encoded was encoded with the action's identity. When the update keeps
         // it, the field goes back as stored; when it changes it, the field is encoded again
         // with the new identity, which the next describe decodes it with.
@@ -6290,17 +6289,14 @@ pub const ScheduleHandle = struct {
         const same_identity = std.mem.eql(u8, stored_identity.workflow_id, sent_identity.workflow_id) and
             std.mem.eql(u8, stored_identity.workflow_type, sent_identity.workflow_type);
         const header_fields: []const []const u8 = if (same_identity) &.{} else try described.encodedKeys(a);
-        if (same_identity) if (sent.action) |*action| if (action.start_workflow) |*sw| {
-            if (sw.header) |hd| sw.header = try described.restore(a, hd);
-        };
-        _ = c.rpcCallCoded(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
-=======
         if (sent.action) |*action| if (action.start_workflow) |*sw| {
             // An action header left as described sends `raw`'s, which the callback may have
             // changed in place.
             const header = changes.schedule.action.start_workflow.header.fields;
             if (header.len == lifted_header.len and (header.len == 0 or header.ptr == lifted_header.ptr)) sw.header = startHeader(description.raw.schedule);
-            if (sw.header) |hd| sw.header = try described.restore(a, hd);
+            if (same_identity) if (sw.header) |hd| {
+                sw.header = try described.restore(a, hd);
+            };
         };
         var memo: ?proto.temporal.api.common.v1.Memo = null;
         if (changes.memo) |fields| {
@@ -6310,8 +6306,7 @@ pub const ScheduleHandle = struct {
             memo = m;
         }
         var status: ?Client.RpcStatus = null;
-        _ = c.rpcWithStatus(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
->>>>>>> bd551c698622ee378277391fc3fdf344f1e27401
+        _ = c.rpcCallCoded(wfs.UpdateScheduleResponse, "UpdateSchedule", wfs.UpdateScheduleRequest{
             .namespace = c.namespace,
             .schedule_id = h.id,
             .schedule = sent,
@@ -6319,18 +6314,14 @@ pub const ScheduleHandle = struct {
             .identity = c.identity,
             .request_id = try uuid(a, c.io),
             .search_attributes = if (changes.search_attributes) |updates| try search_attributes.toProto(a, updates, .start) else null,
-<<<<<<< HEAD
-        }, a, null, null, null, header_fields, .decode, .{}) catch |err| switch (err) {
-=======
             .memo = memo,
-        }, a, &status) catch |err| return updateError(c.sdkLog(), err, status, h.id);
+        }, a, &status, null, null, header_fields, .decode, .{}) catch |err| return updateError(c.sdkLog(), err, status, h.id);
     }
 
     /// Maps a failed UpdateSchedule: a stale conflict token is `error.ScheduleConflict`;
     /// any other refusal is logged and `error.RpcFailed`.
     fn updateError(logger: log_mod.Logger, err: Client.RpcError, status: ?Client.RpcStatus, id: []const u8) UpdateScheduleError {
         switch (err) {
->>>>>>> bd551c698622ee378277391fc3fdf344f1e27401
             error.AlreadyExists => return error.InvalidResponse,
             error.RpcFailed => {
                 const s = status orelse return error.RpcFailed;
