@@ -5764,6 +5764,59 @@ test "struct workflow init: an error from init fails the workflow, and neither r
     try testing.expectEqual(@as(usize, 0), c.status.?.successful.used_internal_flags.items.len);
 }
 
+/// A struct workflow declaring the `note` signal whose `init` registers a handler for
+/// `other`: the order of the events shows when a handler `init` registers runs for a signal
+/// delivered with the start.
+const StructInitRegisters = struct {
+    const Note = workflow.SignalDef("note", fn (text: []const u8) void);
+    const Other = workflow.SignalDef("other", fn (text: []const u8) void);
+
+    ctx: *workflow.Context = undefined,
+    events: std.ArrayList(u8) = .empty,
+
+    pub const signals = .{ .note = Note };
+
+    pub fn init(s: *StructInitRegisters, ctx: *workflow.Context) !void {
+        s.ctx = ctx;
+        try s.record("init", .{});
+        try ctx.setSignalHandler(Other, s, other);
+    }
+    pub fn run(s: *StructInitRegisters, _: *workflow.Context) ![]const u8 {
+        try s.record("run", .{});
+        return s.events.items;
+    }
+    pub fn note(s: *StructInitRegisters, text: []const u8) !void {
+        try s.record("note {s}", .{text});
+    }
+    fn other(s: *StructInitRegisters, text: []const u8) !void {
+        try s.record("other {s}", .{text});
+    }
+    fn record(s: *StructInitRegisters, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+        const a = s.ctx.allocator();
+        if (s.events.items.len > 0) try s.events.append(a, ',');
+        try s.events.print(a, fmt, args);
+    }
+};
+const StructInitRegistersWf = workflow.Def("StructInitRegisters", StructInitRegisters);
+
+test "struct workflow init: a handler init registers for a start-carried signal runs after init, after the declared handlers' held runs" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StructInitRegistersWf.registered, .{});
+    defer inst.destroy();
+
+    // `other` arrives first, but its handler is held from `init`'s registration, after the
+    // declared `note`'s held run. This order is recorded under flag 3: changing it changes
+    // replay.
+    var start = try initActivation(a, "StructInitRegisters", .{});
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "other", .{@as([]const u8, "first")}) });
+    try start.jobs.append(a, .{ .variant = try signalJob(a, "note", .{@as([]const u8, "second")}) });
+    const c = try inst.activate(&start, a);
+    try testing.expectEqualStrings("\"init,note second,other first,run\"", completedWith(c));
+    try testing.expectEqualSlices(u32, &.{3}, c.status.?.successful.used_internal_flags.items);
+}
+
 test "struct workflow init: on replay without flag 3, init still runs first and the held handlers run once run returns" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();

@@ -2967,7 +2967,10 @@ pub const DefOptions = struct {
 /// returned an error. With `init`, those of the first workflow task each run until it returns
 /// or first blocks before `run` is called, so a `run` that completes without blocking still
 /// sees signal-with-start's signal; a history recorded before this order replays in the old
-/// one. Without `init`, they run when `run` first blocks or returns, so `run` can finish
+/// one. A handler that `init` registers (with a `Context` setter or `signalChannel`) for a
+/// signal or update delivered with the start doesn't run before the registration returns,
+/// as it would elsewhere: it is held with the declared handlers and runs after `init`
+/// returns, after the declared handlers' held runs, in registration order. Without `init`, they run when `run` first blocks or returns, so `run` can finish
 /// setting up `W` first. `init` is called in the workflow's coroutine after the inbound
 /// interceptors, with the arguments `run` gets; it may call what `run` may and should return
 /// without blocking (held handlers wait for it). Its error fails the workflow as `run`'s
