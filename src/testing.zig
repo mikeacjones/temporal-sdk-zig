@@ -9452,6 +9452,9 @@ test "client: standalone activities run without a workflow; get, describe, cance
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the activities that hold, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -9481,7 +9484,7 @@ test "client: standalone activities run without a workflow; get, describe, cance
     try testing.expectEqualStrings("nothing to charge", empty.failure().?.message);
     try testing.expectEqualStrings("EmptyCharge", failure_mod.applicationType(empty.failure().?.*).?);
 
-    const hold: client_mod.StartActivityOptions = .{ .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(2), .id_conflict_policy = .fail };
+    const hold: client_mod.StartActivityOptions = .{ .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .id_conflict_policy = .fail };
     var canceled = try c.executeActivity(StandaloneFixtures.Hold, blk: {
         var o = hold;
         o.id = "hold-cancel";
@@ -9673,6 +9676,9 @@ test "client: a standalone activity starts with a delay, a priority and a summar
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(StandaloneFixtures.Charge);
     try env.registerActivity(StandaloneFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the activities that hold, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -9718,7 +9724,7 @@ test "client: a standalone activity starts with a delay, a priority and a summar
     try testing.expectEqual(@as(?Io.Duration, null), zeroed_d.start_delay);
     try testing.expect(zeroed_d.priority == null);
 
-    const hold: client_mod.StartActivityOptions = .{ .id = "attach", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(2), .id_conflict_policy = .use_existing };
+    const hold: client_mod.StartActivityOptions = .{ .id = "attach", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .id_conflict_policy = .use_existing };
     var first = try c.executeActivity(StandaloneFixtures.Hold, hold, .{});
     defer first.deinit();
     errdefer first.terminate("test failed") catch {};
@@ -9926,13 +9932,16 @@ test "client: cancelling a standalone activity while its pause reaches the runni
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &DevServer.standalone_activity_args } });
     defer StandaloneFixtures.stop(env);
     try env.registerActivity(PauseThenCancelFixtures.Hold);
+    // Heartbeats 100 ms apart instead of a heartbeat timeout on the held activity, as
+    // `StandaloneFollowUpFixtures.startBeat` explains.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
     try env.startWorker();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const c = &env.client;
 
-    var held = try c.executeActivity(PauseThenCancelFixtures.Hold, .{ .id = "pause-then-cancel", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60), .heartbeat_timeout = .fromSeconds(5) }, .{});
+    var held = try c.executeActivity(PauseThenCancelFixtures.Hold, .{ .id = "pause-then-cancel", .task_queue = env.task_queue, .start_to_close_timeout = .fromSeconds(60) }, .{});
     defer held.deinit();
     errdefer held.terminate("test failed") catch {};
     try StandaloneFixtures.waitUntilStarted(&held, a);
