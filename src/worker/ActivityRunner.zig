@@ -1,7 +1,10 @@
 //! Runs a worker's activity tasks, from the bytes a poll returned to the completion the
 //! worker reports: it tells a Start task from a Cancel, decodes the Start, tracks each activity
 //! attempt by its task token so a Cancel or the worker's stop reaches it, runs the attempt on
-//! a task of its own under a supervisor, and encodes and sends its result.
+//! a task of its own under a supervisor, and encodes and sends its result. Heartbeats are
+//! throttled here, before the codecs and external storage see them: within a throttle window
+//! only the latest details are kept, and the supervisor sends them when the window ends or
+//! before a failed or canceled attempt's completion.
 //!
 //! `worker.Worker.run` builds one runner per run and feeds it from its activity poll loops,
 //! each through a `Queue` of its own. Everything the runner asks of the outside goes through
@@ -68,6 +71,11 @@ pub const Options = struct {
     sessions: ?SessionLookup = null,
     /// What `ctx.client()` returns in an attempt. The runner never calls it.
     client: ?*client_mod.Client = null,
+    /// As `worker.Options.default_heartbeat_throttle_interval`: the runner's own throttle
+    /// window for an attempt with no heartbeat timeout.
+    default_heartbeat_throttle_interval: Io.Duration = .fromSeconds(30),
+    /// As `worker.Options.max_heartbeat_throttle_interval`: the longest window.
+    max_heartbeat_throttle_interval: Io.Duration = .fromSeconds(60),
 };
 
 /// Finds a session activity by its type. Thread-safe.
@@ -108,8 +116,10 @@ pub const Link = struct {
         /// reason, allocated from `gpa`.
         complete: *const fn (ptr: *anyopaque, gpa: Allocator, completion: []const u8, rejection: ?*?[]u8) CompleteError!void,
         /// Records a serialized coresdk.ActivityHeartbeat, its details already encoded.
-        /// Called on the attempt's task with cancels blocked, never for a local activity. On
-        /// failure, `failure` (if given) receives the reason, allocated from `gpa`.
+        /// Called on the attempt's task (cancels blocked) or on the attempt's supervisor, never
+        /// both at once for one token, never for a local activity, and never after `complete`
+        /// for that token. On failure, `failure` (if given) receives the reason, allocated
+        /// from `gpa`.
         heartbeat: *const fn (ptr: *anyopaque, gpa: Allocator, encoded: []const u8, failure: ?*?[]u8) error{HeartbeatFailed}!void,
         /// Whether the server has a cancel request for the attempt `task_token`, asked with a
         /// heartbeat of `details`, the attempt's latest details before the codecs (repeated
@@ -175,7 +185,8 @@ pub fn notifyStop(r: *ActivityRunner) void {
 ///   reason wins) and nothing was allocated; the attempt's supervisor cancels its task on
 ///   the supervisor's own thread.
 /// - S4: `Link.complete` for a task token is called only after the attempt's task has ended,
-///   or when it never started; no link call for that token follows it.
+///   or when it never started; no link call for that token follows it. A failed or canceled
+///   attempt's latest heartbeat details are handed to `Link.heartbeat` before it.
 /// - S5: when `drain` returns, every task received on the queue has been completed and
 ///   released.
 /// - S6: a supervisor the Io has no thread for gives a retryable `no_thread_failure_type`
@@ -253,8 +264,14 @@ const RunningActivity = struct {
     /// Unused (`.nexus` null) otherwise. Written before the activity's task starts, as
     /// `codec_context` is.
     result_codec_context: converter.Context = .{},
-    /// Set when the activity returns or a cancel arrives; wakes the supervisor.
+    /// Set when the activity returns, a cancel arrives, or a heartbeat opens a throttle
+    /// window; wakes the supervisor, its only waiter.
     wake: Io.Event = .unset,
+    /// Set by `callActivity` before it sets `wake` for the last time.
+    returned: std.atomic.Value(bool) = .init(false),
+    /// The attempt's heartbeat sink. Here, not on the attempt's task, so the supervisor can
+    /// end its windows and flush it.
+    heartbeats: Heartbeats,
 
     /// The codec context of the activity's result, failure and heartbeat details.
     fn resultCodecContext(run: *const RunningActivity) *const converter.Context {
@@ -262,6 +279,7 @@ const RunningActivity = struct {
     }
 
     fn destroy(run: *RunningActivity, gpa: Allocator) void {
+        run.heartbeats.deinit();
         run.arena.deinit();
         run.polled.deinit();
         gpa.destroy(run);
@@ -395,6 +413,8 @@ fn receiveActivityTask(q: *Queue, polled: Task) ?*RunningActivity {
         .task_token = head.token,
         .start = .{},
         .ctx = .{ .arena = undefined, .io_ = r.options.io, .info_ = undefined, .logger_ = .{}, .client_ = r.options.client },
+        // Completed below once the Start is decoded.
+        .heartbeats = .{ .r = r, .link = q.link, .task_token = head.token, .codec_context = undefined, .interval = .zero, .last = &.{}, .last_arena = .init(r.options.gpa) },
     };
     run.arena = .init(run.task_gpa.allocator());
     var keep = false;
@@ -439,6 +459,8 @@ fn receiveActivityTask(q: *Queue, polled: Task) ?*RunningActivity {
         run.codec_context.activity_id = "";
     }
     if (activityNexusContext(&run.start)) |n| run.result_codec_context = .{ .namespace = r.options.namespace, .nexus = n };
+    run.heartbeats.codec_context = run.resultCodecContext();
+    run.heartbeats.interval = heartbeatInterval(r.options, &run.start);
     const tracked = tracked: {
         running.mutex.lockUncancelable(r.options.io);
         defer running.mutex.unlock(r.options.io);
@@ -471,17 +493,39 @@ fn cancelReason(reason: task_pb.ActivityCancelReason) activity.CancelReason {
 
 /// Runs an activity on a task of its own, waits for it to return or for a cancel, cancels the
 /// task through its `std.Io` on a cancel, and reports the result. Reporting happens here, not
-/// on the activity's task, so a cancel arriving late can't interrupt the report. Without a
+/// on the activity's task, so a cancel arriving late can't interrupt the report. While it
+/// waits, it ends the attempt's heartbeat windows, sending what they held back. Without a
 /// thread for the activity the attempt fails with a retryable failure: run here, the activity
 /// couldn't be canceled.
 fn superviseActivity(q: *Queue, run: *RunningActivity) void {
     const r = q.runner;
+    const io = r.options.io;
     const outcome = blk: {
-        var task = io_tasks.concurrent(r.options.io, callActivity, .{ q, run }) catch break :blk noThreadForActivity(r.logger(), run);
-        run.wake.waitUncancelable(r.options.io);
-        const reason = run.ctx.cancelReason() orelse break :blk task.await(r.options.io);
+        var task = io_tasks.concurrent(io, callActivity, .{ q, run }) catch break :blk noThreadForActivity(r.logger(), run);
+        const reason = reason: {
+            const prev = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(prev);
+            while (true) {
+                const deadline: Io.Timeout = if (run.heartbeats.windowEnd()) |end| .{ .deadline = end } else .none;
+                run.wake.waitTimeout(io, deadline) catch |err| switch (err) {
+                    error.Timeout => {
+                        run.heartbeats.endWindow();
+                        continue;
+                    },
+                    // Cancels are blocked.
+                    error.Canceled => {},
+                };
+                // Unset before checking, so a set after the checks wakes the next wait.
+                // An exchange, not `reset`'s plain store: it reads the latest set, so the
+                // checks see what was written before it.
+                _ = @atomicRmw(Io.Event, &run.wake, .Xchg, .unset, .acq_rel);
+                if (run.ctx.cancelReason()) |reason| break :reason reason;
+                if (run.returned.load(.acquire)) break :blk task.await(io);
+                // A heartbeat opened a window: wait for its end too.
+            }
+        };
         r.logger().print(.debug, "activity {f}: canceling its task ({t})", .{ log_mod.escaped(run.start.activity_id), reason });
-        const outcome = task.cancel(r.options.io);
+        const outcome = task.cancel(io);
         r.logger().print(.debug, "activity {f}: its task returned after the cancel", .{log_mod.escaped(run.start.activity_id)});
         break :blk outcome;
     };
@@ -518,6 +562,12 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
     // Out of memory anywhere below, the task is still completed, as a retryable failure from
     // stack memory: the core holds its slot until it is. The defer above frees `run` after.
     var result = outcome catch return reportOutOfMemory(q, run);
+    // The core reports the last details it was handed with a failure, and flushes them before
+    // a cancel; it drops them on success. Only an attempt that heartbeated has any pending.
+    if (result.status) |status| switch (status) {
+        .failed, .cancelled => run.heartbeats.flush(),
+        .completed, .will_complete_async => {},
+    };
     if (r.options.encode_failure_attributes) failure_mod.encodeAttributes(result_pb.ActivityExecutionResult, &result, a) catch
         return reportOutOfMemory(q, run);
     payload_pass.encodeMessage(result_pb.ActivityExecutionResult, &result, r.pipeline(), a, r.options.io, run.resultCodecContext(), &.{}) catch |err| {
@@ -554,7 +604,10 @@ comptime {
 /// Pub for worker.zig's test of its return type.
 pub fn callActivity(q: *Queue, run: *RunningActivity) error{OutOfMemory}!result_pb.ActivityExecutionResult {
     const io = q.runner.options.io;
-    defer run.wake.set(io);
+    defer {
+        run.returned.store(true, .release);
+        run.wake.set(io);
+    }
     // The worker cancels an activity's task once. SDK code here can wait without returning
     // the error to the activity (in Debug even an allocation can: std's stack capture locks
     // its debug info and drops a cancel), so it runs with cancels blocked, and only the
@@ -567,34 +620,142 @@ pub fn callActivity(q: *Queue, run: *RunningActivity) error{OutOfMemory}!result_
     };
 }
 
-/// Sends an activity's heartbeats to the link, which for the core throttles them and reports
-/// them to the server.
+/// The throttle window of an attempt's heartbeats, as the core computes its own: 80% of the
+/// heartbeat timeout, or the default interval without one, at most the maximum.
+fn heartbeatInterval(options: Options, start: *const task_pb.Start) Io.Duration {
+    const window: Io.Duration = if (proto_time.positiveDurationFromProto(start.heartbeat_timeout)) |timeout|
+        .{ .nanoseconds = @divTrunc(timeout.nanoseconds * 8, 10) }
+    else
+        options.default_heartbeat_throttle_interval;
+    return if (window.nanoseconds < options.max_heartbeat_throttle_interval.nanoseconds) window else options.max_heartbeat_throttle_interval;
+}
+
+/// Sends an activity's heartbeats to the link, which for the core reports them to the server.
+/// They are throttled here, before the codecs and external storage, which would otherwise
+/// encode and store details the core's own throttle then drops: a heartbeat with no window
+/// open is sent and opens one; within it only the latest details are kept, and the attempt's
+/// supervisor sends them when the window ends (`endWindow`) or before a failed or canceled
+/// completion (`flush`).
 const Heartbeats = struct {
     r: *ActivityRunner,
     link: Link,
     task_token: []const u8,
     codec_context: *const converter.Context,
+    /// The window length. Zero: no window, every heartbeat is sent.
+    interval: Io.Duration,
+    /// Guards `last`, `last_arena`, `pending` and `window_end`. Never held across a codec, a
+    /// driver or a link call, so a heartbeat inside a window never waits on I/O.
+    mutex: Io.Mutex = .init,
     /// The latest details, before the codecs: the attempt's last heartbeat's, or those it
     /// started with. `last_arena` owns them once the attempt has heartbeated.
     last: []const converter.Payload,
     last_arena: std.heap.ArenaAllocator,
-    mutex: Io.Mutex = .init,
+    /// `last` is newer than what the link was given.
+    pending: bool = false,
+    /// When the open window ends; null when none is open.
+    window_end: ?Io.Clock.Timestamp = null,
+    /// Held across a whole send, so the link never gets older details after newer ones.
+    send_mutex: Io.Mutex = .init,
 
     fn deinit(h: *Heartbeats) void {
         h.last_arena.deinit();
     }
 
+    /// The sink, on the attempt's task with cancels blocked (`activity.Context.heartbeat`).
     fn record(context: *anyopaque, details: []const proto.temporal.api.common.v1.Payload) void {
         const h: *Heartbeats = @ptrCast(@alignCast(context));
-        h.remember(details);
+        const io = h.r.options.io;
+        {
+            h.mutex.lockUncancelable(io);
+            defer h.mutex.unlock(io);
+            if (!h.remember(details)) return;
+            h.pending = true;
+            if (h.interval.nanoseconds > 0) {
+                const now: Io.Clock.Timestamp = .now(io, .awake);
+                // A window whose end passed without the supervisor ending it (it is canceling
+                // the task, which keeps heartbeating) is ended here.
+                if (h.window_end) |end| if (now.compare(.lt, end)) return;
+                h.window_end = now.addDuration(.{ .raw = h.interval, .clock = .awake });
+            }
+        }
+        h.send();
+        if (h.interval.nanoseconds > 0) {
+            const run: *RunningActivity = @fieldParentPtr("heartbeats", h);
+            run.wake.set(io);
+        }
+    }
+
+    /// Copies `details` into `last`; false, keeping the old `last`, out of memory. Call with
+    /// `mutex` held.
+    fn remember(h: *Heartbeats, details: []const converter.Payload) bool {
+        // Copy before resetting: `details` may be the previous copy.
+        var next: std.heap.ArenaAllocator = .init(h.r.options.gpa);
+        const copy = next.allocator().alloc(converter.Payload, details.len) catch {
+            next.deinit();
+            return false;
+        };
+        for (details, copy) |d, *c| c.* = d.dupe(next.allocator()) catch {
+            next.deinit();
+            return false;
+        };
+        h.last_arena.deinit();
+        h.last_arena = next;
+        h.last = copy;
+        return true;
+    }
+
+    /// When the open window ends, for the supervisor to wait until; null when none is open.
+    fn windowEnd(h: *Heartbeats) ?Io.Clock.Timestamp {
+        h.mutex.lockUncancelable(h.r.options.io);
+        defer h.mutex.unlock(h.r.options.io);
+        return h.window_end;
+    }
+
+    /// On the supervisor, once `windowEnd` has passed: sends the details the window held
+    /// back, opening the next window, or closes it if there are none.
+    fn endWindow(h: *Heartbeats) void {
+        const io = h.r.options.io;
+        {
+            h.mutex.lockUncancelable(io);
+            defer h.mutex.unlock(io);
+            const end = h.window_end orelse return;
+            const now: Io.Clock.Timestamp = .now(io, .awake);
+            // A heartbeat already ended it and opened another.
+            if (now.compare(.lt, end)) return;
+            if (!h.pending) {
+                h.window_end = null;
+                return;
+            }
+            h.window_end = now.addDuration(.{ .raw = h.interval, .clock = .awake });
+        }
+        h.send();
+    }
+
+    /// On the supervisor, after the attempt's task ended: sends the details a window held
+    /// back, so the core has the latest for the completion.
+    fn flush(h: *Heartbeats) void {
+        const pending = pending: {
+            h.mutex.lockUncancelable(h.r.options.io);
+            defer h.mutex.unlock(h.r.options.io);
+            break :pending h.pending;
+        };
+        if (pending) h.send();
+    }
+
+    /// Encodes the latest details and hands them to the link. A failure is logged and drops
+    /// this send only: the details stay in `last`.
+    fn send(h: *Heartbeats) void {
+        const io = h.r.options.io;
+        h.send_mutex.lockUncancelable(io);
+        defer h.send_mutex.unlock(io);
         var scratch: std.heap.ArenaAllocator = .init(h.r.options.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
         var heartbeat: proto.coresdk.self.ActivityHeartbeat = .{ .task_token = h.task_token };
-        heartbeat.details.appendSlice(a, details) catch return;
-        // Runs with cancels blocked (`activity.Context.heartbeat`): a codec waiting here can't
-        // take the activity's cancel.
-        payload_pass.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.pipeline(), a, h.r.options.io, h.codec_context, &.{}) catch |err| {
+        heartbeat.details = .fromOwnedSlice(h.latest(a, .sent) catch return);
+        // Cancels are blocked on both callers: a codec waiting here can't take the activity's
+        // cancel.
+        payload_pass.encodeMessage(proto.coresdk.self.ActivityHeartbeat, &heartbeat, h.r.pipeline(), a, io, h.codec_context, &.{}) catch |err| {
             if (err == error.StorageFailed)
                 h.r.logger().print(.warn, "recording an activity heartbeat failed: storing its details in external storage failed: {t}", .{err})
             else
@@ -610,27 +771,25 @@ const Heartbeats = struct {
         };
     }
 
-    fn remember(h: *Heartbeats, details: []const converter.Payload) void {
+    /// A copy of `last` in `arena`, no longer pending if it is to be `.sent`. Out of memory
+    /// nothing changes.
+    fn latest(h: *Heartbeats, arena: Allocator, use: enum { sent, asked }) Allocator.Error![]converter.Payload {
         h.mutex.lockUncancelable(h.r.options.io);
         defer h.mutex.unlock(h.r.options.io);
-        // Copy before resetting: `details` may be the previous copy.
-        var next: std.heap.ArenaAllocator = .init(h.r.options.gpa);
-        const copy = next.allocator().alloc(converter.Payload, details.len) catch return next.deinit();
-        for (details, copy) |d, *c| c.* = d.dupe(next.allocator()) catch return next.deinit();
-        h.last_arena.deinit();
-        h.last_arena = next;
-        h.last = copy;
+        const copy = try arena.alloc(converter.Payload, h.last.len);
+        for (h.last, copy) |p, *c| c.* = try p.dupe(arena);
+        if (use == .sent) h.pending = false;
+        return copy;
     }
 
     /// Whether the server has a cancel request for the attempt, asked with a heartbeat that
     /// repeats the latest details so the request doesn't clear them. False when the server
     /// no longer knows the attempt or the call fails.
     fn cancelRequested(h: *Heartbeats) bool {
-        h.mutex.lockUncancelable(h.r.options.io);
-        defer h.mutex.unlock(h.r.options.io);
         var scratch: std.heap.ArenaAllocator = .init(h.r.options.gpa);
         defer scratch.deinit();
-        return h.link.cancelRequested(scratch.allocator(), h.task_token, h.last, h.codec_context) catch |err| {
+        const details = h.latest(scratch.allocator(), .asked) catch return false;
+        return h.link.cancelRequested(scratch.allocator(), h.task_token, details, h.codec_context) catch |err| {
             h.r.logger().print(.debug, "asking whether a paused or reset activity was canceled failed: {t}", .{err});
             return false;
         };
@@ -695,11 +854,14 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
     };
     ctx.metrics_ = try r.options.metrics.with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
     defer ctx.metrics_.deinit();
-    var heartbeats: Heartbeats = .{ .r = r, .link = q.link, .task_token = run.task_token, .codec_context = run.resultCodecContext(), .last = start.heartbeat_details.items, .last_arena = .init(r.options.gpa) };
-    defer heartbeats.deinit();
+    {
+        run.heartbeats.mutex.lockUncancelable(r.options.io);
+        defer run.heartbeats.mutex.unlock(r.options.io);
+        run.heartbeats.last = start.heartbeat_details.items;
+    }
     ctx.heartbeat_details = start.heartbeat_details.items;
     // The core keeps no heartbeat state for local activities and warns on each heartbeat.
-    if (!start.is_local) ctx.heartbeat_sink = .{ .gpa = r.options.gpa, .context = &heartbeats, .record = Heartbeats.record };
+    if (!start.is_local) ctx.heartbeat_sink = .{ .gpa = r.options.gpa, .context = &run.heartbeats, .record = Heartbeats.record };
     var inbound: std.ArrayList(interceptor.ActivityInbound) = .empty;
     var outbound: std.ArrayList(interceptor.ActivityOutbound) = .empty;
     // Side effects and sessions belong to the SDK: interceptors see their activities in the
@@ -733,7 +895,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         // attempt ends as a retryable failure, retried once the activity is unpaused. A
         // cancel requested since the pause reached the attempt still wins, but only a
         // heartbeat would tell the core of it, so ask the server.
-        if (err == error.Canceled) if (ctx.cancelReason()) |reason| if ((reason == .paused or reason == .reset) and !heartbeats.cancelRequested()) {
+        if (err == error.Canceled) if (ctx.cancelReason()) |reason| if ((reason == .paused or reason == .reset) and !run.heartbeats.cancelRequested()) {
             ctx.logger_.debug("Activity attempt ended", .{ .Reason = @tagName(reason) });
             return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
                 .message = try std.fmt.allocPrint(a, "activity attempt ended because the activity was {s}", .{if (reason == .paused) "paused" else "reset"}),

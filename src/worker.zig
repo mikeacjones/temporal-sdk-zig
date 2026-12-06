@@ -1690,6 +1690,8 @@ pub const Worker = struct {
             .dynamic_activity = w.dynamic_activity,
             .sessions = if (w.session_host) |h| .{ .ptr = h, .registered = SessionHost.lookup } else null,
             .client = w.client,
+            .default_heartbeat_throttle_interval = w.options.default_heartbeat_throttle_interval,
+            .max_heartbeat_throttle_interval = w.options.max_heartbeat_throttle_interval,
         };
     }
 
