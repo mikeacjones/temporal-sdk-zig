@@ -1511,11 +1511,8 @@ pub const Worker = struct {
             .activity_task_pollers = main.activity_task_pollers,
             .graceful_shutdown_period_ms = main.graceful_shutdown_period_ms,
             .disable_payload_error_limit = main.disable_payload_error_limit,
-<<<<<<< HEAD
             .storage_drivers = main.storage_drivers,
-=======
             .plugins = main.plugins,
->>>>>>> d05f7ea25a24a7b5a60854c138a3aaeb99185ff9
         };
     }
 
@@ -7769,7 +7766,7 @@ test "the core is told the distinct driver types of the client's external storag
     try testing.expectEqualStrings("other", types[1]);
     var core = Worker.coreOptions(.{}, "ns", "q", .{ .none = .{} }, .{ .workflows = true, .activities = true, .nexus = false });
     core.storage_drivers = types;
-    try testing.expectEqual(types.ptr, Worker.sessionCoreOptions(core, "q@host", 1).storage_drivers.ptr);
+    try testing.expectEqual(types.ptr, Worker.sessionCoreOptions(core, "q@host", .{ .fixed = 1 }).storage_drivers.ptr);
 }
 
 const HeaderCodecTest = struct {
