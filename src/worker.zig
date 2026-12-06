@@ -5343,6 +5343,43 @@ test "a max_activities_per_second too small for the core's poll spacing is rejec
     try testing.expectError(error.InvalidOptions, running.await(testing.io));
 }
 
+// sdk-core reads the storage driver types it is told as Rust &str without checking them, so
+// a driver_type that is not UTF-8 was undefined behaviour in the core instead of an error.
+test "a storage driver type that is not UTF-8 makes run return InvalidOptions, with the field logged" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var memory: @import("testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    var driver = memory.driver();
+    driver.driver_type = "s3-\xff";
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{
+        .host_port = server.target,
+        .logger = recorder.sink(),
+        .external_storage = .{ .drivers = &.{driver} },
+    });
+    defer client.close();
+
+    var w = try Worker.init(testing.allocator, testing.io, &client, "storage-driver-type", .{});
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    var found = false;
+    for (records) |r| {
+        if (!std.mem.eql(u8, r.message, "creating the worker for task queue storage-driver-type failed: worker option storage_drivers[0] is not valid UTF-8")) continue;
+        try testing.expectEqual(log_mod.Level.err, r.level);
+        found = true;
+    }
+    try testing.expect(found);
+}
+
 test "the smallest max_activities_per_second accepted still runs the first activity" {
     // Just inside the bound: the core computes two poll spacings, almost 2^62 seconds, past
     // now without overflowing, and the first poll goes at once.

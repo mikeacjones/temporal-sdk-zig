@@ -392,9 +392,12 @@ fn startConnecting(logger: log_mod.Logger, gpa: Allocator, io: Io, runtime: brid
         if (err == error.InvalidOptions) logConnectFailure(logger, attempt, options.host_port, rejection.message);
         return err;
     };
-    return bridge.Connection.Connecting.start(gpa, io, runtime, bridge_options) catch |err| {
-        // The headers were checked above; the core rejects what else contains a newline.
-        if (err == error.InvalidOptions) logConnectFailure(logger, attempt, options.host_port, "an option contains a newline");
+    var message: ?[]u8 = null;
+    defer if (message) |m| gpa.free(m);
+    return bridge.Connection.Connecting.start(gpa, io, runtime, bridge_options, &message) catch |err| {
+        // The headers were checked above; the bridge rejects a string that is not UTF-8, and
+        // what else contains a newline.
+        if (err == error.InvalidOptions) logConnectFailure(logger, attempt, options.host_port, message orelse "an option contains a newline or is not valid UTF-8");
         return err;
     };
 }
