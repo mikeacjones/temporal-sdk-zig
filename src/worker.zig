@@ -83,8 +83,10 @@ pub const Options = struct {
     /// How many Nexus requests (starts and cancels of operations) the worker handles at
     /// once, each on its own task. Only used with a registered Nexus service.
     max_concurrent_nexus_task_executions: usize = 100,
-    /// The slot suppliers that decide how many tasks of each kind run at once. Null: fixed
-    /// suppliers of the four `max_concurrent_*_executions` options, which a tuner replaces.
+    /// The slot suppliers that decide how many tasks of each kind run at once (`Tuner`).
+    /// Null: fixed suppliers of the four `max_concurrent_*_executions` options, which a tuner
+    /// replaces: with a tuner, those four must keep their defaults, or `run` returns
+    /// `error.InvalidOptions`, logged.
     tuner: ?Tuner = null,
     /// How many workflow task polls the worker keeps open at once, split between the task
     /// queue and the worker's sticky queue by `nonsticky_to_sticky_poll_ratio`. Must be at
@@ -368,18 +370,29 @@ pub const PollerBehavior = union(enum) {
 };
 
 /// The slot supplier of each kind of task (`Options.tuner`). A poll for a task is opened, and
-/// an eager task taken, only once its supplier has granted a slot.
+/// an eager task taken, only once its supplier has granted a slot. Kinds may differ: a
+/// tuner that mixes them is a composite tuner.
 pub const Tuner = struct {
     workflow: SlotSupplier = .{ .fixed = 100 },
+    /// Also sizes the slot pool of session activities (`Options.sessions`), which the host
+    /// queue runs beside this one: a `fixed` count or a `resource_based.maximum_slots`, plus
+    /// `max_concurrent_sessions`, as fixed slots; 100 plus it for a `custom` supplier, which
+    /// is not asked for session activities.
     activity: SlotSupplier = .{ .fixed = 100 },
     local_activity: SlotSupplier = .{ .fixed = 100 },
     nexus: SlotSupplier = .{ .fixed = 100 },
+    /// The memory and CPU targets every `resource_based` supplier of this tuner shares.
+    /// Required when any supplier is `resource_based`; must be null otherwise.
+    resource_targets: ?ResourceTargets = null,
 };
 
 /// How the slots of one kind of task are handed out.
 pub const SlotSupplier = union(enum) {
-    /// At most this many tasks at once.
+    /// At most this many tasks at once; must be positive.
     fixed: usize,
+    /// Slots follow the host's memory and CPU use (`Tuner.resource_targets`): a new slot is
+    /// handed out while both are below their targets.
+    resource_based: ResourceBasedSlots,
     /// The SDK asks this supplier for each slot. Borrowed: `ptr` and `vtable` must stay
     /// valid until `Worker.run` returns. Its functions run on sdk-core's threads, or inside
     /// the SDK's calls into sdk-core, concurrently, never as tasks of the worker's `Io`, and
@@ -387,6 +400,28 @@ pub const SlotSupplier = union(enum) {
     /// says what they may do). A supplier given for several kinds is called for each, and
     /// tells them apart by `SlotReserveContext.slot_type`.
     custom: CustomSlotSupplier,
+};
+
+/// The bounds of a `resource_based` slot supplier.
+pub const ResourceBasedSlots = struct {
+    /// Slots handed out whatever the usage. Null: 5 for workflow tasks, 1 for activities,
+    /// local activities and Nexus tasks. Must not be above `maximum_slots`, and must be at
+    /// least 1 for local activities, whose slots a stopping worker waits for.
+    minimum_slots: ?usize = null,
+    /// Slots never handed out beyond, whatever the usage; must be positive.
+    maximum_slots: usize = 500,
+    /// The least wait between new slots above the minimum, so the usage a slot's task
+    /// causes shows before the next is handed out. Null: zero for workflow tasks, 50 ms for
+    /// the others. Must not be negative; counted in whole milliseconds.
+    ramp_throttle: ?Io.Duration = null,
+};
+
+/// The host usage `resource_based` slot suppliers aim for.
+pub const ResourceTargets = struct {
+    /// System memory use to aim for, from 0 to 1.
+    target_memory_usage: f64,
+    /// System CPU use to aim for, from 0 to 1.
+    target_cpu_usage: f64,
 };
 
 /// A slot supplier of the program's own: a pointer and a `CustomSlotSupplier.VTable`.
@@ -405,9 +440,10 @@ pub const SlotReservation = bridge.slot_supplier.Reservation;
 /// How a worker hosts sessions (`Options.sessions`).
 ///
 /// Session activities run on the host queue with a slot pool of their own,
-/// `max_concurrent_activity_executions + max_concurrent_sessions` slots, separate from the
-/// main task queue's `max_concurrent_activity_executions`: one host may run both pools'
-/// activities at once.
+/// `max_concurrent_activity_executions + max_concurrent_sessions` fixed slots (with a tuner,
+/// its activity supplier's count in place of `max_concurrent_activity_executions`; see
+/// `Tuner.activity`), separate from the main task queue's activity slots: one host may run
+/// both pools' activities at once.
 pub const SessionWorkerOptions = struct {
     /// How many sessions this worker holds open at once, recreated ones included; must be
     /// positive. A full worker stops taking new sessions from the shared queue, and refuses a
@@ -949,7 +985,7 @@ pub const Worker = struct {
         defer for (activity_cores[1..core_count]) |c| if (finalized) c.core.deinit() else w.freeUnpolledCore(c.core, c.task_queue, session_task_types);
         if (w.options.sessions) |o| {
             host = try SessionHost.init(w, o.max_concurrent_sessions);
-            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, sessionSlots(w.options.max_concurrent_activity_executions, o.max_concurrent_sessions)) |queue, slots| {
+            for ([_][]const u8{ host.?.creation_queue, host.?.host_queue }, sessionSlots(activitySlotBase(w.options), o.max_concurrent_sessions)) |queue, slots| {
                 activity_cores[core_count] = .{ .task_queue = queue, .core = try w.createCore(created_on, sessionCoreOptions(core_options, queue, slots), &message) };
                 core_count += 1;
             }
@@ -1171,6 +1207,69 @@ pub const Worker = struct {
             sdk_log.print(.warn, "worker for task queue {f}: nonsticky_to_sticky_poll_ratio is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), ratio });
             return error.InvalidOptions;
         }
+        if (o.tuner) |t| try checkTuner(sdk_log, o, t, task_queue);
+    }
+
+    fn checkTuner(sdk_log: log_mod.Logger, o: Options, t: Tuner, task_queue: []const u8) error{InvalidOptions}!void {
+        const defaults: Options = .{};
+        inline for (.{ "max_concurrent_workflow_task_executions", "max_concurrent_activity_executions", "max_concurrent_local_activity_executions", "max_concurrent_nexus_task_executions" }) |name| {
+            if (@field(o, name) != @field(defaults, name)) {
+                sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ " is {d} and tuner is set, which replaces it; leave " ++ name ++ " at its default ({d}) and set the slots in tuner, or drop tuner", .{ log_mod.escaped(task_queue), @field(o, name), @field(defaults, name) });
+                return error.InvalidOptions;
+            }
+        }
+        var resource_based: ?[]const u8 = null;
+        inline for (comptime std.enums.values(SlotType)) |slot_type| {
+            const name = "tuner." ++ @tagName(slot_type);
+            switch (@field(t, @tagName(slot_type))) {
+                .fixed => |n| if (n == 0) {
+                    sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".fixed is 0; it must be positive", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                },
+                .resource_based => |r| {
+                    resource_based = name;
+                    if (r.maximum_slots == 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.maximum_slots is 0; it must be positive", .{log_mod.escaped(task_queue)});
+                        return error.InvalidOptions;
+                    }
+                    const minimum = resourceMinimumSlots(r, slot_type);
+                    // Shutdown doesn't cancel a local activity's reservation: the core waits
+                    // for its grant, which a supplier over its targets gives only below the
+                    // minimum. Without one, `run` would never return after `stop`.
+                    if (slot_type == .local_activity and minimum == 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.minimum_slots is 0; it must be at least 1, or a worker stopped while the host is over its targets waits forever for a local activity's slot", .{log_mod.escaped(task_queue)});
+                        return error.InvalidOptions;
+                    }
+                    if (minimum > r.maximum_slots) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.minimum_slots is {d}{s}; it must not be above maximum_slots ({d})", .{ log_mod.escaped(task_queue), minimum, if (r.minimum_slots == null) " (the default)" else "", r.maximum_slots });
+                        return error.InvalidOptions;
+                    }
+                    if (r.ramp_throttle) |d| if (d.nanoseconds < 0) {
+                        sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.ramp_throttle is {f}; it must not be negative", .{ log_mod.escaped(task_queue), d });
+                        return error.InvalidOptions;
+                    };
+                },
+                .custom => {},
+            }
+        }
+        const targets = t.resource_targets orelse {
+            if (resource_based) |name| {
+                sdk_log.print(.warn, "worker for task queue {f}: {s} is resource_based, and tuner.resource_targets is null; set the memory and CPU targets", .{ log_mod.escaped(task_queue), name });
+                return error.InvalidOptions;
+            }
+            return;
+        };
+        if (resource_based == null) {
+            sdk_log.print(.warn, "worker for task queue {f}: tuner.resource_targets is set, and no supplier of the tuner is resource_based; drop the targets or make a supplier resource_based", .{log_mod.escaped(task_queue)});
+            return error.InvalidOptions;
+        }
+        inline for (.{ "target_memory_usage", "target_cpu_usage" }) |name| {
+            const v: f64 = @field(targets, name);
+            if (!(v >= 0 and v <= 1)) {
+                sdk_log.print(.warn, "worker for task queue {f}: tuner.resource_targets." ++ name ++ " is {d}; it must be from 0 to 1", .{ log_mod.escaped(task_queue), v });
+                return error.InvalidOptions;
+            }
+        }
     }
 
     fn checkPollerBehavior(sdk_log: log_mod.Logger, behavior: PollerBehavior, comptime name: []const u8, task_queue: []const u8) error{InvalidOptions}!void {
@@ -1208,10 +1307,10 @@ pub const Worker = struct {
             .identity_override = o.identity,
             .max_cached_workflows = o.max_cached_workflows,
             .tuner = if (o.tuner) |t| .{
-                .workflow = coreSlotSupplier(t.workflow),
-                .activity = coreSlotSupplier(t.activity),
-                .local_activity = coreSlotSupplier(t.local_activity),
-                .nexus = coreSlotSupplier(t.nexus),
+                .workflow = coreSlotSupplier(t, .workflow),
+                .activity = coreSlotSupplier(t, .activity),
+                .local_activity = coreSlotSupplier(t, .local_activity),
+                .nexus = coreSlotSupplier(t, .nexus),
             } else .{
                 .workflow = .{ .fixed = o.max_concurrent_workflow_task_executions },
                 .activity = .{ .fixed = o.max_concurrent_activity_executions },
@@ -1253,10 +1352,42 @@ pub const Worker = struct {
         return o;
     }
 
-    fn coreSlotSupplier(s: SlotSupplier) bridge.Worker.Options.SlotSupplier {
-        return switch (s) {
+    /// The core supplier of `slot_type`'s member of `t`, with a resource-based one's defaults
+    /// resolved and the tuner's targets copied in (the core rejects differing targets).
+    fn coreSlotSupplier(t: Tuner, comptime slot_type: SlotType) bridge.Worker.Options.SlotSupplier {
+        return switch (@field(t, @tagName(slot_type))) {
             .fixed => |n| .{ .fixed = n },
+            .resource_based => |r| .{
+                .resource_based = .{
+                    .minimum_slots = resourceMinimumSlots(r, slot_type),
+                    .maximum_slots = r.maximum_slots,
+                    .ramp_throttle_ms = millis(r.ramp_throttle orelse resourceRampThrottle(slot_type)),
+                    // checkOptions requires the targets with a resource-based supplier.
+                    .target_memory_usage = t.resource_targets.?.target_memory_usage,
+                    .target_cpu_usage = t.resource_targets.?.target_cpu_usage,
+                },
+            },
             .custom => |supplier| .{ .custom = supplier },
+        };
+    }
+
+    fn resourceMinimumSlots(r: ResourceBasedSlots, slot_type: SlotType) usize {
+        return r.minimum_slots orelse if (slot_type == .workflow) 5 else 1;
+    }
+
+    fn resourceRampThrottle(slot_type: SlotType) Io.Duration {
+        return if (slot_type == .workflow) .zero else .fromMilliseconds(50);
+    }
+
+    /// The main queue's activity slots that the session host queue's pool starts from
+    /// (`sessionSlots`): the tuner's fixed count or resource-based maximum, 100 for a custom
+    /// supplier, and `max_concurrent_activity_executions` without a tuner.
+    fn activitySlotBase(o: Options) usize {
+        const t = o.tuner orelse return o.max_concurrent_activity_executions;
+        return switch (t.activity) {
+            .fixed => |n| n,
+            .resource_based => |r| r.maximum_slots,
+            .custom => 100,
         };
     }
 
@@ -3856,6 +3987,105 @@ test "default worker options give the core its own defaults" {
     try testing.expectEqual(bridge.Worker.Options.TaskTypes{ .workflows = true, .local_activities = true, .remote_activities = true, .nexus = false }, core.task_types);
 }
 
+test "a tuner's fixed, resource-based and custom suppliers reach the core options" {
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
+    const custom: CustomSlotSupplier = OneSlotSupplier.unused;
+
+    const fixed: Options = .{ .tuner = .{ .workflow = .{ .fixed = 7 }, .activity = .{ .fixed = 8 } } };
+    try Worker.checkOptions(.{}, fixed, "q", all);
+    const fixed_core = Worker.coreOptions(fixed, "ns", "q", .{ .none = .{} }, all);
+    try testing.expectEqual(7, fixed_core.tuner.workflow.fixed);
+    try testing.expectEqual(8, fixed_core.tuner.activity.fixed);
+    try testing.expectEqual(100, fixed_core.tuner.local_activity.fixed);
+    try testing.expectEqual(100, fixed_core.tuner.nexus.fixed);
+
+    // Unset bounds take each slot type's defaults; every supplier gets the tuner's targets.
+    const targets: ResourceTargets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 };
+    const resource: Options = .{ .tuner = .{
+        .resource_targets = targets,
+        .workflow = .{ .resource_based = .{} },
+        .activity = .{ .resource_based = .{} },
+        .local_activity = .{ .resource_based = .{ .minimum_slots = 3, .maximum_slots = 30, .ramp_throttle = .fromMilliseconds(1500) } },
+        .nexus = .{ .resource_based = .{ .ramp_throttle = .zero } },
+    } };
+    try Worker.checkOptions(.{}, resource, "q", all);
+    const resource_core = Worker.coreOptions(resource, "ns", "q", .{ .none = .{} }, all);
+    const R = @FieldType(bridge.Worker.Options.SlotSupplier, "resource_based");
+    try testing.expectEqual(R{ .minimum_slots = 5, .maximum_slots = 500, .ramp_throttle_ms = 0, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.workflow.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 500, .ramp_throttle_ms = 50, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.activity.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 3, .maximum_slots = 30, .ramp_throttle_ms = 1500, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.local_activity.resource_based);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 500, .ramp_throttle_ms = 0, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, resource_core.tuner.nexus.resource_based);
+
+    // Composite: a different kind per slot type.
+    const composite: Options = .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = 0.6 },
+        .workflow = .{ .fixed = 10 },
+        .activity = .{ .resource_based = .{ .maximum_slots = 40 } },
+        .local_activity = .{ .custom = custom },
+    } };
+    try Worker.checkOptions(.{}, composite, "q", all);
+    const composite_core = Worker.coreOptions(composite, "ns", "q", .{ .none = .{} }, all);
+    try testing.expectEqual(10, composite_core.tuner.workflow.fixed);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 40, .ramp_throttle_ms = 50, .target_memory_usage = 0.5, .target_cpu_usage = 0.6 }, composite_core.tuner.activity.resource_based);
+    try testing.expectEqual(custom.vtable, composite_core.tuner.local_activity.custom.vtable);
+    try testing.expectEqual(custom.ptr, composite_core.tuner.local_activity.custom.ptr);
+    try testing.expectEqual(100, composite_core.tuner.nexus.fixed);
+}
+
+test "the session host queue's activity slots start from the tuner's activity supplier" {
+    try testing.expectEqual(100, Worker.activitySlotBase(.{}));
+    try testing.expectEqual(12, Worker.activitySlotBase(.{ .max_concurrent_activity_executions = 12 }));
+    try testing.expectEqual(7, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .fixed = 7 } } }));
+    try testing.expectEqual(40, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .resource_based = .{ .maximum_slots = 40 } } } }));
+    try testing.expectEqual(100, Worker.activitySlotBase(.{ .tuner = .{ .activity = .{ .custom = OneSlotSupplier.unused } } }));
+}
+
+test "worker options reject invalid tuners and a tuner with a max_concurrent_*_executions option" {
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
+    const targets: ResourceTargets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 };
+    const invalid = [_]Options{
+        .{ .tuner = .{}, .max_concurrent_workflow_task_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_local_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_nexus_task_executions = 5 },
+        .{ .tuner = .{ .workflow = .{ .fixed = 0 } } },
+        .{ .tuner = .{ .nexus = .{ .fixed = 0 } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .maximum_slots = 0 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 6, .maximum_slots = 5 } } } },
+        // The workflow default minimum, 5, is above the maximum.
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .maximum_slots = 4 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .local_activity = .{ .resource_based = .{ .ramp_throttle = .fromMilliseconds(-1) } } } },
+        .{ .tuner = .{ .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = targets } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .fixed = 3 }, .workflow = .{ .custom = OneSlotSupplier.unused } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 1.5, .target_cpu_usage = 0.5 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = -0.1 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = std.math.nan(f64), .target_cpu_usage = 0.5 }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0.5, .target_cpu_usage = std.math.inf(f64) }, .activity = .{ .resource_based = .{} } } },
+        .{ .tuner = .{ .resource_targets = targets, .local_activity = .{ .resource_based = .{ .minimum_slots = 0 } } } },
+    };
+    for (invalid) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, options, "q", all));
+
+    const valid = [_]Options{
+        // Without a tuner the executions options are free; the poller counts are free either way.
+        .{ .max_concurrent_activity_executions = 5 },
+        .{ .tuner = .{}, .max_concurrent_activity_task_pollers = 5 },
+        .{ .tuner = .{ .activity = .{ .fixed = 1 } } },
+        .{ .tuner = .{ .resource_targets = .{ .target_memory_usage = 0, .target_cpu_usage = 1 }, .workflow = .{ .resource_based = .{ .minimum_slots = 5, .maximum_slots = 5, .ramp_throttle = .zero } } } },
+        .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } } } },
+    };
+    for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
+}
+
+test "a worker with a tuner and a max_concurrent_*_executions option refuses to run" {
+    var client = undefinedClient(); // rejected before the client is used; only its logger is read
+    var w = try Worker.init(testing.allocator, testing.io, &client, "tuned", .{ .tuner = .{}, .max_concurrent_activity_executions = 10 });
+    defer w.deinit();
+    try w.registerActivity(HelloTest.Greet);
+    try testing.expectError(error.InvalidOptions, w.run());
+    try testing.expectError(error.WorkerFailedToStart, w.waitUntilRunning());
+}
+
 test "poller behaviors and the poll ratio reach the core options of all three poller kinds" {
     const autoscaling: PollerBehavior = .{ .autoscaling = .{ .minimum = 2, .maximum = 20, .initial = 4 } };
     const options: Options = .{
@@ -4312,6 +4542,9 @@ const OneSlotSupplier = struct {
     /// Set by a callback that saw something the test must fail on.
     wrong: ?[]const u8 = null,
 
+    /// A supplier never called, for tests that only translate options.
+    const unused: CustomSlotSupplier = .{ .ptr = null, .vtable = &vtable };
+
     const vtable: CustomSlotSupplier.VTable = .{
         .reserve = reserve,
         .cancelReserve = cancelReserve,
@@ -4526,6 +4759,100 @@ const LockedFailing = struct {
         l.failing.allocator().rawFree(memory, alignment, ra);
     }
 };
+
+test "a worker with a resource-based activity supplier runs a workflow and its activity" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    // Whatever the host's load, the minimum slot is handed out, so the activity runs.
+    var w = try Worker.init(testing.allocator, testing.io, &client, "resource-slots", .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0.9, .target_cpu_usage = 0.9 },
+        .workflow = .{ .fixed = 10 },
+        .activity = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 20 } },
+    } });
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try w.registerActivity(HelloTest.Greet);
+    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+    var stopped = false;
+    defer if (!stopped) {
+        w.stop();
+        running.await(testing.io) catch {};
+    };
+    try w.waitUntilRunning();
+
+    var run = try client.executeWorkflow(HelloTest.Hello, .{ .task_queue = "resource-slots" }, .{"Temporal"});
+    defer run.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("Hello Temporal!", try run.get(arena.allocator()));
+    w.stop();
+    stopped = true;
+    try running.await(testing.io);
+}
+
+const ResourceLocalActivityTest = struct {
+    fn greetLocally(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+        return ctx.executeLocalActivity(HelloTest.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
+    }
+    const GreetLocally = workflow.Def("GreetLocally", greetLocally);
+
+    const Run = struct {
+        result: Worker.RunError!void = {},
+        done: Io.Event = .unset,
+        fn run(r: *@This(), worker: *Worker) void {
+            r.result = worker.run();
+            r.done.set(testing.io);
+        }
+    };
+};
+
+// sdk-core does not cancel a local activity's slot reservation at shutdown: it waits for the
+// supplier to grant it. A resource-based supplier with no minimum slots grants nothing while
+// the host is above its targets, so a worker stopped with a local activity waiting for a slot
+// never returns from `run`. Targets of 0 keep this host above them for the whole test. Fixed
+// either by rejecting such a supplier in `checkOptions` or by `run` returning after `stop`.
+test "a worker stopped while a resource-based supplier without minimum slots holds back a local activity returns from run" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
+    defer client.close();
+
+    var w = try Worker.init(testing.allocator, testing.io, &client, "resource-local-min0", .{ .tuner = .{
+        .resource_targets = .{ .target_memory_usage = 0, .target_cpu_usage = 0 },
+        .local_activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } },
+    } });
+    defer w.deinit();
+    try w.registerWorkflow(ResourceLocalActivityTest.GreetLocally);
+    try w.registerActivity(HelloTest.Greet);
+    var r: ResourceLocalActivityTest.Run = .{};
+    var future = try testing.io.concurrent(ResourceLocalActivityTest.Run.run, .{ &r, &w });
+    defer future.await(testing.io);
+    w.waitUntilRunning() catch {
+        // Rejected before polling: what a fix in checkOptions does.
+        r.done.waitUncancelable(testing.io);
+        return testing.expectError(error.InvalidOptions, r.result);
+    };
+
+    var run = try client.executeWorkflow(ResourceLocalActivityTest.GreetLocally, .{ .task_queue = "resource-local-min0" }, .{"Temporal"});
+    defer run.deinit();
+    // The workflow task heartbeats while its local activity waits for a slot: once a task has
+    // completed, the reservation is pending in the core.
+    try PurgeTest.waitForFirstTask(&client, run.id, run.run_id);
+    w.stop();
+    r.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }) catch |err| switch (err) {
+        // The core waits for the slot forever, and nothing can free what the run holds.
+        error.Timeout => std.debug.panic("Worker.run did not return within 30 s of stop while a resource-based local activity supplier held back a slot", .{}),
+        error.Canceled => |e| return e,
+    };
+    try r.result;
+}
 
 test "a worker with a custom slot supplier holds none of its allocator's memory after deinit" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);

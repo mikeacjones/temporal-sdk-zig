@@ -110,6 +110,11 @@ pub const Supplier = struct {
         /// The core gave the reservation up (its poller stopped, or the worker is shutting
         /// down). Forget it under the lock `complete` is called under, and never use it after
         /// returning. The SDK tells the core the cancel is done.
+        ///
+        /// Shutdown cancels the reservations of polls, but not those of local activities:
+        /// the core waits for a local activity's reservation to be granted. A supplier must
+        /// therefore eventually `complete` every local-activity reservation, or `Worker.run`
+        /// does not return after `stop`.
         cancelReserve: *const fn (ptr: ?*anyopaque, reservation: Reservation) void,
         /// An immediate grant, or null (for eager activities and some sticky workflow tasks).
         /// Must not block.
