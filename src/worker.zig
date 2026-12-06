@@ -326,7 +326,8 @@ pub const Options = struct {
     /// among the client's or an earlier one here is skipped, with a warning. Borrowed until
     /// `Worker.init` returns, which copies the list, names and versions included; the
     /// Worker's own `options.plugins` is then its whole list (`Worker.plugins`). Each
-    /// plugin's `ptr` must outlive the Worker.
+    /// plugin's `ptr` must outlive the Worker. A name or version that is not valid UTF-8
+    /// makes `Worker.init` return `error.InvalidOptions`.
     plugins: []const Plugin = &.{},
     /// Makes this worker a version of a Worker Deployment (see `temporal.deployment`). Null
     /// leaves it unversioned.
@@ -560,8 +561,10 @@ pub const Worker = struct {
 
     /// A worker for `task_queue` on `client`, which must outlive it. Applies the plugins
     /// (`Options.plugins`): `error.InvalidOptions` or `error.OutOfMemory` from one's
-    /// `configureWorker` is returned, logged with the plugin's name. The options themselves
-    /// are checked by `run`.
+    /// `configureWorker` is returned, logged with the plugin's name, and so is
+    /// `error.InvalidOptions` for a plugin (the client's or `Options.plugins`) whose name or
+    /// version is not valid UTF-8, before any hook runs. The options themselves are checked
+    /// by `run`.
     pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{ OutOfMemory, InvalidOptions }!Worker {
         const queue = try gpa.dupe(u8, task_queue);
         errdefer gpa.free(queue);
@@ -579,6 +582,12 @@ pub const Worker = struct {
         const given = [_][]const Plugin{ w.client.plugins, w.options.plugins };
         var plugins: std.ArrayList(Plugin) = try .initCapacity(arena, given[0].len + given[1].len);
         for (given) |list| for (list) |p| {
+            // sdk-core takes the name and version as Rust strings for the worker's heartbeats.
+            const not_utf8: ?[]const u8 = if (!std.unicode.utf8ValidateSlice(p.name)) "name" else if (!std.unicode.utf8ValidateSlice(p.version)) "version" else null;
+            if (not_utf8) |field| {
+                w.logger().print(.err, "creating the worker for task queue {f} failed: plugin \"{f}\" has a {s} that is not valid UTF-8", .{ log_mod.escaped(w.task_queue), log_mod.escaped(p.name), field });
+                return error.InvalidOptions;
+            }
             const repeated = for (plugins.items) |kept| {
                 if (std.mem.eql(u8, kept.name, p.name)) break true;
             } else false;

@@ -185,7 +185,9 @@ pub const Options = struct {
     /// `configureClient` on these options before checking them, and every worker on this
     /// client applies them before its own `worker.Options.plugins`. Borrowed until `connect`
     /// or `init` returns: the client keeps a copy of the list (`Client.plugins`), names and
-    /// versions included. Each plugin's `ptr` must outlive the client and its workers.
+    /// versions included. Each plugin's `ptr` must outlive the client and its workers. A
+    /// name or version that is not valid UTF-8 makes `connect` and `init` return
+    /// `error.InvalidOptions`.
     plugins: []const Plugin = &.{},
 
     const default_payloads_warning_size = (bridge.Connection.Options{ .target_url = "", .identity = "" }).payloads_warn_size;
@@ -876,6 +878,13 @@ pub const Client = struct {
         errdefer plugin_arena.deinit();
         const plugins = try plugin_arena.allocator().alloc(Plugin, caller_options.plugins.len);
         for (caller_options.plugins, plugins) |p, *copy| {
+            // sdk-core takes the name and version as Rust strings for the worker's heartbeats.
+            const not_utf8: ?[]const u8 = if (!std.unicode.utf8ValidateSlice(p.name)) "name" else if (!std.unicode.utf8ValidateSlice(p.version)) "version" else null;
+            if (not_utf8) |field| {
+                const failed_log: log_mod.Logger = .{ .sink = caller_options.logger orelse .std_log };
+                failed_log.print(.err, what ++ " {f} failed: plugin \"{f}\" has a {s} that is not valid UTF-8", .{ log_mod.escaped(caller_options.host_port), log_mod.escaped(p.name), field });
+                return error.InvalidOptions;
+            }
             copy.* = p;
             copy.name = try plugin_arena.allocator().dupe(u8, p.name);
             copy.version = try plugin_arena.allocator().dupe(u8, p.version);
