@@ -107,7 +107,9 @@ fn runActivities(ctx: *workflow.Context, session: *const workflow.Session) !void
 /// failed. A failed session doesn't cancel the activities running in it, and an activity
 /// retried onto a host that has stopped would never start, so waiting for the activity alone
 /// could wait until its timeout. When the session fails first, the activity's cancellation is
-/// requested and this returns `error.SessionFailed` without waiting for it.
+/// requested and this returns `error.SessionFailed` without waiting for it. When the workflow
+/// is canceled during the wait, the activity's cancellation is requested and this returns
+/// `error.Canceled` without waiting for the activity.
 fn executeInSession(ctx: *workflow.Context, session: *const workflow.Session, comptime Activity: type) !void {
     var options = activity_options;
     options.session = session;
@@ -121,7 +123,13 @@ fn executeInSession(ctx: *workflow.Context, session: *const workflow.Session, co
             return w.future.isReady() or w.session.state() == .failed;
         }
     };
-    try ctx.await(&Wait{ .future = future, .session = session }, Wait.done);
+    ctx.await(&Wait{ .future = future, .session = session }, Wait.done) catch |err| {
+        // The workflow was canceled while the activity ran. The wait doesn't know the
+        // activity, so request its cancellation here; otherwise the activity runs on until a
+        // heartbeat finds the workflow closed. Don't wait for it to stop.
+        if (err == error.Canceled) future.cancel();
+        return err;
+    };
 
     if (!future.isReady()) {
         future.cancel();
