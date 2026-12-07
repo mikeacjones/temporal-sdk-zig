@@ -251,9 +251,16 @@ pub fn waitForWorkerAndMakeCurrent(gpa: Allocator, io: Io, client: *temporal.cli
     // previous one's did.
     try deployment.waitForVersionReady(build.id(), .{ .task_queue = task_queue, .timeout = version_ready_timeout });
 
-    _ = try deployment.setCurrentVersion(arena.allocator(), build.id(), .{});
-    while ((try deployment.describe(arena.allocator())).routing_update == .in_progress) {
-        _ = arena.reset(.retain_capacity);
+    const change = try deployment.setCurrentVersion(arena.allocator(), build.id(), .{});
+    // `routing_update` alone can stay in progress on a server that loses the propagation
+    // signal, so the sample asks `routingReached`, which also reads the versions' progress.
+    var poll: std.heap.ArenaAllocator = .init(gpa);
+    defer poll.deinit();
+    while (!try deployment.routingReached(poll.allocator(), .{
+        .current = build.id(),
+        .replaced = if (change.previous) |v| v.build_id else null,
+    })) {
+        _ = poll.reset(.retain_capacity);
         try io.sleep(poll_interval, .awake);
     }
 }
