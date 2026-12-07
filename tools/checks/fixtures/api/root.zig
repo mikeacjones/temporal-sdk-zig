@@ -53,3 +53,8 @@ pub fn fallible() !void {
 pub fn typeFactory() type {
     @compileError("the lister must not call this function");
 }
+
+const std = @import("std");
+
+/// A std type with declarations that evaluate to @compileError (getHost, getHostAlloc).
+pub const Uri = std.Uri;
