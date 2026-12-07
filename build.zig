@@ -1107,24 +1107,32 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         // entry when the build runner replays the corpus as a plain test, which only the test
         // timeout stops; hangs_when_fuzzed hangs on the same entry only inside the fuzzer, in
         // the warm-up; hangs_late passes the warm-up and hangs early in the timed run.
-        for ([_]struct { name: []const u8, target: []const u8, stdout: []const u8, stderr: []const u8 }{
+        // The timed run's box (`seconds`) counts from the spawn of the nested build, and at its
+        // deadline a fuzzer that has not started or not yet stalled is reported as `no crash`.
+        // A case that expects a hang in the timed run needs a box far above the nested build's
+        // start-up time, which is seconds on a loaded runner; a detected hang ends the run, so a
+        // long box costs nothing when the case passes.
+        for ([_]struct { name: []const u8, target: []const u8, seconds: []const u8, stdout: []const u8, stderr: []const u8 }{
             .{
                 .name = "fuzz hang in warm-up",
                 .target = "hangs_on_corpus",
+                .seconds = "3",
                 .stdout = "hangs_on_corpus: cannot run (hung in the warm-up: no progress for 3 s; cannot read the input: ReplayedOutsideTheFuzzer)\n",
                 .stderr = "fuzz: hangs_on_corpus: building and replaying the corpus in process group ",
             },
             .{
                 .name = "fuzz hang in the warm-up's fuzzer",
                 .target = "hangs_when_fuzzed",
+                .seconds = "3",
                 .stdout = "hangs_when_fuzzed: hung in the warm-up (no progress for 3 s); input saved to ",
                 .stderr = "fuzz: hangs_when_fuzzed: no progress for 3 s in the warm-up; stopping process group ",
             },
             .{
                 .name = "fuzz hang while fuzzing",
                 .target = "hangs_late",
+                .seconds = "60",
                 .stdout = "hangs_late: hung while fuzzing (no progress for 3 s); input saved to ",
-                .stderr = "fuzz: hangs_late: fuzzing for 3 s in process group ",
+                .stderr = "fuzz: hangs_late: fuzzing for 60 s in process group ",
             },
         }) |case| {
             // A fresh directory per build: concurrent and successive builds share .zig-cache.
@@ -1135,7 +1143,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
             run.addFileArg(.zig_exe);
             run.addDirectoryArg2(dir.path(b, "cache"), .{ .make_absolute = true });
             run.addDirectoryArg2(dir.path(b, "crashes"), .{ .make_absolute = true });
-            run.addArgs(&.{ "3", "3", case.target });
+            run.addArgs(&.{ case.seconds, "3", case.target });
             removeAfterPass(b, in.test_step, run, dir);
             run.expectStdOutMatch(case.stdout);
             run.expectStdErrMatch(case.stderr);
