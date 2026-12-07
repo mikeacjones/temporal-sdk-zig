@@ -342,6 +342,21 @@ pub const RoutingChange = struct {
     }
 };
 
+/// Experimental: may change or be removed without notice.
+/// Options of `WorkerDeploymentHandle.routingReached`: the routing a change just set. Build
+/// IDs are borrowed for the call.
+pub const ExpectedRouting = struct {
+    /// The build ID that is current after the change; null for unversioned workers.
+    current: ?[]const u8,
+    /// The build ID that is ramping after the change; null for none (or, with a non-zero
+    /// percentage, for unversioned workers).
+    ramping: ?[]const u8 = null,
+    ramping_percentage: f32 = 0,
+    /// The build ID the change replaced as current or ramping (`RoutingChange.previous`),
+    /// or null when it replaced none.
+    replaced: ?[]const u8 = null,
+};
+
 fn timestamp(t: ?proto.google.protobuf.Timestamp) ?Timestamp {
     const p = t orelse return null;
     // The server reports an unset time as zero or as 0001-01-01T00:00:00Z.
