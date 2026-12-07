@@ -21,8 +21,10 @@
 //! are throttled to 80% of the heartbeat timeout, at most the worker's
 //! `max_heartbeat_throttle_interval` (60 seconds by default), and to its
 //! `default_heartbeat_throttle_interval` (30 seconds by default) without one; that bounds how
-//! late the cancel arrives. A local activity (`info().is_local`) gets its cancels
-//! straight from the worker, without heartbeating, and its heartbeats are dropped.
+//! late the cancel arrives. Details are encoded by the codecs and stored externally only for
+//! heartbeats that are sent, and a failed or canceled attempt sends its latest first. A local
+//! activity (`info().is_local`) gets its cancels straight from the worker, without
+//! heartbeating, and its heartbeats are dropped.
 //!
 //! When the worker begins stopping, `ctx.isWorkerStopping()` turns true and
 //! `ctx.waitForWorkerStop()` returns, before the worker's graceful shutdown period starts
@@ -377,7 +379,9 @@ pub const Context = struct {
     /// Reports that the activity is alive, with progress `details` (any value the converter
     /// encodes, or `{}` for none). A later attempt reads the last details with
     /// `heartbeatDetails`. Heartbeats are throttled by the worker, so calling this often is
-    /// cheap. To report several values, pass a struct.
+    /// cheap: details are encoded by the codecs and stored externally only for heartbeats that
+    /// are sent, and a failed or canceled attempt sends its latest first. To report several
+    /// values, pass a struct.
     pub fn heartbeat(ctx: *Context, details: anytype) void {
         const sink = ctx.heartbeat_sink orelse return;
         // The worker cancels an activity's task once, and a heartbeat returns nothing: a wait
