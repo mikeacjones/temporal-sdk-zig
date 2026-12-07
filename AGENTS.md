@@ -93,10 +93,10 @@ To add a case, follow the top comment of `src/alloc_failure.zig`: a `test "<case
 
 ### `zig build api`
 
-Lists the public names reachable from `@import("temporal")` in byte order, with aliases under each path. The command takes no arguments. It lists names only, so signature changes do not show up. It includes the members of public error sets and omits the errors a function can return. It lists `temporal.proto` without expanding it. The list is for the machine running the build, regardless of `-Dtarget`. A public declaration that evaluates to `@compileError` prevents the lister from compiling.
+Lists the public names reachable from `@import("temporal")` in byte order, with aliases under each path. The command takes no arguments. It lists names only, so signature changes do not show up. It includes the members of public error sets and omits the errors a function can return. It lists `temporal.proto` without expanding it. The list is for the machine running the build, regardless of `-Dtarget`. A type from the standard library is listed with its field and declaration names only, without evaluating those declarations, so re-exporting one that holds `@compileError` stubs, such as `std.Uri`, still lists. Some cases still stop the lister or are expanded in full: a public declaration of the SDK that evaluates to `@compileError` prevents the lister from compiling; a standard library generic instantiation, such as `std.ArrayList(u8)`, and a standard library type whose type name is not a public path from `std`, such as `std.json.Value`, are expanded like the SDK's own types, so a `@compileError` declaration inside them stops the lister; and an SDK type whose type name, read as a path from `std`, reaches a standard library declaration that is `@compileError` stops it too (none does today). A reader that closes the pipe early, as in `zig build api | head -1`, ends the command with exit 0 and no diagnostic.
 
 - When to run: When reviewing a change to public declarations or re-exports.
-- Run time: about 0.2 s on the factory's Apple-silicon Mac, measured 2026-11-18 (first run about 2.0 s).
+- Run time: about 0.3 s on the factory's Apple-silicon Mac, measured 2026-12-06 (first run after a change to the lister about 2.8 s).
 
 ### `zig build api-diff`
 

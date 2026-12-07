@@ -837,6 +837,18 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         const large_list = addCheckCase(b, in.test_step, large, "api large root", 0);
         large_list.expectStdOutMatch("large.c.S99.f29\n");
 
+        // A reader that closes the pipe early ends the lister with exit 0 and no diagnostic.
+        // The large list is far above a pipe buffer, so the lister's write fails every time.
+        const closed = b.addSystemCommand(&.{"sh"});
+        closed.setName("check api closed stdout");
+        closed.has_side_effects = true;
+        closed.addFileArg(b.path("tools/checks/fixtures/api/closed_stdout.sh"));
+        closed.addArtifactArg(large);
+        closed.expectExitCode(0);
+        closed.expectStdErrEqual("exit=0\n");
+        closed.expectStdOutEqual("large.a\n");
+        in.test_step.dependOn(&closed.step);
+
         break :api .{ lister, options };
     };
 
