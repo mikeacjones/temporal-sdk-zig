@@ -1,0 +1,2 @@
+`Client.reconnect` returns `error.InvalidOptions`, logging the option at fault, for an API key, `host_port`, TLS server name or proxy setting that is not valid UTF-8 also when `max_connect_attempts_in_flight` attempts are already in flight; it returned `error.ConnectFailed` there.
+`Client.init` now returns `error.InvalidOptions` for such a connection string when the client is created, instead of creating a client whose every call failed with it; `Client.connect` reports it as before.

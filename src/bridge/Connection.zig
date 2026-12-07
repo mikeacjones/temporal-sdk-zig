@@ -9,8 +9,8 @@
 //! sets it to null before doing anything else, so after the call the slot holds this call's
 //! message or null: never an earlier call's text, also when the call succeeded, returned
 //! `error.OutOfMemory` or `error.InvalidOptions` before reaching the core, or could not copy
-//! the core's message. This is the same contract as `Worker.zig`'s. `call`'s `?*?RpcFailure` slot is different; see
-//! `call`.
+//! the core's message. This is the same contract as `Worker.zig`'s. `call`'s
+//! `?*?RpcFailure` slot is different; see `call`.
 
 const Connection = @This();
 
@@ -73,6 +73,16 @@ pub const Options = struct {
     /// the request's `grpc-timeout` header, and the call waits until the handler responds,
     /// however long that takes. The pointee must outlive the connection.
     grpc_override: ?*const GrpcOverride = null,
+
+    /// Checks that every string of `options` the core reads as text is valid UTF-8
+    /// (`bytes.checkUtf8`). On the first that is not, returns `error.InvalidOptions`, and
+    /// `failure` (if given) receives "connection option <path> is not valid UTF-8", allocated
+    /// with `gpa`, or stays null when that allocation fails. Binary metadata values and TLS
+    /// PEM data may hold any bytes. `failure` must be null when this is called. Allocates
+    /// nothing on success.
+    pub fn checkUtf8(options: Options, gpa: Allocator, failure: ?*?[]u8) error{InvalidOptions}!void {
+        return bytes.checkUtf8(gpa, "connection option", options, &.{ "binary_metadata[].value", "tls.server_root_ca_cert", "tls.client_cert", "tls.client_private_key" }, failure);
+    }
 
     pub const Tls = struct {
         /// PEM. Empty uses the system roots.
@@ -451,10 +461,10 @@ const CoreOptions = struct {
 
     /// Borrows the strings in `options`. Returns `error.InvalidOptions` when a string the core
     /// reads as text is not valid UTF-8 (`failure`, if given, receives a message naming the
-    /// field), or when a metadata key contains a newline (`failure` stays null). TLS PEM data
-    /// and binary metadata values may hold any bytes: the core reads them as bytes.
+    /// field; `Options.checkUtf8` lists the fields that may hold any bytes), or when a
+    /// metadata key contains a newline (`failure` stays null).
     fn init(o: *CoreOptions, gpa: Allocator, arena: Allocator, options: Options, failure: ?*?[]u8) error{ OutOfMemory, InvalidOptions }!void {
-        try bytes.checkUtf8(gpa, "connection option", options, &.{ "binary_metadata[].value", "tls.server_root_ca_cert", "tls.client_cert", "tls.client_private_key" }, failure);
+        try options.checkUtf8(gpa, failure);
         const core = &o.connection;
         core.* = std.mem.zeroes(c.TemporalCoreConnectionOptions);
         core.target_url = bytes.ref(options.target_url);
@@ -955,6 +965,20 @@ test "connection options with a string that is not UTF-8 are refused with the fi
         .metadata = &.{.{ .key = "a\nb", .value = "v" }},
     }, &failure));
     try testing.expectEqual(null, failure);
+}
+
+test "Options.checkUtf8 names the field that is not UTF-8 and lets binary data through" {
+    try (Options{
+        .target_url = "http://localhost:7233",
+        .identity = "id",
+        .binary_metadata = &.{.{ .key = "x-trace-bin", .value = "\xff\x00\xfe" }},
+        .tls = .{ .server_root_ca_cert = "\xff", .client_cert = "\xfe", .client_private_key = "\x80" },
+    }).checkUtf8(testing.allocator, null);
+
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, (Options{ .target_url = "http://localhost:7233", .identity = "\xff" }).checkUtf8(testing.allocator, &failure));
+    try testing.expectEqualStrings("connection option identity is not valid UTF-8", failure orelse return error.TestExpectedMessage);
 }
 
 // The core reads TLS PEM data and binary header values as bytes, so they may hold any.
