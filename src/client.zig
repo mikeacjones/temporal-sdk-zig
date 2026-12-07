@@ -3084,7 +3084,9 @@ pub const Client = struct {
     /// returns a handle to it. The operation runs wherever the endpoint routes, as it does for
     /// `workflow.Context.executeNexusOperation`; the handle waits for its result, describes
     /// it, and cancels or terminates it. `input` is encoded by the payload converter and the
-    /// client's codecs. The server must offer standalone Nexus operations; otherwise, and for
+    /// client's codecs with the operation's Nexus context (`converter.Context.nexus`: the
+    /// endpoint, service and operation), the context the handler decodes it with; an operation
+    /// on the system endpoint gets none. The server must offer standalone Nexus operations; otherwise, and for
     /// options it refuses (such as an empty endpoint), the call returns `error.RpcFailed`,
     /// logging the server's reason. An endpoint the server doesn't know is `error.NotFound`.
     ///
@@ -3104,6 +3106,9 @@ pub const Client = struct {
         const a = arena_state.allocator();
         const id = if (options.id.len > 0) options.id else try uuid(a, c.io);
         const values = options.context orelse &propagation.Values.empty;
+        // The context the handler decodes the input with, for the input, the request's codecs
+        // and the handle alike.
+        const nexus: ?converter.NexusContext = if (std.mem.eql(u8, options.endpoint, nexus_system.endpoint)) null else .{ .endpoint = options.endpoint, .service = service, .operation = operation };
         var request: wfs.StartNexusOperationExecutionRequest = .{
             .namespace = c.namespace,
             .identity = c.identity,
@@ -3115,7 +3120,7 @@ pub const Client = struct {
             .schedule_to_close_timeout = proto_time.durationToProto(options.schedule_to_close_timeout),
             .schedule_to_start_timeout = proto_time.durationToProto(options.schedule_to_start_timeout),
             .start_to_close_timeout = proto_time.durationToProto(options.start_to_close_timeout),
-            .input = try converter.toPayloadWithContext(a, &.{ .values = values, .namespace = c.namespace }, input),
+            .input = try converter.toPayloadWithContext(a, &.{ .values = values, .namespace = c.namespace, .nexus = nexus }, input),
             .id_reuse_policy = switch (options.id_reuse_policy) {
                 .unspecified => .NEXUS_OPERATION_ID_REUSE_POLICY_UNSPECIFIED,
                 .allow_duplicate => .NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE,
@@ -3140,7 +3145,7 @@ pub const Client = struct {
         }
         if (propagated) |value| request.nexus_header.appendAssumeCapacity(.{ .key = propagation.nexus_header_name, .value = value });
         var status: ?RpcStatus = null;
-        const response = c.rpcCall(wfs.StartNexusOperationExecutionResponse, "StartNexusOperationExecution", request, a, &status, null, options.context) catch |err| switch (err) {
+        const response = c.rpcCallCoded(wfs.StartNexusOperationExecutionResponse, "StartNexusOperationExecution", request, a, &status, null, options.context, &.{}, .decode, .{ .nexus = nexus }) catch |err| switch (err) {
             error.AlreadyExists => return error.NexusOperationExecutionAlreadyStarted,
             error.RpcFailed => {
                 const st = status orelse return error.RpcFailed;
@@ -3153,7 +3158,7 @@ pub const Client = struct {
         errdefer handle.deinit();
         handle.started = response.started;
         // The system endpoint's operations are the SDK's own, coded without a Nexus context.
-        if (!std.mem.eql(u8, options.endpoint, nexus_system.endpoint)) handle.nexus_context = try dupeNexusContext(c.gpa, options.endpoint, service, operation);
+        if (nexus) |n| handle.nexus_context = try dupeNexusContext(c.gpa, n.endpoint, n.service, n.operation);
         return handle;
     }
 
@@ -4063,8 +4068,9 @@ pub const Client = struct {
     /// standalone Nexus operation's outcome, and a described standalone activity's heartbeat
     /// details and last failure (not its summary), with the propagated Nexus context the
     /// response carries with them; a described workflow's pending Nexus operation (one on the system endpoint
-    /// excepted) with the operation's Nexus context; everything else with `base`, the
-    /// request's context.
+    /// excepted) with the operation's Nexus context; a described standalone Nexus operation
+    /// with its Nexus context, from the endpoint, service and operation the record names (an
+    /// empty or system endpoint excepted); everything else with `base`, the request's context.
     fn decodeResponse(c: *Client, comptime Response: type, arena: Allocator, response: *Response, base: *const converter.Context) converter.StoredPayloadsError!void {
         if (c.pipeline().isEmpty()) return;
         if (comptime Response == wfs.UpdateWorkflowExecutionResponse or Response == wfs.PollWorkflowExecutionUpdateResponse or Response == wfs.PollActivityExecutionResponse or Response == wfs.PollNexusOperationExecutionResponse) {
@@ -4126,6 +4132,14 @@ pub const Client = struct {
             try payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
             for (own.items) |o| response.pending_nexus_operations.items[o.index] = o.operation;
             return;
+        }
+        if (comptime Response == wfs.DescribeNexusOperationExecutionResponse) {
+            // Every payload of a standalone operation's record belongs to the operation: its
+            // starter encoded the summary, and its handler the failures, with its Nexus context.
+            const info = response.info orelse return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
+            if (info.endpoint.len == 0 or std.mem.eql(u8, info.endpoint, nexus_system.endpoint)) return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
+            const context: converter.Context = .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } };
+            return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, &context);
         }
         if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
         return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
@@ -6155,7 +6169,8 @@ pub fn NexusOperationHandle(comptime T: type) type {
         }
 
         /// The operation's endpoint, service, status, attempt and times. The description
-        /// and all its memory come from `arena`.
+        /// and all its memory come from `arena`. The codecs decode the record with the
+        /// operation's Nexus context, as its start encoded it.
         pub fn describe(h: *const Self, arena: Allocator) NexusOperationError!NexusOperationDescription {
             const c = h.client;
             const response = c.rpc(wfs.DescribeNexusOperationExecutionResponse, "DescribeNexusOperationExecution", wfs.DescribeNexusOperationExecutionRequest{
