@@ -343,6 +343,11 @@ pub const Options = struct {
     /// from `<task_queue>__temporal_sessions` and runs session activities on a task queue of
     /// its own, `<task_queue>@<host name>@<UUID>`, unique to each `run`. Null takes no
     /// sessions.
+    ///
+    /// The shared queue is polled without a deployment, so two hosts for one task queue
+    /// can't run on one `client.Client`, whatever their `deployment`: the second's `run`
+    /// returns `error.WorkerInitFailed` (see `Worker.RunError`) and its `waitUntilRunning`
+    /// `error.WorkerFailedToStart`. Give each host its own client.
     sessions: ?SessionWorkerOptions = null,
 };
 
@@ -818,7 +823,15 @@ pub const Worker = struct {
     ///   couldn't, or the calling task was canceled while it connected (the cancel request
     ///   is kept); the reason is logged, and the client tries again on its next call.
     /// - `WorkerInitFailed`, `ValidationFailed`: the core rejected the worker or the server
-    ///   rejected its namespace or task queue (the core's message is logged).
+    ///   rejected its namespace or task queue (the core's message is logged). The core
+    ///   refuses a second running worker on one `client.Client` for the same namespace and
+    ///   task queue, with the same `Options.deployment` build ID or none, when their task
+    ///   types overlap: workflows and local activities (a registered workflow), activities,
+    ///   or Nexus tasks. It logs "Registration of multiple workers with overlapping worker
+    ///   task types", and `waitUntilRunning` returns `error.WorkerFailedToStart`. Session
+    ///   hosts overlap on `<task_queue>__temporal_sessions` (`Options.sessions`). Give each
+    ///   such worker its own client (`Client.connect` or `Client.init`); a view from
+    ///   `Client.forNamespace` or `Client.withRpcOptions` shares its client's workers.
     /// - `ConcurrencyUnavailable`: the worker's Io couldn't start a poll loop.
     /// - `PollFailed`: the core gave up polling for tasks; `fatalMessage` has its text.
     /// - `ShutdownFailed`: finalizing a core worker failed (logged).
@@ -1699,6 +1712,8 @@ pub const Worker = struct {
             .dynamic_activity = w.dynamic_activity,
             .sessions = if (w.session_host) |h| .{ .ptr = h, .registered = SessionHost.lookup } else null,
             .client = w.client,
+            .default_heartbeat_throttle_interval = w.options.default_heartbeat_throttle_interval,
+            .max_heartbeat_throttle_interval = w.options.max_heartbeat_throttle_interval,
         };
     }
 
@@ -1762,7 +1777,9 @@ pub const Worker = struct {
     /// Waits until the Worker registers with its client and launches every configured local
     /// poll loop. The server may observe polling or deployment membership later.
     /// Returns `error.WorkerFailedToStart` if startup fails or stops before readiness.
-    /// Read the run's result for its error, if any.
+    /// Read the run's result for its error, if any: for example `error.WorkerInitFailed`
+    /// when another worker on the same `client.Client` already polls overlapping task types
+    /// on this task queue (see `RunError`); give each such worker its own client.
     ///
     /// Reports the active run or the most recent one, and waits for the first if none has
     /// started. Use `runInBackground` before waiting on a reused Worker: it reserves the new
