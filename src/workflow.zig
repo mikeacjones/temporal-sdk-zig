@@ -1866,8 +1866,9 @@ pub const Context = struct {
     /// Signals buffered before this call, of any name, start the handler here in arrival
     /// order, and run before this returns as in `setSignalHandler` (with its exception for a
     /// struct workflow's `init`). A handler registered for a signal's name later still takes
-    /// that name's later signals. Coroutines, errors, and `context` work as in `setSignalHandler`; an argument
-    /// that doesn't decode is the handler's error to handle or return.
+    /// that name's later signals. Coroutines, errors, and `context` work as in
+    /// `setSignalHandler`; an argument that doesn't decode is the handler's error to handle or
+    /// return.
     ///
     ///     fn onSignal(s: *State, name: []const u8, args: temporal.converter.EncodedValues) !void {
     ///         const amount = try args.get(i64, s.ctx.allocator(), 0);
@@ -1976,13 +1977,18 @@ pub const Context = struct {
     /// block and may use the workflow context. Its result completes the update; its error
     /// rejects the update with the error's name, without failing the workflow. Updates of
     /// this name that arrived in the current workflow task, before this call, are validated
-    /// and accepted here in arrival order, each accepted update's handler running until it
-    /// returns or first blocks before the next is validated and before this returns, so set up
-    /// the state they read before registering. When replaying a history recorded before
-    /// handlers ran at acceptance, they run once the caller blocks, as they did then. Updates
-    /// with no handler (nor a dynamic one, `setDynamicUpdateHandler`) once every coroutine has
-    /// blocked are rejected, so register handlers before the workflow function first blocks. An update whose arguments don't decode as
-    /// the handler's parameters is rejected.
+    /// and accepted here in arrival order. Called from workflow code, each accepted update's
+    /// handler runs until it returns or first blocks before the next is validated and before
+    /// this returns, so set up the state they read before registering. Called from a struct
+    /// workflow's `init`, the updates delivered with the start are the exception: they are
+    /// validated and accepted here, but their handlers have not run when this returns, and
+    /// run after `init` returns, after the declared handlers' held runs, in registration
+    /// order (see `Def`). When replaying a history recorded before handlers ran at
+    /// acceptance, they run once the caller blocks, as they did then. Updates with no
+    /// handler (nor a dynamic one, `setDynamicUpdateHandler`) once every coroutine has
+    /// blocked are rejected, so register handlers before the workflow function first
+    /// blocks. An update whose arguments don't decode as the handler's parameters is
+    /// rejected.
     ///
     /// `context` must outlive the run, as for `setSignalHandler`; a pointer into a live workflow
     /// coroutine's stack returns `error.UpdateContextOnStack`. Decoded arguments live in
@@ -2060,9 +2066,9 @@ pub const Context = struct {
     /// dynamic handler for the updates delivered afterwards.
     ///
     /// Updates buffered before this call, of any name, are accepted here in arrival order,
-    /// each handler running first as in `setUpdateHandler`. A
-    /// handler registered for an update's name later still takes that name's later updates.
-    /// Each accepted update runs the handler in a coroutine of its own, and
+    /// each handler running first as in `setUpdateHandler` (with its exception for a struct
+    /// workflow's `init`). A handler registered for an update's name later still takes that
+    /// name's later updates. Each accepted update runs the handler in a coroutine of its own, and
     /// `ctx.currentUpdate()` names it there; results, errors, and `context` work as in
     /// `setUpdateHandler`. An argument that doesn't decode is the handler's error to return,
     /// which rejects the update after it was accepted; reject it before acceptance with
