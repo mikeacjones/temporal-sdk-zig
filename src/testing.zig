@@ -42,8 +42,9 @@ const Io = std.Io;
 const log = std.log.scoped(.temporal);
 
 // Test hook, read only when builtin.is_test. Tests that set it reset it.
-/// The next N re-locks of time skipping in `WorkflowEnvironment.getResultByNameWithOptions`
-/// fail with `error.RpcFailed` without sending LockTimeSkipping, leaving the server unlocked.
+/// The next N locks of time skipping by a `WorkflowEnvironment` (`lockServer`: `getResult`'s
+/// lock after the wait, or its worker's before an awaited run's closing completion) fail
+/// with `error.RpcFailed` without sending LockTimeSkipping, leaving the server unlocked.
 var test_relock_failures: std.atomic.Value(u32) = .init(0);
 
 fn takeRelockFailure() bool {
@@ -331,8 +332,13 @@ pub fn createNexusEndpoint(client: *client_mod.Client, name: []const u8, target:
 }
 
 /// Calls `method` on `service` without retries; the response's memory comes from `arena`.
-/// A failed call is logged, and its gRPC status code stored in `status` if given.
+/// A failed call is logged, unless `quiet`, and its gRPC status code stored in `status` if
+/// given.
 fn serviceCall(client: *client_mod.Client, service: bridge.Connection.Service, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*u32) error{ OutOfMemory, Canceled, RpcFailed, InvalidResponse }!Response {
+    return serviceCallLogged(client, service, Response, method, request, arena, status, false);
+}
+
+fn serviceCallLogged(client: *client_mod.Client, service: bridge.Connection.Service, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*u32, quiet: bool) error{ OutOfMemory, Canceled, RpcFailed, InvalidResponse }!Response {
     var encoded: Io.Writer.Allocating = .init(arena);
     request.encode(&encoded.writer, arena) catch return error.OutOfMemory;
     var rpc_failure: ?bridge.Connection.RpcFailure = null;
@@ -351,6 +357,7 @@ fn serviceCall(client: *client_mod.Client, service: bridge.Connection.Service, c
                 // ALREADY_EXISTS is the caller's to report.
                 if (f.status_code == 6) return error.RpcFailed;
             }
+            if (quiet) return error.RpcFailed;
             log.err("{s} {s} failed: {s} (gRPC status {d})", .{ @tagName(service), method, f.message, f.status_code });
             return error.RpcFailed;
         },
@@ -386,7 +393,8 @@ fn serviceCall(client: *client_mod.Client, service: bridge.Connection.Service, c
 /// When `getResult` can't lock time skipping again, the environment is unusable: its calls
 /// that start, drive or wait on workflows, `sleep` and `now` return `error.TimeLockLost`.
 ///
-/// Not thread-safe: use an environment from one task at a time.
+/// Not thread-safe: use an environment from one task at a time, except that `getResult` and
+/// its variants may wait on several runs from several tasks at once (see `getResult`).
 pub const WorkflowEnvironment = struct {
     gpa: Allocator,
     io: Io,
@@ -396,11 +404,122 @@ pub const WorkflowEnvironment = struct {
     task_queue: []u8,
     running: ?Io.Future(worker_mod.Worker.RunError!void) = null,
     next_id: u32 = 0,
-    /// Set when `getResult` on the time-skipping server failed to unlock or to lock time
-    /// skipping again. Once set, the server's time lock count is unknown (time may be
-    /// skipping), so the environment can't be used for time-dependent calls: they return
-    /// `error.TimeLockLost`. Never cleared.
+    /// Set when `getResult` or the worker on the time-skipping server failed to unlock or to
+    /// lock time skipping again. Once set, the server's time lock count is unknown (time may
+    /// be skipping), so the environment can't be used for time-dependent calls: they return
+    /// `error.TimeLockLost`. Never cleared. Written and read under `time_lock.mutex`, since
+    /// the worker's thread may set it.
     time_lock_lost: bool = false,
+    /// The awaits `getResult` has in progress on the time-skipping server, which decide when
+    /// the server's time lock is held.
+    time_lock: TimeLock = .{},
+
+    /// Who holds the time-skipping server's time lock. The server counts locks and unlocks;
+    /// the environment's share of that count is 1 while `open` is 0 and 0 while it isn't
+    /// (unless `time_lock_lost`). Every change of `open` and the RPC for its crossing of 0
+    /// happen in one hold of `mutex`, so the RPCs reach the server in that order. `mutex` is a
+    /// leaf: nothing else is locked while it is held, apart from that one RPC.
+    const TimeLock = struct {
+        mutex: Io.Mutex = .init,
+        /// Awaits in progress (intrusive; each `Await` lives on its getResult call's stack).
+        awaits: std.DoublyLinkedList = .{},
+        /// Awaits not settled. The environment holds its server lock exactly while this is 0.
+        open: usize = 0,
+        /// The latest runs the worker sent a closing completion for, oldest first, at most
+        /// `max_closed`: an await of such a run that begins while time is locked starts
+        /// settled on it, without unlocking time, even before the server reports the run
+        /// closed, including a second await of a run whose close settled the first. A later
+        /// completion of the run that leaves it open removes its entry, a later closing one
+        /// replaces it, and either reopens such awaits when it doesn't end what they wait for.
+        /// Past `max_closed` later closes, an older one is forgotten: an await of it then
+        /// unlocks time for the read, as for a run the worker didn't close.
+        closed: std.ArrayList(Closed) = .empty,
+
+        const max_closed = 32;
+
+        const Closed = struct {
+            /// Owned, allocated with env.gpa.
+            run_id: []u8,
+            /// `closing.workflow_id` is owned, allocated with env.gpa.
+            closing: worker_mod.WorkflowCompletionHook.Closing,
+
+            fn deinit(c: Closed, gpa: Allocator) void {
+                gpa.free(c.run_id);
+                gpa.free(c.closing.workflow_id);
+            }
+        };
+
+        /// Remembers that run `run_id` sent `closing`. Out of memory remembers nothing.
+        /// Replaces any earlier entry of the run: only its latest closing completion counts.
+        fn remember(tl: *TimeLock, gpa: Allocator, run_id: []const u8, closing: worker_mod.WorkflowCompletionHook.Closing) void {
+            tl.forget(gpa, run_id);
+            if (tl.closed.items.len == max_closed) tl.closed.orderedRemove(0).deinit(gpa);
+            tl.closed.ensureUnusedCapacity(gpa, 1) catch return;
+            const owned_run = gpa.dupe(u8, run_id) catch return;
+            var owned = closing;
+            owned.workflow_id = gpa.dupe(u8, closing.workflow_id) catch {
+                gpa.free(owned_run);
+                return;
+            };
+            tl.closed.appendAssumeCapacity(.{ .run_id = owned_run, .closing = owned });
+        }
+
+        /// Forgets run `run_id`'s closing completion: the run went on.
+        fn forget(tl: *TimeLock, gpa: Allocator, run_id: []const u8) void {
+            var i: usize = 0;
+            while (i < tl.closed.items.len) {
+                if (std.mem.eql(u8, tl.closed.items[i].run_id, run_id)) {
+                    tl.closed.orderedRemove(i).deinit(gpa);
+                } else i += 1;
+            }
+        }
+
+        /// Whether the worker sent a closing completion that ends what `a` waits for, which
+        /// begins at run `handle_run_id`. Only the run the await begins at counts: a followed
+        /// chain may have moved on to runs the await can't link to it, and its workflow ID may
+        /// since name another workflow.
+        fn sawClose(tl: *const TimeLock, a: *const Await, handle_run_id: []const u8) bool {
+            for (tl.closed.items) |c| {
+                if (!std.mem.eql(u8, c.run_id, handle_run_id)) continue;
+                if (a.matches(c.run_id, c.closing)) return true;
+            }
+            return false;
+        }
+
+        const Await = struct {
+            node: std.DoublyLinkedList.Node = .{},
+            /// Borrowed from the awaited `WorkflowRun.id`.
+            workflow_id: []const u8,
+            /// The pinned run ID when the await does not follow runs (borrowed from
+            /// `run.run_id`, which then never moves); null when it follows runs.
+            run_id: ?[]const u8,
+            /// Set by the worker hook: the run whose closing completion settled this await.
+            /// Owned, allocated with env.gpa.
+            settled_run: ?[]u8 = null,
+            /// Set by `beginAwait` when the server reports that what the await waits for has
+            /// closed already: the close is read with time locked, and the await is never in
+            /// `awaits`.
+            locked_read: bool = false,
+
+            /// Whether a closing completion of run `run_id` ends what this await waits for:
+            /// any closing command of its pinned run, or one that surely ends the chain of
+            /// runs it follows.
+            fn matches(a: *const Await, run_id: []const u8, closing: worker_mod.WorkflowCompletionHook.Closing) bool {
+                if (a.run_id) |pinned| return std.mem.eql(u8, pinned, run_id);
+                if (!std.mem.eql(u8, a.workflow_id, closing.workflow_id)) return false;
+                return switch (closing.command) {
+                    .canceled => true,
+                    .completed => !closing.cron,
+                    .failed => !closing.cron and !closing.retries,
+                    .continued_as_new => false,
+                };
+            }
+
+            fn fromNode(node: *std.DoublyLinkedList.Node) *Await {
+                return @fieldParentPtr("node", node);
+            }
+        };
+    };
 
     pub const Server = union(enum) {
         dev: DevServer,
@@ -546,6 +665,7 @@ pub const WorkflowEnvironment = struct {
         env.running = null;
         env.next_id = 0;
         env.time_lock_lost = false;
+        env.time_lock = .{};
         var client_options = switch (kind) {
             .dev => blk: {
                 var dev_options = options.dev_server;
@@ -587,6 +707,7 @@ pub const WorkflowEnvironment = struct {
         env.task_queue = try std.fmt.allocPrint(env.gpa, "test-{x}", .{suffix});
         errdefer env.gpa.free(env.task_queue);
         env.worker = try worker_mod.Worker.init(env.gpa, env.io, &env.client, env.task_queue, .{});
+        if (env.server == .time_skipping) env.worker.workflow_completion_hook = .{ .ctx = env, .before = beforeCompletion };
     }
 
     pub fn deinit(env: *WorkflowEnvironment) void {
@@ -594,6 +715,11 @@ pub const WorkflowEnvironment = struct {
             env.worker.stop();
             r.await(env.io) catch {};
         }
+        // Every await ends before its getResult call returns.
+        std.debug.assert(env.time_lock.awaits.first == null);
+        std.debug.assert(env.time_lock.open == 0);
+        for (env.time_lock.closed.items) |c| c.deinit(env.gpa);
+        env.time_lock.closed.deinit(env.gpa);
         env.worker.deinit();
         env.client.close();
         env.server.stop(env.io);
@@ -889,30 +1015,47 @@ pub const WorkflowEnvironment = struct {
     /// wait. On `error.WorkflowFailed`, `failure` (if given) receives the workflow's failure.
     /// The run stays owned by the caller.
     ///
-    /// If time skipping can't be unlocked, or locked again after the wait (the call failed,
-    /// for example out of memory or on a lost connection), it returns `error.TimeLockLost` in
+    /// If time skipping can't be unlocked, or locked again by the worker or after the wait
+    /// (the call failed, for example out of memory or on a lost connection), it returns
+    /// `error.TimeLockLost` in
     /// place of the result and `failure` isn't written. The server's lock count is then
     /// unknown and time may keep skipping, so the environment is unusable: its later calls
     /// return `error.TimeLockLost` without reaching the server, and only `deinit` remains;
     /// start a new environment. A failed unlock counts as lost even if it never reached the
     /// server. The re-lock runs even when the task is canceled during the wait.
     ///
-    /// On the time-skipping server, time may keep skipping between the run's close and the
-    /// re-lock: once the run closes, nothing holds the server's time lock until the re-lock
-    /// arrives, so the server skips ahead to its next pending timer, which may be years later.
-    /// That includes timers the closed run itself left behind, such as an `awaitTimeout`
-    /// timeout canceled when its condition came true, or a workflow task timeout, as well as
-    /// the timers and default run timeouts of other open runs, which may then time out. The
-    /// server has no call that locks together with the run's close. So `env.now()` afterwards
-    /// is only guaranteed to be no earlier than the close. For the close time, use
-    /// `close_time` from `env.client.describeWorkflow(arena, run.id, run.run_id)`, or
-    /// `ctx.now()` inside the workflow. Child and cron runs can start in that window too: the
-    /// server may fire one or more pending timers, such as a cron child's next schedule time,
-    /// before the re-lock, as many as fall due while the close is read. The time-skipping
-    /// server doesn't apply a parent-close policy, so a child of a closed run, cron or not,
-    /// keeps running and runs again on every later time skip (`env.sleep`, a later
-    /// `getResult`); the dev server applies the policy. A test that counts a child's runs
-    /// counts those up to its parent's close.
+    /// On the time-skipping server, the environment's worker locks time before it sends the
+    /// completion that closes the awaited run, so no timer fires between the run's close and
+    /// its result being read: no cron run or child run starts, no other run times out, and
+    /// `env.now()` afterwards is the close time plus the real time the read took. This holds
+    /// for a run awaited with `.follow_runs = false`, whatever its closing command, and for
+    /// the last run of a followed chain when the worker's completion surely ends the chain: it
+    /// completes or fails with no cron schedule (and fails with no retry policy), or is
+    /// canceled. Time isn't unlocked at all, and the close is read with time locked, when
+    /// that close has happened already as the call begins, and when the run `run.run_id`
+    /// names has already closed in a way that ends what the call waits for, whoever closed
+    /// it: any close with `.follow_runs = false`; termination or cancellation when it follows
+    /// runs. Otherwise time is locked only after the close has been read, and the server may
+    /// skip ahead to its next pending timers in between, which may be years later: for a
+    /// run the environment's worker doesn't close (terminated, timed out, completed by another
+    /// worker), a followed chain whose workflow has a cron schedule or fails with a retry
+    /// policy, and any run whose close comes while another `getResult` of the environment is
+    /// still waiting. It may also skip in rarer cases: when the server turned down a closing
+    /// completion of the run, when a query of the closed run failed or its replay did, and
+    /// when more than 32 other runs closed between the run's close and the call. Time is
+    /// never kept locked while the awaited run, or a run of the chain it follows, is open.
+    /// Then `env.now()` is only no earlier than the close; for the close time,
+    /// use `close_time` from `env.client.describeWorkflow(arena, run.id, run.run_id)`, or
+    /// `ctx.now()` inside the workflow.
+    ///
+    /// Several tasks may wait in `getResult` and its variants at once, for different runs or
+    /// the same one: the first unlocks time and the last to finish locks it again. Time stays
+    /// unlocked until every one of them has finished or its run has closed, so a run that
+    /// closes before the others returns with time still skipping.
+    ///
+    /// The time-skipping server doesn't apply a parent-close policy, so a child of a closed
+    /// run, cron or not, keeps running and runs again on every later time skip (`env.sleep`, a
+    /// later `getResult`); the dev server applies the policy.
     pub fn getResult(
         env: *WorkflowEnvironment,
         comptime Workflow: type,
@@ -932,7 +1075,8 @@ pub const WorkflowEnvironment = struct {
     /// latest when the call starts, and that run is waited for and replayed. With
     /// `.follow_runs = true` it is `getResult`.
     /// Time skipping is unlocked for the wait and locked again, as in `getResult`, which also
-    /// says when it returns `error.TimeLockLost`.
+    /// says when it returns `error.TimeLockLost`. With `.follow_runs = false`, the worker
+    /// locks time before it sends any closing command of the run, continue-as-new included.
     pub fn getResultWithOptions(
         env: *WorkflowEnvironment,
         comptime Workflow: type,
@@ -1002,14 +1146,15 @@ pub const WorkflowEnvironment = struct {
         return result;
     }
 
-    /// Waits for `run` with time skipping unlocked, and locks it again whatever the wait
-    /// returned, so the server's lock count ends as it began. A failed unlock or re-lock sets
-    /// `time_lock_lost` and returns `error.TimeLockLost` in place of the wait's outcome:
-    /// neither call is retried, since the server counts them and a failed call may still have
-    /// reached it. A failed unlock counts as lost even when it failed before sending, as its
-    /// delivery can't be told apart. A cancel that the unlock or the wait consumed is re-armed
-    /// before `error.TimeLockLost` is returned, so the caller's next cancellation point still
-    /// returns `error.Canceled`.
+    /// Waits for `run` with time skipping unlocked, and has it locked again whatever the wait
+    /// returned, so the server's lock count ends as it began: by the worker, before it sends
+    /// the completion that closes the awaited run (`beforeCompletion`), or else after the wait
+    /// (`endAwait`). A failed unlock or lock sets `time_lock_lost` and returns
+    /// `error.TimeLockLost` in place of the wait's outcome: neither call is retried, since the
+    /// server counts them and a failed call may still have reached it. A failed unlock counts
+    /// as lost even when it failed before sending, as its delivery can't be told apart. A
+    /// cancel that the unlock or the wait consumed is re-armed before `error.TimeLockLost` is
+    /// returned, so the caller's next cancellation point still returns `error.Canceled`.
     fn unlockedWait(
         env: *WorkflowEnvironment,
         comptime Result: type,
@@ -1017,37 +1162,181 @@ pub const WorkflowEnvironment = struct {
         options: client_mod.WorkflowRun(Result).GetOptions,
         arena: Allocator,
     ) error{TimeLockLost}!(client_mod.ResultError!Result) {
-        _ = env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, arena) catch |err| {
-            env.time_lock_lost = true;
-            logTimeLockLost("UnlockTimeSkipping", err);
-            // The cancel this consumed is the caller's: re-arm it, as TimeLockLost replaces it.
-            if (err == error.Canceled) env.io.recancel();
-            return error.TimeLockLost;
-        };
+        var awaiting: TimeLock.Await = .{ .workflow_id = run.id, .run_id = if (options.follow_runs) null else run.run_id };
+        try env.beginAwait(&awaiting, run.run_id);
         const result = run.getWithOptions(arena, options);
-        // Blocked: a cancellation (one that also ended the wait above) must not stop the
-        // re-lock, which would leave time skipping.
-        const prev = env.io.swapCancelProtection(.blocked);
-        defer _ = env.io.swapCancelProtection(prev);
-        const locked = if (builtin.is_test and takeRelockFailure())
-            error.RpcFailed
-        else
-            env.testService(ts.LockTimeSkippingResponse, "LockTimeSkipping", ts.LockTimeSkippingRequest{}, arena);
-        _ = locked catch |err| {
-            env.time_lock_lost = true;
-            logTimeLockLost("LockTimeSkipping", err);
-            // The re-lock can't be canceled (protection is blocked), but a canceled wait
-            // consumed the caller's cancel: re-arm it, as TimeLockLost replaces it. The
-            // deferred swap restores protection, so the caller's next cancellation point
-            // sees it.
+        env.endAwait(&awaiting) catch |err| {
+            // A canceled wait consumed the caller's cancel: re-arm it, as TimeLockLost
+            // replaces it.
             if (result) |_| {} else |wait_err| if (wait_err == error.Canceled) env.io.recancel();
-            return error.TimeLockLost;
+            return err;
         };
         return result;
     }
 
-    /// `error.TimeLockLost` once `getResult` has lost the time lock (`time_lock_lost`).
-    fn checkTimeLock(env: *const WorkflowEnvironment) error{TimeLockLost}!void {
+    /// Adds `a` to the awaits in progress; the first open one unlocks time skipping. On a
+    /// failed unlock, `a` is removed again and the environment's time lock is lost.
+    fn beginAwait(env: *WorkflowEnvironment, a: *TimeLock.Await, handle_run_id: []const u8) error{TimeLockLost}!void {
+        const tl = &env.time_lock;
+        tl.mutex.lockUncancelable(env.io);
+        defer tl.mutex.unlock(env.io);
+        if (env.time_lock_lost) return error.TimeLockLost;
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        // Time is locked, and the worker's hook waits for the mutex, so a run that is open
+        // here closes only after the await is in place to settle it.
+        if (tl.open == 0) {
+            // The worker sent the run's closing completion while time was locked, which the
+            // server may still turn down: the await starts settled on that run, so a later
+            // completion of the run that leaves it open reopens it and unlocks time, as for
+            // an await the hook settled. Out of memory unlocks time for the wait instead.
+            if (tl.sawClose(a, handle_run_id)) if (env.gpa.dupe(u8, handle_run_id)) |settled| {
+                a.settled_run = settled;
+                tl.awaits.append(&a.node);
+                return;
+            } else |_| {};
+            // The server reports it closed, which is final: nothing of the run can reopen it.
+            if (env.awaitedClosed(a, handle_run_id, scratch.allocator())) {
+                a.locked_read = true;
+                return;
+            }
+        }
+        tl.awaits.append(&a.node);
+        tl.open += 1;
+        if (tl.open > 1) return;
+        _ = env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, scratch.allocator()) catch |err| {
+            env.time_lock_lost = true;
+            logTimeLockLost("UnlockTimeSkipping", err);
+            tl.awaits.remove(&a.node);
+            tl.open -= 1;
+            // The cancel this consumed is the caller's: re-arm it, as TimeLockLost replaces it.
+            if (err == error.Canceled) env.io.recancel();
+            return error.TimeLockLost;
+        };
+    }
+
+    /// Removes `a` from the awaits in progress. An await the worker settled leaves the lock
+    /// to the worker, which took it before the run's closing completion; otherwise the last
+    /// open await locks time skipping again. Runs even when the task is canceled. Returns
+    /// `error.TimeLockLost` once the environment's time lock is lost, by this call or another.
+    fn endAwait(env: *WorkflowEnvironment, a: *TimeLock.Await) error{TimeLockLost}!void {
+        if (a.locked_read) return env.checkTimeLock();
+        // Blocked: a cancellation (one that also ended the wait) must not stop the lock,
+        // which would leave time skipping.
+        const prev = env.io.swapCancelProtection(.blocked);
+        defer _ = env.io.swapCancelProtection(prev);
+        const tl = &env.time_lock;
+        tl.mutex.lockUncancelable(env.io);
+        defer tl.mutex.unlock(env.io);
+        tl.awaits.remove(&a.node);
+        if (a.settled_run) |settled| {
+            env.gpa.free(settled);
+            a.settled_run = null;
+        } else {
+            tl.open -= 1;
+            if (tl.open == 0 and !env.time_lock_lost) env.lockServer();
+        }
+        if (env.time_lock_lost) return error.TimeLockLost;
+    }
+
+    /// Whether what `a` waits for has closed already, from the server's status of run
+    /// `handle_run_id`, the run the wait begins at: for a pinned await, any close of it; for
+    /// one that follows runs, only a close that ends every chain, terminated or canceled. A
+    /// run that completed, failed, timed out or continued as new may be followed by a cron,
+    /// retry or continue-as-new run, which then needs time to skip. Asked with cancel
+    /// protection blocked and without logging; a failed call counts as open, so the wait
+    /// unlocks time as it would otherwise.
+    fn awaitedClosed(env: *WorkflowEnvironment, a: *const TimeLock.Await, handle_run_id: []const u8, arena: Allocator) bool {
+        const prev = env.io.swapCancelProtection(.blocked);
+        defer _ = env.io.swapCancelProtection(prev);
+        const wfs = proto.temporal.api.workflowservice.v1;
+        const response = testing_ns.serviceCallLogged(&env.client, .workflow, wfs.DescribeWorkflowExecutionResponse, "DescribeWorkflowExecution", wfs.DescribeWorkflowExecutionRequest{
+            .namespace = env.client.namespace,
+            .execution = .{ .workflow_id = a.workflow_id, .run_id = a.run_id orelse handle_run_id },
+        }, arena, null, true) catch return false;
+        const info = response.workflow_execution_info orelse return false;
+        if (a.run_id == null) return switch (info.status) {
+            .WORKFLOW_EXECUTION_STATUS_TERMINATED, .WORKFLOW_EXECUTION_STATUS_CANCELED => true,
+            else => false,
+        };
+        return switch (info.status) {
+            .WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, .WORKFLOW_EXECUTION_STATUS_RUNNING, .WORKFLOW_EXECUTION_STATUS_PAUSED => false,
+            else => true,
+        };
+    }
+
+    /// The environment worker's `worker.WorkflowCompletionHook`: before a completion of run
+    /// `run_id` is sent, settles the awaits it closes, or reopens those a closing completion
+    /// of the same run settled when the run went on after all, and takes or gives back the
+    /// server's time lock when that brings `open` to 0 or away from it. So time can't skip
+    /// between an awaited run's close and its result being read.
+    fn beforeCompletion(ctx: *anyopaque, run_id: []const u8, closing: ?worker_mod.WorkflowCompletionHook.Closing) void {
+        const env: *WorkflowEnvironment = @ptrCast(@alignCast(ctx));
+        const prev = env.io.swapCancelProtection(.blocked);
+        defer _ = env.io.swapCancelProtection(prev);
+        const tl = &env.time_lock;
+        tl.mutex.lockUncancelable(env.io);
+        defer tl.mutex.unlock(env.io);
+        if (env.time_lock_lost) return;
+        const was_open = tl.open;
+        if (closing) |c| tl.remember(env.gpa, run_id, c) else tl.forget(env.gpa, run_id);
+        var node = tl.awaits.first;
+        while (node) |n| : (node = n.next) {
+            const a = TimeLock.Await.fromNode(n);
+            // An await stays settled only while its settled run's latest completion closes it
+            // in a way that ends what it waits for: any other completion of that run, closing
+            // or not (a continue-as-new after a close the server turned down), reopens it.
+            const matching = if (closing) |c| a.matches(run_id, c) else false;
+            if (a.settled_run) |settled| {
+                if (matching or !std.mem.eql(u8, settled, run_id)) continue;
+                env.gpa.free(settled);
+                a.settled_run = null;
+                tl.open += 1;
+            } else if (matching) {
+                // Out of memory leaves the await open: getResult locks after the read.
+                a.settled_run = env.gpa.dupe(u8, run_id) catch continue;
+                tl.open -= 1;
+            }
+        }
+        if (was_open > 0 and tl.open == 0) {
+            env.lockServer();
+        } else if (was_open == 0 and tl.open > 0) {
+            _ = env.unlockServer();
+        }
+    }
+
+    /// Sends LockTimeSkipping, once. On failure the time lock is lost: sets `time_lock_lost`
+    /// and logs it. Called with `time_lock.mutex` held.
+    fn lockServer(env: *WorkflowEnvironment) void {
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        const locked = if (builtin.is_test and takeRelockFailure())
+            error.RpcFailed
+        else
+            env.testService(ts.LockTimeSkippingResponse, "LockTimeSkipping", ts.LockTimeSkippingRequest{}, scratch.allocator());
+        _ = locked catch |err| {
+            env.time_lock_lost = true;
+            logTimeLockLost("LockTimeSkipping", err);
+        };
+    }
+
+    /// Sends UnlockTimeSkipping, once. On failure the time lock is lost: sets
+    /// `time_lock_lost`, logs it and returns false. Called with `time_lock.mutex` held.
+    fn unlockServer(env: *WorkflowEnvironment) bool {
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        _ = env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, scratch.allocator()) catch |err| {
+            env.time_lock_lost = true;
+            logTimeLockLost("UnlockTimeSkipping", err);
+            return false;
+        };
+        return true;
+    }
+
+    /// `error.TimeLockLost` once the environment has lost the time lock (`time_lock_lost`).
+    fn checkTimeLock(env: *WorkflowEnvironment) error{TimeLockLost}!void {
+        env.time_lock.mutex.lockUncancelable(env.io);
+        defer env.time_lock.mutex.unlock(env.io);
         if (env.time_lock_lost) return error.TimeLockLost;
     }
 
@@ -1203,9 +1492,10 @@ pub const WorkflowEnvironment = struct {
     }
 
     /// The server's current time: skipped time included on the time-skipping server, the
-    /// wall clock on the dev server. After `getResult` on the time-skipping server it is only
-    /// no earlier than the run's close, since time may skip on to a pending timer first, even
-    /// a canceled one of the closed run itself; `getResult` says how to get the close time.
+    /// wall clock on the dev server. After `getResult` on the time-skipping server it is the
+    /// run's close time plus the real time the read took when the environment's worker closed
+    /// the run; in the cases `getResult` lists it is only no earlier than the close, since
+    /// time may skip on to a pending timer first, even a canceled one of the closed run itself.
     pub fn now(env: *WorkflowEnvironment) !Io.Timestamp {
         try env.checkTimeLock();
         switch (env.server) {
@@ -10305,7 +10595,74 @@ test "time-skipping WorkflowEnvironment: a cron child is still pending when its 
     try testing.expect(try env.executeWorkflow(ChildFixtures.CronParent, .{}, arena.allocator(), null));
 }
 
-test "time-skipping WorkflowEnvironment: a cron child keeps running after its parent closes" {
+/// A cron parent's child runs, counted by when the server scheduled each its first workflow
+/// task: at or before the parent's close, and after it.
+const CronChildRuns = struct {
+    before: usize = 0,
+    after: usize = 0,
+    child_id: []const u8,
+
+    /// Counts the runs of the cron child of the closed run `parent`. Each cron run of the
+    /// child is created when the one before it closes and waits for its schedule time; it
+    /// ran if the server scheduled it a workflow task.
+    fn count(env: *WorkflowEnvironment, a: Allocator, parent: *const client_mod.WorkflowRun(bool)) !CronChildRuns {
+        const parent_history = try env.client.fetchHistory(a, parent.id, parent.run_id);
+        const parent_events = parent_history.events.items;
+        const closed_at = RetryDelayFixtures.nanos(parent_events[parent_events.len - 1].event_time);
+        var child: ?proto.temporal.api.common.v1.WorkflowExecution = null;
+        for (parent_events) |event| switch (event.attributes orelse continue) {
+            .child_workflow_execution_started_event_attributes => |attrs| child = attrs.workflow_execution,
+            else => {},
+        };
+        var runs: CronChildRuns = .{ .child_id = (child orelse return error.TestUnexpectedResult).workflow_id };
+        var run_id = child.?.run_id;
+        var n: usize = 0;
+        // Time is locked, so the chain is finite; the guard only stops a server that loops.
+        while (run_id.len > 0) : (n += 1) {
+            if (n == 1000) return error.TestUnexpectedResult;
+            var first_task: ?i96 = null;
+            var next: []const u8 = "";
+            for ((try env.client.fetchHistory(a, runs.child_id, run_id)).events.items) |event| switch (event.attributes orelse continue) {
+                .workflow_task_scheduled_event_attributes => {
+                    if (first_task == null) first_task = RetryDelayFixtures.nanos(event.event_time);
+                },
+                .workflow_execution_completed_event_attributes => |attrs| next = attrs.new_execution_run_id,
+                .workflow_execution_continued_as_new_event_attributes => |attrs| next = attrs.new_execution_run_id,
+                else => {},
+            };
+            if (first_task) |at| {
+                if (at <= closed_at) runs.before += 1 else runs.after += 1;
+            }
+            run_id = next;
+        }
+        return runs;
+    }
+
+    /// Skips to half past the hour, so neither a parent's start nor its close two hours later
+    /// falls near the child's hourly schedule times.
+    fn skipToHalfPast(env: *WorkflowEnvironment) !void {
+        const ns_per_hour: i96 = std.time.ns_per_hour;
+        const now = (try env.now()).nanoseconds;
+        try env.sleep(.fromNanoseconds(@mod(@divFloor(ns_per_hour, 2) - now, ns_per_hour)));
+    }
+
+    /// Checks that the child of `parent` ran exactly up to its parent's close: the
+    /// time-skipping server runs the first at once, so starting at half past the hour the
+    /// parent's two hours cover that run and two hourly ones. The worker took the time lock
+    /// before it completed the parent, so no schedule time fell due after the close. The
+    /// server applies no parent-close policy, so the child is still running.
+    fn expectNoneAfterClose(env: *WorkflowEnvironment, a: Allocator, parent: *const client_mod.WorkflowRun(bool), watch: *RunWatch) !void {
+        const runs = try count(env, a, parent);
+        try testing.expectEqual(3, runs.before);
+        try testing.expectEqual(0, runs.after);
+        // The dev server would have ended the child.
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, runs.child_id, "")).status);
+        // The worker started the parent and the child's three runs live, and nothing else.
+        try testing.expectEqual(4, watch.count(false));
+    }
+};
+
+test "time-skipping WorkflowEnvironment: a cron child has no run after its awaited parent closes" {
     var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
     defer watch.deinit();
     const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
@@ -10317,63 +10674,60 @@ test "time-skipping WorkflowEnvironment: a cron child keeps running after its pa
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Skip to half past the hour, so neither the parent's start nor its close two hours later
-    // falls near the child's hourly schedule times.
-    const ns_per_hour: i96 = std.time.ns_per_hour;
-    const now = (try env.now()).nanoseconds;
-    try env.sleep(.fromNanoseconds(@mod(@divFloor(ns_per_hour, 2) - now, ns_per_hour)));
-
+    try CronChildRuns.skipToHalfPast(env);
     var parent = try env.startWorkflow(ChildFixtures.CronParent, .{}, .{});
     defer parent.deinit();
     try testing.expect(try env.getResult(ChildFixtures.CronParent, &parent, a, null));
+    try CronChildRuns.expectNoneAfterClose(env, a, &parent, &watch);
+}
 
-    // The server's record of the parent: when it closed, and its cron child's first run.
-    const parent_history = try env.client.fetchHistory(a, parent.id, parent.run_id);
-    const parent_events = parent_history.events.items;
-    const closed_at = RetryDelayFixtures.nanos(parent_events[parent_events.len - 1].event_time);
-    var child: ?proto.temporal.api.common.v1.WorkflowExecution = null;
-    for (parent_events) |event| switch (event.attributes orelse continue) {
-        .child_workflow_execution_started_event_attributes => |attrs| child = attrs.workflow_execution,
-        else => {},
-    };
-    const child_id = (child orelse return error.TestUnexpectedResult).workflow_id;
+/// A client interceptor that holds each read of a run's close event for `delay` before
+/// handing it on, as a slow interceptor or codec would.
+const SlowCloseRead = struct {
+    io: Io,
+    delay: Io.Duration = .fromSeconds(2),
+    held: std.atomic.Value(u32) = .init(0),
 
-    // Each cron run of the child is created when the one before it closes and waits for its
-    // schedule time; it ran if the server scheduled it a workflow task. The time-skipping
-    // server runs the first at once, so starting at half past the hour the parent's two hours
-    // cover that run and two hourly ones. Runs after the close are ones the server may start
-    // between the close and the re-lock in `getResult`, firing one or more pending timers:
-    // as many schedule times as fall due before the re-lock arrives, so they are not
-    // counted. The server applies no parent-close policy, so the child keeps running.
-    var before: usize = 0;
-    var run_id = child.?.run_id;
-    var runs: usize = 0;
-    // Time is locked again, so the chain is finite; the guard only stops a server that loops.
-    while (run_id.len > 0) : (runs += 1) {
-        if (runs == 1000) return error.TestUnexpectedResult;
-        var first_task: ?i96 = null;
-        var next: []const u8 = "";
-        for ((try env.client.fetchHistory(a, child_id, run_id)).events.items) |event| switch (event.attributes orelse continue) {
-            .workflow_task_scheduled_event_attributes => {
-                if (first_task == null) first_task = RetryDelayFixtures.nanos(event.event_time);
-            },
-            .workflow_execution_completed_event_attributes => |attrs| next = attrs.new_execution_run_id,
-            .workflow_execution_continued_as_new_event_attributes => |attrs| next = attrs.new_execution_run_id,
-            else => {},
-        };
-        if (first_task) |at| {
-            if (at <= closed_at) before += 1;
-        }
-        run_id = next;
+    const wfs = proto.temporal.api.workflowservice.v1;
+
+    pub fn call(s: *SlowCloseRead, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+        try next.call(input);
+        const request = input.request(wfs.GetWorkflowExecutionHistoryRequest) orelse return;
+        if (request.history_event_filter_type != .HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT) return;
+        const history = input.response(wfs.GetWorkflowExecutionHistoryResponse).?.history orelse return;
+        if (history.events.items.len == 0) return;
+        _ = s.held.fetchAdd(1, .monotonic);
+        try s.io.sleep(s.delay, .awake);
     }
-    try testing.expectEqual(3, before);
+};
 
-    // The time-skipping server applies no parent-close policy: the child's latest run is still
-    // open after its parent closed. The dev server would have ended it.
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, child_id, "")).status);
+test "time-skipping WorkflowEnvironment: a cron child has no run after its parent closes, however slowly the close is read" {
+    var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watch.deinit();
+    const worker_interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
+    var slow: SlowCloseRead = .{ .io = testing.io };
+    const client_interceptors = [_]interceptor.Client{interceptor.Client.from(SlowCloseRead, &slow)};
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{
+        .worker_interceptors = &worker_interceptors,
+        .interceptors = &client_interceptors,
+    });
+    defer env.deinit();
+    try env.registerWorkflow(ChildFixtures.CronParent);
+    try env.registerWorkflow(ChildFixtures.CronChild);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
-    // The worker started the parent and the child's three runs live, and any later ones.
-    try testing.expect(watch.count(false) >= 4);
+    try CronChildRuns.skipToHalfPast(env);
+    // The parent's close is read only after a hold of real time. Were time skipping while
+    // the close is read, the server would skip on to the child's next schedule time, and
+    // to as many after it as fall due in the hold: none may run.
+    const parent_id = "slow-close-read-parent";
+    try testing.expect(try env.executeWorkflowWithOptions(ChildFixtures.CronParent, .{ .id = parent_id }, .{}, a, null));
+    try testing.expect(slow.held.load(.monotonic) >= 1);
+    var parent = try env.client.getWorkflow(bool, parent_id, try env.client.latestRunId(a, parent_id));
+    defer parent.deinit();
+    try CronChildRuns.expectNoneAfterClose(env, a, &parent, &watch);
 }
 
 test "replay runs a workflow under its real workflow ID" {
@@ -12016,6 +12370,458 @@ test "WorkflowEnvironment.getResult re-arms a cancel it consumed when it loses t
     try testing.expectError(error.Canceled, seen.after);
 }
 
+const TimeLockFixtures = struct {
+    /// Sleeps an hour, then fails without retries.
+    fn hourThenFail(ctx: *workflow.Context) !void {
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
+        return ctx.fail(.{ .message = "an hour was enough", .non_retryable = true });
+    }
+    const HourThenFail = workflow.Def("HourThenFail", hourThenFail);
+
+    /// Sleeps ten years: started with a shorter run timeout, it times out.
+    fn decade(ctx: *workflow.Context) !void {
+        try ctx.io().sleep(.fromSeconds(10 * 365 * std.time.s_per_day), .awake);
+    }
+    const Decade = workflow.Def("Decade", decade);
+
+    /// Sleeps a day; canceled, it sleeps an hour more and then ends canceled.
+    fn canceledAfterHour(ctx: *workflow.Context) !void {
+        ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake) catch |err| switch (err) {
+            error.Canceled => {
+                try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
+                return error.Canceled;
+            },
+        };
+    }
+    const CanceledAfterHour = workflow.Def("CanceledAfterHour", canceledAfterHour);
+
+    /// Fails at once; started with a retry policy, the server retries it.
+    fn failNow(ctx: *workflow.Context) !void {
+        return ctx.fail(.{ .message = "not this time" });
+    }
+    const FailNow = workflow.Def("FailNow", failNow);
+
+    /// One event per held run, as `Io.Event` can't be reset while a wait may be pending.
+    var started: [2]Io.Event = @splat(.unset);
+    var release: [2]Io.Event = @splat(.unset);
+
+    /// Sleeps a day, which passes only while time skipping is unlocked, then runs `Hold`
+    /// with `i`.
+    fn dayThenHold(ctx: *workflow.Context, i: u32) !void {
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake);
+        try ctx.executeLocalActivity(Hold, .{ .start_to_close_timeout = .fromSeconds(600) }, .{i}).get();
+    }
+    const DayThenHold = workflow.Def("TimeLockDayThenHold", dayThenHold);
+
+    /// Sets `started[i]`, then waits for `release[i]`. The workflow task stays open while it
+    /// runs, which keeps the server from skipping time, so the run stays open.
+    fn hold(ctx: *activity.Context, i: u32) !void {
+        started[i].set(ctx.io());
+        release[i].wait(ctx.io()) catch {};
+    }
+    const Hold = activity.Def("TimeLockHold", hold);
+
+    /// Runs `Hold` with `i` at once.
+    fn holdNow(ctx: *workflow.Context, i: u32) !void {
+        try ctx.executeLocalActivity(Hold, .{ .start_to_close_timeout = .fromSeconds(600) }, .{i}).get();
+    }
+    const HoldNow = workflow.Def("TimeLockHoldNow", holdNow);
+
+    /// Waits for `run` through `getResult`.
+    fn awaitDecade(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun(void), arena: Allocator) anyerror!void {
+        return env.getResult(Decade, run, arena, null);
+    }
+
+    /// Waits for `run` through `getResult`.
+    fn awaitHeld(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun(void), arena: Allocator) anyerror!void {
+        return env.getResult(DayThenHold, run, arena, null);
+    }
+
+    /// A bound on real time for a wait that time skipping makes short and a stuck time lock
+    /// makes a day long.
+    const bound: Io.Duration = .fromSeconds(60);
+
+    /// Runs `getResult` on `run` in `out`, then sets `done`.
+    fn awaitDay(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun([]const u8), arena: Allocator, out: *anyerror![]const u8, done: *Io.Event) void {
+        out.* = env.getResult(TimeSkippingFixtures.DayLater, run, arena, null);
+        done.set(testing.io);
+    }
+};
+
+/// Checks that the environment's share of the time-skipping server's lock count is back to
+/// one lock: no await is open; time doesn't skip while no result is awaited (not too low,
+/// as in "time-skipping WorkflowEnvironment keeps time locked until a result is awaited");
+/// and the one unlock of a later `getResult` lets a day-long run finish within
+/// `TimeLockFixtures.bound` (not too high). `DayLater` must be registered.
+fn expectTimeLockBalanced(env: *WorkflowEnvironment) !void {
+    try testing.expect(!env.time_lock_lost);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    try testing.expect(env.time_lock.awaits.first == null);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = try env.now();
+    var run = try env.startWorkflow(TimeSkippingFixtures.DayLater, .{ .task_queue = "" }, .{"balanced"});
+    defer run.deinit();
+    const wait: Wait = .begin(.fromMilliseconds(20));
+    while (true) {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const history = try env.client.fetchHistory(scratch.allocator(), run.id, run.run_id);
+        var started = false;
+        for (history.events.items) |event| switch (event.attributes orelse continue) {
+            .timer_started_event_attributes => started = true,
+            .timer_fired_event_attributes => return error.TestUnexpectedResult,
+            else => {},
+        };
+        if (started) break;
+        try wait.again("workflow {s} run {s} to start a timer", .{ run.id, run.run_id });
+    }
+    try testing.expect(start.durationTo(try env.now()).nanoseconds < std.time.ns_per_hour);
+
+    var result: anyerror![]const u8 = error.TestUnexpectedResult;
+    var done: Io.Event = .unset;
+    var waiting = try testing.io.concurrent(TimeLockFixtures.awaitDay, .{ env, &run, a, &result, &done });
+    const finished = done.waitTimeout(testing.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } });
+    waiting.cancel(testing.io);
+    try finished;
+    try testing.expectEqualStrings("a day later, balanced", try result);
+    try testing.expect(!env.time_lock_lost);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+}
+
+test "time-skipping WorkflowEnvironment.getResult leaves the time lock balanced on every path" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(TimeSkippingFixtures.DayLater);
+    try env.registerWorkflow(TimeLockFixtures.HourThenFail);
+    try env.registerWorkflow(TimeLockFixtures.Decade);
+    try env.registerWorkflow(TimeLockFixtures.CanceledAfterHour);
+    try env.registerWorkflow(TimeLockFixtures.FailNow);
+    try env.registerWorkflow(ChainFixtures.SleepThenContinue);
+    try env.registerWorkflow(TimeLockFixtures.DayThenHold);
+    try env.registerWorkflow(TimeLockFixtures.HoldNow);
+    try env.registerActivity(TimeLockFixtures.Hold);
+    TimeLockFixtures.started = @splat(.unset);
+    TimeLockFixtures.release = @splat(.unset);
+    // Before the worker stops, so the activities end.
+    defer for (&TimeLockFixtures.release) |*r| r.set(testing.io);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Success: the worker locks before the closing completion.
+    try testing.expectEqualStrings("a day later, ok", try env.executeWorkflow(TimeSkippingFixtures.DayLater, .{"ok"}, a, null));
+    try expectTimeLockBalanced(env);
+
+    // A workflow failure.
+    var why: ?failure_mod.Failure = null;
+    try testing.expectError(error.WorkflowFailed, env.executeWorkflow(TimeLockFixtures.HourThenFail, .{}, a, &why));
+    try testing.expectEqualStrings("an hour was enough", why.?.message);
+    try expectTimeLockBalanced(env);
+
+    // A run timeout: the server closes the run, the worker sends nothing, getResult locks.
+    try testing.expectError(error.WorkflowTimedOut, env.executeWorkflowWithOptions(TimeLockFixtures.Decade, .{ .run_timeout = .fromSeconds(std.time.s_per_hour) }, .{}, a, null));
+    try expectTimeLockBalanced(env);
+
+    // Canceled by the workflow: a cancel request, then the worker sends
+    // cancel_workflow_execution an hour later.
+    {
+        var run = try env.startWorkflow(TimeLockFixtures.CanceledAfterHour, .{ .task_queue = "" }, .{});
+        defer run.deinit();
+        try env.client.cancelWorkflow(run.id, run.run_id, "stop");
+        try testing.expectError(error.WorkflowCanceled, env.getResult(TimeLockFixtures.CanceledAfterHour, &run, a, null));
+    }
+    try expectTimeLockBalanced(env);
+
+    // Continue-as-new, awaited without following runs: the pinned run's continue-as-new
+    // completion settles the await.
+    {
+        var run = try env.startWorkflow(ChainFixtures.SleepThenContinue, .{ .task_queue = "" }, .{ std.time.s_per_hour, false });
+        defer run.deinit();
+        try testing.expectError(error.WorkflowContinuedAsNew, env.getResultWithOptions(ChainFixtures.SleepThenContinue, &run, .{ .follow_runs = false }, a, null));
+    }
+    try expectTimeLockBalanced(env);
+
+    // A followed chain that fails with a retry policy: no completion settles it, so getResult
+    // locks after the read, and the retry's backoff still skips.
+    {
+        const wall_start = Io.Timestamp.now(testing.io, .awake);
+        const policy: workflow.RetryPolicy = .{ .initial_interval = .fromSeconds(std.time.s_per_hour), .backoff_coefficient = 1, .maximum_attempts = 2 };
+        try testing.expectError(error.WorkflowFailed, env.executeWorkflowWithOptions(TimeLockFixtures.FailNow, .{ .retry_policy = policy }, .{}, a, null));
+        try testing.expect(wall_start.durationTo(Io.Timestamp.now(testing.io, .awake)).nanoseconds < TimeLockFixtures.bound.nanoseconds);
+    }
+    try expectTimeLockBalanced(env);
+
+    // getResult's own task canceled during the await: the run stays open (its local
+    // activity holds the workflow task, and the server doesn't skip time while one is open),
+    // so nothing settles the await and getResult locks after it.
+    {
+        var run = try env.startWorkflow(TimeLockFixtures.DayThenHold, .{ .task_queue = "" }, .{@as(u32, 0)});
+        defer run.deinit();
+        var waiting = try testing.io.concurrent(TimeLockFixtures.awaitHeld, .{ env, &run, a });
+        const began = TimeLockFixtures.started[0].waitTimeout(testing.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } });
+        const result = waiting.cancel(testing.io);
+        TimeLockFixtures.release[0].set(testing.io);
+        try began;
+        try testing.expectError(error.Canceled, result);
+        try env.getResult(TimeLockFixtures.DayThenHold, &run, a, null);
+    }
+    try expectTimeLockBalanced(env);
+
+    // Terminated during the await. Another run's open workflow task keeps time from
+    // skipping, so the awaited run's ten-year timer can't end it first. (A run terminated
+    // while its own workflow task is open leaves time locked on test server v1.41.1, whoever
+    // awaits it, so the run is terminated only once its first task is done.)
+    {
+        var holder = try env.startWorkflow(TimeLockFixtures.HoldNow, .{ .task_queue = "" }, .{@as(u32, 1)});
+        defer holder.deinit();
+        // Released before the holder's result is read, and before the worker stops.
+        defer TimeLockFixtures.release[1].set(testing.io);
+        try TimeLockFixtures.started[1].waitTimeout(testing.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } });
+        var run = try env.startWorkflow(TimeLockFixtures.Decade, .{ .task_queue = "" }, .{});
+        defer run.deinit();
+        // Its first workflow task is done once its timer has started.
+        const task_done: Wait = .begin(.fromMilliseconds(20));
+        while (true) {
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const history = try env.client.fetchHistory(scratch.allocator(), run.id, run.run_id);
+            const started = for (history.events.items) |event| {
+                if (event.attributes) |attrs| if (attrs == .timer_started_event_attributes) break true;
+            } else false;
+            if (started) break;
+            try task_done.again("workflow {s} run {s} to start a timer", .{ run.id, run.run_id });
+        }
+        var waiting = try testing.io.concurrent(TimeLockFixtures.awaitDecade, .{ env, &run, a });
+        // The await is in progress once it has unlocked time.
+        const in_wait: Wait = .begin(.fromMilliseconds(10));
+        while (blk: {
+            env.time_lock.mutex.lockUncancelable(testing.io);
+            defer env.time_lock.mutex.unlock(testing.io);
+            break :blk env.time_lock.open == 0;
+        }) in_wait.again("getResult to begin its await", .{}) catch |err| {
+            _ = waiting.cancel(testing.io) catch {};
+            return err;
+        };
+        env.client.terminateWorkflow(run.id, run.run_id, "test") catch |err| {
+            _ = waiting.cancel(testing.io) catch {};
+            return err;
+        };
+        try testing.expectError(error.WorkflowTerminated, waiting.await(testing.io));
+        TimeLockFixtures.release[1].set(testing.io);
+        try env.getResult(TimeLockFixtures.HoldNow, &holder, a, null);
+    }
+    try expectTimeLockBalanced(env);
+}
+
+const ContinuedFixtures = struct {
+    /// Continues as new at once; the next run sleeps an hour and returns.
+    fn continueThenHour(ctx: *workflow.Context, continued: bool) ![]const u8 {
+        if (!continued) return ctx.continueAsNew(ContinueThenHour, .{}, .{true});
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
+        return "an hour later";
+    }
+    const ContinueThenHour = workflow.Def("ContinueThenHour", continueThenHour);
+
+    fn awaitRun(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun([]const u8), arena: Allocator, out: *anyerror![]const u8, done: *Io.Event) void {
+        out.* = env.getResult(ContinueThenHour, run, arena, null);
+        done.set(testing.io);
+    }
+};
+
+test "time-skipping WorkflowEnvironment.getResult unlocks time for a chain whose run continued as new before the call" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ContinuedFixtures.ContinueThenHour);
+    try env.registerWorkflow(TimeSkippingFixtures.DayLater);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The first run continues as new while time is locked, before getResult is called; the
+    // handle still names it. A closed run that continued as new doesn't end the chain the
+    // call follows, so time must skip for the next run's hour.
+    var run = try env.startWorkflow(ContinuedFixtures.ContinueThenHour, .{ .task_queue = "" }, .{false});
+    defer run.deinit();
+    const first_run = try a.dupe(u8, run.run_id);
+    const continued: Wait = .begin(.fromMilliseconds(20));
+    while ((try env.client.describeWorkflow(a, run.id, first_run)).status != .continued_as_new)
+        try continued.again("workflow {s} to continue as new", .{run.id});
+
+    var result: anyerror![]const u8 = error.TestUnexpectedResult;
+    var done: Io.Event = .unset;
+    var waiting = try testing.io.concurrent(ContinuedFixtures.awaitRun, .{ env, &run, a, &result, &done });
+    const finished = done.waitTimeout(testing.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } });
+    waiting.cancel(testing.io);
+    try finished;
+    try testing.expectEqualStrings("an hour later", try result);
+    try expectTimeLockBalanced(env);
+}
+
+test "time-skipping WorkflowEnvironment reopens an await whose run goes on after its closing completion" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(TimeSkippingFixtures.DayLater);
+    const Closing = worker_mod.WorkflowCompletionHook.Closing;
+    const completed: Closing = .{ .workflow_id = "wf", .command = .completed, .cron = false, .retries = false };
+
+    // The run's closing completion locks time; the task fails (the server rejected it), the
+    // run's next completion leaves it open, which unlocks time again; the await ends and
+    // locks it.
+    var awaiting: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&awaiting, "run-1");
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    WorkflowEnvironment.beforeCompletion(env, "run-1", completed);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    try testing.expectEqualStrings("run-1", awaiting.settled_run.?);
+    // Another closing completion of the run finds the await settled already.
+    WorkflowEnvironment.beforeCompletion(env, "run-1", completed);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    // Another run's, or a non-closing one of another run, changes nothing.
+    WorkflowEnvironment.beforeCompletion(env, "run-2", null);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    WorkflowEnvironment.beforeCompletion(env, "run-1", null);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try testing.expectEqual(null, awaiting.settled_run);
+    try env.endAwait(&awaiting);
+    try expectTimeLockBalanced(env);
+
+    // Settled and never reopened: the await's end sends nothing, the worker's lock stands.
+    try env.beginAwait(&awaiting, "run-3");
+    WorkflowEnvironment.beforeCompletion(env, "run-3", completed);
+    try env.endAwait(&awaiting);
+    try expectTimeLockBalanced(env);
+
+    // A run that sent its closing completion while time was locked, before the await began:
+    // the await reads it without unlocking time, even though the server doesn't know the
+    // run ("wf" doesn't exist). Once the run goes on, an await of it unlocks time again.
+    WorkflowEnvironment.beforeCompletion(env, "run-6", completed);
+    var after_close: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&after_close, "run-6");
+    try testing.expectEqualStrings("run-6", after_close.settled_run.?);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    try env.endAwait(&after_close);
+    // The server turned that close down and the run went on: its next completion reopens
+    // the await, which unlocks time, and the await's end locks it again.
+    try env.beginAwait(&after_close, "run-6");
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    WorkflowEnvironment.beforeCompletion(env, "run-6", null);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try testing.expectEqual(null, after_close.settled_run);
+    try env.endAwait(&after_close);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    // Closed again: a new await of it starts settled once more.
+    WorkflowEnvironment.beforeCompletion(env, "run-6", completed);
+    try env.beginAwait(&after_close, "run-6");
+    try testing.expectEqualStrings("run-6", after_close.settled_run.?);
+    try env.endAwait(&after_close);
+    // Only the run the await begins at counts.
+    var other_run: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&other_run, "run-7");
+    try testing.expect(!other_run.locked_read);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try env.endAwait(&other_run);
+    WorkflowEnvironment.beforeCompletion(env, "run-6", null);
+    for (env.time_lock.closed.items) |c| try testing.expect(!std.mem.eql(u8, c.run_id, "run-6"));
+    var went_on: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&went_on, "run-6");
+    try testing.expect(!went_on.locked_read);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try env.endAwait(&went_on);
+    try expectTimeLockBalanced(env);
+
+    // A second await of a run, begun after the run's close settled the first but before the
+    // server reports it closed, starts settled too: time stays locked.
+    var first: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&first, "run-8");
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    WorkflowEnvironment.beforeCompletion(env, "run-8", completed);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    var second: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&second, "run-8");
+    try testing.expectEqualStrings("run-8", second.settled_run.?);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    try env.endAwait(&second);
+    try env.endAwait(&first);
+    try expectTimeLockBalanced(env);
+
+    // A close the server turned down, then a continue-as-new of the same run: the followed
+    // await the first close settled reopens, and time unlocks for the next run.
+    const continued: Closing = .{ .workflow_id = "wf", .command = .continued_as_new, .cron = false, .retries = false };
+    var followed: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&followed, "run-10");
+    WorkflowEnvironment.beforeCompletion(env, "run-10", completed);
+    try testing.expectEqual(@as(usize, 0), env.time_lock.open);
+    WorkflowEnvironment.beforeCompletion(env, "run-10", continued);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try testing.expectEqual(null, followed.settled_run);
+    try env.endAwait(&followed);
+    try expectTimeLockBalanced(env);
+
+    // The same before any await began: the remembered close is replaced, so a followed
+    // await of the run doesn't start settled, and unlocks time.
+    WorkflowEnvironment.beforeCompletion(env, "run-11", completed);
+    WorkflowEnvironment.beforeCompletion(env, "run-11", continued);
+    var late: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = null };
+    try env.beginAwait(&late, "run-11");
+    try testing.expectEqual(null, late.settled_run);
+    try testing.expectEqual(@as(usize, 1), env.time_lock.open);
+    try env.endAwait(&late);
+    try expectTimeLockBalanced(env);
+
+    // A followed chain doesn't end on a cron run's completion, a retried run's failure or a
+    // continue-as-new; a pinned run ends on any closing command, but only its own.
+    const pinned: WorkflowEnvironment.TimeLock.Await = .{ .workflow_id = "wf", .run_id = "run-4" };
+    const not_final = [_]Closing{
+        .{ .workflow_id = "wf", .command = .completed, .cron = true, .retries = false },
+        .{ .workflow_id = "wf", .command = .failed, .cron = false, .retries = true },
+        .{ .workflow_id = "wf", .command = .continued_as_new, .cron = false, .retries = false },
+        .{ .workflow_id = "other", .command = .canceled, .cron = false, .retries = false },
+    };
+    for (not_final) |c| try testing.expect(!awaiting.matches("run-4", c));
+    try testing.expect(awaiting.matches("run-4", .{ .workflow_id = "wf", .command = .canceled, .cron = true, .retries = true }));
+    try testing.expect(pinned.matches("run-4", not_final[2]));
+    try testing.expect(!pinned.matches("run-5", completed));
+}
+
+test "time-skipping WorkflowEnvironment awaits two runs of different lengths from two tasks at once" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(TimeSkippingFixtures.DayLater);
+    try env.registerWorkflow(Fixtures.Sleeper);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var other_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer other_arena.deinit();
+
+    var short = try env.startWorkflow(Fixtures.Sleeper, .{ .task_queue = "" }, .{2 * std.time.s_per_hour});
+    defer short.deinit();
+    var long = try env.startWorkflow(TimeSkippingFixtures.DayLater, .{ .task_queue = "" }, .{"long"});
+    defer long.deinit();
+
+    const Both = struct {
+        fn awaitShort(e: *WorkflowEnvironment, run: *client_mod.WorkflowRun(i64), a: Allocator) anyerror!i64 {
+            return e.getResult(Fixtures.Sleeper, run, a, null);
+        }
+    };
+    var long_result: anyerror![]const u8 = error.TestUnexpectedResult;
+    var long_done: Io.Event = .unset;
+    var long_wait = try testing.io.concurrent(TimeLockFixtures.awaitDay, .{ env, &long, arena.allocator(), &long_result, &long_done });
+    var short_wait = testing.io.concurrent(Both.awaitShort, .{ env, &short, other_arena.allocator() }) catch |err| {
+        long_wait.cancel(testing.io);
+        return err;
+    };
+    const finished = long_done.waitTimeout(testing.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } });
+    long_wait.cancel(testing.io);
+    const short_result = short_wait.await(testing.io);
+    try finished;
+    try testing.expectEqualStrings("a day later, long", try long_result);
+    try testing.expectEqual(@as(i64, 2 * std.time.s_per_hour), try short_result);
+    try expectTimeLockBalanced(env);
+}
+
 const CloseTimeFixtures = struct {
     const timeout_s = 5 * 365 * std.time.s_per_day;
     const Go = workflow.SignalDef("go", fn () void);
@@ -12043,7 +12849,7 @@ const CloseTimeFixtures = struct {
     const SignaledThenHour = workflow.Def("SignaledThenHour", signaledThenHour);
 };
 
-test "time-skipping env.now() after getResult is no earlier than the run's close time" {
+test "time-skipping env.now() after getResult is within a minute of the run's close time" {
     const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(CloseTimeFixtures.SignaledThenHour);
@@ -12053,9 +12859,9 @@ test "time-skipping env.now() after getResult is no earlier than the run's close
 
     // One run, no other run and no cron schedule. The signal arrives while time is locked,
     // so the run's five-year await timeout is canceled before any time skips; the run then
-    // sleeps an hour and closes. The server still holds the canceled timer, and once the run
-    // closes nothing holds its time lock until `getResult` takes it back, so it skips to that
-    // timer in between.
+    // sleeps an hour and closes. The server still holds the canceled timer, but the worker
+    // locks time before it sends the run's closing completion, so the server can't skip to
+    // that timer before `getResult` has read the close.
     const start = try env.now();
     var run = try env.startWorkflow(CloseTimeFixtures.SignaledThenHour, .{ .task_queue = "" }, .{});
     defer run.deinit();
@@ -12069,15 +12875,331 @@ test "time-skipping env.now() after getResult is no earlier than the run's close
     const to_close = start.durationTo(close).nanoseconds;
     try testing.expect(to_close >= std.time.ns_per_hour);
     try testing.expect(to_close < std.time.ns_per_hour + std.time.ns_per_min);
-    // The documented limit: env.now() is no earlier than the close, and may be much later.
-    // When it is (as on nearly every run with test server v1.41.1), the server skipped to a
-    // pending timer at least five years past the start: the closed run's own canceled await
-    // timeout, the only timer that far ahead and nearer than the server's default run timeout.
+    // Time moved only at wall-clock speed after the close. Before the worker took the lock,
+    // the server skipped on to the canceled five-year timeout on nearly every run.
     const gap = close.durationTo(after).nanoseconds;
     try testing.expect(gap >= 0);
-    if (gap > std.time.ns_per_min) {
-        try testing.expect(start.durationTo(after).nanoseconds >= CloseTimeFixtures.timeout_s * std.time.ns_per_s);
+    try testing.expect(gap < std.time.ns_per_min);
+}
+
+/// Waits up to five years for a signal, then returns at once.
+fn signaledThenDone(ctx: *workflow.Context) !void {
+    const st = try ctx.allocator().create(CloseTimeFixtures.State);
+    st.* = .{};
+    try ctx.setSignalHandler(CloseTimeFixtures.Go, st, CloseTimeFixtures.State.onGo);
+    if (!try ctx.awaitTimeout(.fromSeconds(CloseTimeFixtures.timeout_s), st, CloseTimeFixtures.State.received)) return error.NoSignal;
+}
+const SignaledThenDone = workflow.Def("SignaledThenDone", signaledThenDone);
+
+test "time-skipping env.now() after getResult is within a minute of the close of a run that closed before the call" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(SignaledThenDone);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The environment's worker closes the run (no cron schedule, no retry policy, no other
+    // await) while time is locked, before `getResult` is called: the signal ends its
+    // five-year await timeout, which the server still holds. getResult's doc promises that
+    // `env.now()` afterwards is the close time plus the real time the read took.
+    var run = try env.startWorkflow(SignaledThenDone, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try env.signalWorkflow(CloseTimeFixtures.Go, run.id, .{});
+    const closed: Wait = .begin(.fromMilliseconds(20));
+    while ((try env.client.describeWorkflow(a, run.id, run.run_id)).status == .running)
+        try closed.again("workflow {s} to close", .{run.id});
+    try env.getResult(SignaledThenDone, &run, a, null);
+    const after = try env.now();
+    const close = (try env.client.describeWorkflow(a, run.id, run.run_id)).close_time.?;
+    const gap = close.durationTo(after).nanoseconds;
+    try testing.expect(gap >= 0);
+    try testing.expect(gap < std.time.ns_per_min);
+}
+
+/// Starts an hourly cron child, waits for it to start, and returns.
+fn quickCronParent(ctx: *workflow.Context) !bool {
+    const child = ctx.executeChildWorkflow(ChildFixtures.CronChild, .{ .cron_schedule = "0 * * * *", .run_timeout = .fromSeconds(60) }, .{});
+    _ = try child.started();
+    return true;
+}
+const QuickCronParent = workflow.Def("QuickCronParent", quickCronParent);
+
+test "time-skipping WorkflowEnvironment: a cron child has no run after its parent closes, when the parent closed before getResult" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(QuickCronParent);
+    try env.registerWorkflow(ChildFixtures.CronChild);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try CronChildRuns.skipToHalfPast(env);
+    // The environment's worker closes the parent (no cron schedule, no retry policy, no
+    // other await) while time is locked, before getResult is called; time must not skip
+    // between that close and the read.
+    var parent = try env.startWorkflow(QuickCronParent, .{ .task_queue = "" }, .{});
+    defer parent.deinit();
+    const closed: Wait = .begin(.fromMilliseconds(20));
+    while ((try env.client.describeWorkflow(a, parent.id, parent.run_id)).status == .running)
+        try closed.again("workflow {s} to close", .{parent.id});
+    try testing.expect(try env.getResult(QuickCronParent, &parent, a, null));
+    const runs = try CronChildRuns.count(env, a, &parent);
+    try testing.expectEqual(1, runs.before);
+    try testing.expectEqual(0, runs.after);
+}
+
+/// Holds the environment worker at two points of a run, through the payloads it carries:
+/// the encode of the run's result `"gate-result"` waits for `release_result`, and the decode
+/// of the signal argument `"gate-signal"` waits for `release_signal`. Each wait is bounded by
+/// `TimeLockFixtures.bound`. Every other payload passes through.
+const RejectedCloseGate = struct {
+    io: Io,
+    result_encoding: Io.Event = .unset,
+    release_result: Io.Event = .unset,
+    signal_decoding: Io.Event = .unset,
+    release_signal: Io.Event = .unset,
+
+    const Hold = workflow.SignalDef("hold", fn (marker: []const u8) void);
+
+    const State = struct {
+        held: bool = false,
+
+        fn onHold(st: *State, _: []const u8) void {
+            st.held = true;
+        }
+    };
+
+    /// Returns at once, unless a `hold` signal came before its first task finished: then it
+    /// sleeps an hour first.
+    fn closeUnlessHeld(ctx: *workflow.Context) ![]const u8 {
+        const st = try ctx.allocator().create(State);
+        st.* = .{};
+        try ctx.setSignalHandler(Hold, st, State.onHold);
+        if (!st.held) return "gate-result";
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
+        return "an hour later";
     }
+    const CloseUnlessHeld = workflow.Def("RejectedCloseUnlessHeld", closeUnlessHeld);
+
+    fn codec(g: *RejectedCloseGate) converter.PayloadCodec {
+        return .{ .ptr = g, .vtable = &.{ .encode = encode, .decode = decode } };
+    }
+
+    fn holds(payloads: []const converter.Payload, marker: []const u8) bool {
+        for (payloads) |p| if (std.mem.indexOf(u8, p.data, marker) != null) return true;
+        return false;
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const g: *RejectedCloseGate = @ptrCast(@alignCast(ptr));
+        if (holds(payloads, "gate-result")) {
+            g.result_encoding.set(io);
+            g.release_result.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+        }
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, io: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const g: *RejectedCloseGate = @ptrCast(@alignCast(ptr));
+        if (holds(payloads, "gate-signal")) {
+            g.signal_decoding.set(io);
+            g.release_signal.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+        }
+        return arena.dupe(converter.Payload, payloads);
+    }
+
+    /// A client interceptor that sets `read` when a read of a run's close event begins.
+    const CloseRead = struct {
+        io: Io,
+        read: Io.Event = .unset,
+
+        pub fn call(c: *CloseRead, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+            if (input.request(proto.temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest)) |request| {
+                if (request.history_event_filter_type == .HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT) c.read.set(c.io);
+            }
+            return next.call(input);
+        }
+    };
+
+    fn awaitRun(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun([]const u8), arena: Allocator, out: *anyerror![]const u8, done: *Io.Event) void {
+        out.* = env.getResult(CloseUnlessHeld, run, arena, null);
+        done.set(testing.io);
+    }
+};
+
+test "time-skipping WorkflowEnvironment.getResult lets time skip for a run whose closing completion the server turned down" {
+    var gate: RejectedCloseGate = .{ .io = testing.io };
+    const codecs = [_]converter.PayloadCodec{gate.codec()};
+    var close_read: RejectedCloseGate.CloseRead = .{ .io = testing.io };
+    const client_interceptors = [_]interceptor.Client{interceptor.Client.from(RejectedCloseGate.CloseRead, &close_read)};
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{ .codecs = &codecs, .interceptors = &client_interceptors });
+    defer env.deinit();
+    try env.registerWorkflow(RejectedCloseGate.CloseUnlessHeld);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bound: Io.Timeout = .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } };
+
+    // The worker builds the run's closing completion while time is locked (no await is
+    // open), and a signal reaches the server before the completion does. The server turns
+    // the completion down (UNHANDLED_COMMAND) and gives the worker a new task with the
+    // signal, in which the run starts an hour's timer instead of closing.
+    var run = try env.startWorkflow(RejectedCloseGate.CloseUnlessHeld, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try gate.result_encoding.waitTimeout(testing.io, bound);
+    try env.signalWorkflow(RejectedCloseGate.Hold, run.id, .{"gate-signal"});
+    gate.release_result.set(testing.io);
+    // The worker has the new task: the closing completion was sent, and turned down.
+    try gate.signal_decoding.waitTimeout(testing.io, bound);
+
+    // getResult begins before the worker answers the new task. The run is still open, so
+    // the wait must let time skip for the run's hour-long timer.
+    var result: anyerror![]const u8 = error.TestUnexpectedResult;
+    var done: Io.Event = .unset;
+    var waiting = try testing.io.concurrent(RejectedCloseGate.awaitRun, .{ env, &run, a, &result, &done });
+    const read = close_read.read.waitTimeout(testing.io, bound);
+    gate.release_signal.set(testing.io);
+    const finished = done.waitTimeout(testing.io, bound);
+    waiting.cancel(testing.io);
+    try read;
+    try finished;
+    try testing.expectEqualStrings("an hour later", try result);
+}
+
+/// A run whose first closing completion the server turns down (as in `RejectedCloseGate`),
+/// and which then continues as new; the next run sleeps an hour and returns.
+const RejectedThenContinued = struct {
+    fn run(ctx: *workflow.Context, continued: bool) ![]const u8 {
+        if (continued) {
+            try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
+            return "an hour later";
+        }
+        const st = try ctx.allocator().create(RejectedCloseGate.State);
+        st.* = .{};
+        try ctx.setSignalHandler(RejectedCloseGate.Hold, st, RejectedCloseGate.State.onHold);
+        if (!st.held) return "gate-result";
+        return ctx.continueAsNew(Def, .{}, .{true});
+    }
+    const Def = workflow.Def("RejectedCloseThenContinued", run);
+
+    fn awaitRun(env: *WorkflowEnvironment, r: *client_mod.WorkflowRun([]const u8), arena: Allocator, out: *anyerror![]const u8, done: *Io.Event) void {
+        out.* = env.getResult(Def, r, arena, null);
+        done.set(testing.io);
+    }
+};
+
+test "time-skipping WorkflowEnvironment.getResult lets time skip for a followed run that continues as new after the server turned down its closing completion" {
+    var gate: RejectedCloseGate = .{ .io = testing.io };
+    gate.release_signal.set(testing.io);
+    const codecs = [_]converter.PayloadCodec{gate.codec()};
+    var close_read: RejectedCloseGate.CloseRead = .{ .io = testing.io };
+    const client_interceptors = [_]interceptor.Client{interceptor.Client.from(RejectedCloseGate.CloseRead, &close_read)};
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{ .codecs = &codecs, .interceptors = &client_interceptors });
+    defer env.deinit();
+    try env.registerWorkflow(RejectedThenContinued.Def);
+    try env.registerWorkflow(TimeSkippingFixtures.DayLater);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bound: Io.Timeout = .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } };
+
+    // getResult (following runs) is waiting when the worker sends the run's closing
+    // completion, so the hook settles the await and locks time. A signal reached the server
+    // first, so the server turns that completion down; in the new task the run continues as
+    // new instead, and the next run starts an hour's timer. The chain isn't over, so time
+    // must skip again for that hour.
+    var run = try env.startWorkflow(RejectedThenContinued.Def, .{ .task_queue = "" }, .{false});
+    defer run.deinit();
+    try gate.result_encoding.waitTimeout(testing.io, bound);
+    var result: anyerror![]const u8 = error.TestUnexpectedResult;
+    var done: Io.Event = .unset;
+    var waiting = try testing.io.concurrent(RejectedThenContinued.awaitRun, .{ env, &run, a, &result, &done });
+    const read = close_read.read.waitTimeout(testing.io, bound);
+    const signaled = env.client.signalWorkflow(RejectedCloseGate.Hold, run.id, run.run_id, .{"gate-signal"});
+    gate.release_result.set(testing.io);
+    const finished = done.waitTimeout(testing.io, bound);
+    waiting.cancel(testing.io);
+    try read;
+    try signaled;
+    try finished;
+    try testing.expectEqualStrings("an hour later", try result);
+    try expectTimeLockBalanced(env);
+}
+
+/// A client interceptor that holds the first read of a run's close event that finds the
+/// event: it sets `read`, then waits for `release` (bounded by `TimeLockFixtures.bound`).
+const HeldCloseRead = struct {
+    io: Io,
+    read: Io.Event = .unset,
+    release: Io.Event = .unset,
+    held: std.atomic.Value(bool) = .init(false),
+
+    const wfs = proto.temporal.api.workflowservice.v1;
+
+    pub fn call(h: *HeldCloseRead, input: *interceptor.ClientCall, next: interceptor.Client.Next) interceptor.ClientError!void {
+        try next.call(input);
+        const request = input.request(wfs.GetWorkflowExecutionHistoryRequest) orelse return;
+        if (request.history_event_filter_type != .HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT) return;
+        const history = input.response(wfs.GetWorkflowExecutionHistoryResponse).?.history orelse return;
+        if (history.events.items.len == 0) return;
+        if (h.held.swap(true, .monotonic)) return;
+        h.read.set(h.io);
+        h.release.waitTimeout(h.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+    }
+
+    /// A query `ChildFixtures.CronParent` has no handler for: it fails, but the worker still
+    /// replays the closed run to answer it.
+    const Phase = workflow.QueryDef("phase", fn () []const u8);
+
+    fn awaitParent(env: *WorkflowEnvironment, run: *client_mod.WorkflowRun(bool), arena: Allocator) anyerror!bool {
+        return env.getResult(ChildFixtures.CronParent, run, arena, null);
+    }
+};
+
+test "time-skipping WorkflowEnvironment: a cron child has no run after its parent closes, when the closed parent is queried before its close is read" {
+    var held: HeldCloseRead = .{ .io = testing.io };
+    const client_interceptors = [_]interceptor.Client{interceptor.Client.from(HeldCloseRead, &held)};
+    const env = try WorkflowEnvironment.startTimeSkippingWithOptions(testing.allocator, testing.io, .{ .interceptors = &client_interceptors });
+    defer env.deinit();
+    try env.registerWorkflow(ChildFixtures.CronParent);
+    try env.registerWorkflow(ChildFixtures.CronChild);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var wait_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer wait_arena.deinit();
+    const bound: Io.Timeout = .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } };
+
+    try CronChildRuns.skipToHalfPast(env);
+    var parent = try env.startWorkflow(ChildFixtures.CronParent, .{ .task_queue = "" }, .{});
+    defer parent.deinit();
+    var waiting = try testing.io.concurrent(HeldCloseRead.awaitParent, .{ env, &parent, wait_arena.allocator() });
+    // The parent has closed and getResult is reading its close; the worker holds time.
+    held.read.waitTimeout(testing.io, bound) catch |err| {
+        held.release.set(testing.io);
+        _ = waiting.cancel(testing.io) catch {};
+        return err;
+    };
+    // Another task queries the closed parent, as a test that watches a workflow's state
+    // while it awaits the result might. The worker replays the closed run to answer, and
+    // none of that is the run going on: time must stay locked until the close is read.
+    _ = env.client.queryWorkflow(HeldCloseRead.Phase, a, parent.id, parent.run_id, .{}) catch {};
+    // Give a time skip the chance to show before the read goes on: watch for a child run
+    // after the parent's close for a few seconds of real time.
+    const watch: Wait = .{ .deadline = .fromNow(testing.io, .{ .raw = .fromSeconds(3), .clock = .awake }), .interval = .fromMilliseconds(20) };
+    while (!watch.expired()) {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const runs = CronChildRuns.count(env, scratch.allocator(), &parent) catch break;
+        if (runs.after > 0) break;
+        testing.io.sleep(watch.interval, .awake) catch break;
+    }
+    held.release.set(testing.io);
+    try testing.expect(try waiting.await(testing.io));
+    const runs = try CronChildRuns.count(env, a, &parent);
+    try testing.expectEqual(3, runs.before);
+    try testing.expectEqual(0, runs.after);
 }
 
 test "each start refuses the other server's options before starting a server" {
