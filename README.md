@@ -547,10 +547,10 @@ Notes:
 - Visibility is eventually consistent. An invalid query is `error.RpcFailed`, logged with the server's reason. `Client.waitForWorkflowCount(query, want, timeout)` waits until the query counts exactly `want` workflows: it counts at least once, then every 100 ms, and returns `error.Timeout` once a count differed after `timeout` has passed. A count's error, such as an invalid query, is returned at once. `Client.waitForActivityCount` does the same for standalone activities.
 - `search_attributes.View.value(arena, name)` reads a search attribute whatever its type, as a `search_attributes.Value` chosen by the payload's `type` metadata, or null if it isn't set; print it with `{f}`. `search_attributes.decodeValue` does the same for a bare payload. See [Side effects, memo, and search attributes](#side-effects-memo-and-search-attributes) for the output format.
 - `countWorkflowsGrouped` returns a `client.WorkflowCount`: the total and, for a query ending in `GROUP BY`, one `Group` per distinct value with its `count` and one payload per GROUP BY column in `values`. Without GROUP BY, `groups` is empty.
-- A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
+- A cancelled workflow sees `error.Canceled` from its next cancelable wait and may clean up first. Cancelling a run that has already closed succeeds and changes nothing; an unknown workflow or run ID is `error.NotFound`. `Client.historyIterator` reads history a page at a time, optionally waiting for new events.
 - `Client.terminateWorkflowWithOptions` records details (any value the converter encodes, or `{}` for none) in the terminated event. With `TerminateOptions.first_execution_run_id`, it terminates only the chain of runs that started with that run; another chain is `error.NotFound`, and the workflow keeps running.
 
-`Client.cancelWorkflowWithOptions` is `cancelWorkflow` with `client.CancelOptions`. Both it and `terminateWorkflowWithOptions` take a `first_execution_run_id`, which limits the call to the chain of runs that started with that run, and `links`, which the server records on the cancel-requested or terminated event:
+`Client.cancelWorkflowWithOptions` is `cancelWorkflow` with `client.CancelOptions`. Both it and `terminateWorkflowWithOptions` take a `first_execution_run_id`, which limits the call to the chain of runs that started with that run (when it is set, the server ignores the `run_id` argument and the call reaches the chain's current run), and `links`, which the server records on the cancel-requested or terminated event:
 
 <!-- example: client-cancel-options -->
 ```zig
@@ -575,7 +575,7 @@ if (force) {
 }
 ```
 Notes:
-- The chain's first run stays the same across continue-as-new and resets, so naming it reaches the chain's current run. A later run's ID, or another chain's, is `error.NotFound`, and nothing is canceled or terminated.
+- The chain's first run stays the same across continue-as-new and resets, so naming it reaches the chain's current run whatever `run_id` is passed: the server ignores `run_id` when `first_execution_run_id` is set, so a closed or unknown run ID there still cancels or terminates the current run. A later run's ID, or another chain's, is `error.NotFound`, and nothing is canceled or terminated.
 - `links` are `temporal.proto.temporal.api.common.v1.Link` values, read only during the call. The server accepts `workflow_event` links, which need a namespace, workflow ID, and run ID, and `batch_job` links; it refuses other kinds, or a link missing a field, with `error.RpcFailed`, logged with its reason.
 
 #### Schedules

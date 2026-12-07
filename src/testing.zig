@@ -7143,9 +7143,11 @@ test "client: cancel with a first-execution run ID after continue-as-new, and li
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, still.status);
     try testing.expectEqual(0, try ResetFixtures.countEvents(c, a, chain.id, hopped, .workflow_execution_cancel_requested_event_attributes));
 
-    // The chain's first run ID cancels the current run, with the links in the request.
+    // The chain's first run ID cancels the current run, with the links in the request. The
+    // server ignores `run_id` then: an unknown one still reaches the current run.
     const cancel_links = [_]common.Link{.{ .variant = .{ .workflow_event = .{ .namespace = c.namespace, .workflow_id = "cancel-cause", .run_id = "cause-run" } } }};
-    try c.cancelWorkflowWithOptions(chain.id, "", "operator request", .{ .first_execution_run_id = chain.run_id, .links = &cancel_links });
+    const ignored_run_id = try client_mod.uuid(a, testing.io);
+    try c.cancelWorkflowWithOptions(chain.id, ignored_run_id, "operator request", .{ .first_execution_run_id = chain.run_id, .links = &cancel_links });
     _ = try ResetFixtures.awaitEvent(c, chain.id, hopped, .workflow_execution_canceled_event_attributes, 1);
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.canceled, (try c.describeWorkflow(a, chain.id, hopped)).status);
     for ((try c.fetchHistory(a, chain.id, hopped)).events.items) |event| switch (event.attributes orelse continue) {
@@ -7169,6 +7171,14 @@ test "client: cancel with a first-execution run ID after continue-as-new, and li
     try testing.expectEqual(1, sent_cancel.links.items.len);
     try testing.expectEqualStrings("cancel-cause", sent_cancel.links.items[0].variant.?.workflow_event.workflow_id);
     try testing.expectEqualStrings("cause-run", sent_cancel.links.items[0].variant.?.workflow_event.run_id);
+    try testing.expectEqualStrings(ignored_run_id, sent_cancel.workflow_execution.?.run_id);
+
+    // Cancelling a run that has already closed succeeds and changes nothing; an unknown run
+    // ID, without a first-execution run ID, is NotFound.
+    try c.cancelWorkflow(chain.id, hopped, "already ended");
+    try testing.expectEqual(1, try ResetFixtures.countEvents(c, a, chain.id, hopped, .workflow_execution_cancel_requested_event_attributes));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.canceled, (try c.describeWorkflow(a, chain.id, hopped)).status);
+    try testing.expectError(error.NotFound, c.cancelWorkflow(chain.id, try client_mod.uuid(a, testing.io), "unknown run"));
 
     // Links on a terminate reach its request.
     var run = try c.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-links", .task_queue = "nobody-polls-this" }, .{"linked"});
@@ -7659,7 +7669,9 @@ test "client: a reset's request ID is sent as given, and repeating it resets aga
     try testing.expectEqual(1, try ResetFixtures.countEvents(c, a, chain.id, third, .workflow_execution_options_updated_event_attributes));
     // The chain's first run survives continue-as-new and the reset.
     try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(chain.id, "", "reset run's id", {}, .{ .first_execution_run_id = third }));
-    try c.terminateWorkflowWithOptions(chain.id, third, "original", {}, .{ .first_execution_run_id = chain.run_id });
+    // With the first run's ID, the server ignores `run_id`: the closed run `hopped` still
+    // reaches the chain's current run.
+    try c.terminateWorkflowWithOptions(chain.id, hopped, "original", {}, .{ .first_execution_run_id = chain.run_id });
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, chain.id, third)).status);
 }
 
