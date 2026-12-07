@@ -1,0 +1,1 @@
+**Experimental**: `WorkerDeploymentHandle.routingReached` and `deployment.ExpectedRouting` tell whether a Worker Deployment routing change has reached its task queues, also when the server leaves `Description.routing_update` in progress after losing the change's propagation-complete signal.

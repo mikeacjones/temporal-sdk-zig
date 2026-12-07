@@ -15,13 +15,18 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
 
-    writeList(init.io, init.arena.allocator()) catch |err| {
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    writeList(init.arena.allocator(), &stdout) catch |err| {
+        // A reader that stops early, such as `head`, closes the pipe: the list was cut off on
+        // purpose. std.process.Init's Io.Threaded ignores SIGPIPE, so this arrives as an error.
+        if (err == error.WriteFailed and stdout.err != null and stdout.err.? == error.BrokenPipe) return;
         std.debug.print("api: cannot write public names: {t}\n", .{err});
         std.process.exit(1);
     };
 }
 
-fn writeList(io: std.Io, arena: std.mem.Allocator) !void {
+fn writeList(arena: std.mem.Allocator, stdout: *std.Io.File.Writer) !void {
     const paths = try arena.alloc([]const u8, names.len);
     // The walk records each parent before its children.
     for (names, paths) |name, *path| {
@@ -34,8 +39,6 @@ fn writeList(io: std.Io, arena: std.mem.Allocator) !void {
         }
     }.lessThan);
 
-    var buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buffer);
     const writer = &stdout.interface;
     for (paths, 0..) |name, i| {
         if (i != 0 and std.mem.eql(u8, paths[i - 1], name)) continue;
@@ -108,6 +111,22 @@ fn walkType(listing: *Listing, comptime T: type, parent: usize, ancestors: []con
     // Stop cycles along this path. Aliases on other paths still expand the same type.
     for (ancestors) |ty| if (ty == T) return;
 
+    if (isStd(T)) {
+        // List a std type one level deep without evaluating its declarations: some are
+        // deprecation stubs that evaluate to @compileError (std.Uri.getHost, for example).
+        switch (@typeInfo(T)) {
+            inline .@"struct", .@"union", .@"enum" => |info| {
+                for (info.field_names) |name| _ = listing.add(parent, name);
+                for (info.decl_names) |name| _ = listing.add(parent, name);
+            },
+            .@"opaque" => |info| for (info.decl_names) |name| {
+                _ = listing.add(parent, name);
+            },
+            else => unreachable,
+        }
+        return;
+    }
+
     switch (@typeInfo(T)) {
         inline .@"struct", .@"union", .@"enum" => |info| {
             for (info.field_names) |name| _ = listing.add(parent, name);
@@ -119,4 +138,22 @@ fn walkType(listing: *Listing, comptime T: type, parent: usize, ancestors: []con
         },
         else => {},
     }
+}
+
+/// Reports whether `T` is a container declared in std and reachable from `@import("std")`
+/// along the path its type name spells. Only declarations on that path are evaluated, and the
+/// final identity test keeps an SDK type whose name looks like a std path from matching.
+/// Generic instantiations and types std does not name publicly are not recognised.
+fn isStd(comptime T: type) bool {
+    var current: type = std;
+    var segments = std.mem.splitScalar(u8, @typeName(T), '.');
+    while (segments.next()) |segment| {
+        switch (@typeInfo(current)) {
+            .@"struct", .@"union", .@"enum", .@"opaque" => {},
+            else => return false,
+        }
+        if (!@hasDecl(current, segment) or @TypeOf(@field(current, segment)) != type) return false;
+        current = @field(current, segment);
+    }
+    return current == T;
 }

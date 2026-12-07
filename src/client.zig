@@ -6982,6 +6982,110 @@ pub const WorkerDeploymentHandle = struct {
         return std.mem.eql(u8, v.build_id, build_id) and std.mem.eql(u8, v.deployment_name, h.name);
     }
 
+    /// Experimental: may change or be removed without notice.
+    /// One read, no waiting: whether the routing change that set `expected`, the latest made
+    /// to the deployment, has reached its task queues. Callers poll it at their own interval.
+    /// Scratch memory comes from `arena`; nothing in the result outlives the call, and
+    /// `expected`'s strings are borrowed for the call.
+    ///
+    /// It is a workaround for a server bug. The Temporal server's deployment workflow (seen
+    /// on dev server 1.32.2; service/worker/workerdeployment/workflow.go, `run`) continues as
+    /// new once `!HasPending() && processingSignals == 0`, which also holds while a blocked
+    /// `Select` already holds a version's propagation-complete signal. The signal is then
+    /// lost, and `Description.routing_update` stays `.in_progress` for good.
+    ///
+    /// So it is true when `describe().routing_update` is not `.in_progress`, and also when
+    /// the described routing equals `expected` (current, ramping and ramping percentage) and
+    /// every version the change touched (the distinct build IDs among `expected.current`,
+    /// `expected.ramping` and `expected.replaced`) has finished its part. That it reads from
+    /// the server's own version workflows,
+    /// `temporal-sys-worker-deployment-version:<deployment name>:<build_id>`, through
+    /// `Client.describeWorkflow`: a version is finished when its workflow has no pending
+    /// workflow task and no pending `SyncDeploymentVersionUserData` or
+    /// `CheckWorkerDeploymentUserDataPropagation` activity. A version workflow that cannot be
+    /// read counts as not yet, so where those workflows are not readable it answers exactly
+    /// as `routing_update` does.
+    ///
+    /// `expected` must describe the latest change: with a different routing in place it is
+    /// true only once `routing_update` leaves `.in_progress`. A failed describe of the
+    /// deployment is returned as its error, `error.NotFound` included.
+    pub fn routingReached(h: *const WorkerDeploymentHandle, arena: Allocator, expected: deployment.ExpectedRouting) WorkerDeploymentError!bool {
+        const d = try h.describe(arena);
+        var buf: [3][]const u8 = undefined;
+        const touched = touchedBuildIds(expected, &buf);
+        var versions: [3]?wfs.DescribeWorkflowExecutionResponse = @splat(null);
+        if (d.routing_update == .in_progress) {
+            for (touched, versions[0..touched.len]) |build_id, *version| {
+                const id = try std.fmt.allocPrint(arena, "temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, build_id });
+                const described = h.client.describeWorkflow(arena, id, "") catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => |e| return e,
+                    error.NotFound, error.RpcFailed, error.InvalidResponse, error.CodecFailed, error.StorageFailed => continue,
+                };
+                version.* = described.raw;
+            }
+        }
+        return routingDone(d, expected, versions[0..touched.len]);
+    }
+
+    /// The decision of `routingReached`. `versions[i]` is the DescribeWorkflowExecution
+    /// response of the version workflow of touched build `i` (the order of
+    /// `touchedBuildIds`), or null when it could not be read. True when `d.routing_update` is
+    /// not `.in_progress` (`versions` ignored), or when `d.routing` is `expected`'s and every
+    /// entry of `versions` was read and has nothing of the propagation pending.
+    ///
+    /// The version workflow state cannot look finished before the change has reached the task
+    /// queues (version_workflow.go, v1.32.2). `setCurrentVersion` and `setRampingVersion`
+    /// return only after the deployment workflow's `handleSetCurrent`/`setRamp` has, through
+    /// `syncVersion`, had the new version's `handleSyncState` update completed, and, through
+    /// `signalDemoteVersion`, had the demote signal delivered to the version it replaced
+    /// (`SignalExternalWorkflow(...).Get`). `handleSyncState` and the demote signal handler call
+    /// `syncTaskQueuesAsync`, whose `workflow.Go` reaches `ExecuteActivity` of
+    /// `SyncDeploymentVersionUserData` in the same workflow task that completes the update or
+    /// handles the signal, so the activity is scheduled before the update's result is
+    /// returned; and a delivered signal leaves a pending workflow task until it is handled.
+    /// `executeAndTrackAsyncPropagation` then schedules `CheckWorkerDeploymentUserDataPropagation`
+    /// in the workflow task that the sync activity's completion starts (pending throughout),
+    /// and nothing of that propagation is pending once the check has returned, which is when
+    /// the version signals the completion the deployment workflow can lose. The workflow's lock
+    /// cannot hold the handler back without a pending activity either: with revision numbers
+    /// no lock holder blocks except a version delete.
+    fn routingDone(d: deployment.Description, expected: deployment.ExpectedRouting, versions: []const ?wfs.DescribeWorkflowExecutionResponse) bool {
+        if (d.routing_update != .in_progress) return true;
+        if (!sameBuild(d.routing.current, expected.current) or !sameBuild(d.routing.ramping, expected.ramping) or
+            d.routing.ramping_percentage != expected.ramping_percentage) return false;
+        for (versions) |entry| {
+            const version = entry orelse return false;
+            if (version.pending_workflow_task != null) return false;
+            for (version.pending_activities.items) |pa| {
+                const t = pa.activity_type orelse continue;
+                if (std.mem.eql(u8, t.name, "SyncDeploymentVersionUserData") or
+                    std.mem.eql(u8, t.name, "CheckWorkerDeploymentUserDataPropagation")) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether `have` is build `want`; null matches only null.
+    fn sameBuild(have: ?deployment.Version, want: ?[]const u8) bool {
+        const v = have orelse return want == null;
+        return std.mem.eql(u8, v.build_id, want orelse return false);
+    }
+
+    /// The distinct non-null build IDs of current, ramping, replaced, in that order, in `buf`.
+    fn touchedBuildIds(expected: deployment.ExpectedRouting, buf: *[3][]const u8) []const []const u8 {
+        var n: usize = 0;
+        for ([_]?[]const u8{ expected.current, expected.ramping, expected.replaced }) |maybe| {
+            const build_id = maybe orelse continue;
+            for (buf[0..n]) |seen| {
+                if (std.mem.eql(u8, seen, build_id)) break;
+            } else {
+                buf[n] = build_id;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
     /// Version `build_id` of the deployment: its status, task queues, drainage and
     /// metadata. All memory comes from `arena`.
     pub fn describeVersion(h: *const WorkerDeploymentHandle, arena: Allocator, build_id: []const u8) WorkerDeploymentError!deployment.VersionDescription {
@@ -7119,6 +7223,78 @@ pub const WorkerDeploymentHandle = struct {
         };
     }
 };
+
+fn testRoutingDescription(state: deployment.Description.RoutingUpdateState, current: []const u8) deployment.Description {
+    return .{
+        .name = "rollout",
+        .create_time = null,
+        .routing = .{ .current = .{ .deployment_name = "rollout", .build_id = current } },
+        .versions = &.{},
+        .last_modifier_identity = "",
+        .manager_identity = "",
+        .conflict_token = "",
+        .routing_update = state,
+    };
+}
+
+test "routingDone accepts a stuck routing update once the touched version workflows are idle" {
+    const gpa = std.testing.allocator;
+    const workflow_pb = proto.temporal.api.workflow.v1;
+    const expected: deployment.ExpectedRouting = .{ .current = "2.0", .replaced = "1.0" };
+    const idle: wfs.DescribeWorkflowExecutionResponse = .{};
+
+    // (a) The lost signal: in progress for good, routing as set, nothing pending.
+    try std.testing.expect(WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "2.0"), expected, &.{ idle, idle }));
+
+    // (b) A version still checking that the change reached its task queues.
+    var checking: wfs.DescribeWorkflowExecutionResponse = .{};
+    defer checking.pending_activities.deinit(gpa);
+    try checking.pending_activities.append(gpa, .{ .activity_type = .{ .name = "CheckWorkerDeploymentUserDataPropagation" } });
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "2.0"), expected, &.{ idle, checking }));
+
+    // (c) The routing does not show the change yet.
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "1.0"), expected, &.{ idle, idle }));
+
+    // (d) A pending workflow task, such as an undelivered demote signal's.
+    const signaled: wfs.DescribeWorkflowExecutionResponse = .{ .pending_workflow_task = workflow_pb.PendingWorkflowTaskInfo{} };
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "2.0"), expected, &.{ signaled, idle }));
+
+    // (e) A version workflow that could not be read.
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "2.0"), expected, &.{ idle, null }));
+
+    // (f) Completed: the version workflows are not read.
+    try std.testing.expect(WorkerDeploymentHandle.routingDone(testRoutingDescription(.completed, "2.0"), expected, &.{ null, null }));
+
+    // (g) A pending activity of another type is not the propagation.
+    var other: wfs.DescribeWorkflowExecutionResponse = .{};
+    defer other.pending_activities.deinit(gpa);
+    try other.pending_activities.append(gpa, .{ .activity_type = .{ .name = "StartWorkerDeploymentVersionWorkflow" } });
+    try std.testing.expect(WorkerDeploymentHandle.routingDone(testRoutingDescription(.in_progress, "2.0"), expected, &.{ other, idle }));
+
+    // The ramp must match too.
+    var ramped = testRoutingDescription(.in_progress, "2.0");
+    ramped.routing.ramping = .{ .deployment_name = "rollout", .build_id = "3.0" };
+    ramped.routing.ramping_percentage = 10;
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(ramped, expected, &.{ idle, idle }));
+    try std.testing.expect(WorkerDeploymentHandle.routingDone(ramped, .{ .current = "2.0", .ramping = "3.0", .ramping_percentage = 10 }, &.{ idle, idle }));
+    try std.testing.expect(!WorkerDeploymentHandle.routingDone(ramped, .{ .current = "2.0", .ramping = "3.0", .ramping_percentage = 20 }, &.{ idle, idle }));
+}
+
+test "touchedBuildIds lists current, ramping and replaced once each, without nulls" {
+    var buf: [3][]const u8 = undefined;
+    const touched = WorkerDeploymentHandle.touchedBuildIds;
+    try std.testing.expectEqual(@as(usize, 0), touched(.{ .current = null }, &buf).len);
+    try expectStrings(&.{ "2.0", "1.0" }, touched(.{ .current = "2.0", .replaced = "1.0" }, &buf));
+    try expectStrings(&.{ "2.0", "3.0", "1.0" }, touched(.{ .current = "2.0", .ramping = "3.0", .ramping_percentage = 5, .replaced = "1.0" }, &buf));
+    try expectStrings(&.{"2.0"}, touched(.{ .current = "2.0", .ramping = "2.0", .replaced = "2.0" }, &buf));
+    try expectStrings(&.{ "3.0", "1.0" }, touched(.{ .current = null, .ramping = "3.0", .replaced = "1.0" }, &buf));
+    try expectStrings(&.{ "1.0", "3.0" }, touched(.{ .current = "1.0", .ramping = "3.0", .replaced = "3.0" }, &buf));
+}
+
+fn expectStrings(want: []const []const u8, have: []const []const u8) !void {
+    try std.testing.expectEqual(want.len, have.len);
+    for (want, have) |w, h| try std.testing.expectEqualStrings(w, h);
+}
 
 /// The deployments from `Client.listWorkerDeployments`. Fetches a page from the server
 /// whenever `next` runs past the last one. Owns its memory with the client's allocator: free

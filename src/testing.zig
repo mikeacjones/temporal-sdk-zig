@@ -5174,58 +5174,17 @@ const VersionFixtures = struct {
         }
     };
 
-    /// The routing a test just set, and the versions the change was sent to, for
-    /// `awaitRouting`.
-    const RoutingChange = struct {
-        /// The build ID made current, or null for unversioned.
-        current: ?[]const u8,
-        /// The build ID ramping, or null for none.
-        ramping: ?[]const u8 = null,
-        ramping_percentage: f32 = 0,
-        /// The build IDs whose version workflows the change was sent to: the new current or
-        /// ramping version, and the current or ramping version it replaced.
-        touched: []const []const u8,
-    };
-
     /// Waits until the routing change `change` describes, the latest one made to `h`'s
-    /// deployment, has reached its task queues. On a timeout it logs what the server's own
-    /// deployment workflows are doing (`logPropagation`).
-    ///
-    /// It returns when the deployment reports the change no longer in progress, or when the
-    /// deployment's routing is `change`'s and every version in `change.touched` has finished
-    /// propagating it, which it reads from the version workflow
-    /// ("temporal-sys-worker-deployment-version:<name>:<build_id>"): no pending workflow task,
-    /// and no pending `SyncDeploymentVersionUserData` or
-    /// `CheckWorkerDeploymentUserDataPropagation` activity.
-    ///
-    /// The second way is needed because the dev server (1.32.2) can lose the version's
-    /// propagation-complete signal: its deployment workflow (service/worker/workerdeployment/
-    /// workflow.go, `run`) continues as new once `!HasPending() && processingSignals == 0`,
-    /// which also holds while a blocked `Select` has already taken the signal, so the revision
-    /// stays in `PropagatingRevisions` and `routing_update` stays in progress for good.
-    ///
-    /// The version workflow state cannot look finished before the change has reached the task
-    /// queues (version_workflow.go, v1.32.2). `setCurrentVersion` and `setRampingVersion`
-    /// return only after the deployment workflow's `handleSetCurrent`/`setRamp` has, through
-    /// `syncVersion`, had the new version's `handleSyncState` update completed, and, through
-    /// `signalDemoteVersion`, had the demote signal delivered to the version it replaced
-    /// (`SignalExternalWorkflow(...).Get`). `handleSyncState` and the demote signal handler call
-    /// `syncTaskQueuesAsync`, whose `workflow.Go` reaches `ExecuteActivity` of
-    /// `SyncDeploymentVersionUserData` in the same workflow task that completes the update or
-    /// handles the signal, so the activity is scheduled before the update's result is
-    /// returned; and a delivered signal leaves a pending workflow task until it is handled.
-    /// `executeAndTrackAsyncPropagation` then schedules `CheckWorkerDeploymentUserDataPropagation`
-    /// in the workflow task that the sync activity's completion starts (pending throughout),
-    /// and nothing of that propagation is pending once the check has returned, which is when
-    /// the version signals the completion the deployment workflow can lose. The workflow's lock
-    /// cannot hold the handler back without a pending activity either: with revision numbers
-    /// no lock holder blocks except a version delete, which these tests don't make.
-    fn awaitRouting(h: *const client_mod.WorkerDeploymentHandle, change: RoutingChange) !void {
+    /// deployment, has reached its task queues, as `WorkerDeploymentHandle.routingReached`
+    /// answers it (which also accepts a change whose propagation-complete signal the server
+    /// lost). On a timeout it logs what the server's own deployment workflows are doing
+    /// (`logPropagation`).
+    fn awaitRouting(h: *const client_mod.WorkerDeploymentHandle, change: deployment_mod.ExpectedRouting) !void {
         const wait: Wait = .begin(.fromMilliseconds(100));
         while (true) {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
-            if (try routingReached(h, arena.allocator(), change)) return;
+            if (try h.routingReached(arena.allocator(), change)) return;
             wait.again("the routing change of deployment {s} to reach its task queues", .{h.name}) catch |err| switch (err) {
                 error.TestUnexpectedResult => {
                     try logPropagation(h);
@@ -5234,40 +5193,6 @@ const VersionFixtures = struct {
                 error.Canceled => return err,
             };
         }
-    }
-
-    /// One try of `awaitRouting`.
-    fn routingReached(h: *const client_mod.WorkerDeploymentHandle, arena: Allocator, change: RoutingChange) !bool {
-        const d = try h.describe(arena);
-        if (d.routing_update != .in_progress) return true;
-        if (!sameBuild(d.routing.current, change.current) or !sameBuild(d.routing.ramping, change.ramping) or
-            d.routing.ramping_percentage != change.ramping_percentage) return false;
-        for (change.touched) |build_id| {
-            if (!try versionPropagated(h, arena, build_id)) return false;
-        }
-        return true;
-    }
-
-    fn sameBuild(have: ?deployment_mod.Version, want: ?[]const u8) bool {
-        const v = have orelse return want == null;
-        return std.mem.eql(u8, v.build_id, want orelse return false);
-    }
-
-    /// Whether the version workflow of `build_id` in `h`'s deployment has nothing of a
-    /// propagation pending (see `awaitRouting`). A failed read counts as not yet.
-    fn versionPropagated(h: *const client_mod.WorkerDeploymentHandle, arena: Allocator, build_id: []const u8) error{ Canceled, OutOfMemory }!bool {
-        const id = try std.fmt.allocPrint(arena, "temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, build_id });
-        const d = h.client.describeWorkflow(arena, id, "") catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => |e| return e,
-            error.NotFound, error.RpcFailed, error.InvalidResponse, error.CodecFailed, error.StorageFailed => return false,
-        };
-        if (d.raw.pending_workflow_task != null) return false;
-        for (d.raw.pending_activities.items) |pa| {
-            const name = if (pa.activity_type) |t| t.name else continue;
-            if (std.mem.eql(u8, name, "SyncDeploymentVersionUserData") or
-                std.mem.eql(u8, name, "CheckWorkerDeploymentUserDataPropagation")) return false;
-        }
-        return true;
     }
 
     /// Logs at error level what the server's own workflows for `h`'s deployment are doing:
@@ -5442,7 +5367,7 @@ test "worker deployment: waitForVersionReady waits for the version's pollers bef
     try testing.expectError(error.Timeout, rollout.waitForVersionReady("v1", .{ .task_queue = "version-ready-other", .types = &.{.workflow}, .timeout = .fromMilliseconds(200) }));
     try testing.expectError(error.Timeout, rollout.waitForVersionReady("v9", .{ .timeout = .fromMilliseconds(200) }));
     _ = try rollout.setCurrentVersion(a, "v1", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1" });
 
     var pinned = try c.executeWorkflow(VersionFixtures.PinnedRollout, .{ .task_queue = task_queue }, .{});
     defer pinned.deinit();
@@ -5484,7 +5409,7 @@ test "worker deployment: a pinned run that continues as new with auto_upgrade ru
     try VersionFixtures.awaitVersion(&rollout, "v1");
     try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
     _ = try rollout.setCurrentVersion(a, "v1", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1" });
 
     var upgrading = try c.executeWorkflow(VersionFixtures.ContinueUpgrade, .{ .task_queue = task_queue }, .{ "", true });
     defer upgrading.deinit();
@@ -5502,7 +5427,7 @@ test "worker deployment: a pinned run that continues as new with auto_upgrade ru
     try VersionFixtures.awaitVersion(&rollout, "v2");
     try VersionFixtures.awaitPolled(&rollout, "v2", task_queue);
     _ = try rollout.setCurrentVersion(a, "v2", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .touched = &.{ "v2", "v1" } });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .replaced = "v1" });
 
     try c.signalWorkflow(VersionFixtures.Release, upgrading.id, "", .{});
     try c.signalWorkflow(VersionFixtures.Release, staying.id, "", .{});
@@ -5545,7 +5470,7 @@ test "worker deployment: describeTaskQueue lists a versioned worker's pollers an
     try VersionFixtures.awaitVersion(&rollout, "v1");
     try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
     _ = try rollout.setCurrentVersion(a, "v1", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1" });
 
     const wait: Wait = .begin(.fromMilliseconds(100));
     while (true) {
@@ -5624,7 +5549,7 @@ test "worker deployment: a child started with a pinned override runs on that ver
     try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
     try VersionFixtures.awaitPolled(&rollout, "v2", task_queue);
     _ = try rollout.setCurrentVersion(a, "v2", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .touched = &.{"v2"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2" });
     try VersionFixtures.awaitPinnable(c, .{ .deployment_name = "rollout", .build_id = "v1" }, task_queue);
 
     const v1_version: deployment_mod.Version = .{ .deployment_name = "rollout", .build_id = "v1" };
@@ -5665,7 +5590,7 @@ test "worker deployment: a client start with a one-time override runs its first 
     try VersionFixtures.awaitPolled(&rollout, "v1", task_queue);
     try VersionFixtures.awaitPolled(&rollout, "v2", task_queue);
     _ = try rollout.setCurrentVersion(a, "v2", .{});
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .touched = &.{"v2"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2" });
     try VersionFixtures.awaitPinnable(c, .{ .deployment_name = "rollout", .build_id = "v1" }, task_queue);
 
     var run = try c.executeWorkflow(VersionFixtures.WhoRuns, .{
@@ -5703,7 +5628,7 @@ test "worker deployment: a pinned run stays on its version across a rollout, an 
     // Registering v2 while v1's change still propagates can make the dev server's deployment
     // workflow lose that change's propagation-complete signal as it continues as new, and the
     // routing change then never finishes (scripts/repro-rollout-routing.sh).
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1", .touched = &.{"v1"} });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v1" });
 
     var pinned = try c.executeWorkflow(VersionFixtures.PinnedRollout, .{ .task_queue = "rollout" }, .{});
     defer pinned.deinit();
@@ -5724,7 +5649,7 @@ test "worker deployment: a pinned run stays on its version across a rollout, an 
     try testing.expectEqualStrings("v1", second.previous.?.build_id);
     // The token from before the change no longer applies.
     try testing.expectError(error.RpcFailed, rollout.setCurrentVersion(a, "v1", .{ .conflict_token = before.conflict_token }));
-    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .touched = &.{ "v2", "v1" } });
+    try VersionFixtures.awaitRouting(&rollout, .{ .current = "v2", .replaced = "v1" });
 
     try c.signalWorkflow(VersionFixtures.Release, pinned.id, "", .{});
     try c.signalWorkflow(VersionFixtures.Release, auto.id, "", .{});
