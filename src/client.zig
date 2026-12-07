@@ -6988,10 +6988,10 @@ pub const WorkerDeploymentHandle = struct {
     /// So it is true when `describe().routing_update` is not `.in_progress`, and also when
     /// the described routing equals `expected` (current, ramping and ramping percentage) and
     /// every version the change touched (the distinct build IDs among `expected.current`,
-    /// `expected.ramping` and `expected.replaced`) has finished its part. That it reads from
+    /// `expected.ramping` and `expected.replaced`) has finished its part. It reads that from
     /// the server's own version workflows,
     /// `temporal-sys-worker-deployment-version:<deployment name>:<build_id>`, through
-    /// `Client.describeWorkflow`: a version is finished when its workflow has no pending
+    /// `Client.describeWorkflow`. A version is finished when its workflow has no pending
     /// workflow task and no pending `SyncDeploymentVersionUserData` or
     /// `CheckWorkerDeploymentUserDataPropagation` activity. A version workflow that cannot be
     /// read counts as not yet, so where those workflows are not readable it answers exactly
