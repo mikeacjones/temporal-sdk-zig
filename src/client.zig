@@ -471,9 +471,13 @@ fn logConnectFailure(logger: log_mod.Logger, comptime attempt: Attempt, host_por
     }
 }
 
-/// Rejects, as connecting would, connection options that are wrong whatever the
-/// server: everything but the TLS files' contents, which are read when the client connects.
-/// Fills `rejection` when it returns `error.InvalidOptions`.
+/// Rejects, as connecting would, connection options that are wrong whatever the server,
+/// including a string sdk-core reads as text that is not valid UTF-8 (with the bridge's
+/// message, which names the bridge's field: `api_key`, `target_url` for `host_port`,
+/// `tls.domain` for `tls.server_name`, `http_connect_proxy.target_host`, `.username` or
+/// `.password`): everything but the TLS files' contents, which are read when the client
+/// connects, and the identity. Reads no file and does no I/O. Fills `rejection` when it
+/// returns `error.InvalidOptions`.
 fn checkConnectionOptions(options: ConnectionOptions, rejection: *Rejection) error{InvalidOptions}!void {
     if (options.tls) |t| inline for (.{ "server_root_ca_cert", "client_cert", "client_private_key" }) |field| {
         const path = @field(t, field ++ "_path");
@@ -481,7 +485,27 @@ fn checkConnectionOptions(options: ConnectionOptions, rejection: *Rejection) err
             return rejection.reject("set Options.tls." ++ field ++ " or Options.tls." ++ field ++ "_path ({s}), not both", .{path});
     };
     try headersRejection(options.headers, rejection);
-    _ = try bridgeConnectionOptions("", "", options, null, rejection);
+    // The inline PEM data as given: the files' contents may hold any bytes anyway.
+    const tls: ?bridge.Connection.Options.Tls = if (options.tls) |t| .{
+        .server_root_ca_cert = t.server_root_ca_cert,
+        .domain = t.server_name,
+        .client_cert = t.client_cert,
+        .client_private_key = t.client_private_key,
+    } else null;
+    // The URL connecting uses is "http://" or "https://" and `host_port`: valid UTF-8
+    // exactly when `host_port` is, under the same field path.
+    var bridge_options = try bridgeConnectionOptions(options.host_port, "", options, tls, rejection);
+    // `headersRejection` has limited every ASCII header's name and value, and every binary
+    // header's name, to ASCII, and a binary header's value may hold any bytes, so no header
+    // can fail the check. Splitting them as `connectionBridgeOptions` does would need an
+    // allocator.
+    bridge_options.metadata = &.{};
+    var buf: [512]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    var message: ?[]u8 = null;
+    // `reject` copies the message into `rejection` before `buf` goes out of scope.
+    bridge_options.checkUtf8(fba.allocator(), &message) catch
+        return rejection.reject("{s}", .{message orelse "a connection option is not valid UTF-8"});
 }
 
 /// The connection options a client that hasn't connected yet will connect with, copied
@@ -1656,7 +1680,8 @@ pub const Client = struct {
     /// (or stays unconnected). sdk-core may still be making that attempt: it counts against
     /// `max_connect_attempts_in_flight` (4), and the runtime is left to it as `close`
     /// describes. With that many attempts already in flight, it fails at once with
-    /// `error.ConnectFailed`, logged. Other calls don't wait for it. Thread-safe.
+    /// `error.ConnectFailed`, logged; options wrong whatever the server still give
+    /// `error.InvalidOptions` there. Other calls don't wait for it. Thread-safe.
     pub fn reconnect(c: *Client, options: ConnectionOptions) ConnectError!void {
         const next = if (c.connectionIfAny() == null)
             try c.reconnectAttempt(options, .first_use)
@@ -9911,6 +9936,37 @@ test "creating a client rejects the options connect rejects" {
     try expectRejected(checkConnectionOptions(.{ .client_version = "" }, &r), &r, "client_version");
 }
 
+test "creating a client rejects a connection string that is not UTF-8 with the bridge's message" {
+    var r: Rejection = .{};
+    // Binary header values and inline TLS PEM data may hold any bytes.
+    try checkConnectionOptions(.{
+        .headers = &.{.{ .key = "trace-bin", .value = "\xff\xfe" }},
+        .tls = .{ .server_root_ca_cert = "\xff", .client_cert = "\xfe", .client_private_key = "\xfd" },
+    }, &r);
+    try expectRejected(checkConnectionOptions(.{ .api_key = "key\xff" }, &r), &r, "connection option api_key is not valid UTF-8");
+    try testing.expectEqualStrings("connection option api_key is not valid UTF-8", r.message);
+    try expectRejected(checkConnectionOptions(.{ .host_port = "h\xc3:1" }, &r), &r, "connection option target_url is not valid UTF-8");
+    try expectRejected(checkConnectionOptions(.{ .tls = .{ .server_name = "\xfe" } }, &r), &r, "connection option tls.domain is not valid UTF-8");
+    try expectRejected(checkConnectionOptions(.{ .http_connect_proxy = .{ .host_port = "p\xff:1" } }, &r), &r, "connection option http_connect_proxy.target_host is not valid UTF-8");
+    try expectRejected(checkConnectionOptions(.{ .http_connect_proxy = .{ .host_port = "p:1", .username = "u\xff", .password = "pw" } }, &r), &r, "connection option http_connect_proxy.username is not valid UTF-8");
+    try expectRejected(checkConnectionOptions(.{ .http_connect_proxy = .{ .host_port = "p:1", .username = "u", .password = "\x80" } }, &r), &r, "connection option http_connect_proxy.password is not valid UTF-8");
+    // The earlier checks come first, as when connecting.
+    try expectRejected(checkConnectionOptions(.{ .api_key = "\xff", .keep_alive = .{ .interval = .zero } }, &r), &r, "keep_alive.interval");
+}
+
+test "creating a client with an API key that is not UTF-8 fails with InvalidOptions, logged" {
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    try testing.expectError(error.InvalidOptions, Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .api_key = "\xff", .logger = recorder.sink() }));
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), records.len);
+    try testing.expectEqual(log_mod.Level.err, records[0].level);
+    try testing.expectEqualStrings("creating a client for " ++ closed_port ++ " failed: connection option api_key is not valid UTF-8", records[0].message);
+}
+
 test "a client from init connects on its first call to a dev server" {
     var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
@@ -10436,6 +10492,33 @@ test "a first connection on use fails at once while reconnects hold every attemp
     try testing.expect(c.shared.connecting == null);
     try testing.expectEqual(@as(usize, 0), c.shared.abandoned_attempts.items.len);
     try testing.expectError(error.ConnectFailed, c.reconnect(.{ .host_port = host_port, .tls = .{} }));
+}
+
+test "a reconnect at the in-flight limit reports a connection string that is not UTF-8 as invalid" {
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port_for_tests, .core_log_level = null, .rpc_timeout = .fromMilliseconds(20) });
+    defer c.close();
+
+    var logged: Io.Writer.Allocating = .init(testing.allocator);
+    defer logged.deinit();
+    test_connect_failure_log = &logged.writer;
+    defer test_connect_failure_log = null;
+
+    // As if every slot were a `reconnect` still waiting.
+    c.shared.connection_mutex.lockUncancelable(testing.io);
+    c.shared.reconnecting = Client.max_connect_attempts_in_flight;
+    c.shared.connection_mutex.unlock(testing.io);
+    defer c.shared.reconnecting = 0;
+
+    try testing.expectError(error.InvalidOptions, c.reconnect(.{ .host_port = closed_port_for_tests, .api_key = "key\xff" }));
+    // The client has never connected, so the line is the first connection's.
+    try testing.expectEqualStrings("connecting to " ++ closed_port_for_tests ++ " failed; the client stays unconnected and its next call tries again: connection option api_key is not valid UTF-8\n", logged.written());
+    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") == null);
+    try testing.expectEqual(@as(u32, Client.max_connect_attempts_in_flight), c.shared.reconnecting);
+
+    // Options that are fine still fail for the attempts in flight.
+    logged.clearRetainingCapacity();
+    try testing.expectError(error.ConnectFailed, c.reconnect(.{ .host_port = closed_port_for_tests, .api_key = "key" }));
+    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") != null);
 }
 
 /// Answers every gRPC call on one plaintext HTTP/2 connection with an empty message and
