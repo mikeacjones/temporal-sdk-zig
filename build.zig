@@ -951,6 +951,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
     // zig build fuzz
     {
         const seconds = b.option(u32, "fuzz-seconds", "fuzz: seconds to fuzz each target (default: 30)") orelse 30;
+        const hang_seconds = b.option(u32, "fuzz-hang-seconds", "fuzz: seconds without progress after which a target counts as hung (default: 30)") orelse 30;
         const selected = b.option([]const u8, "fuzz-target", "Internal option set by the fuzz step on its nested build: fuzz only this target (with --fuzz)");
         const step = b.step("fuzz", "Fuzz each target for a time box and fail on a crash");
         const known = "tools/checks/fuzz.zon";
@@ -1023,6 +1024,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
             run.addDirectoryArg2(b.graph.path(.local_cache, ""), .{ .make_absolute = true });
             run.addDirectoryArg2(b.graph.path(.install_prefix, "fuzz"), .{ .make_absolute = true });
             run.addArg(b.fmt("{d}", .{seconds}));
+            run.addArg(b.fmt("{d}", .{hang_seconds}));
             for (targets) |target| run.addArg(target.name);
             run.addArgs(&.{ "--", b.fmt("-Doptimize={t}", .{in.optimize}) });
             if (in.forwarded.core_lib) |path| {
@@ -1055,7 +1057,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
             run.addFileArg(.zig_exe);
             run.addDirectoryArg2(dir.path(b, "cache"), .{ .make_absolute = true });
             run.addDirectoryArg2(dir.path(b, "crashes"), .{ .make_absolute = true });
-            run.addArgs(&.{ case.seconds, case.target });
+            run.addArgs(&.{ case.seconds, "30", case.target });
             removeAfterPass(b, in.test_step, run, dir);
             if (case.exit_code == 1) {
                 run.expectStdOutMatch("crashes: crash (");
@@ -1071,7 +1073,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         stale.addDirectoryArg(fixtures);
         stale.addArg("stale.zon");
         stale.addFileArg(.zig_exe);
-        stale.addArgs(&.{ "stale-cache-not-created", "stale-crashes-not-created", "3", "clean" });
+        stale.addArgs(&.{ "stale-cache-not-created", "stale-crashes-not-created", "3", "30", "clean" });
         stale.expectStdOutEqual("stale: gone temporal-sdk-zig-example (no such target; remove the entry)\n");
         stale.expectStdErrEqual("");
 
@@ -1095,11 +1097,49 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         colored.addFileArg(.zig_exe);
         colored.addDirectoryArg2(colored_dir.path(b, "cache"), .{ .make_absolute = true });
         colored.addDirectoryArg2(colored_dir.path(b, "crashes"), .{ .make_absolute = true });
-        colored.addArgs(&.{ "5", "crashes" });
+        colored.addArgs(&.{ "5", "30", "crashes" });
         removeAfterPass(b, in.test_step, colored, colored_dir);
         colored.expectStdOutMatch("crashes: crash (");
         colored.expectStdOutMatch("input saved to");
         colored.expectStdErrMatch("fuzz: crashes: building and replaying the corpus in process group ");
+
+        // Targets that loop forever on a non-empty input. hangs_on_corpus hangs on its corpus
+        // entry when the build runner replays the corpus as a plain test, which only the test
+        // timeout stops; hangs_when_fuzzed hangs on the same entry only inside the fuzzer, in
+        // the warm-up; hangs_late passes the warm-up and hangs early in the timed run.
+        for ([_]struct { name: []const u8, target: []const u8, stdout: []const u8, stderr: []const u8 }{
+            .{
+                .name = "fuzz hang in warm-up",
+                .target = "hangs_on_corpus",
+                .stdout = "hangs_on_corpus: cannot run (hung in the warm-up: no progress for 3 s; cannot read the input: ReplayedOutsideTheFuzzer)\n",
+                .stderr = "fuzz: hangs_on_corpus: building and replaying the corpus in process group ",
+            },
+            .{
+                .name = "fuzz hang in the warm-up's fuzzer",
+                .target = "hangs_when_fuzzed",
+                .stdout = "hangs_when_fuzzed: hung in the warm-up (no progress for 3 s); input saved to ",
+                .stderr = "fuzz: hangs_when_fuzzed: no progress for 3 s in the warm-up; stopping process group ",
+            },
+            .{
+                .name = "fuzz hang while fuzzing",
+                .target = "hangs_late",
+                .stdout = "hangs_late: hung while fuzzing (no progress for 3 s); input saved to ",
+                .stderr = "fuzz: hangs_late: fuzzing for 3 s in process group ",
+            },
+        }) |case| {
+            // A fresh directory per build: concurrent and successive builds share .zig-cache.
+            const dir = b.tmpPath();
+            const run = addCheckCase(b, in.test_step, tool, case.name, 1);
+            run.addDirectoryArg(fixtures);
+            run.addArg("known.zon");
+            run.addFileArg(.zig_exe);
+            run.addDirectoryArg2(dir.path(b, "cache"), .{ .make_absolute = true });
+            run.addDirectoryArg2(dir.path(b, "crashes"), .{ .make_absolute = true });
+            run.addArgs(&.{ "3", "3", case.target });
+            removeAfterPass(b, in.test_step, run, dir);
+            run.expectStdOutMatch(case.stdout);
+            run.expectStdErrMatch(case.stderr);
+        }
     }
 
     // The default configuration requests no lazy dependency but the host's protoc and the
