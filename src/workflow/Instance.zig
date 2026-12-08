@@ -3703,8 +3703,8 @@ pub fn awaitChild(inst: *Instance, state: *ChildState, phase: ChildState.Phase) 
 /// says (and resolves a child whose start it hasn't sent yet as canceled before starting).
 /// The core never reports when the server recorded the request it sends, so for a started
 /// child under `wait_cancellation_requested` this sends RequestCancelExternalWorkflowExecution
-/// itself instead, and `resolveExternal` resolves the child as canceled once it succeeds. A
-/// child not started yet goes to the core, which cancels it before it is sent or requests its
+/// itself instead, naming the child's workflow ID alone so it reaches the child's current run,
+/// and `resolveExternal` resolves the child as canceled once it succeeds. A child not started yet goes to the core, which cancels it before it is sent or requests its
 /// cancellation; `resolveChildStart` then sends that request once the child starts.
 pub fn cancelChild(inst: *Instance, state: *ChildState) void {
     if (state.outcome != null or state.cancel_requested) return;
@@ -3720,9 +3720,14 @@ pub fn cancelChild(inst: *Instance, state: *ChildState) void {
 }
 
 /// Sends RequestCancelExternalWorkflowExecution for a started child canceled under
-/// `wait_cancellation_requested`.
+/// `wait_cancellation_requested`. The request names the child's workflow ID alone, with an
+/// empty run ID, so the server routes it to the child's current run: after a continue-as-new,
+/// retry or cron run, the run the child started with (`state.run_id`) is closed. Go sends its
+/// request the same way, but marks it child-only so that it never reaches another workflow
+/// that took the ID after the child closed; the core's lang command cannot set
+/// child_workflow_only, so this request can (see `workflow.ChildWorkflowCancellationType`).
 fn requestChildCancel(inst: *Instance, state: *ChildState) void {
-    const ext = inst.requestCancelExternal(state.workflow_id, state.run_id.?, "") catch {
+    const ext = inst.requestCancelExternal(state.workflow_id, "", "") catch {
         inst.task_failure = "out of memory requesting child workflow cancellation";
         return;
     };
@@ -12412,15 +12417,16 @@ test "child workflow: wait_cancellation_requested requests the started child's c
     try testing.expect(first[0].variant.?.start_child_workflow_execution.cancellation_type == .WAIT_CANCELLATION_REQUESTED);
     _ = try inst.activate(&try childStarted(a, 1, "kid-run"), a);
 
-    // The workflow sends the request itself, to the child's run, so that it learns when the
-    // server recorded it; the core isn't told.
+    // The workflow sends the request itself, to the child's workflow ID with no run ID so it
+    // reaches the current run, so that it learns when the server recorded it; the core isn't
+    // told.
     const canceled = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{} }), a));
     try testing.expectEqual(@as(usize, 1), canceled.len);
     const req = canceled[0].variant.?.request_cancel_external_workflow_execution;
     try testing.expectEqual(@as(u32, 1), req.seq);
     try testing.expectEqualStrings("ns", req.workflow_execution.?.namespace);
     try testing.expectEqualStrings("kid-1", req.workflow_execution.?.workflow_id);
-    try testing.expectEqualStrings("kid-run", req.workflow_execution.?.run_id);
+    try testing.expectEqualStrings("", req.workflow_execution.?.run_id);
     try testing.expect(!inst.finished);
 
     // Recorded: get returns error.Canceled while the child still runs.
@@ -12435,12 +12441,15 @@ test "child workflow: wait_cancellation_requested through the future, get report
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const inst = try create(testing.allocator, ChildWf.Cancel.registered, .{});
+    const inst = try create(testing.allocator, ChildWf.Cancel.registered, .{ .namespace = "ns" });
     defer inst.destroy();
     _ = try inst.activate(&try initActivation(a, "CancelChild", .{@as([]const u8, "wait_cancellation_requested+future")}), a);
     const cmds = commandsOf(try inst.activate(&try childStarted(a, 1, "kid-run"), a));
     try testing.expectEqual(@as(usize, 1), cmds.len);
-    try testing.expectEqualStrings("kid-run", cmds[0].variant.?.request_cancel_external_workflow_execution.workflow_execution.?.run_id);
+    const req = cmds[0].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqualStrings("ns", req.workflow_execution.?.namespace);
+    try testing.expectEqualStrings("kid-1", req.workflow_execution.?.workflow_id);
+    try testing.expectEqualStrings("", req.workflow_execution.?.run_id);
     const done = commandsOf(try inst.activate(&try cancelResolved(a, 1, null, .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a));
     try testing.expectEqualStrings("\"child canceled\"", done[0].variant.?.complete_workflow_execution.result.?.data);
 }
@@ -12468,7 +12477,7 @@ test "child workflow: wait_cancellation_requested canceled while its start is in
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const inst = try create(testing.allocator, ChildWf.Cancel.registered, .{});
+    const inst = try create(testing.allocator, ChildWf.Cancel.registered, .{ .namespace = "ns" });
     defer inst.destroy();
     _ = try inst.activate(&try initActivation(a, "CancelChild", .{@as([]const u8, "wait_cancellation_requested")}), a);
     _ = try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{} }), a);
@@ -12476,7 +12485,10 @@ test "child workflow: wait_cancellation_requested canceled while its start is in
     // whose recording it waits for.
     const started = commandsOf(try inst.activate(&try childStarted(a, 1, "kid-run"), a));
     try testing.expectEqual(@as(usize, 1), started.len);
-    try testing.expectEqualStrings("kid-run", started[0].variant.?.request_cancel_external_workflow_execution.workflow_execution.?.run_id);
+    const req = started[0].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqualStrings("ns", req.workflow_execution.?.namespace);
+    try testing.expectEqualStrings("kid-1", req.workflow_execution.?.workflow_id);
+    try testing.expectEqualStrings("", req.workflow_execution.?.run_id);
     try testing.expect(!inst.finished);
     const done = commandsOf(try inst.activate(&try cancelResolved(a, 1, null, .CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a));
     try testing.expectEqual(@as(usize, 1), done.len);

@@ -647,6 +647,17 @@ pub const LocalActivityOptions = struct {
 /// - `abandon`: sends no request; reports the cancellation at once and leaves the child
 ///   running. Its `parent_close_policy` still applies when this workflow closes.
 ///
+/// Under `wait_cancellation_requested` the request names the child's workflow ID with no run
+/// ID, so it reaches the child's current run when the child has continued as new, retried, or
+/// run again on its cron schedule. That request is not marked child-only, because the core's
+/// command cannot carry the flag: if the child has closed and another workflow has taken its
+/// ID before this workflow learned of the close, the request reaches that workflow. Under
+/// `try_cancel` and `wait_cancellation_completed` the core sends the request, to the run the
+/// child started with. After a continue-as-new, retry or cron run it lands on a closed run, the
+/// current run keeps running, and `wait_cancellation_completed` then waits until the child's
+/// chain closes on its own, possibly forever. Use `wait_cancellation_requested` for a child
+/// that may continue as new.
+///
 /// A child canceled before its start was sent to the server is never started, with any type:
 /// it reports a canceled start ("cancelled before scheduled") in the next activation. One whose
 /// start was already sent is canceled as its type says; `wait_cancellation_requested` then

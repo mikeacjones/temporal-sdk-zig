@@ -409,6 +409,41 @@ const ChildCancel = struct {
         return "Canceled";
     }
 
+    const ChildContinued = workflow.SignalDef("child_continued", fn () void);
+
+    /// The first run continues as new. The second signals `ChildContinued` to `parent_id`,
+    /// then sleeps for a day; canceled, it ends canceled.
+    fn continueThenSleep(ctx: *workflow.Context, parent_id: []const u8, continued: bool) ![]const u8 {
+        if (!continued) return ctx.continueAsNew(ContinueThenSleep, .{}, .{ parent_id, true });
+        try ctx.signalExternalWorkflow(ChildContinued, parent_id, "", .{}).get();
+        try ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake);
+        return "not canceled";
+    }
+    const ContinueThenSleep = workflow.Def("child_continue_then_sleep", continueThenSleep);
+
+    fn getContinuedChild(f: workflow.ChildWorkflowFuture([]const u8)) workflow.ChildWorkflowError![]const u8 {
+        return f.get();
+    }
+
+    /// Starts `ContinueThenSleep` as `child_id` under `wait_cancellation_requested`, waits for
+    /// its `ChildContinued` signal from the run it continued as, then cancels the coroutine
+    /// waiting in its `get` as `cancelChild` does. Returns what the canceled `get` returned.
+    fn cancelContinuedChild(ctx: *workflow.Context, child_id: []const u8) ![]const u8 {
+        const io = ctx.io();
+        const continued = try ctx.signalChannel(ChildContinued);
+        const f = ctx.executeChildWorkflow(ContinueThenSleep, .{
+            .id = child_id,
+            .cancellation_type = .wait_cancellation_requested,
+            .parent_close_policy = .abandon,
+        }, .{ ctx.info().workflow_id, false });
+        _ = try f.started();
+        _ = try continued.receive();
+        var waiting = io.async(getContinuedChild, .{f});
+        _ = waiting.cancel(io) catch |err| return @errorName(err);
+        return "not canceled";
+    }
+    const CancelContinuedChild = workflow.Def("child_cancel_continued", cancelContinuedChild);
+
     /// Sleeps for a day; canceled, it ends canceled.
     fn sleepLong(ctx: *workflow.Context) !void {
         try ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake);
@@ -491,6 +526,49 @@ test "workflow: wait_cancellation_requested lets the parent go on while the canc
     try testing.expectError(error.WorkflowCanceled, child_run.get(a));
 }
 
+test "workflow: wait_cancellation_requested cancels the run a child continued as, not the run it started with" {
+    const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ChildCancel.CancelContinuedChild);
+    try env.registerWorkflow(ChildCancel.ContinueThenSleep);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var suffix: [4]u8 = undefined;
+    testing.io.random(&suffix);
+    const child_id = try std.fmt.allocPrint(a, "cancel-continued-child-{x}", .{suffix});
+    var run = try env.startWorkflow(ChildCancel.CancelContinuedChild, .{}, .{child_id});
+    defer run.deinit();
+    // Replays the run too, whose request names no run.
+    try testing.expectEqualStrings("Canceled", try env.getResult(ChildCancel.CancelContinuedChild, &run, a, null));
+
+    // The server records the request on its target before it tells the parent, so the
+    // current run has it by now.
+    var requested = false;
+    const current = try env.client.fetchHistory(a, child_id, "");
+    for (current.events.items) |event| switch (event.attributes orelse continue) {
+        .workflow_execution_cancel_requested_event_attributes => requested = true,
+        else => {},
+    };
+    try testing.expect(requested);
+
+    // The current run is not the one the parent saw start: the child did continue as new.
+    var first_run: ?[]const u8 = null;
+    const parent = try env.client.fetchHistory(a, run.id, run.run_id);
+    for (parent.events.items) |event| switch (event.attributes orelse continue) {
+        .child_workflow_execution_started_event_attributes => |attrs| first_run = attrs.workflow_execution.?.run_id,
+        else => {},
+    };
+    const current_run = (try env.client.describeWorkflow(a, child_id, "")).run_id;
+    try testing.expect(first_run != null);
+    try testing.expect(!std.mem.eql(u8, first_run.?, current_run));
+
+    var child_run = try env.client.getWorkflow([]const u8, child_id, "");
+    defer child_run.deinit();
+    try testing.expectError(error.WorkflowCanceled, child_run.get(a));
+}
+
 test "workflow: canceling a parent leaves the child nobody awaits to its parent close policy" {
     const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
@@ -522,7 +600,9 @@ test "workflow: canceling a parent leaves the child nobody awaits to its parent 
 /// starts the child with priority key 2, cancels the coroutine waiting in its `get`, and
 /// completes once the server recorded the request, while the child still runs. Fetched with
 /// `Client.fetchHistory` and encoded as ProtoJSON (`History.jsonEncode`), the worker's
-/// identity replaced.
+/// identity replaced. It was recorded before the cancellation request stopped naming a run (its
+/// RequestCancelExternalWorkflowExecutionInitiated event carries the child's first run ID) and
+/// is kept as it is to prove such histories still replay.
 const child_cancel_requested_history = @embedFile("testdata/child_cancel_requested_history.json");
 
 test "WorkflowReplayer replays a child canceled under wait_cancellation_requested and catches another type or a removed child" {
