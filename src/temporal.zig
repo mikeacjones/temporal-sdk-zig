@@ -65,6 +65,7 @@ test {
     _ = @import("payload_limits_test.zig");
     _ = @import("workflow/stack_trace_test.zig");
     _ = @import("workflow/eviction_property_test.zig");
+    _ = @import("testing/time_lock_property_test.zig");
     _ = @import("worker/activity_runner_test.zig");
     _ = @import("workflow/call_sites.zig");
     _ = @import("workflow/sorted_map.zig");

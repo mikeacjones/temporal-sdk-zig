@@ -269,6 +269,7 @@ Each feature is demonstrated by a sample under `samples/`, validated against a d
 - `src/client.zig`, `src/worker.zig`, `src/workflow.zig`, `src/activity.zig`, `src/nexus.zig`, `src/converter.zig`, and `src/testing.zig` are the public namespaces.
 - `src/workflow/Scheduler.zig` is the deterministic fiber scheduler that workflow code runs on.
 - `src/worker/` holds the worker's internal parts. `src/worker/ActivityRunner.zig` is the activity runner: it takes the activity tasks the worker's poll loops feed it and runs each activity attempt (GLOSSARY.md) to its completion, reaching the core and the client only through its `Link`. Its tests, in `src/worker/activity_runner_test.zig`, run it with no server and no core. `src/worker/common.zig` has the protobuf readers that worker.zig and the runner share, and `src/worker/test_support.zig` the test helpers their tests share.
+- `src/testing/TimeLock.zig` is the time-skipping `WorkflowEnvironment`'s time lock, which reaches the server only through its `Host`; its generated test, `src/testing/time_lock_property_test.zig`, runs it against a fake server that counts locks.
 - `src/bridge.zig` wraps the sdk-core C API; `src/bridge_abi.txt` is its struct layout snapshot.
 - `src/proto/` and `src/proto.zig` are the generated protobuf types (`temporal.proto`).
 - `deps/sdk-core/` is the pinned sdk-core submodule. `deps/Cargo.toml` and `deps/Cargo.lock` build its C bridge.
