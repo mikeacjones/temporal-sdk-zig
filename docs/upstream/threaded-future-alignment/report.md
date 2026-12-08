@@ -1,7 +1,7 @@
 # std.Io.Threaded: a future's result aligned above 8 is written past its allocation
 
-Prepared for the Zig issue tracker; **not posted**. The owner posts it. Reproduction:
-[repro.zig](repro.zig), run with `zig test docs/upstream/threaded-future-alignment/repro.zig`.
+This project's record of a defect in Zig's standard library and its reproduction, kept as
+evidence; nobody posts it. Reproduction: [repro.zig](repro.zig), run with `zig test docs/upstream/threaded-future-alignment/repro.zig`.
 
 ---
 
