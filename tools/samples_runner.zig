@@ -105,7 +105,7 @@ const Direction = union(enum) {
     run: GoProgram,
     /// Why this direction is not run: one sentence naming what the Go program does and
     /// what the Zig port does instead. Where the Go program fails because of a defect
-    /// outside this project, the sentence ends with the upstream issue's URL.
+    /// outside this project, the sentence describes that defect.
     unpaired: []const u8,
 };
 
