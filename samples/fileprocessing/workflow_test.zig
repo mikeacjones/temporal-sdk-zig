@@ -9,6 +9,7 @@ const activities = @import("activities.zig");
 
 const testing = std.testing;
 const activity = temporal.activity;
+const workflow = temporal.workflow;
 
 // Records the activities the workflow ran, in order, with their session IDs. Activities run
 // on the worker's threads.
@@ -72,6 +73,56 @@ const Recorder = struct {
     }
 };
 
+// The heartbeating download of the cancel test. It runs on the worker's threads.
+const Canceled = struct {
+    /// Set when `downloadHeartbeat` started.
+    var started: std.Io.Event = .unset;
+    /// Set once `downloadHeartbeat` has returned; `seen_reason` is written before.
+    var stopped: std.Io.Event = .unset;
+    var seen_reason: ?activity.CancelReason = null;
+    var calls: std.atomic.Value(u32) = .init(0);
+
+    fn reset() void {
+        started = .unset;
+        stopped = .unset;
+        seen_reason = null;
+        calls.store(0, .release);
+    }
+
+    /// Heartbeats until it is canceled, so it learns of a cancel request from the server.
+    fn downloadHeartbeat(ctx: *activity.Context, file_id: []const u8) ![]const u8 {
+        _ = file_id;
+        _ = calls.fetchAdd(1, .acq_rel);
+        started.set(ctx.io());
+        defer stopped.set(ctx.io());
+        defer seen_reason = ctx.cancelReason();
+        while (true) {
+            ctx.heartbeat({});
+            try ctx.io().sleep(.fromMilliseconds(20), .awake);
+        }
+    }
+
+    /// Waits until `downloadHeartbeat` has stopped, for at most 10 seconds. It never fails, so
+    /// a cancel that never arrives shows in the test's assertions rather than as a hang.
+    fn awaitStopped(ctx: *activity.Context) !void {
+        stopped.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+    }
+
+    const AwaitStopped = activity.Def("AwaitDownloadStopped", awaitStopped);
+};
+
+/// The sample's workflow, held open after it is canceled until the download has stopped, so
+/// the download's heartbeats see the cancel request rather than a closed workflow.
+fn heldOpenAfterCancel(ctx: *workflow.Context, file_name: []const u8) !void {
+    sample.SampleFileProcessingWorkflow.function(ctx, file_name) catch |err| {
+        if (err == error.Canceled) {
+            ctx.executeActivity(Canceled.AwaitStopped, .{ .start_to_close_timeout = .fromSeconds(30) }, .{}).get() catch {};
+        }
+        return err;
+    };
+}
+const HeldOpenAfterCancel = workflow.Def(sample.SampleFileProcessingWorkflow.workflow_name, heldOpenAfterCancel);
+
 fn startEnv() !*temporal.testing.WorkflowEnvironment {
     const env = try temporal.testing.WorkflowEnvironment.start(testing.allocator, testing.io);
     errdefer env.deinit();
@@ -132,6 +183,36 @@ test "the workflow fails with the activity's failure after four failed attempts"
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(sample.SampleFileProcessingWorkflow, .{"file1"}, arena.allocator(), &failure));
     try testing.expectEqualStrings("processing failed", temporal.failure.rootCause(&failure.?).message);
     try testing.expectEqual(8, Recorder.count);
+}
+
+test "canceling the workflow during the session wait cancels the running activity" {
+    Canceled.reset();
+    Recorder.reset(0);
+    const env = try temporal.testing.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    env.worker.options.sessions = .{};
+    // Heartbeats reach the server, and its cancel request the activity, within 20 ms.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(20);
+    env.worker.options.max_heartbeat_throttle_interval = .fromMilliseconds(20);
+    try env.registerWorkflow(HeldOpenAfterCancel);
+    try env.registerActivityAs(activities.DownloadFileActivity, Canceled.downloadHeartbeat);
+    try env.registerActivityAs(activities.ProcessFileActivity, Recorder.processFile);
+    try env.registerActivityAs(activities.UploadFileActivity, Recorder.uploadFile);
+    try env.registerActivity(Canceled.AwaitStopped);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var run = try env.startWorkflow(HeldOpenAfterCancel, .{ .task_queue = "" }, .{"file1"});
+    defer run.deinit();
+    try Canceled.started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
+
+    try env.client.cancelWorkflow(run.id, run.run_id, "test");
+    try testing.expectError(error.WorkflowCanceled, env.getResult(HeldOpenAfterCancel, &run, arena.allocator(), null));
+    try testing.expect(Canceled.stopped.isSet());
+    try testing.expectEqual(activity.CancelReason.canceled, Canceled.seen_reason.?);
+    // Canceled is returned at once: the sequence isn't run again and no other step ran.
+    try testing.expectEqual(1, Canceled.calls.load(.acquire));
+    try testing.expectEqual(0, Recorder.count);
 }
 
 test "the activities download, upper-case and upload a file, removing each input" {

@@ -1,6 +1,7 @@
 //! Tests for the session failure sample. The activities are test doubles: on the
 //! environment's worker for the happy path, and on separate session hosts for the recovery,
-//! where the first host stops while the long activity runs on it.
+//! where the first host stops while the long activity runs on it. In the cancel test the long
+//! activity is a heartbeating double on the environment's worker.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -17,11 +18,16 @@ const Doubles = struct {
     var long_calls: std.atomic.Value(u32) = .init(0);
     /// Set when the long activity started on the first host.
     var holding: std.Io.Event = .unset;
+    /// Set once `longHeartbeat` has returned; `seen_reason` is written before.
+    var stopped: std.Io.Event = .unset;
+    var seen_reason: ?activity.CancelReason = null;
 
     fn reset() void {
         prepare_calls.store(0, .release);
         long_calls.store(0, .release);
         holding = .unset;
+        stopped = .unset;
+        seen_reason = null;
     }
 
     fn prepare(ctx: *activity.Context) !void {
@@ -41,6 +47,25 @@ const Doubles = struct {
         try ctx.io().sleep(.fromSeconds(600), .awake);
     }
 
+    /// Heartbeats until it is canceled, so it learns of a cancel request from the server.
+    fn longHeartbeat(ctx: *activity.Context) !void {
+        _ = long_calls.fetchAdd(1, .acq_rel);
+        holding.set(ctx.io());
+        defer stopped.set(ctx.io());
+        defer seen_reason = ctx.cancelReason();
+        while (true) {
+            ctx.heartbeat({});
+            try ctx.io().sleep(.fromMilliseconds(20), .awake);
+        }
+    }
+
+    /// Waits until `longHeartbeat` has stopped, for at most 10 seconds. It never fails, so a
+    /// cancel that never arrives shows in the test's assertions rather than as a hang.
+    fn awaitStopped(ctx: *activity.Context) !void {
+        stopped.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+    }
+
+    const AwaitStopped = activity.Def("AwaitLongActivityStopped", awaitStopped);
     const Prepare = activity.Def(activities.PrepareWorkerActivity.activity_name, prepare);
     const LongQuick = activity.Def(activities.LongRunningActivity.activity_name, longQuick);
     const LongHold = activity.Def(activities.LongRunningActivity.activity_name, longHold);
@@ -117,6 +142,46 @@ test "the workflow recovers in a new session when its host stops" {
     try env.getResult(QuickRecovery, &run, arena.allocator(), null);
     try testing.expectEqual(2, Doubles.prepare_calls.load(.acquire));
     try testing.expectEqual(2, Doubles.long_calls.load(.acquire));
+}
+
+/// The sample's workflow, held open after it is canceled until the long activity has stopped,
+/// so the activity's heartbeats see the cancel request rather than a closed workflow.
+fn heldOpenAfterCancel(ctx: *workflow.Context) !void {
+    sample.recoverFromSessionFailures(ctx, .fromSeconds(1)) catch |err| {
+        if (err == error.Canceled) {
+            ctx.executeActivity(Doubles.AwaitStopped, .{ .start_to_close_timeout = .fromSeconds(30) }, .{}).get() catch {};
+        }
+        return err;
+    };
+}
+const HeldOpenAfterCancel = workflow.Def(sample.SampleSessionFailureRecoveryWorkflow.workflow_name, heldOpenAfterCancel);
+
+test "canceling the workflow during the session wait cancels the running activity" {
+    Doubles.reset();
+    const env = try temporal.testing.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    env.worker.options.sessions = .{};
+    // Heartbeats reach the server, and its cancel request the activity, within 20 ms.
+    env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(20);
+    env.worker.options.max_heartbeat_throttle_interval = .fromMilliseconds(20);
+    try env.registerWorkflow(HeldOpenAfterCancel);
+    try env.registerActivityAs(activities.PrepareWorkerActivity, Doubles.prepare);
+    try env.registerActivityAs(activities.LongRunningActivity, Doubles.longHeartbeat);
+    try env.registerActivity(Doubles.AwaitStopped);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var run = try env.startWorkflow(HeldOpenAfterCancel, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try Doubles.holding.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
+
+    try env.client.cancelWorkflow(run.id, run.run_id, "test");
+    try testing.expectError(error.WorkflowCanceled, env.getResult(HeldOpenAfterCancel, &run, arena.allocator(), null));
+    try testing.expect(Doubles.stopped.isSet());
+    try testing.expectEqual(activity.CancelReason.canceled, Doubles.seen_reason.?);
+    // Canceled is returned at once: no new session and no retry of either activity.
+    try testing.expectEqual(1, Doubles.prepare_calls.load(.acquire));
+    try testing.expectEqual(1, Doubles.long_calls.load(.acquire));
 }
 
 test "the long-running activity works for its work time, then returns" {
