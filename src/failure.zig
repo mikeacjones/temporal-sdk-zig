@@ -131,6 +131,14 @@ pub fn format(f: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
 }
 
+/// `f` and its cause chain as a value `{f}` prints, with the text `format` writes:
+/// `std.log.err("workflow failed: {f}", .{temporal.failure.chain(f.*)})`. The value holds a
+/// shallow copy of `f`: its strings and causes stay in the memory `f` came from (the handle's,
+/// for `run.failure()` or `future.failure()`), so print it while that memory is live.
+pub fn chain(f: Failure) std.fmt.Alt(Failure, format) {
+    return .{ .data = f };
+}
+
 fn kindName(f: Failure) []const u8 {
     const info = f.failure_info orelse return "failure";
     return switch (info) {
@@ -728,6 +736,18 @@ test "application failures carry type, retryability and details, and format with
     var buf: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try format(outer, &w);
+    try testing.expectEqualStrings("activity error: card declined (PaymentError)", w.buffered());
+}
+
+test "chain prints a failure and its causes through {f}" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var inner = try application(arena.allocator(), .{ .message = "card declined", .type = "PaymentError" });
+    const outer: Failure = .{ .message = "activity error", .cause = &inner, .failure_info = .{ .activity_failure_info = .{} } };
+
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{chain(outer)});
     try testing.expectEqualStrings("activity error: card declined (PaymentError)", w.buffered());
 }
 

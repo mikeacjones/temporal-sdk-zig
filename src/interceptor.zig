@@ -46,7 +46,10 @@
 //!
 //! Workflow interceptors run inside the workflow: they must follow the workflow rules (no
 //! threads, clocks, randomness, or I/O outside `ctx.io()`), and they run again on replay, where
-//! they must make the same calls. Query and update-validation interceptors run outside any
+//! they must make the same calls. `WorkflowOutbound` methods run in the workflow coroutine
+//! that made the call and may block there, for example by waiting on an activity future;
+//! the exceptions are `logger`, `metrics` and `patched`, which read-only code calls too and
+//! which must not block. Query and update-validation interceptors run outside any
 //! coroutine, like the handlers they wrap: they must not block or change state.
 
 const std = @import("std");
@@ -338,6 +341,14 @@ pub const PatchInput = struct {
 /// To refuse an activity, child workflow or Nexus operation, return `rejectActivity`,
 /// `rejectChildWorkflow` or `rejectNexusOperation`: the workflow's future fails with the
 /// failure given, and nothing is scheduled.
+///
+/// Each method runs in the workflow coroutine that made the call (`ctx.executeActivity`,
+/// `ctx.executeChildWorkflow`, and so on), before the call returns to the workflow. A method
+/// may block there, for example by starting an activity with the run's `workflow.Context` and
+/// waiting on its future with `get`, and this is allowed: the workflow's call returns once the
+/// method returns, and on replay the waited-on result comes from history. The exceptions are
+/// `logger`, `metrics` and `patched`: read-only code (queries, update validators) calls them
+/// too, outside any coroutine, so they must not block.
 pub const WorkflowOutbound = struct {
     ptr: *anyopaque,
     vtable: *const VTable,

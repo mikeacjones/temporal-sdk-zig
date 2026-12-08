@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
                 std.log.err("Workflow failed without a failure", .{});
                 std.process.exit(1);
             };
-            const chain: std.fmt.Alt(temporal.failure.Failure, temporal.failure.format) = .{ .data = f.* };
+            const chain = temporal.failure.chain(f.*);
             if (!std.mem.eql(u8, temporal.failure.applicationType(temporal.failure.rootCause(f).*) orelse "", "not-allowed")) {
                 std.log.err("Workflow failed for an unexpected reason: {f}", .{chain});
                 std.process.exit(1);
