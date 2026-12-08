@@ -3212,6 +3212,141 @@ test "NexusOperationHandle.get decodes with the namespace alone when neither the
     try testing.expectEqualStrings("wf=", f.failures.seen.items[0]);
 }
 
+/// A codec that records, per payload, `encode <label>` or `decode <label>`, where the label is
+/// `nexusContextLabel`'s, and returns the payloads unchanged.
+const NexusStartContextCodec = struct {
+    arena: Allocator,
+    seen: std.ArrayList([]const u8) = .empty,
+
+    fn codec(r: *NexusStartContextCodec) converter.PayloadCodec {
+        return .{ .ptr = r, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return record(@ptrCast(@alignCast(ptr)), "encode", arena, context, payloads);
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        return record(@ptrCast(@alignCast(ptr)), "decode", arena, context, payloads);
+    }
+
+    fn record(r: *NexusStartContextCodec, direction: []const u8, arena: Allocator, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        for (payloads) |_| try r.seen.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ direction, try nexusContextLabel(r.arena, context) }));
+        return arena.dupe(converter.Payload, payloads);
+    }
+};
+
+/// `nexus=<endpoint>/<service>/<operation>` for a context with a Nexus context, `no-nexus`
+/// for one without.
+fn nexusContextLabel(arena: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
+    const n = context.nexus orelse return "no-nexus";
+    return std.fmt.allocPrint(arena, "nexus={s}/{s}/{s}", .{ n.endpoint, n.service, n.operation });
+}
+
+/// A value whose payload is the string `nexusContextLabel` gives for the context its hook was
+/// called with.
+const NexusContextTagged = struct {
+    pub fn toPayloadWithContext(_: NexusContextTagged, a: Allocator, context: *const converter.Context) error{OutOfMemory}!converter.Payload {
+        return converter.toPayload(a, try nexusContextLabel(a, context));
+    }
+
+    pub fn fromPayloadWithContext(_: Allocator, _: *const converter.Context, _: converter.Payload) converter.DecodeError!NexusContextTagged {
+        return .{};
+    }
+};
+
+fn expectAllSeen(expected: []const u8, count: usize, seen: []const []const u8) !void {
+    try testing.expectEqual(count, seen.len);
+    for (seen) |label| try testing.expectEqualStrings(expected, label);
+}
+
+test "executeNexusOperation encodes its input and summary with the operation's Nexus context" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const answers = [_]Answer{ try startNexusOperationAnswer(a), try startNexusOperationAnswer(a) };
+    var codec: NexusStartContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{codec.codec()};
+    var r: Recorded = undefined;
+    try r.startWithCodecs(&answers, &codecs);
+    defer r.deinit();
+
+    var handle = try r.client.executeNexusOperationByName(void, "svc", "op", .{ .endpoint = "ep", .id = "op-1", .summary = "s" }, NexusContextTagged{});
+    defer handle.deinit();
+    const request = try r.request(wfs.StartNexusOperationExecutionRequest, a, 0);
+    try testing.expectEqualStrings("nexus=ep/svc/op", try converter.fromPayload([]const u8, a, request.input.?));
+    try testing.expectEqualStrings("s", try converter.fromPayload([]const u8, a, request.user_metadata.?.summary.?));
+    try expectAllSeen("encode nexus=ep/svc/op", 2, codec.seen.items);
+    try testing.expectEqualStrings("ep", handle.nexus_context.?.endpoint);
+
+    codec.seen.clearRetainingCapacity();
+    var typed = try r.client.executeNexusOperation(NexusFixtures.Service, NexusFixtures.Echo, .{ .endpoint = "typed-ep", .id = "op-2" }, "hello");
+    defer typed.deinit();
+    try expectAllSeen("encode nexus=typed-ep/zig-client-standalone-service/echo", 1, codec.seen.items);
+}
+
+test "executeNexusOperation on the system endpoint encodes its input and summary without a Nexus context" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const answers = [_]Answer{try startNexusOperationAnswer(a)};
+    var codec: NexusStartContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{codec.codec()};
+    var r: Recorded = undefined;
+    try r.startWithCodecs(&answers, &codecs);
+    defer r.deinit();
+
+    var handle = try r.client.executeNexusOperationByName(void, "svc", "op", .{ .endpoint = nexus_system.endpoint, .id = "op-1", .summary = "s" }, NexusContextTagged{});
+    defer handle.deinit();
+    const request = try r.request(wfs.StartNexusOperationExecutionRequest, a, 0);
+    try testing.expectEqualStrings("no-nexus", try converter.fromPayload([]const u8, a, request.input.?));
+    try expectAllSeen("encode no-nexus", 2, codec.seen.items);
+    try testing.expect(handle.nexus_context == null);
+}
+
+fn describeNexusAnswerAt(arena: Allocator, endpoint: []const u8) !Answer {
+    return .{ .rpc = "DescribeNexusOperationExecution", .proto = try encodeMessage(arena, wfs.DescribeNexusOperationExecutionResponse{ .run_id = "run-1", .info = .{
+        .operation_id = "op-1",
+        .run_id = "run-1",
+        .endpoint = endpoint,
+        .service = "svc",
+        .operation = "op",
+        .status = .NEXUS_OPERATION_EXECUTION_STATUS_RUNNING,
+        .user_metadata = .{ .summary = try converter.toPayload(arena, "s") },
+    } }) };
+}
+
+test "NexusOperationHandle.describe decodes the record with the operation's Nexus context, and without one for the system endpoint or none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const answers = [_]Answer{
+        try describeNexusAnswerAt(a, "ep"),
+        try describeNexusAnswerAt(a, nexus_system.endpoint),
+        try describeNexusAnswerAt(a, ""),
+    };
+    var codec: NexusStartContextCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{codec.codec()};
+    var r: Recorded = undefined;
+    try r.startWithCodecs(&answers, &codecs);
+    defer r.deinit();
+    // A handle with no names of its own: the context comes from the record.
+    var handle = try r.client.getNexusOperationHandle(void, "op-1", "");
+    defer handle.deinit();
+
+    const described = try handle.describe(a);
+    try testing.expectEqualStrings("s", described.summary);
+    try expectAllSeen("decode nexus=ep/svc/op", 1, codec.seen.items);
+
+    codec.seen.clearRetainingCapacity();
+    _ = try handle.describe(a);
+    try expectAllSeen("decode no-nexus", 1, codec.seen.items);
+
+    codec.seen.clearRetainingCapacity();
+    _ = try handle.describe(a);
+    try expectAllSeen("decode no-nexus", 1, codec.seen.items);
+}
+
 // ---------------------------------------------------------------- reset retries
 
 /// Resets wf-reset through a client view with `rpc_options` against `answers` and returns

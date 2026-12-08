@@ -35,6 +35,7 @@ This repository is an unofficial Temporal SDK for Zig, built on Temporal's Rust 
   - `deps/protos.zig`: `scripts/list-protos.sh`
   - `src/bridge_abi.txt`: `scripts/update-abi-snapshot.sh`, after reviewing the header change
 - Keep `deps/Cargo.toml`'s `[workspace.*]` tables identical to `deps/sdk-core/Cargo.toml`, and `deps/rust-toolchain.toml` equal to sdk-core's. The check script enforces both.
+- Never file, post, or draft for posting an issue, change proposal or pull request in another project, and don't ask anyone to, the owner included. Record a defect found outside this project in our tracker (beads) as a deferred bug whose work is what we do here once upstream fixes it: drop a workaround, add a test, or bump a pin. Linking an upstream issue that already exists is fine. The reports in `docs/upstream/` are our record of such defects and their reproductions; nobody posts them.
 
 ## Building and testing
 

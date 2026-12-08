@@ -524,6 +524,10 @@ pub const Worker = struct {
     /// The current run's workflow runner and its core worker, while the workflow poll loop is
     /// active, for `purgeWorkflowCache`. Guarded by `stop_mutex`.
     workflow_cache: ?WorkflowCache = null,
+    /// For the SDK's use: `testing.WorkflowEnvironment` sets it on its time-skipping worker.
+    /// Read once when the workflow poll loop starts, so set it before `run` or
+    /// `runInBackground`.
+    workflow_completion_hook: ?WorkflowCompletionHook = null,
     /// Set before `activity_runner` is told, by `stop`, by a poll failure (`shutDownRun`) and
     /// by a poll loop that couldn't start (`startFailed`); an activity starting later reads it,
     /// and so does `run` while its client makes its first connection. `run` resets it to
@@ -1841,6 +1845,7 @@ fn workflowLoop(w: *Worker, core: bridge.Worker) void {
         .log_during_replay = w.options.log_during_replay,
         .metrics = w.client.metrics(),
         .send_versioning_behavior = if (w.options.deployment) |d| d.use_worker_versioning else false,
+        .workflow_completion_hook = w.workflow_completion_hook,
     };
     defer runner.deinit();
     {
@@ -1879,6 +1884,30 @@ fn processActivation(runner: *WorkflowRunner, core: bridge.Worker, io: Io, polle
     defer polled.deinit();
     runner.process(core, io, polled.bytes());
 }
+
+/// For the SDK's use: `testing.WorkflowEnvironment` sets it on its time-skipping worker.
+/// Called before each workflow activation completion that is the run's progress is sent to
+/// the core: every one but an eviction's, the completion of an activation that only answers
+/// queries, failed or not, and the successful completion of an activation that replays
+/// history (`is_replaying`), such as the replay and answer of a query of a closed run.
+pub const WorkflowCompletionHook = struct {
+    ctx: *anyopaque,
+    /// `closing` is null for a completion that leaves the run open (commands without a
+    /// closing one, a failed workflow task, the fallback failed completion, the deadlock
+    /// watchdog's answer). Strings are valid only during the call. Called on the thread
+    /// that sends the completion, with no runner or worker mutex held. Must not fail.
+    before: *const fn (ctx: *anyopaque, run_id: []const u8, closing: ?Closing) void,
+
+    pub const Closing = struct {
+        workflow_id: []const u8,
+        command: Command,
+        /// The run has a cron schedule (`workflow.Info.cron_schedule` is not empty).
+        cron: bool,
+        /// The run has a retry policy (`workflow.Info.retry_policy != null`).
+        retries: bool,
+    };
+    pub const Command = enum { completed, failed, canceled, continued_as_new };
+};
 
 /// Turns workflow activations into completions for one worker (or replayer): keeps the cache
 /// of running workflow instances, creates them on InitializeWorkflow, and destroys them on
@@ -1936,6 +1965,9 @@ pub const WorkflowRunner = struct {
     /// (the replayer uses it to detect nondeterminism).
     on_evict: ?*const fn (ctx: *anyopaque, reason: act_pb.RemoveFromCache.EvictionReason, message: []const u8) void = null,
     on_evict_ctx: *anyopaque = undefined,
+    /// For the SDK's use; see `WorkflowCompletionHook`. Copied from
+    /// `Worker.workflow_completion_hook`; the replayer leaves it null.
+    workflow_completion_hook: ?WorkflowCompletionHook = null,
 
     const CachedRun = struct {
         inst: *Instance,
@@ -1955,6 +1987,12 @@ pub const WorkflowRunner = struct {
             eviction: bool = false,
             /// The fallback failed completion: a rejection leaves only an eviction request.
             fallback: bool = false,
+            /// The command that closes the run, if the completion has one. Activation arena
+            /// memory.
+            closing: ?WorkflowCompletionHook.Closing = null,
+            /// The completion is the run's progress, which the completion hook sees; see
+            /// `WorkflowCompletionHook`.
+            progress: bool = true,
         },
         /// No completion could be built for the run.
         evict: struct { run_id: []const u8, reason: []const u8 },
@@ -2044,6 +2082,7 @@ pub const WorkflowRunner = struct {
             .completion => |c| {
                 var message: ?[]u8 = null;
                 defer if (message) |m| r.gpa.free(m);
+                if (!c.eviction and c.progress) r.beforeCompletion(run_id, c.closing);
                 r.sendCompletion(core, io, c.bytes, &message) catch |err| {
                     r.logger.log(.err, switch (err) {
                         error.CompletionFailed => "the core rejected a workflow activation completion",
@@ -2078,6 +2117,13 @@ pub const WorkflowRunner = struct {
             },
             .discarded => return,
         };
+    }
+
+    /// Calls `workflow_completion_hook`, if set, for a completion of run `run_id` about to be
+    /// sent.
+    fn beforeCompletion(r: *const WorkflowRunner, run_id: ?[]const u8, closing: ?WorkflowCompletionHook.Closing) void {
+        const hook = r.workflow_completion_hook orelse return;
+        hook.before(hook.ctx, run_id orelse "", closing);
     }
 
     /// Sends `completion` to the core. The bridge allocates the cell it waits in before the
@@ -2123,7 +2169,7 @@ pub const WorkflowRunner = struct {
             });
             return fallbackCompletion(run_id, @errorName(err), fallback_buf);
         };
-        return .{ .completion = .{ .bytes = encoded.written(), .eviction = handled.eviction } };
+        return .{ .completion = .{ .bytes = encoded.written(), .eviction = handled.eviction, .closing = handled.closing, .progress = handled.progress } };
     }
 
     /// A failed completion for the activation's run, built in `buf` without the heap: the
@@ -2206,6 +2252,11 @@ pub const WorkflowRunner = struct {
         eviction: bool = false,
         /// The deadlock watchdog answered the activation; `completion` must not be sent.
         discarded: bool = false,
+        /// The command in `completion` that closes the run, if any. Arena memory.
+        closing: ?WorkflowCompletionHook.Closing = null,
+        /// Whether the completion is the run's progress (`isProgress`); set by
+        /// `handleWatched`.
+        progress: bool = true,
     };
 
     fn handle(r: *WorkflowRunner, bytes: []const u8, a: Allocator, io: Io) !Handled {
@@ -2216,7 +2267,28 @@ pub const WorkflowRunner = struct {
     /// `deadlock_timeout` and `sender` are set.
     fn handleWatched(r: *WorkflowRunner, bytes: []const u8, a: Allocator, io: Io, sender: ?Sender) !Handled {
         var reader: Io.Reader = .fixed(bytes);
-        var act = try act_pb.WorkflowActivation.decode(&reader, a);
+        const act = try act_pb.WorkflowActivation.decode(&reader, a);
+        // Read before handling, which may change the jobs' contents but not their kinds.
+        const replaying = act.is_replaying;
+        const query_only = onlyQueries(&act);
+        var handled = try r.handleActivation(act, a, io, sender);
+        handled.progress = isProgress(replaying, query_only, handled.completion);
+        return handled;
+    }
+
+    /// Whether a completion is the run's progress, for the completion hook: an activation
+    /// that only answers queries never is, failed or not; a successful completion of one that
+    /// replays history isn't either. A failed replay is: the run can't go on from it on this
+    /// worker, and time must be free to reach its timeouts.
+    fn isProgress(replaying: bool, query_only: bool, completion: done_pb.WorkflowActivationCompletion) bool {
+        if (query_only) return false;
+        const failed = if (completion.status) |st| st == .failed else false;
+        return failed or !replaying;
+    }
+
+    /// `handleWatched` for the decoded activation `act`.
+    fn handleActivation(r: *WorkflowRunner, decoded: act_pb.WorkflowActivation, a: Allocator, io: Io, sender: ?Sender) !Handled {
+        var act = decoded;
 
         // An eviction comes alone; complete it, then drop the run.
         for (act.jobs.items) |job| if (job.variant) |v| if (v == .remove_from_cache) {
@@ -2278,7 +2350,45 @@ pub const WorkflowRunner = struct {
             error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
             error.StorageFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "storing the workflow activation completion's payloads in external storage failed: StorageFailed") },
         };
-        return .{ .completion = completion };
+        const closing = if (r.workflow_completion_hook != null) try closingCommand(&completion, inst, a) else null;
+        return .{ .completion = completion, .closing = closing };
+    }
+
+    /// Whether every job of `act` is a query, such as a query of a closed run, whose answer
+    /// isn't progress of the run.
+    fn onlyQueries(act: *const act_pb.WorkflowActivation) bool {
+        if (act.jobs.items.len == 0) return false;
+        for (act.jobs.items) |job| {
+            const v = job.variant orelse return false;
+            if (v != .query_workflow) return false;
+        }
+        return true;
+    }
+
+    /// The command of `completion` that closes `inst`'s run, if any, with the workflow ID
+    /// copied into `a`: the run is released, and may be evicted, before the completion is sent.
+    fn closingCommand(completion: *const done_pb.WorkflowActivationCompletion, inst: *const Instance, a: Allocator) error{OutOfMemory}!?WorkflowCompletionHook.Closing {
+        const status = completion.status orelse return null;
+        const commands = switch (status) {
+            .successful => |s| s.commands.items,
+            .failed => return null,
+        };
+        for (commands) |cmd| {
+            const command: WorkflowCompletionHook.Command = switch (cmd.variant orelse continue) {
+                .complete_workflow_execution => .completed,
+                .fail_workflow_execution => .failed,
+                .cancel_workflow_execution => .canceled,
+                .continue_as_new_workflow_execution => .continued_as_new,
+                else => continue,
+            };
+            return .{
+                .workflow_id = try a.dupe(u8, inst.info.workflow_id),
+                .command = command,
+                .cron = inst.info.cron_schedule.len > 0,
+                .retries = inst.info.retry_policy != null,
+            };
+        }
+        return null;
     }
 
     const Activated = union(enum) {
@@ -2300,6 +2410,7 @@ pub const WorkflowRunner = struct {
             .switches = &inst.sched.switches,
             .sdk_work = &inst.sched.sdk_work,
             .sender = sender orelse return .{ .returned = inst.activate(act, a) },
+            .query_only = onlyQueries(act),
         };
         var watchdog = io_tasks.concurrent(io, Watch.run, .{&watch}) catch {
             r.logger.log(.warn, "no concurrent task available for the deadlock watchdog; this workflow activation runs unwatched", &.{.{ .key = "run_id", .value = act.run_id }});
@@ -2331,6 +2442,9 @@ pub const WorkflowRunner = struct {
         /// failure's stack trace).
         sdk_work: *const std.atomic.Value(bool),
         sender: Sender,
+        /// The activation only answers queries, so the watchdog's failed answer isn't the
+        /// run's progress (`isProgress`).
+        query_only: bool = false,
         /// Set by the activation thread once workflow code has returned.
         returned: Io.Event = .unset,
         /// Written by the watchdog, read by the activation thread after awaiting it: the
@@ -2408,7 +2522,12 @@ pub const WorkflowRunner = struct {
             .{ .key = "workflow_type", .value = workflow_type },
             .{ .key = "deadlock_detection_timeout", .value = limit },
         });
-        const response = r.deadlockResponse(a, w.run_id, message) catch fallbackCompletion(w.run_id, "OutOfMemory", &fallback_buf);
+        var response = r.deadlockResponse(a, w.run_id, message) catch fallbackCompletion(w.run_id, "OutOfMemory", &fallback_buf);
+        // A failed answer: progress unless the activation only answers queries.
+        switch (response) {
+            .completion => |*c| c.progress = !w.query_only,
+            else => {},
+        }
         w.sender.send(w.sender.ctx, w.run_id, response);
     }
 
@@ -7603,6 +7722,149 @@ test "the workflow runner passes the memory limit to its runs" {
     }
 }
 
+/// A `WorkflowCompletionHook` that records each call. Used from one thread.
+const RecordingCompletionHook = struct {
+    arena: Allocator,
+    calls: std.ArrayList(Call) = .empty,
+
+    const Call = struct { run_id: []const u8, closing: ?WorkflowCompletionHook.Closing };
+
+    fn hook(h: *RecordingCompletionHook) WorkflowCompletionHook {
+        return .{ .ctx = h, .before = before };
+    }
+
+    fn before(ctx: *anyopaque, run_id: []const u8, closing: ?WorkflowCompletionHook.Closing) void {
+        const h: *RecordingCompletionHook = @ptrCast(@alignCast(ctx));
+        var copy = closing;
+        if (copy) |*c| c.workflow_id = h.arena.dupe(u8, c.workflow_id) catch @panic("OOM");
+        h.calls.append(h.arena, .{ .run_id = h.arena.dupe(u8, run_id) catch @panic("OOM"), .closing = copy }) catch @panic("OOM");
+    }
+};
+
+test "the workflow runner names the closing command of a completion to its completion hook" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, CodecContextTest.Echo.workflow_name, CodecContextTest.Echo.registered);
+    try workflows.put(testing.allocator, MemoryLimitTest.Nap.workflow_name, MemoryLimitTest.Nap.registered);
+    var recorder: RecordingCompletionHook = .{ .arena = a };
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .workflow_completion_hook = recorder.hook(),
+        .logger = .{ .ptr = null, .vtable = &.{ .log = struct {
+            fn f(_: ?*anyopaque, _: log_mod.Level, _: []const u8, _: []const log_mod.Field) void {}
+        }.f } },
+    };
+    defer runner.deinit();
+
+    const Status = enum { successful, failed };
+    const cases = [_]struct { run_id: []const u8, workflow_type: []const u8, status: Status }{
+        // Returns at once: complete_workflow_execution.
+        .{ .run_id = "run-1", .workflow_type = "Echo", .status = .successful },
+        // Starts a timer: the run stays open.
+        .{ .run_id = "run-2", .workflow_type = "Nap", .status = .successful },
+        // Not registered: a failed workflow task.
+        .{ .run_id = "run-3", .workflow_type = "Unknown", .status = .failed },
+    };
+    for (cases) |c| {
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = c.workflow_type, .workflow_id = try std.fmt.allocPrint(a, "wf-{s}", .{c.run_id}), .randomness_seed = 7, .attempt = 1 };
+        if (std.mem.eql(u8, c.workflow_type, "Echo")) init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
+        var act: act_pb.WorkflowActivation = .{ .run_id = c.run_id, .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try act.encode(&bytes.writer, a);
+        var fallback_buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
+        const response = runner.respond(bytes.written(), a, testing.io, &fallback_buf, null);
+        var reader: Io.Reader = .fixed(response.completion.bytes);
+        const sent = try done_pb.WorkflowActivationCompletion.decode(&reader, a);
+        const got: Status = switch (sent.status.?) {
+            .successful => .successful,
+            .failed => .failed,
+        };
+        try testing.expectEqual(c.status, got);
+        runner.beforeCompletion(c.run_id, response.completion.closing);
+    }
+
+    const calls = recorder.calls.items;
+    try testing.expectEqual(3, calls.len);
+    try testing.expectEqualStrings("run-1", calls[0].run_id);
+    const closing = calls[0].closing.?;
+    try testing.expectEqual(WorkflowCompletionHook.Command.completed, closing.command);
+    try testing.expectEqualStrings("wf-run-1", closing.workflow_id);
+    try testing.expect(!closing.cron);
+    try testing.expect(!closing.retries);
+    try testing.expectEqualStrings("run-2", calls[1].run_id);
+    try testing.expectEqual(null, calls[1].closing);
+    try testing.expectEqualStrings("run-3", calls[2].run_id);
+    try testing.expectEqual(null, calls[2].closing);
+
+    // Progress of a run: not a replay's successful completion, closing or not, nor the answer
+    // to a query of the run, the replay and answer of a query of a closed run.
+    {
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-run-5", .randomness_seed = 7, .attempt = 1 };
+        init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
+        var replay: act_pb.WorkflowActivation = .{ .run_id = "run-5", .timestamp = .{ .seconds = 1_700_000_000 }, .is_replaying = true };
+        try replay.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try replay.encode(&bytes.writer, a);
+        var fallback_buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
+        const replayed = runner.respond(bytes.written(), a, testing.io, &fallback_buf, null).completion;
+        try testing.expect(!replayed.progress);
+        try testing.expectEqual(WorkflowCompletionHook.Command.completed, replayed.closing.?.command);
+
+        var query: act_pb.WorkflowActivation = .{ .run_id = "run-5", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try query.jobs.append(a, .{ .variant = .{ .query_workflow = .{ .query_id = "q-1", .query_type = "__stack_trace" } } });
+        var query_bytes: Io.Writer.Allocating = .init(a);
+        try query.encode(&query_bytes.writer, a);
+        const answered = runner.respond(query_bytes.written(), a, testing.io, &fallback_buf, null).completion;
+        try testing.expect(!answered.progress);
+        try testing.expectEqual(null, answered.closing);
+    }
+    // Failed completions: one of an activation that only answers queries isn't progress
+    // (a query of a run that isn't cached here); one of a replay is, as the run can't go on
+    // from it on this worker; and so is one of the run's own activation.
+    {
+        var fallback_buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
+        var query: act_pb.WorkflowActivation = .{ .run_id = "run-6", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try query.jobs.append(a, .{ .variant = .{ .query_workflow = .{ .query_id = "q-2", .query_type = "__stack_trace" } } });
+        var query_bytes: Io.Writer.Allocating = .init(a);
+        try query.encode(&query_bytes.writer, a);
+        const failed_query = runner.respond(query_bytes.written(), a, testing.io, &fallback_buf, null).completion;
+        var reader: Io.Reader = .fixed(failed_query.bytes);
+        try testing.expect((try done_pb.WorkflowActivationCompletion.decode(&reader, a)).status.? == .failed);
+        try testing.expect(!failed_query.progress);
+
+        for ([_]bool{ true, false }, [_][]const u8{ "run-7", "run-8" }) |replaying, run_id| {
+            const init: act_pb.InitializeWorkflow = .{ .workflow_type = "Unknown", .workflow_id = "wf-unknown", .randomness_seed = 7, .attempt = 1 };
+            var act: act_pb.WorkflowActivation = .{ .run_id = run_id, .timestamp = .{ .seconds = 1_700_000_000 }, .is_replaying = replaying };
+            try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+            var bytes: Io.Writer.Allocating = .init(a);
+            try act.encode(&bytes.writer, a);
+            const failed = runner.respond(bytes.written(), a, testing.io, &fallback_buf, null).completion;
+            var failed_reader: Io.Reader = .fixed(failed.bytes);
+            try testing.expect((try done_pb.WorkflowActivationCompletion.decode(&failed_reader, a)).status.? == .failed);
+            try testing.expect(failed.progress);
+        }
+    }
+
+    // A runner without a hook names no closing command.
+    runner.workflow_completion_hook = null;
+    var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-run-4", .randomness_seed = 7, .attempt = 1 };
+    init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
+    var act: act_pb.WorkflowActivation = .{ .run_id = "run-4", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+    var bytes: Io.Writer.Allocating = .init(a);
+    try act.encode(&bytes.writer, a);
+    var fallback_buf: [WorkflowRunner.fallback_buffer_size]u8 = undefined;
+    try testing.expectEqual(null, runner.respond(bytes.written(), a, testing.io, &fallback_buf, null).completion.closing);
+}
+
 test "the workflow runner hands codecs the run's propagated values and identity" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -8575,9 +8837,17 @@ test "a completion the core rejects falls back to a failed completion, then to a
     defer sink.deinit();
     var runner = ParallelTest.runner(&workflows, sink.sink());
     defer runner.deinit();
+    var hook_calls: RecordingCompletionHook = .{ .arena = a };
+    runner.workflow_completion_hook = hook_calls.hook();
 
     // Handled normally, rejected; the fallback, rejected; then the eviction request.
     runner.process(core, testing.io, try ParallelTest.start(a, "run-1", "ParallelHold", "x"));
+    // The hook saw both completions, neither of them closing the run.
+    try testing.expectEqual(2, hook_calls.calls.items.len);
+    for (hook_calls.calls.items) |call| {
+        try testing.expectEqualStrings("run-1", call.run_id);
+        try testing.expectEqual(null, call.closing);
+    }
     const run_1 = [_]log_mod.Field{.{ .key = "run_id", .value = "run-1" }};
     try testing.expectEqual(2, sink.countAt(.err, "the core rejected a workflow activation completion", &run_1));
     try testing.expectEqual(1, sink.countAt(.err, "no completion could be delivered for a workflow activation; asked the core to evict the run", &.{
@@ -8585,8 +8855,9 @@ test "a completion the core rejects falls back to a failed completion, then to a
         .{ .key = "reason", .value = "the core rejected the fallback failed completion" },
     }));
 
-    // An eviction's completion that is rejected is only logged.
+    // An eviction's completion that is rejected is only logged. The hook isn't called for it.
     runner.process(core, testing.io, try ParallelTest.evict(a, "run-1", .CACHE_FULL));
+    try testing.expectEqual(2, hook_calls.calls.items.len);
     try testing.expectEqual(3, sink.countAt(.err, "the core rejected a workflow activation completion", &run_1));
     try testing.expectEqual(1, sink.count("no completion could be delivered for a workflow activation; asked the core to evict the run", &.{}));
 
@@ -9110,6 +9381,8 @@ const DeadlockTest = struct {
         mutex: Io.Mutex = .init,
         arena: std.heap.ArenaAllocator = .init(testing.allocator),
         responses: std.ArrayList([]const u8) = .empty,
+        /// Each completion's `progress`.
+        progress: std.ArrayList(bool) = .empty,
         received: Io.Event = .unset,
 
         fn sender(s: *Sent) WorkflowRunner.Sender {
@@ -9124,6 +9397,7 @@ const DeadlockTest = struct {
                 .completion => |c| c.bytes,
                 else => "not a completion",
             };
+            if (response == .completion) s.progress.append(s.arena.allocator(), response.completion.progress) catch return;
             const copy = s.arena.allocator().dupe(u8, bytes) catch return;
             _ = run_id;
             s.responses.append(s.arena.allocator(), copy) catch return;
@@ -9425,6 +9699,21 @@ test "time with Scheduler.sdk_work set doesn't count toward the deadlock limit, 
         thread.join();
         try testing.expect(watch.abandoned);
         try testing.expectEqual(1, sent.count());
+        // The failed answer is the run's progress, for the completion hook.
+        try testing.expectEqualSlices(bool, &.{true}, sent.progress.items);
+    }
+
+    // Stuck code of an activation that only answers queries: the failed answer isn't progress.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = testing.io, .limit = limit, .run_id = "run-1", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender(), .query_only = true };
+        const thread = try std.Thread.spawn(.{}, WorkflowRunner.Watch.run, .{&watch});
+        try sent.received.wait(testing.io);
+        watch.returned.set(testing.io);
+        thread.join();
+        try testing.expect(watch.abandoned);
+        try testing.expectEqualSlices(bool, &.{false}, sent.progress.items);
     }
 }
 
