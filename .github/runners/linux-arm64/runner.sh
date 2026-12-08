@@ -1,14 +1,15 @@
 #!/bin/sh
-# Builds, starts, stops or removes the project's self-hosted Linux arm64 runner, a Docker
-# container on the maintainer's Apple-silicon Mac. See README.md in this directory.
+# Builds, installs, starts, stops or removes the project's ephemeral self-hosted Linux arm64
+# runner, supervised by launchd and run as a fresh `docker run --rm` container per job on the
+# maintainer's Apple-silicon Mac (OrbStack). See README.md in the parent directory.
 #
-#   runner.sh up        build the image and start the runner (registers it the first time)
-#   runner.sh status    the container's state and the runner's state on GitHub
-#   runner.sh logs      follow the runner's output
-#   runner.sh down      stop and remove the container; the volume keeps the registration
-#   runner.sh remove    down, then unregister the runner and delete its volume
+#   runner.sh up        build the image and install/start the launchd ephemeral runner loop
+#   runner.sh status    the launchd loop's state, the container's state, and GitHub's state
+#   runner.sh logs      follow the supervisor and active container output
+#   runner.sh down      stop the launchd loop and any active container
+#   runner.sh remove    down, unregister on GitHub, and remove the launchd agent and image
 #
-# It needs Docker and a `gh` signed in with admin access to the repository. RUNNER_REPO
+# Needs Docker (OrbStack) and a `gh` signed in with admin access to the repository. RUNNER_REPO
 # (mikeacjones/temporal-sdk-zig unless set) is the repository; RUNNER_MEMORY (16g unless set,
 # what GitHub's ubuntu-24.04-arm runners have) is the most memory a job may use: at 12g the
 # kernel killed the ReleaseSafe unit-test compile.
@@ -18,10 +19,17 @@ repo=${RUNNER_REPO:-mikeacjones/temporal-sdk-zig}
 memory=${RUNNER_MEMORY:-16g}
 name=temporal-sdk-zig-runner-linux-arm64
 image=$name
-volume=$name-home
+svc_name=actions.runner.mikeacjones-temporal-sdk-zig.linux-arm64
+svc_dir=$HOME/actions-runner/temporal-sdk-zig-linux-arm64
+plist=$HOME/Library/LaunchAgents/$svc_name.plist
+log_dir=$HOME/Library/Logs/$svc_name
 here=$(cd "$(dirname "$0")" && pwd)
 
 down() {
+  if [ -f "$plist" ]; then
+    launchctl unload "$plist" >/dev/null 2>&1 || true
+  fi
+  docker stop -t 25 "$name" >/dev/null 2>&1 || true
   docker rm --force "$name" >/dev/null 2>&1 || true
 }
 
@@ -29,29 +37,118 @@ case "${1:-}" in
   up)
     docker build --quiet --tag "$image" "$here" >/dev/null
     down
-    # Used only when the volume holds no registration yet; it expires within the hour.
-    token=$(gh api -X POST "repos/$repo/actions/runners/registration-token" --jq .token)
-    docker run --detach --init --name "$name" --restart unless-stopped --memory "$memory" \
-      -v "$volume:/home/runner" \
-      -e "RUNNER_URL=https://github.com/$repo" -e "RUNNER_TOKEN=$token" -e "RUNNER_NAME=$name" \
-      "$image" >/dev/null
-    echo "started $name"
+    # Remove the legacy persistent volume if migrating from the non-ephemeral setup.
+    docker volume rm "$name-home" >/dev/null 2>&1 || true
+    mkdir -p "$svc_dir" "$log_dir" "$HOME/Library/LaunchAgents"
+
+    cat > "$svc_dir/runsvc.sh" <<EOF
+#!/bin/sh
+set -u
+export PATH="\$HOME/.orbstack/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+repo='$repo'
+name='$name'
+image='$image'
+memory='$memory'
+
+stopping=0
+stop_runner() {
+  stopping=1
+  docker stop -t 25 "\$name" >/dev/null 2>&1 || true
+  docker rm -f "\$name" >/dev/null 2>&1 || true
+}
+trap stop_runner INT TERM
+
+while [ "\$stopping" -eq 0 ]; do
+  docker rm -f "\$name" >/dev/null 2>&1 || true
+  if ! docker info >/dev/null 2>&1; then
+    echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) waiting for Docker/OrbStack daemon..."
+    sleep 10 &
+    wait \$!
+    continue
+  fi
+  token=\$(GH_SPINNER_DISABLED=1 gh api -X POST "repos/\$repo/actions/runners/registration-token" --jq .token 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
+  if [ -z "\$token" ] || [ "\$token" = "null" ]; then
+    echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) failed to obtain runner registration token; retrying in 10s..."
+    sleep 10 &
+    wait \$!
+    continue
+  fi
+  echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) starting ephemeral container \$name"
+  docker run --rm --init --name "\$name" --memory "\$memory" \\
+    -e "RUNNER_URL=https://github.com/\$repo" \\
+    -e "RUNNER_TOKEN=\$token" \\
+    -e "RUNNER_NAME=\$name" \\
+    "\$image" &
+  wait \$!
+  rc=\$?
+  echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) container \$name exited with status \$rc"
+  if [ "\$stopping" -eq 0 ] && [ "\$rc" -ne 0 ]; then
+    sleep 5 &
+    wait \$!
+  fi
+done
+EOF
+    chmod +x "$svc_dir/runsvc.sh"
+
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>$svc_name</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>$svc_dir/runsvc.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$svc_dir</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>StandardOutPath</key>
+    <string>$log_dir/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>$log_dir/stderr.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+  </dict>
+</plist>
+EOF
+    launchctl load -w "$plist"
+    echo "started ephemeral $name ($svc_name)"
     ;;
   status)
-    docker ps --all --filter "name=^$name\$" --format '{{.Names}}: {{.Status}}'
+    if launchctl list | grep -q "$svc_name"; then
+      launchctl list | grep "$svc_name" | awk '{print "launchd: running (pid " $1 ", last exit " $2 ")"}'
+    else
+      echo "launchd: stopped"
+    fi
+    docker ps --all --filter "name=^$name\$" --format 'container: {{.Names}} ({{.Status}})'
     gh api "repos/$repo/actions/runners" --jq ".runners[] | select(.name == \"$name\") | \"github: \(.status), busy: \(.busy)\""
     ;;
   logs)
-    docker logs --follow --tail 50 "$name"
+    tail -n 20 "$log_dir/stdout.log" "$log_dir/stderr.log" 2>/dev/null || true
+    if docker ps --filter "name=^$name\$" --format '{{.Names}}' | grep -q "^$name\$"; then
+      docker logs --follow --tail 50 "$name"
+    else
+      tail -f "$log_dir/stdout.log" "$log_dir/stderr.log"
+    fi
     ;;
   down)
     down
+    echo "stopped $name"
     ;;
   remove)
     down
-    id=$(gh api "repos/$repo/actions/runners" --jq ".runners[] | select(.name == \"$name\") | .id")
+    id=$(gh api "repos/$repo/actions/runners" --jq ".runners[] | select(.name == \"$name\") | .id" 2>/dev/null || true)
     if [ -n "$id" ]; then gh api -X DELETE "repos/$repo/actions/runners/$id"; fi
-    docker volume rm "$volume" >/dev/null 2>&1 || true
+    rm -f "$plist"
+    rm -rf "$svc_dir"
+    docker volume rm "$name-home" >/dev/null 2>&1 || true
     echo "removed $name"
     ;;
   *)

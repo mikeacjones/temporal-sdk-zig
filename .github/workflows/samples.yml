@@ -5,9 +5,9 @@ on:
     branches:
       - main
 
-# The macOS job runs on the project's self-hosted runner, which keeps its workspace between
-# runs: it checks out with `clean: false` and builds on the .zig-cache the last run left
-# instead of restoring one. See .github/runners/README.md.
+# The macOS job runs on the project's ephemeral self-hosted runner, which starts each job in a
+# fresh workspace discarded when the job exits and caches builds through actions/cache. See
+# .github/runners/README.md.
 
 permissions:
   contents: read
@@ -18,12 +18,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A `local` row runs on a self-hosted runner and keeps its caches in the workspace. The
-        # names are the hosted runners these rows began on: they are kept because the check
+        # The names are the hosted runners these rows began on: they are kept because the check
         # names are required by name where merges are gated.
         platform:
           - { name: ubuntu-latest, os: ubuntu-latest }
-          - { name: macos-latest, os: [self-hosted, macOS, ARM64], local: true }
+          - { name: macos-latest, os: [self-hosted, macOS, ARM64] }
     runs-on: ${{ matrix.platform.os }}
     # Compiling every sample's programs and tests takes most of the run, and grows with each
     # sample. The hang dump below fires before this limit.
@@ -33,7 +32,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-          clean: ${{ !matrix.platform.local }}
 
       # setup-zig points the global and local Zig caches at .zig-cache in the workspace. Its own
       # caching saves that directory, cargo build included, and empties it past 2 GiB, so the
@@ -51,7 +49,6 @@ jobs:
       # what scripts/fetch-packages.sh fetched.
       - name: Restore the fetched packages
         id: zig-pkg
-        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: zig-pkg
@@ -59,7 +56,7 @@ jobs:
 
       - name: Fetch the packages
         id: fetch-packages
-        if: ${{ !matrix.platform.local && steps.zig-pkg.outputs.cache-hit != 'true' }}
+        if: steps.zig-pkg.outputs.cache-hit != 'true'
         run: scripts/fetch-packages.sh
 
       - name: Save the fetched packages
@@ -75,18 +72,25 @@ jobs:
 
       # Checkout stamps every file with the current time, so cargo would rebuild the sdk-core
       # crates even on a cache hit. The cache key pins those sources (CORE_VERSION), so give
-      # them a fixed old time instead.
+      # them a fixed old time instead. On the bare-metal macOS runner CARGO_HOME points at an
+      # ephemeral per-job directory so caching never reads or writes the user's own ~/.cargo.
       - name: Date the sdk-core sources so cargo reuses the cached build
-        run: find deps -exec touch -h -t 200001010000 {} +
+        id: cargo-env
+        run: |
+          find deps -exec touch -h -t 200001010000 {} +
+          if [ -n "${CARGO_HOME:-}" ]; then
+            echo "home=$CARGO_HOME" >> "$GITHUB_OUTPUT"
+          else
+            echo "home=~/.cargo" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore the sdk-core cargo build
         id: cargo-cache
-        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.cargo-env.outputs.home }}/registry
+            ${{ steps.cargo-env.outputs.home }}/git
             .zig-cache/cargo-target
           key: cargo-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('CORE_VERSION', 'deps/Cargo.lock', 'deps/rust-toolchain.toml') }}
 
@@ -96,7 +100,6 @@ jobs:
       # changes.
       - name: Restore the Zig cache
         id: zig-cache
-        if: ${{ !matrix.platform.local }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -127,8 +130,8 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ steps.cargo-env.outputs.home }}/registry
+            ${{ steps.cargo-env.outputs.home }}/git
             .zig-cache/cargo-target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 

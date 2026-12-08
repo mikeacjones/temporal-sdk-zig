@@ -29,7 +29,7 @@ RUN mkdir /home/runner/actions-runner \
 USER runner
 WORKDIR /home/runner/actions-runner
 ENV PATH=/home/runner/.cargo/bin:$PATH
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95 -t aarch64-unknown-linux-musl
 
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
