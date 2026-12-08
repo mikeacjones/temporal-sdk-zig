@@ -11,7 +11,7 @@ A sample's `.cross` says how each direction runs: `.go_starter` (the samples-go 
 
 ## Samples that do not pair
 
-A direction does not pair when the two programs differ: a workflow, activity, signal, query or update name, a payload shape, a task queue or workflow ID, the way the programs are split, or a flag the Go program lacks. The Zig samples keep names and shapes of their own, so many directions are listed here. A direction is also listed when the Go program fails because of a defect outside this project; its reason then links the upstream issue, and the direction runs again once that is fixed.
+A direction does not pair when the two programs differ: a workflow, activity, signal, query or update name, a payload shape, a task queue or workflow ID, the way the programs are split, or a flag the Go program lacks. The Zig samples keep names and shapes of their own, so many directions are listed here. A direction is also listed when the Go program fails because of a defect outside this project; its reason then describes that defect, and the direction runs again once it is fixed.
 
 | Sample | samples-go sample | Direction | Reason |
 |--------|-------------------|-----------|--------|

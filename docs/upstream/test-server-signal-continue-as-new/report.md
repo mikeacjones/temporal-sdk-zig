@@ -1,7 +1,7 @@
 # Test server: a signal from a workflow by workflow ID is refused as "not found" while its target continues as new
 
-Prepared for temporalio/sdk-java's issue tracker; **not posted**. The owner posts it. The
-reproduction is the test `time-skipping server: a signal by workflow ID is refused as not
+This project's record of a defect in the time-skipping test server (temporalio/sdk-java) and
+its reproduction, kept as evidence; nobody posts it. The reproduction is the test `time-skipping server: a signal by workflow ID is refused as not
 found while its target continues as new (upstream defect; reproduction)` in
 [src/testing.zig](../../../src/testing.zig), which runs only when
 `TEMPORAL_ZIG_REPRO_SIGNAL_RACE` is set.
