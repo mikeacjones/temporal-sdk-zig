@@ -2273,6 +2273,13 @@ pub const WorkflowReplayer = struct {
             }
             const started = startedEvent(history) orelse unreachable; // replayProblem checked it.
             result.run_id = try arena.dupe(u8, started.original_execution_run_id);
+            // Checked here, not only by the bridge's push, so a history with no workflow task,
+            // which returns before the push, is refused too. The session is not touched.
+            if (!std.unicode.utf8ValidateSlice(workflow_id)) {
+                result.err = error.ReplayFailed;
+                result.message = "the workflow ID is not valid UTF-8";
+                return result;
+            }
             // A run with no workflow task scheduled yet (a cron run waiting for its next fire,
             // a delayed start) has run no workflow code, so it has nothing to check; the core
             // would never activate or evict it, and replay would wait forever.
@@ -5814,12 +5821,45 @@ test "WorkflowReplayer fails a replay whose workflow ID is not UTF-8 and replays
         .{ .workflow_id = "hello-é", .history = hello },
     });
     try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, error.ReplayFailed), results[0].err);
-    try testing.expectEqualStrings("pushing the history for replay failed: replay push argument workflow_id is not valid UTF-8", results[0].message);
+    try testing.expectEqualStrings("the workflow ID is not valid UTF-8", results[0].message);
     try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), results[1].err);
 
     r.workflow_id = "\xfe";
     try testing.expectError(error.ReplayFailed, r.replayHistoryJson(hello_history));
     r.workflow_id = "hello";
+    try r.replayHistoryJson(hello_history);
+}
+
+// A history with no workflow task (a cron run waiting for its next fire, a delayed start)
+// returned success before the push that checked the workflow ID, so a replay with an ID that
+// is not UTF-8 passed and its result carried the bad bytes, against the doc's promise.
+test "WorkflowReplayer fails a replay whose workflow ID is not UTF-8 when the history has no workflow task" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+    var waiting = try history_mod.fromJson(a, hello_history);
+    waiting.events.shrinkRetainingCapacity(1);
+    try testing.expect(!WorkflowReplayer.hasWorkflowTask(waiting));
+    try testing.expectEqual(@as(?[]const u8, null), try WorkflowReplayer.replayProblem(a, waiting));
+
+    const bad_id: []const u8 = "\xff";
+    r.workflow_id = bad_id;
+    try testing.expectError(error.ReplayFailed, r.replayHistory(waiting));
+    const results = try r.replayHistories(a, &[_]history_mod.WorkflowHistory{
+        .{ .workflow_id = bad_id, .history = waiting },
+        .{ .workflow_id = "waiting", .history = waiting },
+        .{ .workflow_id = "hello", .history = try history_mod.fromJson(a, hello_history) },
+    });
+    try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, error.ReplayFailed), results[0].err);
+    try testing.expectEqualStrings("the workflow ID is not valid UTF-8", results[0].message);
+    try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), results[1].err);
+    try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), results[2].err);
+
+    r.workflow_id = "waiting";
+    try r.replayHistory(waiting);
     try r.replayHistoryJson(hello_history);
 }
 
