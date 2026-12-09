@@ -1,0 +1,1 @@
+On Linux, `testing.TestServer.start` and `testing.WorkflowEnvironment.startTimeSkipping` with no port set no longer fail now and then after the startup timeout with "Connection refused" when several time-skipping servers start at once: the SDK now picks the port and keeps it reserved until the server listens.
