@@ -136,6 +136,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, name, "worker-versioning:starter")) return @import("worker-versioning/starter.zig").main(init);
     if (std.mem.eql(u8, name, "workflow-security-interceptor:worker")) return @import("workflow-security-interceptor/worker.zig").main(init);
     if (std.mem.eql(u8, name, "workflow-security-interceptor:starter")) return @import("workflow-security-interceptor/starter.zig").main(init);
+    if (std.mem.eql(u8, name, "workflowstreams:worker")) return @import("workflowstreams/worker.zig").main(init);
+    if (std.mem.eql(u8, name, "workflowstreams:starter")) return @import("workflowstreams/starter.zig").main(init);
     std.log.err("unknown SAMPLE_PROGRAM {s}", .{name});
     return error.UnknownSampleProgram;
 }

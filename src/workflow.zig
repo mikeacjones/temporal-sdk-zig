@@ -3841,6 +3841,8 @@ test "a query handler for __enhanced_stack_trace or __temporal_workflow_metadata
     try std.testing.expect(comptime reservedQueryError("__stack_trace") == null);
     try std.testing.expect(comptime reservedQueryError("__temporal_other") == null);
     try std.testing.expect(comptime reservedQueryError("status") == null);
+    // The workflow streams protocol's offset query is a handler's to answer.
+    try std.testing.expect(comptime reservedQueryError("__temporal_workflow_stream_offset") == null);
 
     // A struct workflow's `queries` entry, plain or with options.
     const W = struct {

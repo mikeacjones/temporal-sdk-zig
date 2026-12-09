@@ -127,7 +127,10 @@
 //! the payloads themselves, for example to compress or encrypt them. `codecHandler` serves
 //! codecs over HTTP, so the Web UI and CLI can show payloads only the codecs can decode.
 //! `RemoteCodec` is the client side of `codecHandler`: a codec that has a codec server do
-//! the work.
+//! the work. A program that talks to a codec server itself writes its request bodies with
+//! `temporal.protojson.encode(arena, list)`, `list` a `Payloads`, and reads the answers with
+//! `temporal.protojson.decode(converter.Payloads, arena, body)`, the ProtoJSON form both
+//! sides use.
 //!
 //! Experimental: external payload storage (`ExternalStorage`, set with
 //! `client.Options.external_storage`) comes after the codecs on the way out and before them

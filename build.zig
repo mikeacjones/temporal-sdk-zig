@@ -22,7 +22,8 @@ const server_image = "temporalio/server:1.32.2";
 
 /// The address the API reference (`zig build docs`) is published at, by the owner's GitHub
 /// Pages workflow. docs/concepts.md's links to declarations start with it, and
-/// `zig build docs-check` checks their fragments against `zig build api`'s list.
+/// `zig build docs-check` accepts a fragment only when `zig build api -- --kinds` lists it as
+/// `decl`, a declaration autodoc can open.
 const docs_url = "https://mikeacjones.github.io/temporal-sdk-zig/";
 
 pub fn build(b: *std.Build) void {
@@ -182,10 +183,20 @@ pub fn build(b: *std.Build) void {
         openTelemetryModules(b, target, optimize, temporal, opentelemetry)
     else
         null;
+    // The module temporal_workflowstreams has no lazy dependency, so it is published in every
+    // configuration, its tests run directly in test, with no nested build, and every sample
+    // may import it.
+    const workflowstreams = b.addModule("temporal_workflowstreams", .{
+        .root_source_file = b.path("contrib/workflowstreams/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
     const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
         .target = target,
         .optimize = optimize,
         .temporal = temporal,
+        .workflowstreams = workflowstreams,
         .test_step = test_step,
         .test_filters = test_filters,
         .have_conformance = have_conformance,
@@ -194,7 +205,7 @@ pub fn build(b: *std.Build) void {
         .core_lib = core.lib,
         .forwarded = forwarded,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, test_step, test_filters, hang_report);
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -227,6 +238,24 @@ pub fn build(b: *std.Build) void {
             step.dependOn(&nested.step);
         }
         test_step.dependOn(step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/workflowstreams")) {
+        const tests = b.addTest(.{
+            .name = "contrib-workflowstreams-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/workflowstreams/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-workflowstreams", "Run contrib/workflowstreams' tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
     }
     if (pathExists(b, "tools/checks")) addCheckSteps(b, .{
         .target = target,
@@ -610,6 +639,7 @@ const readme_example_files = [_][]const u8{
     "examples/readme/observability.zig",
     "examples/readme/nexus.zig",
     "examples/readme/tracing.zig",
+    "examples/readme/workflowstreams.zig",
 };
 
 /// The files under examples/readme whose regions docs/concepts.md copies. Not in
@@ -625,6 +655,7 @@ fn addReadmeSteps(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
+    workflowstreams: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     hang_report: u32,
@@ -636,7 +667,10 @@ fn addReadmeSteps(
             .target = target,
             .optimize = optimize,
             .error_tracing = testErrorTracing(optimize),
-            .imports = &.{.{ .name = "temporal", .module = temporal }},
+            .imports = &.{
+                .{ .name = "temporal", .module = temporal },
+                .{ .name = "temporal_workflowstreams", .module = workflowstreams },
+            },
         }),
         .filters = test_filters,
         .test_runner = testRunner(b),
@@ -880,6 +914,13 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         bad_arg.addArg("unexpected");
         bad_arg.expectStdErrMatch("api: takes no arguments");
         bad_arg.expectStdOutEqual("");
+        const kinds = addCheckCase(b, in.test_step, fixture, "api list kinds", 0);
+        kinds.addArg("--kinds");
+        kinds.addCheck(.{ .expect_stdout_snapshot = b.path("tools/checks/fixtures/api/kinds.expected.txt") });
+        const kinds_extra = addCheckCase(b, in.test_step, fixture, "api kinds extra argument", 2);
+        kinds_extra.addArgs(&.{ "--kinds", "--kinds" });
+        kinds_extra.expectStdErrEqual("api: takes no arguments except --kinds\n");
+        kinds_extra.expectStdOutEqual("");
 
         // The "check api large root" case exercises four paths to a wide namespace,
         // producing a list about three times the size of the SDK's.
@@ -920,9 +961,11 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         const output = addCheckCase(b, in.test_step, tool, "docs output", 0);
         output.addArg("output");
         output.addDirectoryArg(in.docs);
-        // The guide's declaration links are checked against the public names; this run's
-        // stdout is captured, unlike the api step's passthru run.
-        const api_list = b.addRunArtifact(api_lister).captureStdOut(.{});
+        // The guide's declaration links are checked against the public names and their kinds;
+        // this run's stdout is captured, unlike the api step's passthru run.
+        const api_list_run = b.addRunArtifact(api_lister);
+        api_list_run.addArg("--kinds");
+        const api_list = api_list_run.captureStdOut(.{});
         const guide = addCheckCase(b, in.test_step, tool, "docs guide", 0);
         guide.addArg("guide");
         guide.addDirectoryArg(b.path("."));
@@ -1797,6 +1840,8 @@ const SampleInputs = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
+    /// temporal_workflowstreams, which every sample may import.
+    workflowstreams: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     have_conformance: bool,
@@ -1974,15 +2019,22 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             .root_source_file = b.path("samples/dispatch.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "temporal", .module = temporal }},
+            .imports = &.{
+                .{ .name = "temporal", .module = temporal },
+                .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+            },
         }),
     }) else null;
 
     for (samples) |sample| {
-        // The temporal module, the OpenTelemetry modules for a sample that traces, plus other
-        // samples' modules this sample shares code with, which get the same modules.
+        // The temporal and temporal_workflowstreams modules, the OpenTelemetry modules for a
+        // sample that traces, plus other samples' modules this sample shares code with, which
+        // get the same modules.
         var base: std.ArrayList(std.Build.Module.Import) = .empty;
-        base.append(b.allocator, .{ .name = "temporal", .module = temporal }) catch @panic("OOM");
+        base.appendSlice(b.allocator, &.{
+            .{ .name = "temporal", .module = temporal },
+            .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+        }) catch @panic("OOM");
         if (sample.opentelemetry) {
             const modules = otel orelse continue;
             base.appendSlice(b.allocator, &.{
