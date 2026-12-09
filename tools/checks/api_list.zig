@@ -24,6 +24,13 @@
 //! was written (1,360 of 4,325 names are `decl`). A public declaration whose type autodoc
 //! cannot follow for another reason, such as a type chosen by `if` or `switch` or built with
 //! a builtin, would be marked `decl` wrongly; the SDK has none.
+//!
+//! The same holds for a declaration made by calling a generic function that returns an
+//! existing named type (`pub fn Pick(comptime T: type) type { return Bar; }`,
+//! `pub const X = Pick(u8);`). `X` and `Bar` are the same type, so `@typeName(X)` is
+//! `Bar`'s name, without a `(`, and reflection cannot tell `X` from the alias
+//! `pub const X = Bar;`, which autodoc can open. So `X`'s members are marked `decl` although
+//! autodoc cannot evaluate the call to open them. The SDK has no public name of this shape.
 
 const std = @import("std");
 const Root = @import("api_root");

@@ -563,7 +563,8 @@ const links = [_]temporal.proto.temporal.api.common.v1.Link{.{ .variant = .{ .wo
     .run_id = requester_run_id,
 } } }};
 // Only the chain of runs that began with `first_run_id`: if the workflow ID has since
-// started a new chain, the call returns error.NotFound and changes nothing.
+// started a new chain, the call changes nothing: terminate is error.NotFound, and cancel
+// is error.NotFound while the new chain's latest run is open and succeeds once it has closed.
 if (force) {
     try client.terminateWorkflowWithOptions(workflow_id, "", "forced stop", {}, .{
         .first_execution_run_id = first_run_id,
@@ -577,7 +578,7 @@ if (force) {
 }
 ```
 Notes:
-- The chain's first run stays the same across continue-as-new and resets, so naming it reaches the chain's current run whatever `run_id` is passed: the server ignores `run_id` when `first_execution_run_id` is set, so a closed or unknown run ID there still cancels or terminates the current run. A later run's ID, or another chain's, is `error.NotFound`, and nothing is canceled or terminated.
+- The chain's first run stays the same across continue-as-new and resets, so naming it reaches the chain's current run whatever `run_id` is passed: the server ignores `run_id` when `first_execution_run_id` is set, so a closed or unknown run ID there still cancels or terminates the current run. A later run's ID, or another chain's, cancels or terminates nothing. While the latest run is open it is `error.NotFound` from both calls. Once the latest run has closed, `cancelWorkflowWithOptions` succeeds and changes nothing, as `cancelWorkflow` does for a closed run, and `terminateWorkflowWithOptions` is `error.NotFound`.
 - `links` are `temporal.proto.temporal.api.common.v1.Link` values, read only during the call. The server accepts `workflow_event` links, which need a namespace, workflow ID, and run ID, and `batch_job` links; it refuses other kinds, or a link missing a field, with `error.RpcFailed`, logged with its reason.
 
 #### Schedules

@@ -2346,9 +2346,10 @@ pub const Client = struct {
     /// `cancelWorkflow` with `options`. When `options.first_execution_run_id` is set, the
     /// server ignores `run_id`: the call reaches the current run of the chain that started
     /// with that run, even if `run_id` names a closed or unknown run. A
-    /// `first_execution_run_id` that isn't the chain's first run is `error.NotFound`, and
-    /// nothing is canceled. `options.links` are recorded in the cancel-requested event. Only
-    /// read during the call.
+    /// `first_execution_run_id` that isn't the chain's first run cancels nothing: it is
+    /// `error.NotFound` while the workflow's latest run is open, and once that run has closed
+    /// the call succeeds and changes nothing, as `cancelWorkflow` does for a closed run.
+    /// `options.links` are recorded in the cancel-requested event. Only read during the call.
     pub fn cancelWorkflowWithOptions(c: *Client, workflow_id: []const u8, run_id: []const u8, reason: []const u8, options: CancelOptions) CancelError!void {
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
@@ -4839,8 +4840,9 @@ pub const TerminateOptions = struct {
 /// How `Client.cancelWorkflowWithOptions` requests cancellation.
 pub const CancelOptions = struct {
     /// Requests cancellation only if the workflow's chain of runs started with the run of
-    /// this ID; a chain that didn't is `error.NotFound`. The chain's first run stays the
-    /// original one across resets and continue-as-new. When set, the call's `run_id` is
+    /// this ID; a chain that didn't is `error.NotFound` while its latest run is open; once
+    /// that run has closed the call succeeds and changes nothing. The chain's first run stays
+    /// the original one across resets and continue-as-new. When set, the call's `run_id` is
     /// ignored and the chain's current run is the target. Empty checks nothing.
     first_execution_run_id: []const u8 = "",
     /// Links to related executions or events, recorded in the cancel-requested event.
@@ -4852,9 +4854,10 @@ pub const CancelError = error{
     Canceled,
     /// The server refused; logged with its reason.
     RpcFailed,
-    /// No such workflow, no run of it with the given `run_id`, or it isn't the chain
-    /// `first_execution_run_id` names. A run that has already closed is not `NotFound`: the
-    /// call succeeds and changes nothing.
+    /// No such workflow, no run of it with the given `run_id`, or its latest run is open and
+    /// it isn't the chain `first_execution_run_id` names. Once the workflow's latest run has
+    /// closed, a wrong `first_execution_run_id` is not `NotFound`: the call succeeds and
+    /// changes nothing.
     NotFound,
     InvalidResponse,
     CodecFailed,
