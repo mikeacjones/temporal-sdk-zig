@@ -1,0 +1,22 @@
+// How samples-test validates this sample: start the worker, run the starter, and check that
+// the starter's output contains each `expect` line before `timeout_seconds`. The starter runs
+// the four scenarios one after another; only the lines that don't depend on timing are
+// expected: scenario 1's six lines, scenario 2's phase markers, the publisher's close in
+// scenario 3, and the start of the late subscriber's fast-forward line in scenario 4.
+.{
+    .expect = .{
+        "[status]   received: order=order-42",
+        "[progress] charging card...",
+        "[progress] card charged",
+        "[status]   shipped: order=order-42",
+        "[progress] charge id: charge-order-42",
+        "[status]   complete: order=order-42",
+        "--- phase 1: initial subscriber ---",
+        "--- disconnected; will resume from offset 2 ---",
+        "--- phase 2: reconnected subscriber ---",
+        "[publisher]  signaled close",
+        "[late] requested offset 1 but it was truncated; fast-forwarded to offset",
+    },
+    .timeout_seconds = 120,
+    .tests = .{"workflow_test.zig"},
+}

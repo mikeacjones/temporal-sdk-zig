@@ -11,3 +11,8 @@ paths = ['''^tools/fixtures/tls/.*\.key$''']
 description = "Nexus operation tokens in the stored conformance histories: base64 JSON naming the namespace and backing workflow ID of one dev-server run; they grant nothing"
 regexTarget = "match"
 regexes = ['''^(operationToken|nexus-operation-token)": "[A-Za-z0-9_=-]+"?$''']
+
+[[allowlists]]
+description = "Go module checksums in a go.sum (contrib/workflowstreams/testdata/gen): public content hashes, not credentials"
+regexTarget = "match"
+regexes = ['''^\S+ v\S+ h1:[A-Za-z0-9+/]+=*$''']

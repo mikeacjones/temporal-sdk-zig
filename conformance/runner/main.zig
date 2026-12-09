@@ -798,11 +798,7 @@ fn parseCapabilities(arena: Allocator, args: []const []const u8) ![]const harnes
 }
 
 fn executeFeature(feature: *const harness.Feature, ctx: *harness.Context, address: []const u8) report.Outcome {
-    var client_options: temporal.client.Options = .{};
-    if (feature.configureClient) |configure| configure(&client_options);
-    client_options.identity = "conformance";
-    client_options.host_port = address;
-    client_options.namespace = ctx.namespace;
+    const client_options = feature.clientOptions(address, ctx.namespace);
     var client = temporal.client.Client.connect(ctx.gpa, ctx.io, client_options) catch |err|
         return failure(ctx.arena, "connect to {s} returned error.{t}", .{ address, err });
     defer client.close();

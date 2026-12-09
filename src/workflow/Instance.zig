@@ -11745,6 +11745,75 @@ test "query: read-only code keeps the run's state as replay sees it" {
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{expected}), done[0].variant.?.complete_workflow_execution.result.?.data);
 }
 
+/// Registers a signal, an update and a query under the workflow stream protocol's
+/// `__temporal_workflow_stream_` names, and a dynamic query handler.
+const StreamNamesWf = struct {
+    const Publish = workflow.SignalDef("__temporal_workflow_stream_publish", fn (i64) void);
+    const Poll = workflow.UpdateDef("__temporal_workflow_stream_poll", fn (i64) i64);
+    const Offset = workflow.QueryDef("__temporal_workflow_stream_offset", fn () i64);
+    const Done = workflow.SignalDef("done", fn () void);
+    const State = struct {
+        total: i64 = 0,
+        done: bool = false,
+        fn publish(s: *State, n: i64) void {
+            s.total += n;
+        }
+        fn poll(s: *State, n: i64) i64 {
+            return s.total + n;
+        }
+        fn offset(s: *State) i64 {
+            return s.total;
+        }
+        fn finish(s: *State) void {
+            s.done = true;
+        }
+        fn isDone(s: *State) bool {
+            return s.done;
+        }
+        fn any(_: *State, name: []const u8, _: converter.EncodedValues) []const u8 {
+            return name;
+        }
+    };
+    fn run(ctx: *workflow.Context) !i64 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{};
+        try ctx.setSignalHandler(Publish, s, State.publish);
+        try ctx.setUpdateHandler(Poll, s, State.poll);
+        try ctx.setQueryHandler(Offset, s, State.offset);
+        try ctx.setSignalHandler(Done, s, State.finish);
+        try ctx.setDynamicQueryHandler(s, State.any);
+        try ctx.await(s, State.isDone);
+        return s.total;
+    }
+};
+const StreamNamesWfDef = workflow.Def("StreamNames", StreamNamesWf.run);
+
+test "handlers registered under the __temporal_workflow_stream_ names run, and the dynamic query handler still gets no other __temporal type" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, StreamNamesWfDef.registered, .{});
+    defer inst.destroy();
+    _ = try inst.activate(&try initActivation(a, "StreamNames", .{}), a);
+
+    _ = try inst.activate(&try oneJob(a, try signalJob(a, "__temporal_workflow_stream_publish", .{@as(i64, 3)})), a);
+    const cmds = commandsOf(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "__temporal_workflow_stream_poll", .{@as(i64, 4)}, true)), a));
+    try testing.expectEqual(@as(usize, 2), cmds.len);
+    try testing.expect(try updateResponse(cmds[0], "u1") == .accepted);
+    try testing.expectEqualStrings("7", (try updateResponse(cmds[1], "u1")).completed.data);
+
+    const c = try inst.activate(&try queryActivation(a, &.{
+        .{ "q1", "__temporal_workflow_stream_offset", &.{} },
+        .{ "q2", "__temporal_other", &.{} },
+        .{ "q3", "custom", &.{} },
+    }), a);
+    try testing.expectEqualStrings("3", answer(c, 0).variant.?.succeeded.response.?.data);
+    try testing.expectEqualStrings("QueryNotRegistered", failure_mod.applicationType(answer(c, 1).variant.?.failed).?);
+    try testing.expectEqualStrings("\"custom\"", answer(c, 2).variant.?.succeeded.response.?.data);
+
+    try testing.expectEqualStrings("3", completedWith(try inst.activate(&try oneJob(a, try signalJob(a, "done", .{})), a)));
+}
+
 test "update: a validator blocked in a handler's coroutine is rejected once it wakes, and others see no update" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();

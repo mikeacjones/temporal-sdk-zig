@@ -91,6 +91,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Serving operations](#serving-operations)
     - [Standalone operations](#standalone-operations)
   - [Contrib](#contrib)
+    - [Workflow streams](#workflow-streams)
 - [Coming from another Temporal SDK](#coming-from-another-temporal-sdk)
 - [Parity](#parity)
 - [Versioning](#versioning-1)
@@ -2072,7 +2073,7 @@ Notes:
 - With `use_worker_versioning` (the default) and no `default_versioning_behavior`, every workflow must declare a behavior, or `run` returns `error.InvalidOptions`.
 - A dynamic workflow chooses its behavior with `workflow.Context.setVersioningBehavior` before it first blocks.
 - Manage deployments (current and ramping versions) with `Client.workerDeployment`; see `temporal.deployment`.
-- `build_id` alone identifies the build without versioning; `use_build_id_versioning` is the older build-ID routing. Neither may be set with `deployment`.
+- `build_id` alone identifies the build without versioning; `use_build_id_versioning` is the older build-ID routing. Neither may be set with `deployment`. Two workers with different `build_id`s for one task queue can't share a `Client`: the core doesn't tell them apart by a legacy build ID, so the second's `run` returns `error.WorkerInitFailed`. Give each build its own client.
 
 #### Sessions
 
@@ -3877,9 +3878,91 @@ Notes:
 - List and count queries are eventually consistent. Operations that workflows call aren't listed. The handle and the iterator own their memory with the client's allocator, so free them with `deinit`. They aren't thread-safe.
 
 ### Contrib
-<!-- stub: temporal-sdk-zig-d51.13.2, temporal-sdk-zig-d51.13.4, temporal-sdk-zig-d51.13.5, temporal-sdk-zig-d51.13.6 -->
-Not implemented yet.
-Planned: workflow streams, cloud storage drivers, serverless worker helpers, and a static determinism check.
+<!-- stub: temporal-sdk-zig-d51.13.4, temporal-sdk-zig-d51.13.5, temporal-sdk-zig-d51.13.6 -->
+Planned: cloud storage drivers, serverless worker helpers, and a static determinism check.
+
+#### Workflow streams
+
+The module `temporal_workflowstreams` (contrib/workflowstreams) keeps a durable, append-only pub/sub log inside a workflow. Workflow code publishes to it directly; code outside the workflow (a starter, an activity, another service) publishes batches through a signal, subscribes from an offset through a long-polling update, and reads the log's end offset through a query. Items are grouped by topic, and each item's data is a `converter.Payload`. The handler names (`__temporal_workflow_stream_publish`, `__temporal_workflow_stream_poll`, `__temporal_workflow_stream_offset`), the failure types and the JSON are the cross-language workflow streams protocol, so publishers and subscribers built with other Temporal SDKs' workflow streams libraries work with a Zig workflow and the other way round. A package that depends on the SDK imports it as `b.dependency("temporal", ...).module("temporal_workflowstreams")`.
+
+In the workflow, `WorkflowStream.init` restores the state a previous run passed on (or none) and registers the three handlers, so call it before the workflow first blocks:
+
+<!-- example: workflowstreams-workflow -->
+```zig
+const workflow = temporal.workflow;
+const WorkflowStream = workflowstreams.WorkflowStream;
+
+pub const OrderInput = struct {
+    order_id: []const u8,
+    /// Set by the previous run when the workflow continues as new.
+    stream_state: ?workflowstreams.WorkflowStreamState = null,
+};
+
+pub const Close = workflow.SignalDef("close", fn () void);
+
+const Order = struct {
+    closed: bool = false,
+
+    fn close(o: *Order) void {
+        o.closed = true;
+    }
+    fn isClosed(o: *Order) bool {
+        return o.closed;
+    }
+};
+
+fn order(ctx: *workflow.Context, input: OrderInput) ![]const u8 {
+    // Before the workflow first blocks: it registers the stream's signal, update and query.
+    const stream = try WorkflowStream.init(ctx, input.stream_state);
+    const status = try stream.topic("status");
+    try status.publish("received");
+    try status.publish("shipped");
+
+    const o = try ctx.allocator().create(Order);
+    o.* = .{};
+    try ctx.setSignalHandler(Close, o, Order.close);
+    try ctx.await(o, Order.isClosed);
+    // Let waiting polls return before the run ends.
+    stream.detachPollers();
+    try ctx.await(ctx, workflow.Context.allHandlersFinished);
+    return "done";
+}
+pub const OrderWorkflow = workflow.Def("OrderWorkflow", order);
+```
+
+Outside the workflow, `Client` publishes and subscribes:
+
+<!-- example: workflowstreams-client -->
+```zig
+/// Publishes progress to the order's stream from outside the workflow, reads the stream's
+/// `status` topic until the order has shipped, then closes the workflow.
+fn followOrder(client: *temporal.client.Client, arena: std.mem.Allocator, order_id: []const u8, statuses: *std.ArrayList([]const u8)) !void {
+    const streams = try workflowstreams.Client.init(client, order_id, .{});
+    defer streams.deinit();
+    try streams.topic("progress").publish(@as(u32, 40), false);
+    try streams.close(); // sends what is buffered
+
+    var sub = try streams.topic("status").subscribe(0);
+    defer sub.deinit();
+    while (try sub.next()) |item| {
+        const text = try temporal.converter.fromPayload([]const u8, arena, item.data);
+        try statuses.append(arena, text);
+        if (std.mem.eql(u8, text, "shipped")) break;
+    }
+    try client.signalWorkflow(Close, order_id, "", .{});
+}
+```
+
+Notes:
+
+- `WorkflowTopicHandle.publish` and `TopicHandle.publish` take a `converter.Payload` as it is and encode any other value with `converter.toPayload`. Decode a received item with `converter.fromPayload`. Payload codecs run once on the signal or update that carries a batch, not on each item.
+- `TopicHandle.publish` only buffers: a background task sends the buffer every `Options.batch_interval` (2 s; `Duration.max` for never), sooner once `max_batch_size` items are buffered or on `force_flush`. `flush` sends what is buffered and waits until the workflow has it; `close` stops the background task and sends the rest. Each batch carries the client's publisher ID and a sequence that advances only once a send succeeds, so a batch sent again after a failure the workflow did see is dropped there. A batch that keeps failing for `max_retry_duration` (10 minutes) is dropped, and `flush` or `close` returns `error.FlushTimeout`. `Client.deinit` sends nothing: call `close` first.
+- `Client.initFromActivity` targets the workflow that scheduled the activity, through the activity's client; a standalone activity has none and gets `error.NoParentWorkflow`.
+- `Subscription.next` returns the next item, polling again after `SubscribeOptions.poll_cooldown` (100 ms) when the last poll had nothing more ready, and returns null once the workflow has closed. It follows the workflow across continue-as-new, and starts again from the oldest item still in the log when its offset was truncated away. After `error.UpdateFailed`, `failure()` says why. A subscription is for one thread; cancel its task to stop it.
+- `WorkflowStream.truncate` drops the items before an offset; past the end of the log it fails with a non-retryable `TruncateOutOfRange` application failure. `getOffset` and the offset query give the offset the next item will get.
+- To continue as new, return `stream.continueAsNew(Workflow, options, context, buildArgs)`: it rejects new polls with a `StreamDraining` failure (subscribers retry), lets waiting polls return, waits until every handler has finished, and passes `buildArgs` the stream's state to put in the next run's input, as `stream_state` above. Publishers not seen for 15 minutes are left out of the state; `getState` takes another time to live.
+- A subscriber sees only what it polled before the workflow closed: items published just before the run ends can be missed by a subscriber between polls. Before returning, call `detachPollers` and wait for `Context.allHandlersFinished`, as the example does, so waiting polls return; end the workflow once subscribers are done, or give them time to poll.
+- Everything a `WorkflowStream` holds lives in the run's memory (`ctx.allocator()`) until the run ends, and each publish and poll adds to it. `truncate` keeps the log, the polls and the continue-as-new state small, but frees no run memory: a long-running workflow should continue as new.
 
 ## Coming from another Temporal SDK
 

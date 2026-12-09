@@ -1,0 +1,18 @@
+{
+  "namespace": "default",
+  "task_queue": "conformance-build_id_versioning/activity_and_child_on_correct_version",
+  "runs": [
+    {
+      "file": "1-Workflow.json",
+      "workflow_id": "conformance-build_id_versioning/activity_and_child_on_correct_version"
+    },
+    {
+      "file": "2-RanByWf.json",
+      "workflow_id": "0a329bd5-4ec8-4998-9212-3bfae7c4e8c6"
+    },
+    {
+      "file": "3-RanByWf.json",
+      "workflow_id": "3dfca7e8-b876-48cb-9aad-c12f36ad00ec"
+    }
+  ]
+}

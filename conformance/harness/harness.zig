@@ -34,6 +34,19 @@ pub const Feature = struct {
         return options;
     }
 
+    /// The options the runner connects this feature's client with, and a side worker's own
+    /// client (`SideWorker.startOnOwnClient`): what `.configureClient` sets on a default
+    /// `temporal.client.Options`, then identity "conformance", `address` and `namespace`.
+    /// The slices are borrowed: `address` and `namespace` must outlive the client.
+    pub fn clientOptions(feature: *const Feature, address: []const u8, namespace: []const u8) temporal.client.Options {
+        var options: temporal.client.Options = .{};
+        if (feature.configureClient) |configure| configure(&options);
+        options.identity = "conformance";
+        options.host_port = address;
+        options.namespace = namespace;
+        return options;
+    }
+
     /// Replayer options for a stored run of this feature: the given namespace and task queue,
     /// and the codecs and failure converter `.configureClient` sets on a default
     /// `temporal.client.Options`. The slices borrow what `configureClient` borrowed.
@@ -173,6 +186,29 @@ test "conformance worker options turn failure stack traces off" {
     const options = feature.workerOptions();
     try std.testing.expect(!options.failure_stack_traces);
     try std.testing.expectEqual(@as(u32, 3), options.max_cached_workflows);
+}
+
+test "conformance client options carry configureClient, the address and the namespace" {
+    const Example = struct {
+        fn execute(_: *Context) !void {}
+        fn configure(options: *temporal.client.Options) void {
+            options.encode_failure_attributes = true;
+            options.identity = "overridden";
+        }
+    };
+    const configured = define(.{ .execute = Example.execute, .configureClient = Example.configure });
+    const options = configured.clientOptions("127.0.0.1:7233", "ns");
+    try std.testing.expect(options.encode_failure_attributes);
+    try std.testing.expectEqualStrings("conformance", options.identity);
+    try std.testing.expectEqualStrings("127.0.0.1:7233", options.host_port);
+    try std.testing.expectEqualStrings("ns", options.namespace);
+
+    const plain = define(.{ .execute = Example.execute });
+    var expected: temporal.client.Options = .{};
+    expected.identity = "conformance";
+    expected.host_port = "localhost:1234";
+    expected.namespace = "default";
+    try std.testing.expectEqualDeep(expected, plain.clientOptions("localhost:1234", "default"));
 }
 
 test "conformance replayer options carry the codecs set by configureClient" {

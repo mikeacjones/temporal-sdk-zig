@@ -110,6 +110,10 @@ pub const listed: []const Listed = &.{
     // In test's graph only inside the nested `zig build test-opentelemetry -Dopentelemetry=true`
     // (and when that is run by hand), which schedules it under its own -Dmemory-limit.
     .{ .name = "contrib-opentelemetry-tests", .bound = contrib_opentelemetry_tests },
+    // Measured 2026-12-08 on the factory's Mac only: peaks of 1621 MiB (Debug) and 2849 MiB
+    // (ReleaseSafe). The Linux peaks are estimated from readme-examples' Linux/macOS ratio
+    // (1.2 Debug, 1.26 ReleaseSafe), then given the margin; re-measure on Linux as above.
+    .{ .name = "contrib-workflowstreams-tests", .bound = .{ .debug = 2560, .safe = 4608 } },
 };
 
 /// The bound of a compile that reaches src/temporal.zig through its module imports and is not
