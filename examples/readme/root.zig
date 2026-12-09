@@ -13,9 +13,6 @@ test {
     _ = @import("testing.zig");
     _ = @import("observability.zig");
     _ = @import("tracing.zig");
-<<<<<<< HEAD
     _ = @import("workflowstreams.zig");
-=======
     _ = @import("concepts.zig");
->>>>>>> 5b5b06ccec39d58f2cc7bd9ae0eac90cd945d74d
 }
