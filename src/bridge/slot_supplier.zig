@@ -95,6 +95,14 @@ pub const Supplier = struct {
     ptr: ?*anyopaque,
     vtable: *const VTable,
 
+    /// The largest free-slot count the SDK passes to the core. A larger value returned by
+    /// `VTable.availableSlots` is reported as this. sdk-core adds the count to its own counts
+    /// of granted slots without an overflow check, so a count near `maxInt(usize)` would wrap
+    /// its free-slot metric. It is `maxInt(i32)` rather than `maxInt(u32)` so that the core's
+    /// sum (this, plus its live permits, plus at most 1) cannot wrap even where `usize` is 32
+    /// bits.
+    pub const max_available_slots: usize = std.math.maxInt(i32);
+
     /// Every function runs on the core's threads, or on the SDK thread of a call into the core
     /// (which may be a thread of the worker's `std.Io`, inside the call, so the function must
     /// not suspend or wait on that `Io`). They run concurrently with each other
@@ -126,6 +134,9 @@ pub const Supplier = struct {
         /// whose use is of a kind this SDK doesn't know (a later core's).
         release: *const fn (ptr: ?*anyopaque, permit: Permit, info: ?SlotInfo) void,
         /// Free slots if known, for the core's metrics. Null field or null result: unknown.
+        /// A result above `max_available_slots` is passed to the core as `max_available_slots`;
+        /// values at or below it pass unchanged. A supplier with no limit should return null
+        /// rather than a huge number.
         availableSlots: ?*const fn (ptr: ?*anyopaque) ?usize = null,
     };
 };
@@ -296,7 +307,9 @@ fn availableSlots(out: [*c]usize, user_data: ?*anyopaque) callconv(.c) bool {
     if (!a.enter()) return false;
     defer a.leave();
     const f = a.supplier.vtable.availableSlots orelse return false;
-    out.* = f(a.supplier.ptr) orelse return false;
+    const n = f(a.supplier.ptr) orelse return false;
+    // The core adds this to its own counts unchecked; see `Supplier.max_available_slots`.
+    out.* = @min(n, Supplier.max_available_slots);
     return true;
 }
 
@@ -449,6 +462,30 @@ test "an adapter without availableSlots gives the core no callback for it" {
     const a = try Adapter.create(testing.allocator, .{ .ptr = &rec, .vtable = &vtable });
     defer a.destroy();
     try testing.expect(a.callbacks().available_slots == null);
+}
+
+test "the adapter clamps a supplier's free-slot count to max_available_slots" {
+    var rec: Recorder = .{};
+    const a = try Adapter.create(testing.allocator, .{ .ptr = &rec, .vtable = &Recorder.vtable });
+    defer a.destroy();
+    const cb = a.callbacks();
+
+    var n: usize = 0;
+    rec.available = std.math.maxInt(usize);
+    try testing.expect(cb.available_slots.?(&n, cb.user_data));
+    try testing.expectEqual(Supplier.max_available_slots, n);
+
+    rec.available = Supplier.max_available_slots + 1;
+    try testing.expect(cb.available_slots.?(&n, cb.user_data));
+    try testing.expectEqual(Supplier.max_available_slots, n);
+
+    rec.available = Supplier.max_available_slots;
+    try testing.expect(cb.available_slots.?(&n, cb.user_data));
+    try testing.expectEqual(Supplier.max_available_slots, n);
+
+    rec.available = 5;
+    try testing.expect(cb.available_slots.?(&n, cb.user_data));
+    try testing.expectEqual(5, n);
 }
 
 test "a detached adapter calls nothing of the supplier" {
