@@ -5,7 +5,7 @@
 
 [Temporal](https://github.com/temporalio/temporal) is a distributed, scalable, durable, and highly available orchestration engine used to execute asynchronous long-running business logic in a scalable and resilient way.
 
-The Temporal Zig SDK is a framework for authoring workflows and activities in Zig. It is built on Temporal's [Rust Core SDK](https://github.com/temporalio/sdk-core), the same core several of Temporal's official SDKs use. It is a standalone, Zig-first SDK: it aims for feature parity with Temporal's other SDKs, with every feature designed the Zig way.
+The Temporal Zig SDK is a framework for authoring workflows and activities in Zig. It is built on Temporal's [Rust Core SDK](https://github.com/temporalio/sdk-core), the same core several of Temporal's official SDKs use. It is a standalone, Zig-first SDK: it aims for feature parity with Temporal's other SDKs, with every feature designed the Zig way. If you know another Temporal SDK, [Coming from another Temporal SDK](#coming-from-another-temporal-sdk) maps its concepts to this SDK's; [docs/concepts.md](docs/concepts.md) explains the deterministic workflow `Io`, errors and failures, and memory ownership; and the API reference is at <https://mikeacjones.github.io/temporal-sdk-zig/> (`zig build docs` builds it locally).
 
 ## Contents
 
@@ -91,6 +91,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Serving operations](#serving-operations)
     - [Standalone operations](#standalone-operations)
   - [Contrib](#contrib)
+- [Coming from another Temporal SDK](#coming-from-another-temporal-sdk)
 - [Parity](#parity)
 - [Versioning](#versioning-1)
 - [Development](#development)
@@ -3880,6 +3881,19 @@ Notes:
 Not implemented yet.
 Planned: workflow streams, cloud storage drivers, serverless worker helpers, and a static determinism check.
 
+## Coming from another Temporal SDK
+
+The concepts of Temporal's Go, TypeScript and Python SDKs map to this SDK as below. The Zig column links the section of this README that documents each one; [docs/concepts.md](docs/concepts.md) explains the ideas behind the Zig side: the deterministic workflow `Io`, Zig errors against Temporal failures, and memory ownership.
+
+| Concept | Go | TypeScript | Python | Zig |
+| --- | --- | --- | --- | --- |
+| Workflow context | `workflow.Context`, the first argument of every workflow function and workflow API call | none: the functions of `@temporalio/workflow`, such as `workflowInfo()`, read the current workflow | none: the functions of `temporalio.workflow`, such as `workflow.info()`, read the current workflow | `*workflow.Context`, the first argument of a workflow function or of a struct workflow's `run`; `ctx.io()` is the workflow's deterministic `std.Io` ([Definition](#definition), [Determinism](#determinism)) |
+| Registration and definitions | a plain function, registered with `w.RegisterWorkflow` and `w.RegisterActivity` | exported functions, given to `Worker.create` as `workflowsPath` and `activities` | classes and functions marked `@workflow.defn` and `@activity.defn`, given to `Worker(...)` as `workflows` and `activities` | `workflow.Def` and `activity.Def` name a function or struct at compile time; `worker.Worker.registerWorkflow` and `registerActivity`, and the test environment's `registerWorkflow` and `registerActivity`, register it ([Definition](#definition), [Activities: Definition](#definition-1), [Running and stopping](#running-and-stopping)) |
+| Errors | `temporal.ApplicationError`, made with `temporal.NewApplicationError` or `temporal.NewNonRetryableApplicationError`; the cause through `Unwrap` | `ApplicationFailure`, made with `ApplicationFailure.create` or `ApplicationFailure.nonRetryable`; the cause in `cause` | `ApplicationError`, raised with `non_retryable=True` to stop retries; the cause in `cause` | Zig error sets: a returned error fails the attempt or workflow, and the call that waited gets a narrow error (`error.ActivityFailed`) with the `temporal.failure` record read from the future; `activity.Context.fail` takes a `failure.Application` whose `non_retryable` stops retries; `failure.chain` prints the cause chain ([Activities: Failures](#failures), [Data conversion: Failures](#failures-1)) |
+| Futures and selectors | `workflow.Future`, `workflow.Go`, `workflow.NewSelector` | `Promise`, `Promise.all`, `Promise.race`, `condition` | `asyncio` tasks, `asyncio.gather`, `workflow.wait_condition` | SDK futures (`workflow.ActivityFuture` and the others, with `get`), and `ctx.io()`'s `io.async`, `std.Io.Group` and `std.Io.Select`; `ctx.await` waits on workflow state ([Concurrency](#concurrency), [Timers and conditions](#timers-and-conditions)) |
+| Signals, queries and updates | `workflow.GetSignalChannel`, `workflow.SetQueryHandler`, `workflow.SetUpdateHandler` | `defineSignal`, `defineQuery`, `defineUpdate`, with `setHandler` | methods marked `@workflow.signal`, `@workflow.query`, `@workflow.update` | `workflow.SignalDef`, `workflow.QueryDef` and `workflow.UpdateDef`, mapped to a struct workflow's methods or given handlers ([Signals, queries, and updates](#signals-queries-and-updates-1), and on the client [Signals, queries, and updates](#signals-queries-and-updates)) |
+| Testing | `testsuite.WorkflowTestSuite` and `testsuite.TestWorkflowEnvironment` | `TestWorkflowEnvironment.createTimeSkipping` and `createLocal` from `@temporalio/testing` | `WorkflowEnvironment.start_time_skipping` and `start_local` from `temporalio.testing` | `temporal.testing.WorkflowEnvironment`, which starts a local dev server, a client and a worker, and replays each closed run's history; `testing.ActivityEnvironment` and `testing.WorkflowReplayer` ([Testing](#testing)) |
+
 ## Parity
 
 The SDK measures its feature coverage with a set of samples, each demonstrating one feature in idiomatic Zig. `zig build samples-test` validates every sample, with its tests, against a dev server. Fifty-four samples pass today. [PARITY.md](PARITY.md) describes how parity is measured, holds the feature table that gives each feature's status in this SDK and the README.md section or sample that shows it, and lists the samples; the code is in [samples](samples).
@@ -3905,11 +3919,13 @@ zig build test           # unit tests; builds the Rust core with cargo on first 
 zig build fmt            # check formatting
 zig build samples-test   # build the samples and validate them against a dev server
 zig build samples-cross  # pair the samples with their counterparts in another language (needs Go)
-zig build readme-check   # check that README.md's code blocks equal their examples
-zig build readme         # rewrite README.md's code blocks from examples/readme
+zig build readme-check   # check that the code blocks of README.md and docs/concepts.md equal their examples
+zig build readme         # rewrite the code blocks of README.md and docs/concepts.md from examples/readme
+zig build docs           # install the API reference (Zig autodoc) under zig-out/docs
+zig build docs-check     # check the emitted reference and docs/concepts.md's links into it
 ```
 
-README.md's code blocks are copies of regions in `examples/readme/`, which `zig build test` compiles and runs, and `zig build test` fails when a copy differs from its region.
+The code blocks of README.md and [docs/concepts.md](docs/concepts.md) are copies of regions in `examples/readme/`, which `zig build test` compiles and runs, and `zig build test` fails when a copy differs from its region. `zig build docs` writes the API reference to `zig-out/docs`; serve that directory over HTTP (for example `python3 -m http.server -d zig-out/docs`) to read it, as the page loads its sources with `fetch`.
 
 A clean build of the Rust core takes a minute or two. Later builds reuse it from `.zig-cache/cargo-target`. To skip cargo, pass a prebuilt core library with `-Dcore-lib=<path>`, or an extracted core bundle (library and header, from `scripts/package-core-bundle.sh`) with `-Dcore-bundle=<dir>`.
 
