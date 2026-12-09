@@ -1,9 +1,10 @@
-//! Keeps README.md's Zig code blocks equal to the example regions they copy.
+//! Keeps the Zig code blocks of a Markdown file (README.md, docs/concepts.md) equal to the
+//! example regions they copy.
 //!
-//!     readme_examples check|update <root dir> <README path> <example file>...
+//!     readme_examples check|update <root dir> <Markdown path> <example file>...
 //!
 //! Paths after the root are relative to it. An example file marks a region with a line
-//! `// example: <id>` and ends it with `// end-example`. In README.md, a line
+//! `// example: <id>` and ends it with `// end-example`. In the Markdown file, a line
 //! `<!-- example: <id> -->` followed by a zig code block marks a block that must equal that
 //! region, with the region's common indentation removed. A zig code block is any fenced block
 //! whose info string starts with `zig`, in any case: a fence of three or more backticks or
@@ -329,7 +330,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage() noreturn {
-    std.debug.print("usage: readme_examples check|update <root dir> <README path> <example file>...\n", .{});
+    std.debug.print("usage: readme_examples check|update <root dir> <Markdown path (README.md, docs/concepts.md)> <example file>...\n", .{});
     std.process.exit(2);
 }
 

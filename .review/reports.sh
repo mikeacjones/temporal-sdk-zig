@@ -168,7 +168,7 @@ scan casts "Added casts and undefined: check each for values from the server or 
 scan determinism "Added threads, wall clock, randomness, or direct I/O (wrong if workflow code reaches it)" 'std\.Thread|std\.time\.|Timestamp\.now|std\.crypto\.random|std\.Random|std\.fs\.|std\.posix\.' 'src/'
 scan sleeps "Sleeps in added test, example, or sample code: each must wait on a condition" 'sleep\(' 'src/testing|_test\.zig|examples/|samples/'
 scan debug "Leftover debugging and markers" 'std\.debug\.print|TODO|FIXME|XXX|HACK' '.'
-scan other-sdks "Another SDK named outside PARITY.md" '(Go|Java|Python|TypeScript|\.NET|Ruby|PHP) SDK|samples-go|Golang' 'README|src/|examples/|samples/|docs/|changelog/'
+scan other-sdks "Another SDK named outside PARITY.md and README.md's section for users of other SDKs" '(Go|Java|Python|TypeScript|\.NET|Ruby|PHP) SDK|samples-go|Golang' 'README|src/|examples/|samples/|docs/|changelog/'
 scan logging "Added log calls: actionable, and no payload contents" 'log\.(err|warn|info|debug)\(' 'src/'
 
 # --- public API, dependencies, docs -------------------------------------------------------
