@@ -782,8 +782,14 @@ const PickedPort = struct {
 /// address or a connect is not handed its port while it is open. Not listening, it takes no
 /// connections, so sdk-core's readiness poll is refused until the server listens. Close-on-exec
 /// from the socket() call, so a server spawned meanwhile keeps no copy once it runs; the copy
-/// its child has until then, being a hold too, does not stop any server's bind. Without IPv6
-/// (EAFNOSUPPORT), the server binds 0.0.0.0 and the hold is on 0.0.0.0:0.
+/// its child has until then, being a hold too, does not stop any server's bind.
+///
+/// When socket(AF_INET6) is refused, the hold is on 0.0.0.0:0 instead: refused for want of
+/// IPv6 (EAFNOSUPPORT), or by a sandbox that denies AF_INET6 sockets (EPERM from a seccomp
+/// profile, EACCES from an AppArmor or SELinux denial). The JVM test server then cannot make
+/// an IPv6 socket either and binds 0.0.0.0, which the IPv4 hold matches; sdk-core's own pick
+/// used IPv4 only, so such a sandbox started servers before the hold and still does. Any other
+/// errno (EMFILE, ENFILE, ENOBUFS, ENOMEM) is a failure: IPv4 would run out the same way.
 fn holdWildcardPort() union(enum) { held: PickedPort, failed: PortProbe } {
     const on: c_int = 1;
     const off: c_int = 0;
@@ -797,7 +803,10 @@ fn holdWildcardPort() union(enum) { held: PickedPort, failed: PortProbe } {
         if (std.c.getsockname(fd6, @ptrCast(&addr), &len) != 0) return .{ .failed = closeAfter(fd6, failedCall("getsockname")) };
         return .{ .held = .{ .port = std.mem.bigToNative(u16, addr.port), .hold_fd = fd6 } };
     }
-    if (std.c.errno(fd6) != .AFNOSUPPORT) return .{ .failed = failedCall("socket(AF_INET6)") };
+    switch (std.c.errno(fd6)) {
+        .AFNOSUPPORT, .PERM, .ACCES => {},
+        else => return .{ .failed = failedCall("socket(AF_INET6)") },
+    }
     const fd4 = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
     if (fd4 < 0) return .{ .failed = failedCall("socket(AF_INET)") };
     if (std.c.setsockopt(fd4, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd4, failedCall("setsockopt(SO_REUSEADDR)")) };
@@ -1058,13 +1067,14 @@ pub fn reserveLoopbackPort() ReservePortError!u16 {
 /// listener's address in host order: 127.0.0.1, or 0.0.0.0 as sdk-core's reservation for the
 /// time-skipping server binds (its connection then runs over 127.0.0.1 all the same).
 fn reserveByAccept(ip4: u32) PortProbe {
+    std.debug.assert(ip4 == 0 or ip4 == 0x7f00_0001);
     const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
     if (listener < 0) return failedCall("socket(AF_INET)");
     defer _ = std.c.close(listener);
     const on: c_int = 1;
     if (std.c.setsockopt(listener, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) != 0) return failedCall("setsockopt(SO_REUSEADDR)");
     var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, ip4) };
-    if (std.c.bind(listener, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return failedCall("bind(127.0.0.1:0)");
+    if (std.c.bind(listener, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return failedCall(if (ip4 == 0) "bind(0.0.0.0:0)" else "bind(127.0.0.1:0)");
     if (std.c.listen(listener, 1) != 0) return failedCall("listen");
     var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
     if (std.c.getsockname(listener, @ptrCast(&addr), &len) != 0) return failedCall("getsockname");
@@ -1193,11 +1203,12 @@ const LocalAddress = union(enum) {
 };
 
 /// Binds a fresh TCP socket to `address`:`port`, with SO_REUSEADDR when `reuse`, without
-/// listening: the open socket, or bind's errno.
+/// listening: the open socket, or the errno of socket() or bind(). Where AF_INET6 sockets are
+/// refused (see `ip6Refused`), an IPv6 address fails with socket()'s errno.
 fn bindLocal(address: LocalAddress, port: u16, reuse: bool) union(enum) { bound: c_int, failed: std.c.E } {
     const domain: c_uint = if (address == .ip4) std.c.AF.INET else std.c.AF.INET6;
     const fd = std.c.socket(domain, std.c.SOCK.STREAM, 0);
-    std.debug.assert(fd >= 0);
+    if (fd < 0) return .{ .failed = std.c.errno(fd) };
     const on: c_int = 1;
     const off: c_int = 0;
     if (reuse) std.debug.assert(std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) == 0);
@@ -1220,10 +1231,33 @@ fn bindLocal(address: LocalAddress, port: u16, reuse: bool) union(enum) { bound:
     return .{ .bound = fd };
 }
 
-/// The errno of temporal-test-server's bind on `port` ([::] dual-stack, SO_REUSEADDR) and
-/// listen; the socket is closed again.
+/// Whether `err`, from socket(AF_INET6) or `bindLocal` on an IPv6 address, means AF_INET6
+/// sockets are refused here, as `holdWildcardPort` takes it: no IPv6 in the kernel
+/// (EAFNOSUPPORT) or a sandbox that denies them (EPERM, EACCES). The tests then skip their IPv6
+/// addresses, as they do [::1] when it is not configured (EADDRNOTAVAIL).
+fn ip6Refused(err: std.c.E) bool {
+    return switch (err) {
+        .AFNOSUPPORT, .PERM, .ACCES => true,
+        else => false,
+    };
+}
+
+/// Binds a fresh TCP socket as temporal-test-server does on `port`: [::] dual-stack with
+/// SO_REUSEADDR, or 0.0.0.0 where AF_INET6 sockets are refused. Not listening.
+fn bindServer(port: u16) union(enum) { bound: c_int, failed: std.c.E } {
+    return switch (bindLocal(.ip6_any, port, true)) {
+        .bound => |fd| .{ .bound = fd },
+        .failed => |err| if (ip6Refused(err)) switch (bindLocal(.{ .ip4 = 0 }, port, true)) {
+            .bound => |fd| .{ .bound = fd },
+            .failed => |err4| .{ .failed = err4 },
+        } else .{ .failed = err },
+    };
+}
+
+/// The errno of temporal-test-server's bind on `port` (see `bindServer`) and listen; the
+/// socket is closed again.
 fn serverBindError(port: u16) std.c.E {
-    const fd = switch (bindLocal(.ip6_any, port, true)) {
+    const fd = switch (bindServer(port)) {
         .bound => |fd| fd,
         .failed => |err| return err,
     };
@@ -1520,15 +1554,16 @@ test "a port held for the time-skipping server is refused to binds on every loca
     try testing.expectEqual(std.c.E.ADDRINUSE, bindError(.{ .ip4 = 0x7f00_0001 }, picked.port));
     try testing.expectEqual(std.c.E.ADDRINUSE, bindError(.{ .ip4 = 0x7f00_0002 }, picked.port));
     // [::1] may not be configured in a container; the kernel then refuses the address itself.
+    // A sandbox may refuse AF_INET6 sockets altogether; the hold and the server are then IPv4.
     const v6 = bindError(.ip6_loopback, picked.port);
-    if (v6 != .ADDRNOTAVAIL) try testing.expectEqual(std.c.E.ADDRINUSE, v6);
+    if (v6 != .ADDRNOTAVAIL and !ip6Refused(v6)) try testing.expectEqual(std.c.E.ADDRINUSE, v6);
 
     // The server's own bind and listen succeed beside the hold and its copy, and its listener,
     // not the hold, takes the connection sdk-core's readiness poll makes.
-    const server = switch (bindLocal(.ip6_any, picked.port, true)) {
+    const server = switch (bindServer(picked.port)) {
         .bound => |fd| fd,
         .failed => |err| {
-            std.debug.print("the server's bind of [::]:{d} failed: {t}\n", .{ picked.port, err });
+            std.debug.print("the server's bind of port {d} failed: {t}\n", .{ picked.port, err });
             return error.TestUnexpectedResult;
         },
     };
@@ -1592,7 +1627,7 @@ test "sdk-core's TIME_WAIT reservation leaves the port free on other local addre
     };
     try testing.expectEqual(std.c.E.ADDRINUSE, bindError(.{ .ip4 = 0x7f00_0001 }, port));
     const v6 = bindError(.ip6_loopback, port);
-    if (v6 != .ADDRNOTAVAIL) try testing.expectEqual(std.c.E.SUCCESS, v6);
+    if (v6 != .ADDRNOTAVAIL and !ip6Refused(v6)) try testing.expectEqual(std.c.E.SUCCESS, v6);
     const other = switch (bindLocal(.{ .ip4 = 0x7f00_0002 }, port, false)) {
         .bound => |fd| fd,
         .failed => |err| {
@@ -1603,6 +1638,102 @@ test "sdk-core's TIME_WAIT reservation leaves the port free on other local addre
     defer _ = std.c.close(other);
     try testing.expectEqual(std.c.E.ADDRINUSE, serverBindError(port));
 }
+
+test "the time-skipping server's port is held on IPv4 where a sandbox refuses AF_INET6 sockets" {
+    // A seccomp profile refuses socket(AF_INET6) with EPERM, an AppArmor or SELinux denial with
+    // EACCES. sdk-core's own pick used IPv4 only and started the server there, so the hold
+    // must fall back to IPv4 too (see holdWildcardPort). A seccomp filter installed without
+    // SECCOMP_FILTER_FLAG_TSYNC binds only the thread that installs it, so the pick runs on a
+    // thread of its own that refuses AF_INET6 sockets and the rest of the process is untouched.
+    if (builtin.os.tag != .linux or Ip6RefusedPick.audit_arch == null) return error.SkipZigTest;
+    for ([_]std.c.E{ .PERM, .ACCES }) |refusal| {
+        var pick: Ip6RefusedPick = .{ .refusal = refusal };
+        const thread = try std.Thread.spawn(.{}, Ip6RefusedPick.run, .{&pick});
+        thread.join();
+        defer if (pick.failure) |f| testing.allocator.free(f);
+        if (pick.install_err != .SUCCESS) {
+            std.debug.print("installing the seccomp filter failed: {t}\n", .{pick.install_err});
+            return error.SkipZigTest;
+        }
+        // The filter works: the thread's own AF_INET6 socket was refused as asked.
+        try testing.expectEqual(refusal, pick.ip6_err);
+        const picked = pick.picked orelse {
+            std.debug.print("with socket(AF_INET6) refused by {t}, picking failed: {s}\n", .{ refusal, pick.failure orelse "(no message)" });
+            return error.TestUnexpectedResult;
+        };
+        defer picked.release();
+        try testing.expect(picked.port != 0);
+        try testing.expect(picked.hold_fd >= 0);
+        var addr: std.c.sockaddr.in6 = undefined;
+        var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in6);
+        try testing.expectEqual(0, std.c.getsockname(picked.hold_fd, @ptrCast(&addr), &len));
+        try testing.expectEqual(std.c.AF.INET, addr.family);
+        // Held on 0.0.0.0: the allocator gives the port to no IPv4 bind, and the server's own
+        // 0.0.0.0:<port> SO_REUSEADDR bind and listen succeed beside it.
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindError(.{ .ip4 = 0x7f00_0001 }, picked.port));
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindError(.{ .ip4 = 0x7f00_0002 }, picked.port));
+        const server = switch (bindLocal(.{ .ip4 = 0 }, picked.port, true)) {
+            .bound => |fd| fd,
+            .failed => |err| {
+                std.debug.print("the server's bind of 0.0.0.0:{d} failed: {t}\n", .{ picked.port, err });
+                return error.TestUnexpectedResult;
+            },
+        };
+        defer _ = std.c.close(server);
+        try testing.expectEqual(0, std.c.listen(server, 1));
+    }
+}
+
+/// A `pickTestServerPort` made on a thread whose socket(AF_INET6) calls a seccomp filter
+/// refuses with `refusal`; Linux only.
+const Ip6RefusedPick = struct {
+    refusal: std.c.E,
+    /// The errno of installing the filter; SUCCESS when it is in place.
+    install_err: std.c.E = .SUCCESS,
+    /// The errno of the thread's own socket(AF_INET6) once the filter is in place.
+    ip6_err: std.c.E = .SUCCESS,
+    picked: ?PickedPort = null,
+    failure: ?[]u8 = null,
+
+    /// AUDIT_ARCH of this target, which the filter checks before it reads a syscall number:
+    /// the 64-bit little-endian ABIs CI and the test containers run, null elsewhere (Zig
+    /// 0.17.1's `std.os.linux.AUDIT.ARCH.current` does not compile).
+    const audit_arch: ?u32 = switch (builtin.cpu.arch) {
+        .aarch64 => @as(u32, @backingInt(std.elf.EM.AARCH64)) | 0xc000_0000,
+        .x86_64 => @as(u32, @backingInt(std.elf.EM.X86_64)) | 0xc000_0000,
+        else => null,
+    };
+
+    fn run(pick: *Ip6RefusedPick) void {
+        const linux = std.os.linux;
+        const Filter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+        const Program = extern struct { len: c_ushort, filter: [*]const Filter };
+        const ld_abs = linux.BPF.LD | linux.BPF.W | linux.BPF.ABS;
+        const jeq = linux.BPF.JMP | linux.BPF.JEQ | linux.BPF.K;
+        const ret = linux.BPF.RET | linux.BPF.K;
+        // The low 32 bits of the first argument, the address family.
+        const arg0_low: u32 = @offsetOf(linux.SECCOMP.data, "arg0") + @as(u32, if (comptime builtin.cpu.arch.endian() == .big) 4 else 0);
+        const filter = [_]Filter{
+            .{ .code = ld_abs, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "arch") },
+            .{ .code = jeq, .jt = 0, .jf = 5, .k = audit_arch.? },
+            .{ .code = ld_abs, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+            .{ .code = jeq, .jt = 0, .jf = 3, .k = @backingInt(linux.SYS.socket) },
+            .{ .code = ld_abs, .jt = 0, .jf = 0, .k = arg0_low },
+            .{ .code = jeq, .jt = 0, .jf = 1, .k = linux.AF.INET6 },
+            .{ .code = ret, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(pick.refusal)) },
+            .{ .code = ret, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+        };
+        const program: Program = .{ .len = filter.len, .filter = &filter };
+        // Needed to install a filter without CAP_SYS_ADMIN; it too binds this thread only.
+        pick.install_err = linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
+        if (pick.install_err != .SUCCESS) return;
+        pick.install_err = linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program));
+        if (pick.install_err != .SUCCESS) return;
+        const fd6 = std.c.socket(std.c.AF.INET6, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+        if (fd6 >= 0) _ = std.c.close(fd6) else pick.ip6_err = std.c.errno(fd6);
+        pick.picked = pickTestServerPort(testing.allocator, &pick.failure) catch null;
+    }
+};
 
 test "a time-skipping server starts while an IPv6-only socket holds the port the IPv4 probe picks" {
     // macOS's IPv4 allocator does not look at IPv6 sockets, so sdk-core's 0.0.0.0:0 probe could
