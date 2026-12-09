@@ -211,7 +211,7 @@ Nexus is GA in Go, Java, and Python, and since August 2026 in TypeScript and .NE
 
 | Feature | SDKs | Stage | Zig | Where |
 |---------|------|-------|-----|-------|
-| Workflow streams (Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | partial | `temporal-sdk-zig-d51.16.74`. The module `temporal_workflowstreams` ([README](README.md#workflow-streams)) is wire-compatible with Go's contrib/workflowstreams v0.1.1. Missing: the sample. |
+| Workflow streams (Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Workflow streams](README.md#workflow-streams), [workflowstreams](samples/workflowstreams). The module `temporal_workflowstreams` is wire-compatible with Go's contrib/workflowstreams v0.1.1. |
 | AI agent framework integrations (OpenAI Agents, Vercel AI SDK, and others) | Go, Java, Python, TypeScript, .NET | GA | not applicable | Each wraps an agent framework of its own language; Zig has no such framework to integrate. |
 
 ## Features only one SDK offers
@@ -319,7 +319,7 @@ Each Zig sample lives in [samples](samples) and is validated against a dev serve
 | worker-specific-task-queues | [worker-specific-task-queues](samples/worker-specific-task-queues) | ported |
 | worker-versioning | [worker-versioning](samples/worker-versioning) | ported |
 | workflow-security-interceptor | [workflow-security-interceptor](samples/workflow-security-interceptor) | ported |
-| workflowstreams | | planned: `temporal-sdk-zig-d51.16.74` |
+| workflowstreams | [workflowstreams](samples/workflowstreams) | ported, without scenario 5 (LLM token streaming), which needs an OpenAI API key and a streaming OpenAI client |
 | zapadapter | [logadapter](samples/logadapter) | ported |
 
 ## Samples with no Zig equivalent

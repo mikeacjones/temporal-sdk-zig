@@ -176,10 +176,20 @@ pub fn build(b: *std.Build) void {
         openTelemetryModules(b, target, optimize, temporal, opentelemetry)
     else
         null;
+    // The module temporal_workflowstreams has no lazy dependency, so it is published in every
+    // configuration, its tests run directly in test, with no nested build, and every sample
+    // may import it.
+    const workflowstreams = b.addModule("temporal_workflowstreams", .{
+        .root_source_file = b.path("contrib/workflowstreams/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
     const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
         .target = target,
         .optimize = optimize,
         .temporal = temporal,
+        .workflowstreams = workflowstreams,
         .test_step = test_step,
         .test_filters = test_filters,
         .have_conformance = have_conformance,
@@ -188,14 +198,6 @@ pub fn build(b: *std.Build) void {
         .core_lib = core.lib,
         .forwarded = forwarded,
     }) else null;
-    // The module temporal_workflowstreams has no lazy dependency, so it is published in every
-    // configuration and its tests run directly in test, with no nested build.
-    const workflowstreams = b.addModule("temporal_workflowstreams", .{
-        .root_source_file = b.path("contrib/workflowstreams/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "temporal", .module = temporal }},
-    });
     if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
@@ -1746,6 +1748,8 @@ const SampleInputs = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
+    /// temporal_workflowstreams, which every sample may import.
+    workflowstreams: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     have_conformance: bool,
@@ -1923,15 +1927,22 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             .root_source_file = b.path("samples/dispatch.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "temporal", .module = temporal }},
+            .imports = &.{
+                .{ .name = "temporal", .module = temporal },
+                .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+            },
         }),
     }) else null;
 
     for (samples) |sample| {
-        // The temporal module, the OpenTelemetry modules for a sample that traces, plus other
-        // samples' modules this sample shares code with, which get the same modules.
+        // The temporal and temporal_workflowstreams modules, the OpenTelemetry modules for a
+        // sample that traces, plus other samples' modules this sample shares code with, which
+        // get the same modules.
         var base: std.ArrayList(std.Build.Module.Import) = .empty;
-        base.append(b.allocator, .{ .name = "temporal", .module = temporal }) catch @panic("OOM");
+        base.appendSlice(b.allocator, &.{
+            .{ .name = "temporal", .module = temporal },
+            .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+        }) catch @panic("OOM");
         if (sample.opentelemetry) {
             const modules = otel orelse continue;
             base.appendSlice(b.allocator, &.{
