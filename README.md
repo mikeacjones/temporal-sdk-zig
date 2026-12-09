@@ -2072,7 +2072,7 @@ Notes:
 - With `use_worker_versioning` (the default) and no `default_versioning_behavior`, every workflow must declare a behavior, or `run` returns `error.InvalidOptions`.
 - A dynamic workflow chooses its behavior with `workflow.Context.setVersioningBehavior` before it first blocks.
 - Manage deployments (current and ramping versions) with `Client.workerDeployment`; see `temporal.deployment`.
-- `build_id` alone identifies the build without versioning; `use_build_id_versioning` is the older build-ID routing. Neither may be set with `deployment`.
+- `build_id` alone identifies the build without versioning; `use_build_id_versioning` is the older build-ID routing. Neither may be set with `deployment`. Two workers with different `build_id`s for one task queue can't share a `Client`: the core doesn't tell them apart by a legacy build ID, so the second's `run` returns `error.WorkerInitFailed`. Give each build its own client.
 
 #### Sessions
 

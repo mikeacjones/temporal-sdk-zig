@@ -6,21 +6,14 @@
 //! run on 2.0; a last signal ends it. Each run answers query "runningOn" with its worker's
 //! build ID.
 //!
-//! The 2.0 worker cannot start beside the 1.0 one today: sdk-core refuses a second worker on
-//! the same client, namespace and task queue unless their Worker Deployment build IDs differ,
-//! and a legacy build ID is not one, so `harness.SideWorker.start` fails with
-//! error.WorkerInitFailed. A worker on a client of its own would not be refused, but the
-//! harness has no server address to connect one to. That gap is `side_worker_bead`, which
-//! the failure message names.
+//! The 2.0 worker runs on a client of its own (`harness.SideWorker.startOnOwnClient`), because
+//! sdk-core refuses two legacy build IDs on one client and task queue. Each worker starts
+//! once its build ID is in the sets, as a poll opened earlier often gets no task.
 const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const Io = std.Io;
 const workflow = temporal.workflow;
-
-/// The SDK gap that stops the 2.0 side worker: sdk-core refuses a second worker with another
-/// legacy build ID on the same client and task queue.
-const side_worker_bead = "temporal-sdk-zig-ck4";
 
 const Workflow = workflow.Def("Workflow", runWorkflow1);
 const WorkflowV2 = workflow.Def("Workflow", runWorkflow2);
@@ -78,18 +71,11 @@ fn runWorkflow2(ctx: *workflow.Context) !void {
 
 fn execute(ctx: *harness.Context) !void {
     try harness.build_ids.addNewDefault(ctx, "1.0");
-    const v2 = harness.SideWorker.start(ctx, .{ .build_id = "2.0", .use_build_id_versioning = true }, .{
-        .workflows = .{WorkflowV2},
-    }) catch |err| switch (err) {
-        // sdk-core's refusal is the worker's init failing; any other failure is reported as is.
-        error.FeatureFailed => if (std.mem.indexOf(u8, ctx.failure_message_.?, "error.WorkerInitFailed") != null)
-            return ctx.fail("{s}: sdk-core refuses a second worker with another legacy build ID on the same client and task queue (gap: " ++ side_worker_bead ++ ")", .{ctx.failure_message_.?})
-        else
-            return error.FeatureFailed,
-        error.Canceled => return error.Canceled,
-    };
-    defer v2.stop();
-
+    // The server checks a poll's build ID when the poll arrives, and a poll the feature's
+    // worker opened before 1.0 was in the sets often gets no task once it is; a worker
+    // started now polls with 1.0 at once (as in versions_added_while_worker_polling).
+    try ctx.stopWorker();
+    try ctx.startWorker();
     var run = try ctx.client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Ends the latest run on a failed check; harmless after the workflow ended.
@@ -97,6 +83,11 @@ fn execute(ctx: *harness.Context) !void {
     // As the suite does, give the first workflow task time to be queued on 1.0.
     try ctx.io.sleep(.fromSeconds(1), .boot);
     try harness.build_ids.addNewDefault(ctx, "2.0");
+    // Started after 2.0 joins the sets, for the same reason as the restart above.
+    const v2 = try harness.SideWorker.startOnOwnClient(ctx, .{ .build_id = "2.0", .use_build_id_versioning = true }, .{
+        .workflows = .{WorkflowV2},
+    });
+    defer v2.stop();
 
     try waitForVersion(ctx, run.id, run.run_id, "1.0", "the first run");
     try ctx.client.signalWorkflow(Unblocker, run.id, run.run_id, .{continue_same});

@@ -333,11 +333,18 @@ pub const Options = struct {
     /// leaves it unversioned.
     deployment: ?DeploymentOptions = null,
     /// Identifies this build of the worker's code to the server, without a deployment. Must
-    /// be empty with `deployment`, which carries its own.
+    /// be empty with `deployment`, which carries its own. For routing by it, see
+    /// `use_build_id_versioning`, which also says how to run two builds at once.
     build_id: []const u8 = "",
     /// Legacy build-ID versioning: the server routes tasks by `build_id` with the task
     /// queue's build-ID compatibility or assignment rules, which the server must have
     /// enabled. Superseded by `deployment`; requires `build_id`.
+    ///
+    /// A legacy build ID is not a Worker Deployment build ID, so two workers with different
+    /// `build_id`s for one task queue can't run on one `client.Client`, with or without this
+    /// option: the second's `run` returns `error.WorkerInitFailed` (see `Worker.RunError`)
+    /// and its `waitUntilRunning` `error.WorkerFailedToStart`. Give each build its own
+    /// client.
     use_build_id_versioning: bool = false,
     /// Makes this worker a session host (see `workflow.Session`): it also takes new sessions
     /// from `<task_queue>__temporal_sessions` and runs session activities on a task queue of
@@ -830,7 +837,8 @@ pub const Worker = struct {
     ///   rejected its namespace or task queue (the core's message is logged). The core
     ///   refuses a second running worker on one `client.Client` for the same namespace and
     ///   task queue, with the same `Options.deployment` build ID or none, when their task
-    ///   types overlap: workflows and local activities (a registered workflow), activities,
+    ///   types overlap (`Options.build_id`, with or without `use_build_id_versioning`, does
+    ///   not tell two workers apart): workflows and local activities (a registered workflow), activities,
     ///   or Nexus tasks. It logs "Registration of multiple workers with overlapping worker
     ///   task types", and `waitUntilRunning` returns `error.WorkerFailedToStart`. Session
     ///   hosts overlap on `<task_queue>__temporal_sessions` (`Options.sessions`). Give each
