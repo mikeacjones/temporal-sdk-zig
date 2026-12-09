@@ -1014,8 +1014,11 @@ const DroppedLinks = struct {
 
 test "nexus: a request whose link isn't UTF-8 once percent-decoded starts its workflow, and the link is logged and dropped" {
     // Reserved, not only bound and closed: under the parallel tests another socket took such a
-    // port before the dev server bound it, and the server exited (see reserveLoopbackPort).
-    const port = try EphemeralServer.reserveLoopbackPort();
+    // port before the dev server bound it, and the server exited. Held until the server has
+    // bound it (see reserveLoopbackPort).
+    const reserved = try EphemeralServer.reserveLoopbackPort();
+    defer reserved.release();
+    const port = reserved.port;
     var port_text: [8]u8 = undefined;
     const extra_args = [_][]const u8{ "--http-port", try std.fmt.bufPrint(&port_text, "{d}", .{port}) };
     var dropped: DroppedLinks = .{};

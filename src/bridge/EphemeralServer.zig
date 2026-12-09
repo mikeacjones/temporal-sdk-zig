@@ -103,8 +103,11 @@ const sdk_version = @import("../temporal.zig").version;
 /// after one attempt. A cancel during that sleep stops the retries. Each attempt waits,
 /// uncancelably, up to the startup timeout (`DevServerOptions.startup_timeout_ms`, 60 s by
 /// default) for the server to accept a connection. On `error.StartFailed`, `failure` (if
-/// given) receives the last attempt's message, allocated with `gpa`. `failure` is cleared on
-/// entry (see the module doc comment).
+/// given) receives the last attempt's message, allocated with `gpa`. With `options.port` 0 on
+/// Linux and a literal `options.ip`, the port is picked here rather than by sdk-core and held
+/// until the start returns (see `pickDevServerPort`); when it cannot be picked,
+/// `error.StartFailed` comes back with the reason in `failure`. `failure` is cleared on entry
+/// (see the module doc comment).
 pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
     bytes.clearFailure(gpa, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -118,7 +121,9 @@ pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServ
     }
     try args.appendSlice(arena, options.extra_args);
 
-    const test_server = try testServerOptions(arena, options.executable, options.port, args.items, options.startup_timeout_ms);
+    const picked: PickedPort = if (options.port != 0) .{ .port = options.port } else try pickDevServerPort(gpa, options.ip, failure);
+    defer picked.release();
+    const test_server = try testServerOptions(arena, options.executable, picked.port, args.items, options.startup_timeout_ms);
     const dev: c.TemporalCoreDevServerOptions = .{
         .test_server = test_server,
         .namespace_ = bytes.ref(options.namespace),
@@ -762,19 +767,98 @@ fn pickTestServerPort(gpa: Allocator, failure: ?*?[]u8) error{StartFailed}!Picke
     return error.StartFailed;
 }
 
-/// The port for a time-skipping server and, on Linux, the socket that keeps the port
-/// allocator from handing it out until the server listens.
-const PickedPort = struct {
+/// The port for a dev server asked for a free one: picked and held here on Linux, 0 (sdk-core
+/// picks) elsewhere and for an `ip` that is not a plain IP literal, such as a host name, which
+/// sdk-core resolves.
+///
+/// sdk-core picks with `get_free_port(ip)`, the same listener-and-TIME_WAIT reservation it
+/// makes for the time-skipping server, here on the dev server's own address, and has the
+/// same window on Linux (see `pickTestServerPort`): a child another thread spawns while that
+/// listener is open keeps a listening copy of it until its execve completes, and the CLI's
+/// SO_REUSEADDR bind of the port then fails with EADDRINUSE; the CLI exits and sdk-core waits
+/// out its startup timeout on "connection refused". The CLI reaches its bind about 75 ms after
+/// its execve, so a copy must outlive the listener by that much, which makes this rarer than
+/// for the time-skipping server: 8 dev servers started at once with sdk-core picking (Linux
+/// 7.2.12, aarch64, Debug) failed so once in 3000 runs, and once in 460 under strace. There
+/// another start's vfork child, cloned while the listener on 127.0.0.1 was open, completed its
+/// execve 137 ms after sdk-core closed the listener, 51 ms after the CLI's bind of that port
+/// had failed with EADDRINUSE.
+///
+/// So the port is held by a socket bound to the address the CLI binds (`holdPort`, or
+/// `holdWildcardPort` for 0.0.0.0 and [::], since the CLI binds 0.0.0.0 as [::] dual-stack),
+/// which never listens, and sdk-core is given it.
+fn pickDevServerPort(gpa: Allocator, ip: []const u8, failure: ?*?[]u8) error{StartFailed}!PickedPort {
+    if (comptime builtin.os.tag != .linux) return .{ .port = 0 };
+    const address = LocalAddress.parse(ip) orelse return .{ .port = 0 };
+    const held = if (address.isUnspecified()) holdWildcardPort() else holdPort(address);
+    const call = switch (held) {
+        .held => |picked| return picked,
+        .failed => |probe| switch (probe) {
+            .free => unreachable,
+            .taken => unreachable,
+            .failed => |call| call,
+        },
+    };
+    if (failure) |f| f.* = std.fmt.allocPrint(gpa, "picking a port for the dev server on {s} failed: {s}: {t}", .{ ip, call.name, call.err }) catch null;
+    return error.StartFailed;
+}
+
+/// The port for a server started next and, on Linux, the socket that keeps the port allocator
+/// from handing it out until the server listens. Its owner calls `release` once, after the
+/// server has bound the port.
+pub const PickedPort = struct {
     port: u16,
-    /// Linux: the fd bound to the wildcard address on `port`; -1 when nothing is held
-    /// (macOS, other OSes, or a port the caller gave).
+    /// Linux: the fd bound on `port`, never listening; -1 when nothing is held (macOS, other
+    /// OSes, or a port the caller gave).
     hold_fd: c_int = -1,
 
     /// Closes `hold_fd` when it is >= 0. Safe to call once on every PickedPort.
-    fn release(p: PickedPort) void {
+    pub fn release(p: PickedPort) void {
         if (p.hold_fd >= 0) _ = std.c.close(p.hold_fd);
     }
 };
+
+/// A local address a server binds and a hold is made on: IPv4 in host order, or IPv6 (bound
+/// dual-stack).
+const LocalAddress = union(enum) {
+    ip4: u32,
+    ip6: [16]u8,
+
+    const ip6_any: LocalAddress = .{ .ip6 = @splat(0) };
+    const ip6_loopback: LocalAddress = .{ .ip6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+
+    /// The address `text` names when it is a plain IP literal; null for anything else, such as
+    /// a host name or an IPv6 address with a scope ("fe80::1%eth0").
+    fn parse(text: []const u8) ?LocalAddress {
+        const address = Io.net.IpAddress.parse(text, 0) catch return null;
+        return switch (address) {
+            .ip4 => |a| .{ .ip4 = std.mem.readInt(u32, &a.bytes, .big) },
+            .ip6 => |a| if (a.interface.index == Io.net.Interface.none.index) .{ .ip6 = a.bytes } else null,
+        };
+    }
+
+    /// Whether this is 0.0.0.0 or [::].
+    fn isUnspecified(a: LocalAddress) bool {
+        return switch (a) {
+            .ip4 => |ip| ip == 0,
+            .ip6 => |ip| std.mem.allEqual(u8, &ip, 0),
+        };
+    }
+};
+
+/// Whether `err`, from socket(AF_INET6) or `bindLocal` on an IPv6 address, means AF_INET6
+/// sockets are refused here, as `holdWildcardPort` takes it: no IPv6 in the kernel
+/// (EAFNOSUPPORT) or a sandbox that denies them (EPERM, EACCES). The tests then skip their IPv6
+/// addresses, as they do [::1] when it is not configured (EADDRNOTAVAIL).
+fn ip6Refused(err: std.c.E) bool {
+    return switch (err) {
+        .AFNOSUPPORT, .PERM, .ACCES => true,
+        else => false,
+    };
+}
+
+/// A port held by `holdWildcardPort`, `holdPort` or `holdOn`, or the call that failed.
+const Hold = union(enum) { held: PickedPort, failed: PortProbe };
 
 /// Linux only. A socket bound to the wildcard address on a port the allocator picks, with
 /// SO_REUSEADDR, never listening and never connected: the bind the server makes, as
@@ -790,31 +874,53 @@ const PickedPort = struct {
 /// an IPv6 socket either and binds 0.0.0.0, which the IPv4 hold matches; sdk-core's own pick
 /// used IPv4 only, so such a sandbox started servers before the hold and still does. Any other
 /// errno (EMFILE, ENFILE, ENOBUFS, ENOMEM) is a failure: IPv4 would run out the same way.
-fn holdWildcardPort() union(enum) { held: PickedPort, failed: PortProbe } {
-    const on: c_int = 1;
-    const off: c_int = 0;
+fn holdWildcardPort() Hold {
     const fd6 = std.c.socket(std.c.AF.INET6, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
-    if (fd6 >= 0) {
-        if (std.c.setsockopt(fd6, std.c.IPPROTO.IPV6, std.c.IPV6.V6ONLY, &off, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd6, failedCall("setsockopt(IPV6_V6ONLY)")) };
-        if (std.c.setsockopt(fd6, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd6, failedCall("setsockopt(SO_REUSEADDR)")) };
-        var addr: std.c.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = @splat(0), .scope_id = 0 };
-        if (std.c.bind(fd6, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in6)) != 0) return .{ .failed = closeAfter(fd6, failedCall("bind([::]:0)")) };
-        var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in6);
-        if (std.c.getsockname(fd6, @ptrCast(&addr), &len) != 0) return .{ .failed = closeAfter(fd6, failedCall("getsockname")) };
-        return .{ .held = .{ .port = std.mem.bigToNative(u16, addr.port), .hold_fd = fd6 } };
-    }
-    switch (std.c.errno(fd6)) {
-        .AFNOSUPPORT, .PERM, .ACCES => {},
-        else => return .{ .failed = failedCall("socket(AF_INET6)") },
-    }
+    if (fd6 >= 0) return holdOn(fd6, .ip6_any);
+    if (!ip6Refused(std.c.errno(fd6))) return .{ .failed = failedCall("socket(AF_INET6)") };
     const fd4 = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
     if (fd4 < 0) return .{ .failed = failedCall("socket(AF_INET)") };
-    if (std.c.setsockopt(fd4, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd4, failedCall("setsockopt(SO_REUSEADDR)")) };
-    var addr: std.c.sockaddr.in = .{ .port = 0, .addr = 0 };
-    if (std.c.bind(fd4, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return .{ .failed = closeAfter(fd4, failedCall("bind(0.0.0.0:0)")) };
-    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-    if (std.c.getsockname(fd4, @ptrCast(&addr), &len) != 0) return .{ .failed = closeAfter(fd4, failedCall("getsockname")) };
-    return .{ .held = .{ .port = std.mem.bigToNative(u16, addr.port), .hold_fd = fd4 } };
+    return holdOn(fd4, .{ .ip4 = 0 });
+}
+
+/// Linux only. A hold, as `holdWildcardPort` makes, on `address` itself: for a server that
+/// binds that one address. A port-0 bind or connect on `address` is not handed the port while
+/// it is open. No fallback to IPv4 for an IPv6 address: the server cannot bind it either.
+fn holdPort(address: LocalAddress) Hold {
+    const domain: c_uint, const name = switch (address) {
+        .ip4 => .{ std.c.AF.INET, "socket(AF_INET)" },
+        .ip6 => .{ std.c.AF.INET6, "socket(AF_INET6)" },
+    };
+    const fd = std.c.socket(domain, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (fd < 0) return .{ .failed = failedCall(name) };
+    return holdOn(fd, address);
+}
+
+/// Binds `fd`, a close-on-exec TCP socket of `address`'s family, to `address`:0 with
+/// SO_REUSEADDR (and dual-stack for IPv6), and never listens or connects. Owns `fd`: closed on
+/// failure, held by the PickedPort on success.
+fn holdOn(fd: c_int, address: LocalAddress) Hold {
+    const on: c_int = 1;
+    const off: c_int = 0;
+    if (address == .ip6 and std.c.setsockopt(fd, std.c.IPPROTO.IPV6, std.c.IPV6.V6ONLY, &off, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd, failedCall("setsockopt(IPV6_V6ONLY)")) };
+    if (std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &on, @sizeOf(c_int)) != 0) return .{ .failed = closeAfter(fd, failedCall("setsockopt(SO_REUSEADDR)")) };
+    const port: u16 = switch (address) {
+        .ip4 => |ip| port: {
+            var addr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, ip) };
+            if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return .{ .failed = closeAfter(fd, failedCall("bind(<address>:0)")) };
+            var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+            if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return .{ .failed = closeAfter(fd, failedCall("getsockname")) };
+            break :port std.mem.bigToNative(u16, addr.port);
+        },
+        .ip6 => |ip| port: {
+            var addr: std.c.sockaddr.in6 = .{ .port = 0, .flowinfo = 0, .addr = ip, .scope_id = 0 };
+            if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in6)) != 0) return .{ .failed = closeAfter(fd, failedCall("bind(<address>:0)")) };
+            var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in6);
+            if (std.c.getsockname(fd, @ptrCast(&addr), &len) != 0) return .{ .failed = closeAfter(fd, failedCall("getsockname")) };
+            break :port std.mem.bigToNative(u16, addr.port);
+        },
+    };
+    return .{ .held = .{ .port = port, .hold_fd = fd } };
 }
 
 const PortProbe = union(enum) {
@@ -1040,17 +1146,28 @@ pub const ReservePortError = error{ReservePortFailed};
 
 /// A port on 127.0.0.1 for a server started next, such as the dev server's `--http-port` or the
 /// core's Prometheus exporter, which bind it with SO_REUSEADDR (Go's and Rust's listeners
-/// do). The port is left in TIME_WAIT, as sdk-core's `get_free_port` leaves the gRPC port it
-/// hands the dev server: until the server binds it, the port allocator hands it to no other
-/// bind(port 0) or connect, while the server's SO_REUSEADDR bind passes. A port only bound and
-/// closed is free again at once, and under the parallel tests' load another socket took it
-/// before the dev server bound it; the server then exited on EADDRINUSE and sdk-core waited out
-/// its startup timeout on "connection refused". The reservation lasts the TIME_WAIT (60 s on
-/// Linux, 30 s on macOS). On failure, logs the call that failed with its errno.
-pub fn reserveLoopbackPort() ReservePortError!u16 {
-    const probe = if (comptime builtin.os.tag.isDarwin()) reserveByConnect() else reserveByAccept(0x7f00_0001);
+/// do). A port only bound and closed is free again at once, and under the parallel tests' load
+/// another socket took it before the dev server bound it; the server then exited on EADDRINUSE
+/// and sdk-core waited out its startup timeout on "connection refused".
+///
+/// Linux: the port is held by a socket bound to 127.0.0.1 that never listens (`holdPort`) until
+/// the caller calls `release`, which it does once the server has bound the port; the server's
+/// SO_REUSEADDR bind passes the hold, and the allocator hands the port to no other bind(port 0)
+/// or connect meanwhile. Elsewhere nothing is held and the port is left in TIME_WAIT, as
+/// sdk-core's `get_free_port` leaves the gRPC port it hands the dev server, with the same
+/// effect for the TIME_WAIT's length (30 s on macOS). On failure, logs the call that failed
+/// with its errno.
+pub fn reserveLoopbackPort() ReservePortError!PickedPort {
+    const loopback: u32 = 0x7f00_0001;
+    const probe: PortProbe = switch (comptime builtin.os.tag) {
+        .linux => switch (holdPort(.{ .ip4 = loopback })) {
+            .held => |picked| return picked,
+            .failed => |probe| probe,
+        },
+        else => if (comptime builtin.os.tag.isDarwin()) reserveByConnect() else reserveByAccept(loopback),
+    };
     switch (probe) {
-        .free => |port| return port,
+        .free => |port| return .{ .port = port },
         .taken => unreachable,
         .failed => |call| {
             std.log.scoped(.temporal).warn("reserving a port on 127.0.0.1 failed: {s}: {t}", .{ call.name, call.err });
@@ -1059,11 +1176,14 @@ pub fn reserveLoopbackPort() ReservePortError!u16 {
     }
 }
 
-/// Linux: sdk-core's reservation. A listener on 127.0.0.1:0 with SO_REUSEADDR, a connection to
-/// it, and the accepted side closes first, so the TIME_WAIT is on the listener's port with
-/// SO_REUSEADDR, inherited. Linux's connect skips a port a bind created; a TIME_WAIT left by a
-/// connect would not stop another connect to a different peer from sharing its port. Every fd
-/// is close-on-exec from the start, so a server spawned meanwhile holds no copy. `ip4` is the
+/// sdk-core's reservation, and `reserveLoopbackPort`'s on OSes other than Linux and macOS. A
+/// listener on 127.0.0.1:0 with SO_REUSEADDR, a connection to it, and the accepted side closes
+/// first, so the TIME_WAIT is on the listener's port with SO_REUSEADDR, inherited. Linux's
+/// connect skips a port a bind created; a TIME_WAIT left by a connect would not stop another
+/// connect to a different peer from sharing its port. Every fd is close-on-exec from the
+/// start, but a child another thread spawns while the listener is open keeps a copy of it until
+/// its execve completes, and the server's bind is refused meanwhile (see `pickTestServerPort`),
+/// so Linux holds the port with `holdPort` instead. `ip4` is the
 /// listener's address in host order: 127.0.0.1, or 0.0.0.0 as sdk-core's reservation for the
 /// time-skipping server binds (its connection then runs over 127.0.0.1 all the same).
 fn reserveByAccept(ip4: u32) PortProbe {
@@ -1193,15 +1313,6 @@ fn bindLoopback(port: u16, reuse: bool) std.c.E {
     return .SUCCESS;
 }
 
-/// A local address for `bindLocal`: IPv4 in host order, or IPv6 (bound dual-stack).
-const LocalAddress = union(enum) {
-    ip4: u32,
-    ip6: [16]u8,
-
-    const ip6_any: LocalAddress = .{ .ip6 = @splat(0) };
-    const ip6_loopback: LocalAddress = .{ .ip6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
-};
-
 /// Binds a fresh TCP socket to `address`:`port`, with SO_REUSEADDR when `reuse`, without
 /// listening: the open socket, or the errno of socket() or bind(). Where AF_INET6 sockets are
 /// refused (see `ip6Refused`), an IPv6 address fails with socket()'s errno.
@@ -1229,17 +1340,6 @@ fn bindLocal(address: LocalAddress, port: u16, reuse: bool) union(enum) { bound:
         return .{ .failed = err };
     }
     return .{ .bound = fd };
-}
-
-/// Whether `err`, from socket(AF_INET6) or `bindLocal` on an IPv6 address, means AF_INET6
-/// sockets are refused here, as `holdWildcardPort` takes it: no IPv6 in the kernel
-/// (EAFNOSUPPORT) or a sandbox that denies them (EPERM, EACCES). The tests then skip their IPv6
-/// addresses, as they do [::1] when it is not configured (EADDRNOTAVAIL).
-fn ip6Refused(err: std.c.E) bool {
-    return switch (err) {
-        .AFNOSUPPORT, .PERM, .ACCES => true,
-        else => false,
-    };
 }
 
 /// Binds a fresh TCP socket as temporal-test-server does on `port`: [::] dual-stack with
@@ -1282,7 +1382,21 @@ test "a reserved loopback port refuses other binds and takes the SO_REUSEADDR bi
     // and a bind (or connect) elsewhere took the dev server's --http-port before the server
     // bound it. While reserved, a bind without SO_REUSEADDR is refused, as the allocator's own
     // choice of a port is; the server's bind, which sets it, succeeds.
-    const port = try reserveLoopbackPort();
+    const reserved = try reserveLoopbackPort();
+    defer reserved.release();
+    const port = reserved.port;
+    if (builtin.os.tag == .linux) {
+        // Held, not listening: a copy of the hold, as a child another thread spawns meanwhile
+        // has until its execve completes, does not refuse the server's bind and listen, where
+        // a copy of sdk-core's reservation listener would.
+        try testing.expect(reserved.hold_fd >= 0);
+        const copy = std.c.dup(reserved.hold_fd);
+        try testing.expect(copy >= 0);
+        defer _ = std.c.close(copy);
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindLoopback(port, false));
+        try testing.expectEqual(std.c.E.SUCCESS, bindLoopback(port, true));
+        return;
+    }
     try testing.expectEqual(std.c.E.ADDRINUSE, bindLoopback(port, false));
     try testing.expectEqual(std.c.E.SUCCESS, bindLoopback(port, true));
 }
@@ -1290,7 +1404,9 @@ test "a reserved loopback port refuses other binds and takes the SO_REUSEADDR bi
 test "a dev server serves its HTTP API on a reserved port" {
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
-    const port = try reserveLoopbackPort();
+    const reserved = try reserveLoopbackPort();
+    defer reserved.release();
+    const port = reserved.port;
     var port_text: [8]u8 = undefined;
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
@@ -1494,18 +1610,50 @@ test "a time-skipping test server starts and shuts down" {
     try server.shutdown(testing.io, null);
 }
 
-/// One of the concurrent starts of "time-skipping servers started at once all accept connections".
+/// One of the concurrent starts of "time-skipping servers started at once all accept
+/// connections" and "dev servers started at once all accept connections".
 const ConcurrentStart = struct {
     rt: Runtime,
+    dev: bool = false,
     server: ?EphemeralServer = null,
     failure: ?[]u8 = null,
     err: ?StartError = null,
 
     fn run(s: *ConcurrentStart) void {
-        s.server = startTestServer(testing.allocator, testing.io, s.rt, .{}, &s.failure) catch |err| {
+        const started = if (s.dev)
+            startDevServer(testing.allocator, testing.io, s.rt, .{}, &s.failure)
+        else
+            startTestServer(testing.allocator, testing.io, s.rt, .{}, &s.failure);
+        s.server = started catch |err| {
             s.err = err;
             return;
         };
+    }
+
+    /// Starts `starts` at once, one thread each, and checks that every server started, accepts
+    /// a connection, and has a target of its own.
+    fn all(starts: []ConcurrentStart) !void {
+        var threads: [16]?std.Thread = @splat(null);
+        std.debug.assert(starts.len <= threads.len);
+        defer for (starts) |*s| {
+            if (s.server) |*server| server.shutdown(testing.io, null) catch {};
+            if (s.failure) |f| testing.allocator.free(f);
+        };
+        for (threads[0..starts.len], starts) |*t, *s| t.* = std.Thread.spawn(.{}, run, .{s}) catch null;
+        for (threads[0..starts.len], starts) |t, *s| {
+            if (t) |thread| thread.join() else s.run();
+        }
+        for (starts, 0..) |*s, i| {
+            const server = s.server orelse {
+                std.debug.print("{s} {d} failed to start: {s}\n", .{ if (s.dev) "dev server" else "test server", i, s.failure orelse @errorName(s.err.?) });
+                return error.TestUnexpectedResult;
+            };
+            const address = try Io.net.IpAddress.parseLiteral(server.target);
+            const stream = try address.connect(testing.io, .{ .mode = .stream });
+            stream.close(testing.io);
+            // Two starts handed the same port would share one server.
+            for (starts[0..i]) |other| try testing.expect(!std.mem.eql(u8, other.server.?.target, server.target));
+        }
     }
 };
 
@@ -1513,26 +1661,298 @@ test "time-skipping servers started at once all accept connections" {
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var starts: [16]ConcurrentStart = @splat(.{ .rt = rt });
-    var threads: [starts.len]?std.Thread = @splat(null);
-    defer for (&starts) |*s| {
-        if (s.server) |*server| server.shutdown(testing.io, null) catch {};
-        if (s.failure) |f| testing.allocator.free(f);
+    try ConcurrentStart.all(&starts);
+}
+
+test "dev servers started at once all accept connections" {
+    // Each start's port is held while the others spawn their servers (see pickDevServerPort).
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var starts: [8]ConcurrentStart = @splat(.{ .rt = rt, .dev = true });
+    try ConcurrentStart.all(&starts);
+}
+
+test "LocalAddress.parse takes plain IP literals only" {
+    try testing.expectEqual(LocalAddress{ .ip4 = 0x7f00_0001 }, LocalAddress.parse("127.0.0.1").?);
+    try testing.expectEqual(LocalAddress{ .ip4 = 0 }, LocalAddress.parse("0.0.0.0").?);
+    try testing.expectEqual(LocalAddress.ip6_any, LocalAddress.parse("::").?);
+    try testing.expectEqual(LocalAddress.ip6_loopback, LocalAddress.parse("::1").?);
+    try testing.expect(LocalAddress.parse("0.0.0.0").?.isUnspecified());
+    try testing.expect(LocalAddress.parse("::").?.isUnspecified());
+    try testing.expect(!LocalAddress.parse("127.0.0.1").?.isUnspecified());
+    try testing.expect(!LocalAddress.parse("::1").?.isUnspecified());
+    try testing.expectEqual(null, LocalAddress.parse("localhost"));
+    try testing.expectEqual(null, LocalAddress.parse(""));
+    try testing.expectEqual(null, LocalAddress.parse("fe80::1%lo"));
+}
+
+/// The dev server's bind on `address`:`port` and listen: [::] dual-stack for the unspecified
+/// addresses (see `bindServer`), the address itself otherwise, with SO_REUSEADDR. The listening
+/// socket, or the errno.
+fn devServerListen(address: LocalAddress, port: u16) union(enum) { listening: c_int, failed: std.c.E } {
+    const fd = if (address.isUnspecified()) switch (bindServer(port)) {
+        .bound => |fd| fd,
+        .failed => |err| return .{ .failed = err },
+    } else switch (bindLocal(address, port, true)) {
+        .bound => |fd| fd,
+        .failed => |err| return .{ .failed = err },
     };
-    for (&threads, &starts) |*t, *s| t.* = std.Thread.spawn(.{}, ConcurrentStart.run, .{s}) catch null;
-    for (&threads, &starts) |t, *s| {
-        if (t) |thread| thread.join() else s.run();
+    if (std.c.listen(fd, 128) != 0) {
+        const err = std.c.errno(@as(c_int, -1));
+        _ = std.c.close(fd);
+        return .{ .failed = err };
     }
-    for (&starts, 0..) |*s, i| {
-        const server = s.server orelse {
-            std.debug.print("test server {d} failed to start: {s}\n", .{ i, s.failure orelse @errorName(s.err.?) });
+    return .{ .listening = fd };
+}
+
+/// The errno of `devServerListen`; the socket is closed again.
+fn devServerListenError(address: LocalAddress, port: u16) std.c.E {
+    return switch (devServerListen(address, port)) {
+        .listening => |fd| {
+            _ = std.c.close(fd);
+            return .SUCCESS;
+        },
+        .failed => |err| err,
+    };
+}
+
+/// The local port of the bound socket `fd`.
+fn localPort(fd: c_int) !u16 {
+    // The port is at the same offset in sockaddr.in and sockaddr.in6.
+    var addr: std.c.sockaddr.in6 = undefined;
+    var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in6);
+    try testing.expectEqual(0, std.c.getsockname(fd, @ptrCast(&addr), &len));
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+/// A loopback address a client reaches a server on `address` by: 127.0.0.1 for the IPv4 and
+/// the unspecified addresses, [::1] for [::1].
+fn clientAddress(address: LocalAddress) LocalAddress {
+    return if (address == .ip6 and !address.isUnspecified()) address else .{ .ip4 = 0x7f00_0001 };
+}
+
+/// Connects a fresh blocking socket to `address`:`port`: the socket, or the errno.
+fn connectLocal(address: LocalAddress, port: u16) union(enum) { connected: c_int, failed: std.c.E } {
+    const domain: c_uint = if (address == .ip4) std.c.AF.INET else std.c.AF.INET6;
+    const fd = std.c.socket(domain, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (fd < 0) return .{ .failed = std.c.errno(fd) };
+    const rc = switch (address) {
+        .ip4 => |ip| rc: {
+            const addr: std.c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, ip) };
+            break :rc std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in));
+        },
+        .ip6 => |ip| rc: {
+            const addr: std.c.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = ip, .scope_id = 0 };
+            break :rc std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in6));
+        },
+    };
+    if (rc != 0) {
+        const err = std.c.errno(rc);
+        _ = std.c.close(fd);
+        return .{ .failed = err };
+    }
+    return .{ .connected = fd };
+}
+
+test "a port held for the dev server passes the server's bind while a copy of the hold is open, where a copy of sdk-core's listener refuses it" {
+    // The cause of dev server starts on Linux that could fail with "connection refused" after
+    // the startup timeout (see pickDevServerPort): sdk-core's get_free_port(ip) listens on
+    // ip:<port>, and a child another thread spawned meanwhile keeps a copy of the listener
+    // until its execve completes. The dups stand for that copy.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_][]const u8{ "127.0.0.1", "0.0.0.0", "::1", "::" }) |text| {
+        errdefer std.debug.print("dev server address {s}\n", .{text});
+        const address = LocalAddress.parse(text).?;
+        // [::1] may not be configured in a container, and a sandbox may refuse AF_INET6.
+        const usable = bindError(address, 0);
+        if (address == .ip6 and (usable == .ADDRNOTAVAIL or ip6Refused(usable))) continue;
+        try testing.expectEqual(std.c.E.SUCCESS, usable);
+
+        // (a) sdk-core's reservation: a SO_REUSEADDR listener on the address, closed, with a
+        // copy still open.
+        {
+            const listener = switch (bindLocal(address, 0, true)) {
+                .bound => |fd| fd,
+                .failed => |err| {
+                    std.debug.print("binding the reservation listener failed: {t}\n", .{err});
+                    return error.TestUnexpectedResult;
+                },
+            };
+            try testing.expectEqual(0, std.c.listen(listener, 128));
+            const port = try localPort(listener);
+            const copy = std.c.dup(listener);
+            try testing.expect(copy >= 0);
+            var copy_open = true;
+            defer if (copy_open) {
+                _ = std.c.close(copy);
+            };
+            _ = std.c.close(listener);
+            try testing.expectEqual(std.c.E.ADDRINUSE, devServerListenError(address, port));
+            _ = std.c.close(copy);
+            copy_open = false;
+            try testing.expectEqual(std.c.E.SUCCESS, devServerListenError(address, port));
+        }
+
+        // (b) the dev server's pick: a hold, with a copy open, passes the server's bind and
+        // listen, and the server, not the hold, takes the connection.
+        const picked = try pickDevServerPort(testing.allocator, text, null);
+        defer picked.release();
+        try testing.expect(picked.hold_fd >= 0);
+        try testing.expect(picked.port != 0);
+        {
+            const copy = std.c.dup(picked.hold_fd);
+            try testing.expect(copy >= 0);
+            defer _ = std.c.close(copy);
+            const server = switch (devServerListen(address, picked.port)) {
+                .listening => |fd| fd,
+                .failed => |err| {
+                    std.debug.print("the server's bind of port {d} failed: {t}\n", .{ picked.port, err });
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer _ = std.c.close(server);
+            const client = switch (connectLocal(clientAddress(address), picked.port)) {
+                .connected => |fd| fd,
+                .failed => |err| {
+                    std.debug.print("connecting to the server failed: {t}\n", .{err});
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer _ = std.c.close(client);
+            const accepted = std.c.accept4(server, null, null, std.c.SOCK.CLOEXEC);
+            try testing.expect(accepted >= 0);
+            _ = std.c.close(accepted);
+        }
+
+        // (c) while the hold is open, the port goes to no port-0 bind or connect on the address.
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindError(address, picked.port));
+        const tries = 200;
+        {
+            var fds: [tries]c_int = @splat(-1);
+            defer for (fds) |fd| if (fd >= 0) {
+                _ = std.c.close(fd);
+            };
+            for (&fds) |*fd| {
+                fd.* = switch (bindLocal(address, 0, false)) {
+                    .bound => |bound| bound,
+                    .failed => |err| {
+                        std.debug.print("a port-0 bind failed: {t}\n", .{err});
+                        return error.TestUnexpectedResult;
+                    },
+                };
+                try testing.expect(try localPort(fd.*) != picked.port);
+            }
+        }
+        const target_port = try connectAutobinds(clientAddress(address), tries, picked.port);
+        // With the clients and the listener closed, the connections leave nothing on
+        // target_port that refuses a server's SO_REUSEADDR bind of it on [::]. Were they left
+        // closing, a later port-0 pick that does not see them (an AF_INET 0.0.0.0 pick and a
+        // ::1 connection) could land on the port and fail the server's bind.
+        try testing.expectEqual(std.c.E.SUCCESS, devServerListenError(.ip6_any, target_port));
+    }
+}
+
+/// Makes `tries` connections to a listener on `target`, port 0 and without SO_REUSEADDR,
+/// expecting the local port each connect autobinds not to be `avoid` and each to be a port of
+/// its own, then resets the connections and closes the clients and the listener. The
+/// listener's port.
+fn connectAutobinds(target: LocalAddress, comptime tries: usize, avoid: u16) !u16 {
+    const listener = switch (bindLocal(target, 0, false)) {
+        .bound => |fd| fd,
+        .failed => |err| {
+            std.debug.print("binding the connect target failed: {t}\n", .{err});
             return error.TestUnexpectedResult;
+        },
+    };
+    defer _ = std.c.close(listener);
+    try testing.expectEqual(0, std.c.listen(listener, tries));
+    const target_port = try localPort(listener);
+    var fds: [tries]c_int = @splat(-1);
+    defer for (fds) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+    // The accepted ends, closed before the clients (defers run in reverse). Each has SO_LINGER
+    // 0, so its close is a reset, not an orderly close: an orderly close would leave it in
+    // FIN_WAIT2 or TIME_WAIT on the listener's port for a minute, and a few hundred of those
+    // refuse a server's SO_REUSEADDR bind of that port, since the listener they came from has
+    // no SO_REUSEADDR. A reset leaves nothing, as closing the listener with the connections
+    // still queued did.
+    var accepted: [tries]c_int = @splat(-1);
+    defer for (accepted) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+    const abort: std.c.linger = .{ .onoff = 1, .linger = 0 };
+    for (&fds, &accepted) |*fd, *server_end| {
+        fd.* = switch (connectLocal(target, target_port)) {
+            .connected => |connected| connected,
+            .failed => |err| {
+                std.debug.print("a connect failed: {t}\n", .{err});
+                return error.TestUnexpectedResult;
+            },
         };
-        const address = try Io.net.IpAddress.parseLiteral(server.target);
-        const stream = try address.connect(testing.io, .{ .mode = .stream });
-        stream.close(testing.io);
-        // Two starts handed the same port would share one server.
-        for (starts[0..i]) |other| try testing.expect(!std.mem.eql(u8, other.server.?.target, server.target));
+        try testing.expect(try localPort(fd.*) != avoid);
+        // Each connection is taken off the accept queue, whose length the kernel caps at
+        // net.core.somaxconn (128 on some hosts): left there, the connects after that many
+        // wait out their SYN retries and fail. Both ends stay open until after the loop: a
+        // client whose connection is reset gives up its autobound port, even with its fd
+        // open, and the next connect could then be given the same one.
+        server_end.* = std.c.accept4(listener, null, null, std.c.SOCK.CLOEXEC);
+        try testing.expect(server_end.* >= 0);
+        try testing.expectEqual(0, std.c.setsockopt(server_end.*, std.c.SOL.SOCKET, std.c.SO.LINGER, &abort, @sizeOf(std.c.linger)));
     }
+    // Every connect was given a port of its own, and still holds it: getsockname still names
+    // a port the kernel has given up, so the hold is checked with a bind.
+    var ports: [tries]u16 = undefined;
+    for (fds, &ports) |fd, *port| {
+        port.* = try localPort(fd);
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindError(target, port.*));
+    }
+    std.mem.sortUnstable(u16, &ports, {}, std.sort.asc(u16));
+    for (ports[0 .. tries - 1], ports[1..]) |lower, higher| try testing.expect(lower < higher);
+    return target_port;
+}
+
+test "the dev-server port-hold test leaves no port that a server's SO_REUSEADDR bind on [::] is refused" {
+    // Part (c) of the test above connects a few hundred times to one loopback port. Were those
+    // connections left closing (FIN_WAIT2 or TIME_WAIT) on that port, they would refuse a
+    // server's SO_REUSEADDR bind of it on [::] for a minute, and a later port-0 pick that does
+    // not see them (an AF_INET 0.0.0.0 pick and a ::1 connection) could land on the port and
+    // fail the server's bind, as part (a) did now and then when the test was run again. This
+    // makes the same connections and checks their port, so it needs no other test to run first.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]LocalAddress{ .{ .ip4 = 0x7f00_0001 }, .ip6_loopback }) |target| {
+        errdefer std.debug.print("connect target {any}\n", .{target});
+        const usable = bindError(target, 0);
+        if (target == .ip6 and (usable == .ADDRNOTAVAIL or ip6Refused(usable))) continue;
+        try testing.expectEqual(std.c.E.SUCCESS, usable);
+        const port = try connectAutobinds(target, 200, 0);
+        try testing.expectEqual(std.c.E.SUCCESS, devServerListenError(.ip6_any, port));
+    }
+}
+
+test "a dev server start on an address this host does not have fails at the port pick" {
+    // The pick binds the address itself, so the start fails at once, as sdk-core's own pick
+    // did, instead of waiting out the startup timeout.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    nonlocal: {
+        const fd = std.c.open("/proc/sys/net/ipv4/ip_nonlocal_bind", .{}, @as(std.c.mode_t, 0));
+        if (fd < 0) break :nonlocal;
+        defer _ = std.c.close(fd);
+        var buf: [4]u8 = undefined;
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n > 0 and buf[0] == '1') return error.SkipZigTest;
+    }
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .existing_path = "/nonexistent/temporal" },
+        .ip = "192.0.2.1",
+    }, &failure));
+    const message = failure orelse return error.TestUnexpectedResult;
+    errdefer std.debug.print("failure: {s}\n", .{message});
+    try testing.expect(std.mem.startsWith(u8, message, "picking a port for the dev server on 192.0.2.1 failed: bind"));
 }
 
 test "a port held for the time-skipping server is refused to binds on every local address and takes the server's bind" {

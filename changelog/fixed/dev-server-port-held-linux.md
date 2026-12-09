@@ -1,0 +1,1 @@
+On Linux, `testing.DevServer.start` with `port` 0 no longer fails now and then with "connection refused" after the startup timeout when another thread starts a process at the same moment: the port is picked and held by the SDK until the server listens.
