@@ -22,7 +22,8 @@ const server_image = "temporalio/server:1.32.2";
 
 /// The address the API reference (`zig build docs`) is published at, by the owner's GitHub
 /// Pages workflow. docs/concepts.md's links to declarations start with it, and
-/// `zig build docs-check` checks their fragments against `zig build api`'s list.
+/// `zig build docs-check` accepts a fragment only when `zig build api -- --kinds` lists it as
+/// `decl`, a declaration autodoc can open.
 const docs_url = "https://mikeacjones.github.io/temporal-sdk-zig/";
 
 pub fn build(b: *std.Build) void {
@@ -913,6 +914,13 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         bad_arg.addArg("unexpected");
         bad_arg.expectStdErrMatch("api: takes no arguments");
         bad_arg.expectStdOutEqual("");
+        const kinds = addCheckCase(b, in.test_step, fixture, "api list kinds", 0);
+        kinds.addArg("--kinds");
+        kinds.addCheck(.{ .expect_stdout_snapshot = b.path("tools/checks/fixtures/api/kinds.expected.txt") });
+        const kinds_extra = addCheckCase(b, in.test_step, fixture, "api kinds extra argument", 2);
+        kinds_extra.addArgs(&.{ "--kinds", "--kinds" });
+        kinds_extra.expectStdErrEqual("api: takes no arguments except --kinds\n");
+        kinds_extra.expectStdOutEqual("");
 
         // The "check api large root" case exercises four paths to a wide namespace,
         // producing a list about three times the size of the SDK's.
@@ -953,9 +961,11 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         const output = addCheckCase(b, in.test_step, tool, "docs output", 0);
         output.addArg("output");
         output.addDirectoryArg(in.docs);
-        // The guide's declaration links are checked against the public names; this run's
-        // stdout is captured, unlike the api step's passthru run.
-        const api_list = b.addRunArtifact(api_lister).captureStdOut(.{});
+        // The guide's declaration links are checked against the public names and their kinds;
+        // this run's stdout is captured, unlike the api step's passthru run.
+        const api_list_run = b.addRunArtifact(api_lister);
+        api_list_run.addArg("--kinds");
+        const api_list = api_list_run.captureStdOut(.{});
         const guide = addCheckCase(b, in.test_step, tool, "docs guide", 0);
         guide.addArg("guide");
         guide.addDirectoryArg(b.path("."));
