@@ -215,17 +215,30 @@ fn waitUntil(ctx: *Context, limit: Io.Duration, waiter: anytype) Error!bool {
 
 const TestServer = struct {
     /// Answers DescribeWorkerDeployment with NotFound, and DescribeWorkflowExecution by
-    /// waiting until canceled, as a server that never answers would.
+    /// waiting until canceled, as a server that never answers would. Once canceled, that call
+    /// stays `linger` longer with cancellation blocked before it returns, as a slow call would.
     calls: std.atomic.Value(usize) = .init(0),
+    canceled: std.atomic.Value(usize) = .init(0),
+    linger: Io.Duration = .zero,
 
     pub fn call(fixture: *@This(), request: *temporal.interceptor.ClientCall, _: temporal.interceptor.Client.Next) temporal.interceptor.ClientError!void {
         const service = temporal.proto.temporal.api.workflowservice.v1;
+        const io = std.testing.io;
         _ = fixture.calls.fetchAdd(1, .monotonic);
         if (request.request(service.DescribeWorkerDeploymentRequest) != null) return error.NotFound;
         if (request.request(service.DescribeWorkflowExecutionRequest) != null) {
             var never: Io.Event = .unset;
-            never.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }) catch |err|
-                return if (err == error.Canceled) error.Canceled else error.RpcFailed;
+            never.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }) catch |err| {
+                if (err != error.Canceled) return error.RpcFailed;
+                _ = fixture.canceled.fetchAdd(1, .monotonic);
+                if (fixture.linger.nanoseconds > 0) {
+                    const prev = io.swapCancelProtection(.blocked);
+                    defer _ = io.swapCancelProtection(prev);
+                    // The delay past the limit is what the test measures, not a wait on a condition.
+                    io.sleep(fixture.linger, .boot) catch {};
+                }
+                return error.Canceled;
+            };
             return error.InvalidResponse;
         }
         return error.InvalidResponse;
@@ -244,10 +257,16 @@ fn testContext(client: *Client, arena: std.mem.Allocator) Context {
     };
 }
 
-fn expectTookAbout(io: Io, started: Io.Clock.Timestamp, limit: Io.Duration) !void {
-    const took = started.durationTo(Io.Clock.Timestamp.now(io, .boot)).raw;
-    try std.testing.expect(took.nanoseconds >= limit.nanoseconds);
-    try std.testing.expect(took.nanoseconds < limit.nanoseconds + 2 * poll_interval.nanoseconds);
+// Above a loaded machine's scheduling delay, and well below wait_limit and the fixture's 30 s.
+const run_on_slack: Io.Duration = .fromSeconds(3);
+
+fn elapsedSince(io: Io, started: Io.Clock.Timestamp) Io.Duration {
+    return started.durationTo(Io.Clock.Timestamp.now(io, .boot)).raw;
+}
+
+fn expectEndedAtLimit(took: Io.Duration, limit: Io.Duration) error{ WaitEndedEarly, WaitRanOn }!void {
+    if (took.nanoseconds < limit.nanoseconds) return error.WaitEndedEarly;
+    if (took.nanoseconds >= limit.nanoseconds + run_on_slack.nanoseconds) return error.WaitRanOn;
 }
 
 test "conformance deployments report a deployment that never appears, at the limit" {
@@ -262,7 +281,7 @@ test "conformance deployments report a deployment that never appears, at the lim
     const limit: Io.Duration = .fromSeconds(1);
     const started = Io.Clock.Timestamp.now(io, .boot);
     try std.testing.expectError(error.FeatureFailed, setRouting(&ctx, "missing", "1.0", null, limit));
-    try expectTookAbout(io, started, limit);
+    try expectEndedAtLimit(elapsedSince(io, started), limit);
     try std.testing.expectEqualStrings("deployment missing did not exist within 1s (last describe error: NotFound)", ctx.failure_message_.?);
     try std.testing.expect(fixture.calls.load(.monotonic) >= 3);
 }
@@ -279,8 +298,45 @@ test "conformance deployments end a wait whose call never answers at the limit" 
     const limit: Io.Duration = .fromSeconds(1);
     const started = Io.Clock.Timestamp.now(io, .boot);
     try std.testing.expectError(error.FeatureFailed, waitRunning(&ctx, "workflow", "run", limit));
-    try expectTookAbout(io, started, limit);
+    try expectEndedAtLimit(elapsedSince(io, started), limit);
     try std.testing.expectEqualStrings("describing workflow workflow run run failed for 1s (last error: none)", ctx.failure_message_.?);
+    try std.testing.expectEqual(1, fixture.calls.load(.monotonic));
+    try std.testing.expectEqual(1, fixture.canceled.load(.monotonic));
+}
+
+test "conformance deployments accept a wait seen to end 1.5 s after its limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var fixture: TestServer = .{ .linger = .fromMilliseconds(1500) };
+    var client = try Client.init(gpa, io, .{ .interceptors = &.{temporal.interceptor.Client.from(TestServer, &fixture)} });
+    defer client.close();
+    var ctx = testContext(&client, arena.allocator());
+    const limit: Io.Duration = .fromSeconds(1);
+    const started = Io.Clock.Timestamp.now(io, .boot);
+    try std.testing.expectError(error.FeatureFailed, waitRunning(&ctx, "workflow", "run", limit));
+    const took = elapsedSince(io, started);
+    try std.testing.expect(took.nanoseconds >= limit.nanoseconds + fixture.linger.nanoseconds);
+    try expectEndedAtLimit(took, limit);
+    try std.testing.expectEqual(1, fixture.canceled.load(.monotonic));
+}
+
+test "conformance deployments refuse a wait that runs on past its limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var fixture: TestServer = .{ .linger = .fromSeconds(4) };
+    var client = try Client.init(gpa, io, .{ .interceptors = &.{temporal.interceptor.Client.from(TestServer, &fixture)} });
+    defer client.close();
+    var ctx = testContext(&client, arena.allocator());
+    const limit: Io.Duration = .fromSeconds(1);
+    const started = Io.Clock.Timestamp.now(io, .boot);
+    try std.testing.expectError(error.FeatureFailed, waitRunning(&ctx, "workflow", "run", limit));
+    try std.testing.expectError(error.WaitRanOn, expectEndedAtLimit(elapsedSince(io, started), limit));
+    try std.testing.expectError(error.WaitEndedEarly, expectEndedAtLimit(.fromMilliseconds(999), .fromSeconds(1)));
+    try expectEndedAtLimit(.fromSeconds(1), .fromSeconds(1));
 }
 
 test "conformance deployments expect the routing a change leaves" {

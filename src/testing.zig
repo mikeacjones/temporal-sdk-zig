@@ -55,20 +55,6 @@ fn takeRelockFailure() bool {
     return false;
 }
 
-// Test hook, read only when builtin.is_test. Tests that set it reset it.
-/// When set, `logTimeLockLost` writes its line here, with a newline, instead of logging it.
-var test_time_lock_log: ?*Io.Writer = null;
-
-/// Logs that `method` failed in `getResult`, losing the environment's time lock.
-fn logTimeLockLost(comptime method: []const u8, err: anyerror) void {
-    const format = "WorkflowEnvironment.getResult: " ++ method ++ " failed ({t}); the time-skipping server's time lock is unknown and time may keep skipping, so the environment can't be used again";
-    if (builtin.is_test) if (test_time_lock_log) |w| {
-        w.print(format ++ "\n", .{err}) catch {};
-        return;
-    };
-    log.err(format, .{err});
-}
-
 /// A local dev server for tests.
 pub const DevServer = struct {
     runtime: bridge.Runtime,
@@ -414,112 +400,8 @@ pub const WorkflowEnvironment = struct {
     /// the server's time lock is held.
     time_lock: TimeLock = .{},
 
-    /// Who holds the time-skipping server's time lock. The server counts locks and unlocks;
-    /// the environment's share of that count is 1 while `open` is 0 and 0 while it isn't
-    /// (unless `time_lock_lost`). Every change of `open` and the RPC for its crossing of 0
-    /// happen in one hold of `mutex`, so the RPCs reach the server in that order. `mutex` is a
-    /// leaf: nothing else is locked while it is held, apart from that one RPC.
-    const TimeLock = struct {
-        mutex: Io.Mutex = .init,
-        /// Awaits in progress (intrusive; each `Await` lives on its getResult call's stack).
-        awaits: std.DoublyLinkedList = .{},
-        /// Awaits not settled. The environment holds its server lock exactly while this is 0.
-        open: usize = 0,
-        /// The latest runs the worker sent a closing completion for, oldest first, at most
-        /// `max_closed`: an await of such a run that begins while time is locked starts
-        /// settled on it, without unlocking time, even before the server reports the run
-        /// closed, including a second await of a run whose close settled the first. A later
-        /// completion of the run that leaves it open removes its entry, a later closing one
-        /// replaces it, and either reopens such awaits when it doesn't end what they wait for.
-        /// Past `max_closed` later closes, an older one is forgotten: an await of it then
-        /// unlocks time for the read, as for a run the worker didn't close.
-        closed: std.ArrayList(Closed) = .empty,
-
-        const max_closed = 32;
-
-        const Closed = struct {
-            /// Owned, allocated with env.gpa.
-            run_id: []u8,
-            /// `closing.workflow_id` is owned, allocated with env.gpa.
-            closing: worker_mod.WorkflowCompletionHook.Closing,
-
-            fn deinit(c: Closed, gpa: Allocator) void {
-                gpa.free(c.run_id);
-                gpa.free(c.closing.workflow_id);
-            }
-        };
-
-        /// Remembers that run `run_id` sent `closing`. Out of memory remembers nothing.
-        /// Replaces any earlier entry of the run: only its latest closing completion counts.
-        fn remember(tl: *TimeLock, gpa: Allocator, run_id: []const u8, closing: worker_mod.WorkflowCompletionHook.Closing) void {
-            tl.forget(gpa, run_id);
-            if (tl.closed.items.len == max_closed) tl.closed.orderedRemove(0).deinit(gpa);
-            tl.closed.ensureUnusedCapacity(gpa, 1) catch return;
-            const owned_run = gpa.dupe(u8, run_id) catch return;
-            var owned = closing;
-            owned.workflow_id = gpa.dupe(u8, closing.workflow_id) catch {
-                gpa.free(owned_run);
-                return;
-            };
-            tl.closed.appendAssumeCapacity(.{ .run_id = owned_run, .closing = owned });
-        }
-
-        /// Forgets run `run_id`'s closing completion: the run went on.
-        fn forget(tl: *TimeLock, gpa: Allocator, run_id: []const u8) void {
-            var i: usize = 0;
-            while (i < tl.closed.items.len) {
-                if (std.mem.eql(u8, tl.closed.items[i].run_id, run_id)) {
-                    tl.closed.orderedRemove(i).deinit(gpa);
-                } else i += 1;
-            }
-        }
-
-        /// Whether the worker sent a closing completion that ends what `a` waits for, which
-        /// begins at run `handle_run_id`. Only the run the await begins at counts: a followed
-        /// chain may have moved on to runs the await can't link to it, and its workflow ID may
-        /// since name another workflow.
-        fn sawClose(tl: *const TimeLock, a: *const Await, handle_run_id: []const u8) bool {
-            for (tl.closed.items) |c| {
-                if (!std.mem.eql(u8, c.run_id, handle_run_id)) continue;
-                if (a.matches(c.run_id, c.closing)) return true;
-            }
-            return false;
-        }
-
-        const Await = struct {
-            node: std.DoublyLinkedList.Node = .{},
-            /// Borrowed from the awaited `WorkflowRun.id`.
-            workflow_id: []const u8,
-            /// The pinned run ID when the await does not follow runs (borrowed from
-            /// `run.run_id`, which then never moves); null when it follows runs.
-            run_id: ?[]const u8,
-            /// Set by the worker hook: the run whose closing completion settled this await.
-            /// Owned, allocated with env.gpa.
-            settled_run: ?[]u8 = null,
-            /// Set by `beginAwait` when the server reports that what the await waits for has
-            /// closed already: the close is read with time locked, and the await is never in
-            /// `awaits`.
-            locked_read: bool = false,
-
-            /// Whether a closing completion of run `run_id` ends what this await waits for:
-            /// any closing command of its pinned run, or one that surely ends the chain of
-            /// runs it follows.
-            fn matches(a: *const Await, run_id: []const u8, closing: worker_mod.WorkflowCompletionHook.Closing) bool {
-                if (a.run_id) |pinned| return std.mem.eql(u8, pinned, run_id);
-                if (!std.mem.eql(u8, a.workflow_id, closing.workflow_id)) return false;
-                return switch (closing.command) {
-                    .canceled => true,
-                    .completed => !closing.cron,
-                    .failed => !closing.cron and !closing.retries,
-                    .continued_as_new => false,
-                };
-            }
-
-            fn fromNode(node: *std.DoublyLinkedList.Node) *Await {
-                return @fieldParentPtr("node", node);
-            }
-        };
-    };
+    /// Who holds the time-skipping server's time lock (src/testing/TimeLock.zig).
+    const TimeLock = @import("testing/TimeLock.zig");
 
     pub const Server = union(enum) {
         dev: DevServer,
@@ -715,11 +597,7 @@ pub const WorkflowEnvironment = struct {
             env.worker.stop();
             r.await(env.io) catch {};
         }
-        // Every await ends before its getResult call returns.
-        std.debug.assert(env.time_lock.awaits.first == null);
-        std.debug.assert(env.time_lock.open == 0);
-        for (env.time_lock.closed.items) |c| c.deinit(env.gpa);
-        env.time_lock.closed.deinit(env.gpa);
+        env.time_lock.deinit(env.gpa);
         env.worker.deinit();
         env.client.close();
         env.server.stop(env.io);
@@ -1177,167 +1055,65 @@ pub const WorkflowEnvironment = struct {
     /// Adds `a` to the awaits in progress; the first open one unlocks time skipping. On a
     /// failed unlock, `a` is removed again and the environment's time lock is lost.
     fn beginAwait(env: *WorkflowEnvironment, a: *TimeLock.Await, handle_run_id: []const u8) error{TimeLockLost}!void {
-        const tl = &env.time_lock;
-        tl.mutex.lockUncancelable(env.io);
-        defer tl.mutex.unlock(env.io);
-        if (env.time_lock_lost) return error.TimeLockLost;
-        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
-        defer scratch.deinit();
-        // Time is locked, and the worker's hook waits for the mutex, so a run that is open
-        // here closes only after the await is in place to settle it.
-        if (tl.open == 0) {
-            // The worker sent the run's closing completion while time was locked, which the
-            // server may still turn down: the await starts settled on that run, so a later
-            // completion of the run that leaves it open reopens it and unlocks time, as for
-            // an await the hook settled. Out of memory unlocks time for the wait instead.
-            if (tl.sawClose(a, handle_run_id)) if (env.gpa.dupe(u8, handle_run_id)) |settled| {
-                a.settled_run = settled;
-                tl.awaits.append(&a.node);
-                return;
-            } else |_| {};
-            // The server reports it closed, which is final: nothing of the run can reopen it.
-            if (env.awaitedClosed(a, handle_run_id, scratch.allocator())) {
-                a.locked_read = true;
-                return;
-            }
-        }
-        tl.awaits.append(&a.node);
-        tl.open += 1;
-        if (tl.open > 1) return;
-        _ = env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, scratch.allocator()) catch |err| {
-            env.time_lock_lost = true;
-            logTimeLockLost("UnlockTimeSkipping", err);
-            tl.awaits.remove(&a.node);
-            tl.open -= 1;
-            // The cancel this consumed is the caller's: re-arm it, as TimeLockLost replaces it.
-            if (err == error.Canceled) env.io.recancel();
-            return error.TimeLockLost;
-        };
+        return env.time_lock.beginAwait(env.timeLockHost(), a, handle_run_id);
     }
 
-    /// Removes `a` from the awaits in progress. An await the worker settled leaves the lock
-    /// to the worker, which took it before the run's closing completion; otherwise the last
-    /// open await locks time skipping again. Runs even when the task is canceled. Returns
-    /// `error.TimeLockLost` once the environment's time lock is lost, by this call or another.
+    /// Removes `a` from the awaits in progress; see `TimeLock.endAwait`.
     fn endAwait(env: *WorkflowEnvironment, a: *TimeLock.Await) error{TimeLockLost}!void {
-        if (a.locked_read) return env.checkTimeLock();
-        // Blocked: a cancellation (one that also ended the wait) must not stop the lock,
-        // which would leave time skipping.
-        const prev = env.io.swapCancelProtection(.blocked);
-        defer _ = env.io.swapCancelProtection(prev);
-        const tl = &env.time_lock;
-        tl.mutex.lockUncancelable(env.io);
-        defer tl.mutex.unlock(env.io);
-        tl.awaits.remove(&a.node);
-        if (a.settled_run) |settled| {
-            env.gpa.free(settled);
-            a.settled_run = null;
-        } else {
-            tl.open -= 1;
-            if (tl.open == 0 and !env.time_lock_lost) env.lockServer();
-        }
-        if (env.time_lock_lost) return error.TimeLockLost;
+        return env.time_lock.endAwait(env.timeLockHost(), a);
     }
 
-    /// Whether what `a` waits for has closed already, from the server's status of run
-    /// `handle_run_id`, the run the wait begins at: for a pinned await, any close of it; for
-    /// one that follows runs, only a close that ends every chain, terminated or canceled. A
-    /// run that completed, failed, timed out or continued as new may be followed by a cron,
-    /// retry or continue-as-new run, which then needs time to skip. Asked with cancel
-    /// protection blocked and without logging; a failed call counts as open, so the wait
-    /// unlocks time as it would otherwise.
-    fn awaitedClosed(env: *WorkflowEnvironment, a: *const TimeLock.Await, handle_run_id: []const u8, arena: Allocator) bool {
-        const prev = env.io.swapCancelProtection(.blocked);
-        defer _ = env.io.swapCancelProtection(prev);
-        const wfs = proto.temporal.api.workflowservice.v1;
-        const response = testing_ns.serviceCallLogged(&env.client, .workflow, wfs.DescribeWorkflowExecutionResponse, "DescribeWorkflowExecution", wfs.DescribeWorkflowExecutionRequest{
-            .namespace = env.client.namespace,
-            .execution = .{ .workflow_id = a.workflow_id, .run_id = a.run_id orelse handle_run_id },
-        }, arena, null, true) catch return false;
-        const info = response.workflow_execution_info orelse return false;
-        if (a.run_id == null) return switch (info.status) {
-            .WORKFLOW_EXECUTION_STATUS_TERMINATED, .WORKFLOW_EXECUTION_STATUS_CANCELED => true,
-            else => false,
-        };
-        return switch (info.status) {
-            .WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, .WORKFLOW_EXECUTION_STATUS_RUNNING, .WORKFLOW_EXECUTION_STATUS_PAUSED => false,
-            else => true,
-        };
-    }
-
-    /// The environment worker's `worker.WorkflowCompletionHook`: before a completion of run
-    /// `run_id` is sent, settles the awaits it closes, or reopens those a closing completion
-    /// of the same run settled when the run went on after all, and takes or gives back the
-    /// server's time lock when that brings `open` to 0 or away from it. So time can't skip
-    /// between an awaited run's close and its result being read.
+    /// The environment worker's `worker.WorkflowCompletionHook`; see
+    /// `TimeLock.beforeCompletion`.
     fn beforeCompletion(ctx: *anyopaque, run_id: []const u8, closing: ?worker_mod.WorkflowCompletionHook.Closing) void {
         const env: *WorkflowEnvironment = @ptrCast(@alignCast(ctx));
-        const prev = env.io.swapCancelProtection(.blocked);
-        defer _ = env.io.swapCancelProtection(prev);
-        const tl = &env.time_lock;
-        tl.mutex.lockUncancelable(env.io);
-        defer tl.mutex.unlock(env.io);
-        if (env.time_lock_lost) return;
-        const was_open = tl.open;
-        if (closing) |c| tl.remember(env.gpa, run_id, c) else tl.forget(env.gpa, run_id);
-        var node = tl.awaits.first;
-        while (node) |n| : (node = n.next) {
-            const a = TimeLock.Await.fromNode(n);
-            // An await stays settled only while its settled run's latest completion closes it
-            // in a way that ends what it waits for: any other completion of that run, closing
-            // or not (a continue-as-new after a close the server turned down), reopens it.
-            const matching = if (closing) |c| a.matches(run_id, c) else false;
-            if (a.settled_run) |settled| {
-                if (matching or !std.mem.eql(u8, settled, run_id)) continue;
-                env.gpa.free(settled);
-                a.settled_run = null;
-                tl.open += 1;
-            } else if (matching) {
-                // Out of memory leaves the await open: getResult locks after the read.
-                a.settled_run = env.gpa.dupe(u8, run_id) catch continue;
-                tl.open -= 1;
-            }
-        }
-        if (was_open > 0 and tl.open == 0) {
-            env.lockServer();
-        } else if (was_open == 0 and tl.open > 0) {
-            _ = env.unlockServer();
-        }
-    }
-
-    /// Sends LockTimeSkipping, once. On failure the time lock is lost: sets `time_lock_lost`
-    /// and logs it. Called with `time_lock.mutex` held.
-    fn lockServer(env: *WorkflowEnvironment) void {
-        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
-        defer scratch.deinit();
-        const locked = if (builtin.is_test and takeRelockFailure())
-            error.RpcFailed
-        else
-            env.testService(ts.LockTimeSkippingResponse, "LockTimeSkipping", ts.LockTimeSkippingRequest{}, scratch.allocator());
-        _ = locked catch |err| {
-            env.time_lock_lost = true;
-            logTimeLockLost("LockTimeSkipping", err);
-        };
-    }
-
-    /// Sends UnlockTimeSkipping, once. On failure the time lock is lost: sets
-    /// `time_lock_lost`, logs it and returns false. Called with `time_lock.mutex` held.
-    fn unlockServer(env: *WorkflowEnvironment) bool {
-        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
-        defer scratch.deinit();
-        _ = env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, scratch.allocator()) catch |err| {
-            env.time_lock_lost = true;
-            logTimeLockLost("UnlockTimeSkipping", err);
-            return false;
-        };
-        return true;
+        env.time_lock.beforeCompletion(env.timeLockHost(), run_id, closing);
     }
 
     /// `error.TimeLockLost` once the environment has lost the time lock (`time_lock_lost`).
     fn checkTimeLock(env: *WorkflowEnvironment) error{TimeLockLost}!void {
-        env.time_lock.mutex.lockUncancelable(env.io);
-        defer env.time_lock.mutex.unlock(env.io);
-        if (env.time_lock_lost) return error.TimeLockLost;
+        return env.time_lock.check(env.timeLockHost());
+    }
+
+    /// What `time_lock` works through: this environment's server.
+    fn timeLockHost(env: *WorkflowEnvironment) TimeLock.Host {
+        return .{ .gpa = env.gpa, .io = env.io, .lost = &env.time_lock_lost, .ptr = env, .vtable = &time_lock_vtable };
+    }
+
+    const time_lock_vtable: TimeLock.Host.VTable = .{ .lock = lockServer, .unlock = unlockServer, .describe = describeRun };
+
+    /// Sends LockTimeSkipping, once. Called with `time_lock.mutex` held.
+    fn lockServer(ptr: *anyopaque) TimeLock.CallError!void {
+        const env: *WorkflowEnvironment = @ptrCast(@alignCast(ptr));
+        if (builtin.is_test and takeRelockFailure()) return error.RpcFailed;
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        _ = try env.testService(ts.LockTimeSkippingResponse, "LockTimeSkipping", ts.LockTimeSkippingRequest{}, scratch.allocator());
+    }
+
+    /// Sends UnlockTimeSkipping, once. Called with `time_lock.mutex` held.
+    fn unlockServer(ptr: *anyopaque) TimeLock.CallError!void {
+        const env: *WorkflowEnvironment = @ptrCast(@alignCast(ptr));
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        _ = try env.testService(ts.UnlockTimeSkippingResponse, "UnlockTimeSkipping", ts.UnlockTimeSkippingRequest{}, scratch.allocator());
+    }
+
+    /// The server's status of run `run_id` of `workflow_id`, or null when the call failed or
+    /// returned no execution info. Asked with cancel protection blocked and without logging.
+    fn describeRun(ptr: *anyopaque, workflow_id: []const u8, run_id: []const u8) ?TimeLock.Status {
+        const env: *WorkflowEnvironment = @ptrCast(@alignCast(ptr));
+        const prev = env.io.swapCancelProtection(.blocked);
+        defer _ = env.io.swapCancelProtection(prev);
+        var scratch: std.heap.ArenaAllocator = .init(env.gpa);
+        defer scratch.deinit();
+        const wfs = proto.temporal.api.workflowservice.v1;
+        const response = testing_ns.serviceCallLogged(&env.client, .workflow, wfs.DescribeWorkflowExecutionResponse, "DescribeWorkflowExecution", wfs.DescribeWorkflowExecutionRequest{
+            .namespace = env.client.namespace,
+            .execution = .{ .workflow_id = workflow_id, .run_id = run_id },
+        }, scratch.allocator(), null, true) catch return null;
+        const info = response.workflow_execution_info orelse return null;
+        return info.status;
     }
 
     /// Replays the run `run` names, whose close event a wait read as continued-as-new, and
@@ -12212,8 +11988,8 @@ test "WorkflowEnvironment marks itself unusable when getResult cannot re-lock ti
     // The lost lock is logged as an error, which would fail the test: capture it.
     var logged: Io.Writer.Allocating = .init(testing.allocator);
     defer logged.deinit();
-    test_time_lock_log = &logged.writer;
-    defer test_time_lock_log = null;
+    WorkflowEnvironment.TimeLock.test_log = &logged.writer;
+    defer WorkflowEnvironment.TimeLock.test_log = null;
     var why: ?failure_mod.Failure = null;
     try testing.expectError(error.TimeLockLost, env.executeWorkflow(TimeSkippingFixtures.DayLater, .{"lost"}, a, &why));
     try testing.expectEqual(@as(u32, 0), test_relock_failures.load(.monotonic));
@@ -12288,8 +12064,8 @@ test "WorkflowEnvironment.getResult re-arms a cancel it consumed when it loses t
     // The lost lock is logged as an error, which would fail the test: capture it.
     var logged: Io.Writer.Allocating = .init(testing.allocator);
     defer logged.deinit();
-    test_time_lock_log = &logged.writer;
-    defer test_time_lock_log = null;
+    WorkflowEnvironment.TimeLock.test_log = &logged.writer;
+    defer WorkflowEnvironment.TimeLock.test_log = null;
 
     var waiting = try testing.io.concurrent(CanceledRelockFixtures.wait, .{ env, &run, arena.allocator() });
     // The day passes only once getResult has unlocked time skipping, so the activity starting

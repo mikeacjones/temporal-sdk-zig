@@ -1,4 +1,1 @@
-.{
-    .{ .feature = "build_id_versioning/activity_and_child_on_correct_version", .bead = "temporal-sdk-zig-ck4", .reason = "The 2.0 worker cannot start beside the 1.0 one, as sdk-core refuses a second worker with another legacy build ID on the same client and task queue (temporal-sdk-zig-ck4); the feature fails and leaves no history to record." },
-    .{ .feature = "build_id_versioning/continues_as_new_on_correct_version", .bead = "temporal-sdk-zig-ck4", .reason = "The 2.0 worker cannot start beside the 1.0 one, as sdk-core refuses a second worker with another legacy build ID on the same client and task queue (temporal-sdk-zig-ck4); the feature fails and leaves no history to record." },
-}
+.{}

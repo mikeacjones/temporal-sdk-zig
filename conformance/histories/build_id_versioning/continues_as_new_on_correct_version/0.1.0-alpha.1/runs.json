@@ -1,0 +1,18 @@
+{
+  "namespace": "default",
+  "task_queue": "conformance-build_id_versioning/continues_as_new_on_correct_version",
+  "runs": [
+    {
+      "file": "1-Workflow.json",
+      "workflow_id": "conformance-build_id_versioning/continues_as_new_on_correct_version"
+    },
+    {
+      "file": "2-Workflow.json",
+      "workflow_id": "conformance-build_id_versioning/continues_as_new_on_correct_version"
+    },
+    {
+      "file": "3-Workflow.json",
+      "workflow_id": "conformance-build_id_versioning/continues_as_new_on_correct_version"
+    }
+  ]
+}

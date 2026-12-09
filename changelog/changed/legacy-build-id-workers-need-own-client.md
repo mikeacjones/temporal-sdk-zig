@@ -1,0 +1,1 @@
+`worker.Options.build_id` and `use_build_id_versioning` now document that two workers with different legacy build IDs on one task queue cannot share a `client.Client` (the second's `Worker.run` returns `error.WorkerInitFailed`); give each build its own client.
