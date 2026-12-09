@@ -1,0 +1,1 @@
+`Client.updateApiKey` now returns `error{ OutOfMemory, InvalidOptions }`: a key that is not valid UTF-8 is refused with `error.InvalidOptions`, logged, and the key in use is unchanged. Before, it returned `error{OutOfMemory}` and passed any bytes on to sdk-core. A `switch` over its error needs an `error.InvalidOptions` prong.

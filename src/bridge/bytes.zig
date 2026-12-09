@@ -136,7 +136,8 @@ pub fn clearFailure(gpa: std.mem.Allocator, failure: ?*?[]u8) void {
 /// any bytes, written with `[]` in place of each index (for example `"binary_metadata[].value"`);
 /// they are not descended into.
 ///
-/// `failure` must be null when this is called (callers clear the slot on entry).
+/// `failure` must be null when this is called (callers clear the slot on entry). For strings
+/// passed as call arguments rather than in an options struct, use `checkUtf8Arguments`.
 pub fn checkUtf8(
     gpa: std.mem.Allocator,
     comptime what: []const u8,
@@ -148,6 +149,22 @@ pub fn checkUtf8(
     const pattern = findNotUtf8(@TypeOf(options), options, "", 0, not_text, &indices) orelse return;
     if (failure) |f| f.* = std.fmt.allocPrint(gpa, what ++ " {f} is not valid UTF-8", .{Utf8Path{ .pattern = pattern, .indices = &indices }}) catch null;
     return error.InvalidOptions;
+}
+
+/// As `checkUtf8`, for strings passed as call arguments rather than in an options struct: the
+/// same walk, message ("<what> <path> is not valid UTF-8"), `not_text` and failure-slot rules,
+/// but returns `error.InvalidArgument`. Pass an anonymous struct whose fields are the
+/// function's own `[]const u8` (or slice) parameters, so each field name is the path, for
+/// example `.{ .workflow_id = workflow_id }`. A string literal placed there directly is a
+/// single-item pointer, which the walk skips; coerce it to `[]const u8` first.
+pub fn checkUtf8Arguments(
+    gpa: std.mem.Allocator,
+    comptime what: []const u8,
+    arguments: anytype,
+    comptime not_text: []const []const u8,
+    failure: ?*?[]u8,
+) error{InvalidArgument}!void {
+    checkUtf8(gpa, what, arguments, not_text, failure) catch return error.InvalidArgument;
 }
 
 /// How many slices or arrays `checkUtf8` may find nested inside each other.
@@ -396,4 +413,33 @@ test "checkUtf8 still returns InvalidOptions without a slot or when the message 
     // Success allocates nothing.
     try checkUtf8(failing.allocator(), "test option", Options{ .name = "ok" }, &.{}, &failure);
     try testing.expectEqual(null, failure);
+}
+
+// Strings passed as call arguments (a workflow ID, a method name, metadata) reached sdk-core
+// unchecked, where a byte that is not UTF-8 is undefined behaviour in `to_str`.
+test "checkUtf8Arguments names the argument that is not UTF-8 and returns InvalidArgument" {
+    const Entry = struct { key: []const u8, value: []const u8 };
+    const bad: []const u8 = "\xff";
+    const good: []const u8 = "wf-1";
+    const empty: []const u8 = "";
+    var failure: ?[]u8 = null;
+    defer if (failure) |f| testing.allocator.free(f);
+
+    try checkUtf8Arguments(testing.allocator, "test argument", .{ .workflow_id = good }, &.{}, &failure);
+    try checkUtf8Arguments(testing.allocator, "test argument", .{ .workflow_id = empty }, &.{}, &failure);
+    try testing.expectEqual(null, failure);
+
+    try testing.expectError(error.InvalidArgument, checkUtf8Arguments(testing.allocator, "test argument", .{ .workflow_id = bad }, &.{}, &failure));
+    try testing.expectEqualStrings("test argument workflow_id is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+    clearFailure(testing.allocator, &failure);
+
+    const entries: []const Entry = &.{ .{ .key = "k", .value = "v" }, .{ .key = "k", .value = "\xff\x00" } };
+    try testing.expectError(error.InvalidArgument, checkUtf8Arguments(testing.allocator, "test argument", .{ .metadata = entries }, &.{}, &failure));
+    try testing.expectEqualStrings("test argument metadata[1].value is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+    clearFailure(testing.allocator, &failure);
+    try checkUtf8Arguments(testing.allocator, "test argument", .{ .binary_metadata = entries }, &.{"binary_metadata[].value"}, &failure);
+    try testing.expectEqual(null, failure);
+
+    // No slot: still the error, and nothing allocated.
+    try testing.expectError(error.InvalidArgument, checkUtf8Arguments(testing.allocator, "test argument", .{ .workflow_id = bad }, &.{}, null));
 }

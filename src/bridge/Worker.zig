@@ -167,8 +167,13 @@ pub const Replayer = struct {
     pusher: ?*c.TemporalCoreWorkerReplayPusher,
 
     /// Pushes a serialized temporal.api.history.v1.History to replay as `workflow_id`.
-    pub fn push(r: Replayer, gpa: Allocator, workflow_id: []const u8, history: []const u8, failure: ?*?[]u8) error{ReplayPushFailed}!void {
+    /// Returns `error.InvalidArgument` before reaching the core when `workflow_id` is not valid
+    /// UTF-8, and `failure` (if given) receives "replay push argument workflow_id is not valid
+    /// UTF-8". On `error.ReplayPushFailed` (the history does not decode), `failure` receives the
+    /// core's message. The slot is cleared on entry (see the module doc comment).
+    pub fn push(r: Replayer, gpa: Allocator, workflow_id: []const u8, history: []const u8, failure: ?*?[]u8) error{ InvalidArgument, ReplayPushFailed }!void {
         clearFailure(gpa, failure);
+        try bytes.checkUtf8Arguments(gpa, "replay push argument", .{ .workflow_id = workflow_id }, &.{}, failure);
         const result = c.temporal_core_worker_replay_push(r.worker.ptr, r.pusher, bytes.ref(workflow_id), bytes.ref(history));
         const fail = bytes.Owned.take(r.worker.runtime.ptr, result.fail) orelse return;
         defer fail.deinit();
@@ -392,7 +397,11 @@ pub fn recordActivityHeartbeat(w: Worker, gpa: Allocator, heartbeat: []const u8,
 }
 
 /// Asks the core to evict a workflow run from its cache; an eviction activation follows.
-pub fn requestWorkflowEviction(w: Worker, run_id: []const u8) void {
+/// Returns `error.InvalidArgument`, without reaching the core, when `run_id` is not valid
+/// UTF-8 (the core reads it as a Rust string without checking). Allocates nothing and may be
+/// called from any thread.
+pub fn requestWorkflowEviction(w: Worker, run_id: []const u8) error{InvalidArgument}!void {
+    if (!std.unicode.utf8ValidateSlice(run_id)) return error.InvalidArgument;
     c.temporal_core_worker_request_workflow_eviction(w.ptr, bytes.ref(run_id));
 }
 
@@ -635,6 +644,34 @@ test "worker options with non-ASCII UTF-8 strings still create a worker" {
     options.plugins = &.{.{ .name = "插件", .version = "1.0-β" }};
     options.storage_drivers = &.{"größe"};
     try expectReplayerStarts(options);
+}
+
+// The workflow ID of a replay push and the run ID of an eviction request reached the core
+// unchecked, where it reads them as Rust strings: a byte that is not UTF-8 was undefined
+// behaviour in the core instead of an error here.
+test "a replay push or eviction request with an ID that is not UTF-8 is refused before the core" {
+    const rt = try testRuntime();
+    defer rt.deinit();
+    var replayer = try Worker.initReplayer(testing.allocator, rt, replay_options, null);
+    defer {
+        replayer.finishPushing();
+        replayer.worker.initiateShutdown();
+        while (replayer.worker.pollWorkflowActivation(testing.allocator, testing.io, null) catch null) |polled| polled.deinit();
+        replayer.worker.finalizeShutdown(testing.allocator, testing.io, null) catch {};
+        replayer.worker.deinit();
+    }
+    // A history that does not decode: the core refuses it, so reaching the core is visible.
+    const history = "\xff";
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidArgument, replayer.push(testing.allocator, "wf-\xff", history, &failure));
+    try testing.expectEqualStrings("replay push argument workflow_id is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+    // A valid ID goes through to the core, which then refuses the history.
+    try testing.expectError(error.ReplayPushFailed, replayer.push(testing.allocator, "wf-é", history, &failure));
+    try testing.expect(failure != null and !std.mem.eql(u8, failure.?, "replay push argument workflow_id is not valid UTF-8"));
+
+    try testing.expectError(error.InvalidArgument, replayer.worker.requestWorkflowEviction("\xff"));
+    try replayer.worker.requestWorkflowEviction("an-unknown-run");
 }
 
 /// A custom slot supplier that never grants a slot.

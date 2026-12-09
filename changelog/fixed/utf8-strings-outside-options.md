@@ -1,0 +1,2 @@
+`Client.updateApiKey`, `Client.init` (for a string of `Options.metrics` with the Prometheus or OpenTelemetry exporter), and `testing.DevServer.start` and `testing.TestServer.start` (for any option string, paths included) return `error.InvalidOptions`, logged, when a string is not valid UTF-8, instead of handing the bytes to sdk-core unchecked, where they are undefined behaviour.
+`testing.WorkflowReplayer` fails a replay whose workflow ID is not valid UTF-8 with `error.ReplayFailed` before the history reaches sdk-core, and goes on to replay the next history.

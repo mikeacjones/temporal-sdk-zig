@@ -653,7 +653,11 @@ pub fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_
 }
 
 /// What `Client.init` returns: an option was rejected (logged), or the core runtime couldn't
-/// be created (logged).
+/// be created (logged). With the Prometheus or OpenTelemetry exporter, a string of
+/// `Options.metrics` (the prefix, a global tag, the exporter's address, URL or header) that is
+/// not valid UTF-8, which sdk-core cannot take, is `error.InvalidOptions`, logged with the
+/// field's name. A custom exporter's global tags go to its handler, not to sdk-core, and are
+/// not checked.
 pub const InitError = error{ OutOfMemory, InvalidOptions, RuntimeInitFailed };
 
 /// What `Client.connect`, `Client.ensureConnected` and `Client.reconnect` return:
@@ -974,7 +978,7 @@ pub const Client = struct {
                 if (message) |m|
                     sdk_log.print(.err, "creating the core runtime failed: {f}", .{log_mod.escaped(m)})
                 else
-                    sdk_log.print(.err, "creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, or histogram buckets are not finite and strictly increasing", .{});
+                    sdk_log.print(.err, "creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, a string is not valid UTF-8, or histogram buckets are not finite and strictly increasing", .{});
                 return error.InvalidOptions;
             },
             error.RuntimeInitFailed => {
@@ -1151,7 +1155,7 @@ pub const Client = struct {
         };
         defer c.releaseConnection(connection);
         const bytes = connection.call(c.gpa, c.io, .health, "Check", encoded.written(), c.callOptions(false, null, c.callDeadlineMs()), &failure) catch |err| switch (err) {
-            error.RpcFailed, error.InvalidOptions => {
+            error.RpcFailed, error.InvalidOptions, error.InvalidArgument => {
                 const f = failure orelse {
                     c.sdkLog().print(.warn, "checking the health of " ++ health_service ++ " failed: {t}", .{err});
                     return error.RpcFailed;
@@ -1250,8 +1254,8 @@ pub const Client = struct {
         const started = Io.Timestamp.now(c.io, .awake);
         const bytes = connection.call(c.gpa, c.io, service, method, encoded.written(), c.callOptions(false, if (service == .workflow) noRetryOn(method) else null, deadline_ms), &bridge_failure) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            error.InvalidOptions => {
-                const message = "sdk-core rejected the call's metadata";
+            error.InvalidOptions, error.InvalidArgument => {
+                const message = "the call's method name or metadata was refused: not valid UTF-8, or a newline in a metadata key";
                 if (failure) |out| out.* = .{ .code = null, .message = message, .details = "" } else c.sdkLog().print(.warn, what ++ " failed: " ++ message, .{});
                 return error.RpcFailed;
             },
@@ -1505,7 +1509,12 @@ pub const Client = struct {
         };
         if (updates == null or c.shared.pending_updates != updates.?) {
             const latest = c.shared.pending_connection.?.options;
-            conn.setApiKey(latest.api_key);
+            // `updateApiKey` and the connect options' check refuse such a key first.
+            conn.setApiKey(latest.api_key) catch {
+                conn.deinit();
+                logConnectFailure(c.sdkLog(), attempt, c.shared.pending_connection.?.options.host_port, "the API key is not valid UTF-8");
+                return error.InvalidOptions;
+            };
             setConnectionHeaders(conn, c.gpa, latest.headers) catch |err| {
                 conn.deinit();
                 return err;
@@ -1617,11 +1626,17 @@ pub const Client = struct {
     /// workers; empty sends none. Calls already sent keep the key they had. Use it to rotate a
     /// key before it expires. On a client that hasn't connected yet (see `init`), it is the
     /// key the client connects with. A later `reconnect` sends its own
-    /// `ConnectionOptions.api_key` instead. Thread-safe.
-    pub fn updateApiKey(c: *Client, api_key: []const u8) error{OutOfMemory}!void {
+    /// `ConnectionOptions.api_key` instead. Returns `error.InvalidOptions` (logged, without
+    /// the key) for a key that is not valid UTF-8, which sdk-core cannot take; the key in use,
+    /// or the one an unconnected client will connect with, is then unchanged. Thread-safe.
+    pub fn updateApiKey(c: *Client, api_key: []const u8) error{ OutOfMemory, InvalidOptions }!void {
+        if (!std.unicode.utf8ValidateSlice(api_key)) {
+            c.sdkLog().print(.err, "updating the API key failed: the key is not valid UTF-8", .{});
+            return error.InvalidOptions;
+        }
         c.shared.connection_mutex.lockUncancelable(c.io);
         defer c.shared.connection_mutex.unlock(c.io);
-        if (c.shared.connection) |conn| return conn.setApiKey(api_key);
+        if (c.shared.connection) |conn| return conn.setApiKey(api_key) catch error.InvalidOptions;
         var options = c.shared.pending_connection.?.options;
         options.api_key = api_key;
         try c.replacePending(options);
@@ -3990,7 +4005,7 @@ pub const Client = struct {
                 c.sdkLog().print(.warn, "{s} failed: {f} (gRPC status {d})", .{ method, log_mod.escaped(f.message), f.status_code });
                 return error.RpcFailed;
             },
-            error.InvalidOptions => return error.RpcFailed,
+            error.InvalidOptions, error.InvalidArgument => return error.RpcFailed,
             else => |e| return e,
         };
         defer c.gpa.free(bytes);
@@ -10170,10 +10185,53 @@ test "creating a client with an API key that is not UTF-8 fails with InvalidOpti
     try testing.expectEqualStrings("creating a client for " ++ closed_port ++ " failed: connection option api_key is not valid UTF-8", records[0].message);
 }
 
+// updateApiKey passed any bytes on to sdk-core, which reads the key as a Rust string without
+// checking it: a key that is not UTF-8 was undefined behaviour there instead of an error.
+test "updateApiKey refuses a key that is not UTF-8, logged, and keeps the pending key" {
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .api_key = "first", .logger = recorder.sink() });
+    defer c.close();
+    try testing.expectError(error.InvalidOptions, c.updateApiKey("\xff"));
+    try testing.expectEqualStrings("first", c.shared.pending_connection.?.options.api_key);
+    try c.updateApiKey("второй");
+    try testing.expectEqualStrings("второй", c.shared.pending_connection.?.options.api_key);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), records.len);
+    try testing.expectEqual(log_mod.Level.err, records[0].level);
+    try testing.expectEqualStrings("updating the API key failed: the key is not valid UTF-8", records[0].message);
+}
+
+// sdk-core reads the runtime's metrics strings as Rust strings without checking them.
+test "creating a client with a metrics prefix that is not UTF-8 fails with InvalidOptions, logged" {
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    try testing.expectError(error.InvalidOptions, Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .logger = recorder.sink(),
+        .metrics = .{ .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } }, .metric_prefix = "\xff" },
+    }));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const records = try recorder.records(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), records.len);
+    try testing.expectEqual(log_mod.Level.err, records[0].level);
+    try testing.expectEqualStrings("creating the core runtime failed: runtime option metrics.prefix is not valid UTF-8", records[0].message);
+}
+
 test "a client from init connects on its first call to a dev server" {
     var server = try @import("testing.zig").DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
-    var c = try Client.init(testing.allocator, testing.io, server.clientOptions());
+    // Records the refused key update below, which is logged at error level.
+    var recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var options = server.clientOptions();
+    options.logger = recorder.sink();
+    var c = try Client.init(testing.allocator, testing.io, options);
     defer c.close();
     try testing.expect(c.shared.connection == null);
     _ = try c.countWorkflows("");
@@ -10183,8 +10241,15 @@ test "a client from init connects on its first call to a dev server" {
     try c.ensureConnected();
     // Once connected, the updates go to the connection.
     try c.updateApiKey("");
+    try testing.expectError(error.InvalidOptions, c.updateApiKey("\xff"));
     try c.updateHeaders(&.{.{ .key = "x-deployment", .value = "blue" }});
     _ = try c.countWorkflows("");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const refused = try recorder.records(arena.allocator());
+    var found = false;
+    for (refused) |rec| found = found or std.mem.eql(u8, rec.message, "updating the API key failed: the key is not valid UTF-8");
+    try testing.expect(found);
 }
 
 test "reconnect makes the first connection of a client from init" {

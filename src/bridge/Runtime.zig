@@ -207,7 +207,11 @@ pub const InitError = error{
 /// Creates a runtime. On `error.RuntimeInitFailed`, `failure` (if given) receives the core's
 /// message, allocated with `gpa`; the caller frees it. On `error.InvalidOptions` from a histogram
 /// bucket override, `failure` (if given) receives a message naming the metric, allocated with
-/// `gpa`. `failure` is cleared on entry (see the module doc comment).
+/// `gpa`. When a string in `options` is not valid UTF-8 (the core reads them as Rust strings
+/// without checking), `init` returns `error.InvalidOptions` before reaching the core and
+/// `failure` receives a message naming the field, such as "runtime option logging.filter is
+/// not valid UTF-8"; a `.custom` meter is still freed. `failure` is cleared on entry (see the
+/// module doc comment).
 ///
 /// Outside Windows, the core's threads run with SIGPIPE blocked, so a write by sdk-core to a
 /// connection its peer has closed fails with EPIPE instead of raising SIGPIPE, whose default
@@ -223,6 +227,7 @@ pub fn init(gpa: Allocator, options: Options, failure: ?*?[]u8) InitError!Runtim
         else => null,
     } else null;
     errdefer if (custom_meter) |m| m.meter_free.?(m);
+    try bytes.checkUtf8(gpa, "runtime option", options, &.{}, failure);
 
     // Everything the core reads from the options only needs to live through this call.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -660,6 +665,59 @@ test "a rejected bucket override without a failure slot still returns InvalidOpt
         .{ .metric = "m", .buckets = &.{ 2, 1 } },
     }, &message));
     try testing.expect(message == null);
+}
+
+// The core reads the runtime's strings (the log filter, metric prefix, tags, exporter
+// addresses and headers) as Rust strings without checking them, so a byte that is not UTF-8
+// was undefined behaviour in the core instead of an error here.
+test "runtime options with a string that is not UTF-8 are refused with the field's path" {
+    var message: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (message) |m| testing.allocator.free(m);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .logging = .{ .filter = "WARN\xff" } }, &message));
+    try testing.expectEqualStrings("runtime option logging.filter is not valid UTF-8", message orelse return error.TestExpectedMessage);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } },
+        .prefix = "\xff",
+    } }, &message));
+    try testing.expectEqualStrings("runtime option metrics.prefix is not valid UTF-8", message orelse return error.TestExpectedMessage);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } },
+        .global_tags = &.{ .{ .key = "a", .value = "b" }, .{ .key = "team", .value = "caf\xc3" } },
+    } }, &message));
+    try testing.expectEqualStrings("runtime option metrics.global_tags[1].value is not valid UTF-8", message orelse return error.TestExpectedMessage);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .metrics = .{
+        .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317", .headers = &.{.{ .key = "x-\xfe", .value = "v" }} } },
+    } }, &message));
+    try testing.expectEqualStrings("runtime option metrics.exporter.opentelemetry.headers[0].key is not valid UTF-8", message orelse return error.TestExpectedMessage);
+
+    // Non-ASCII UTF-8 is fine.
+    const rt = try Runtime.init(testing.allocator, .{ .logging = .{ .filter = "WARN" }, .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } },
+        .global_tags = &.{.{ .key = "équipe", .value = "größe" }},
+    } }, &message);
+    rt.deinit();
+    try testing.expectEqual(null, message);
+}
+
+const CountingMeter = struct {
+    var frees: std.atomic.Value(u32) = .init(0);
+    fn meterFree(_: ?*const c.TemporalCoreCustomMetricMeter) callconv(.c) void {
+        _ = frees.fetchAdd(1, .monotonic);
+    }
+};
+
+test "a runtime refused for a string that is not UTF-8 frees its custom meter" {
+    var meter: c.TemporalCoreCustomMetricMeter = std.mem.zeroes(c.TemporalCoreCustomMetricMeter);
+    meter.meter_free = CountingMeter.meterFree;
+    const before = CountingMeter.frees.load(.monotonic);
+    var message: ?[]u8 = null;
+    defer if (message) |m| testing.allocator.free(m);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .metrics = .{
+        .exporter = .{ .custom = &meter },
+        .global_tags = &.{.{ .key = "\xff", .value = "v" }},
+    } }, &message));
+    try testing.expectEqualStrings("runtime option metrics.global_tags[0].key is not valid UTF-8", message orelse return error.TestExpectedMessage);
+    try testing.expectEqual(before + 1, CountingMeter.frees.load(.monotonic));
 }
 
 test "valid and empty bucket overrides are accepted by both exporters" {

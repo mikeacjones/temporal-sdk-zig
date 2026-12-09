@@ -1749,7 +1749,9 @@ pub const Worker = struct {
     ///
     /// Evictions are asynchronous: the call returns before the runs are gone. A run that
     /// becomes cached after the call is not affected. Returns 0 when the worker is not
-    /// running, has no registered workflows, or its cache is empty. Allocates nothing.
+    /// running, has no registered workflows, or its cache is empty. A run whose ID is not
+    /// valid UTF-8 cannot be handed to sdk-core: it is logged and left out of the count.
+    /// Allocates nothing.
     /// Safe to call from any thread, before, during or after `run`; do not call it from
     /// workflow code.
     pub fn purgeWorkflowCache(w: *Worker) usize {
@@ -2053,13 +2055,23 @@ pub const WorkflowRunner = struct {
     /// Asks `core` to evict every run in the cache, and returns how many it asked for. The
     /// core copies each run ID and only queues the request, so this allocates nothing and
     /// doesn't wait for the evictions, which arrive as activations. `core` must poll workflow
-    /// tasks. Safe to call from any thread while the runner is alive.
+    /// tasks. Safe to call from any thread while the runner is alive. A run whose ID is not
+    /// valid UTF-8, which the core cannot take, is logged and not counted.
     pub fn requestEvictionOfAll(r: *WorkflowRunner, core: bridge.Worker, io: Io) usize {
         r.mutex.lockUncancelable(io);
         defer r.mutex.unlock(io);
+        var requested: usize = 0;
         var it = r.runs.keyIterator();
-        while (it.next()) |key| core.requestWorkflowEviction(key.*);
-        return r.runs.count();
+        while (it.next()) |key| {
+            core.requestWorkflowEviction(key.*) catch |err| switch (err) {
+                error.InvalidArgument => {
+                    r.logger.log(.err, "could not ask the core to evict a cached run: its run ID is not valid UTF-8", &.{});
+                    continue;
+                },
+            };
+            requested += 1;
+        }
+        return requested;
     }
 
     fn destroyRun(r: *WorkflowRunner, key: []const u8, run: CachedRun) void {
@@ -2112,7 +2124,14 @@ pub const WorkflowRunner = struct {
                 return;
             },
             .evict => |e| {
-                core.requestWorkflowEviction(e.run_id);
+                core.requestWorkflowEviction(e.run_id) catch |err| switch (err) {
+                    error.InvalidArgument => {
+                        r.logger.log(.err, "no completion could be delivered for a workflow activation, and no eviction could be requested because its run ID is not valid UTF-8", &.{
+                            .{ .key = "reason", .value = e.reason },
+                        });
+                        return;
+                    },
+                };
                 r.logger.log(.err, "no completion could be delivered for a workflow activation; asked the core to evict the run", &.{
                     .{ .key = "run_id", .value = e.run_id },
                     .{ .key = "reason", .value = e.reason },

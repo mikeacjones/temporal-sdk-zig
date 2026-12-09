@@ -526,22 +526,33 @@ pub fn deinit(conn: Connection) void {
     conn.runtime.release(.{ .connection = conn.ptr });
 }
 
-/// Replaces the gRPC headers sent with every call.
-pub fn setMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) bytes.EncodeError!void {
+pub const SetMetadataError = bytes.EncodeError || error{InvalidArgument};
+
+/// Replaces the gRPC headers sent with every call. Returns `error.InvalidArgument`, before
+/// reaching the core and with the connection's headers unchanged, when a key or value is not
+/// valid UTF-8 (the core reads them as Rust strings without checking).
+pub fn setMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) SetMetadataError!void {
+    try bytes.checkUtf8Arguments(gpa, "connection argument", .{ .metadata = entries }, &.{}, null);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     c.temporal_core_client_update_metadata(conn.ptr, try bytes.metadata(arena_state.allocator(), entries));
 }
 
-/// Replaces the binary gRPC headers sent with every call.
-pub fn setBinaryMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) bytes.EncodeError!void {
+/// Replaces the binary gRPC headers sent with every call. Values may hold any bytes; a key
+/// that is not valid UTF-8 is `error.InvalidArgument`, returned before reaching the core with
+/// the connection's headers unchanged.
+pub fn setBinaryMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) SetMetadataError!void {
+    try bytes.checkUtf8Arguments(gpa, "connection argument", .{ .binary_metadata = entries }, &.{"binary_metadata[].value"}, null);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     c.temporal_core_client_update_binary_metadata(conn.ptr, try bytes.metadata(arena_state.allocator(), entries));
 }
 
-/// Replaces the API key. Empty stops sending one.
-pub fn setApiKey(conn: Connection, api_key: []const u8) void {
+/// Replaces the API key. Empty stops sending one. Returns `error.InvalidArgument`, without
+/// reaching the core and with the key in use unchanged, when `api_key` is not valid UTF-8.
+/// Allocates nothing.
+pub fn setApiKey(conn: Connection, api_key: []const u8) error{InvalidArgument}!void {
+    if (!std.unicode.utf8ValidateSlice(api_key)) return error.InvalidArgument;
     c.temporal_core_client_update_api_key(conn.ptr, bytes.ref(api_key));
 }
 
@@ -594,12 +605,19 @@ pub const RpcFailure = struct {
     }
 };
 
-pub const CallError = error{ OutOfMemory, InvalidOptions, Canceled, RpcFailed };
+pub const CallError = error{ OutOfMemory, InvalidOptions, InvalidArgument, Canceled, RpcFailed };
 
 /// Calls `rpc` (for example "GetSystemInfo") on `service` with a serialized request and
 /// returns the serialized response, allocated with `gpa`. On `error.RpcFailed`, `failure`
 /// (if given) receives the last attempt's status. Canceling the calling task cancels the
 /// call in the core, or the wait between two attempts.
+///
+/// The core reads the method name and metadata as Rust strings without checking them, so
+/// they are checked first, once per call and before anything reaches the core:
+/// `error.InvalidArgument` when `rpc` is not valid UTF-8, `error.InvalidOptions` when a key or
+/// value of `options.metadata` or a key of `options.binary_metadata` is not (binary values
+/// may hold any bytes). `request` is protobuf bytes and is not checked. Neither error writes
+/// `failure`.
 ///
 /// `failure` is not cleared on entry, unlike the `?*?[]u8` slots of this module: it must be
 /// null when passed, and `call` never frees what it holds. It is written only when
@@ -616,6 +634,8 @@ pub fn call(
     options: CallOptions,
     failure: ?*?RpcFailure,
 ) CallError![]u8 {
+    try bytes.checkUtf8Arguments(gpa, "call argument", .{ .rpc = rpc }, &.{}, null);
+    try bytes.checkUtf8(gpa, "call option", options, &.{"binary_metadata[].value"}, null);
     const no_retry_on = options.no_retry_on orelse return conn.callOnce(gpa, io, service, rpc, request, options, failure);
     if (!options.retry) return conn.callOnce(gpa, io, service, rpc, request, options, failure);
 
@@ -881,7 +901,7 @@ test "connect to a dev server and make typed calls through raw bytes" {
 
     // Header and API key updates apply to later calls.
     try e.conn.setMetadata(testing.allocator, &.{.{ .key = "x-test", .value = "1" }});
-    e.conn.setApiKey("");
+    try e.conn.setApiKey("");
     const again = try e.conn.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", try encode(wfs.GetSystemInfoRequest{}, a), .{ .metadata = &.{.{ .key = "x-call", .value = "2" }} }, null);
     testing.allocator.free(again);
 }
@@ -1171,6 +1191,53 @@ test "a gRPC override serves the connection's calls from Zig and answers each on
     }
     try testing.expectEqual(fake.requests.load(.monotonic), fake.responses.load(.monotonic));
     try testing.expect(fake.requests.load(.monotonic) >= 6);
+}
+
+// The API key, the connection's headers, and a call's method name and metadata reached the
+// core unchecked, where it reads them as Rust strings: a byte that is not UTF-8 was undefined
+// behaviour there. setApiKey returned void, so it could not refuse one at all.
+test "connection arguments and call strings that are not UTF-8 are refused before the core" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var fake: FakeService = .{};
+    fake.override.ctx = &fake;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const conn = try connect(testing.allocator, testing.io, rt, .{
+            .target_url = "http://127.0.0.1:1",
+            .identity = "test@zig",
+            .grpc_override = &fake.override,
+        }, null);
+        defer conn.deinit();
+
+        try testing.expectError(error.InvalidArgument, conn.setApiKey("\xff"));
+        try conn.setApiKey("ключ");
+        try conn.setApiKey("");
+        try testing.expectError(error.InvalidArgument, conn.setMetadata(testing.allocator, &.{.{ .key = "x-\xff", .value = "v" }}));
+        try testing.expectError(error.InvalidArgument, conn.setMetadata(testing.allocator, &.{ .{ .key = "a", .value = "b" }, .{ .key = "x-team", .value = "caf\xc3" } }));
+        try conn.setMetadata(testing.allocator, &.{.{ .key = "x-team", .value = "café" }});
+        try testing.expectError(error.InvalidArgument, conn.setBinaryMetadata(testing.allocator, &.{.{ .key = "x-\xff-bin", .value = "v" }}));
+        try conn.setBinaryMetadata(testing.allocator, &.{.{ .key = "x-trace-bin", .value = "\xff\x00" }});
+
+        const request = try encode(wfs.GetSystemInfoRequest{}, a);
+        const before = fake.requests.load(.monotonic);
+        var failure: ?RpcFailure = null;
+        try testing.expectError(error.InvalidArgument, conn.call(testing.allocator, testing.io, .workflow, "\xff", request, .{}, &failure));
+        try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", request, .{ .metadata = &.{.{ .key = "x-call", .value = "\xfe" }} }, &failure));
+        try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", request, .{ .binary_metadata = &.{.{ .key = "x-\x80-bin", .value = "v" }} }, &failure));
+        // Also on the path that retries from Zig.
+        try testing.expectError(error.InvalidArgument, conn.call(testing.allocator, testing.io, .workflow, "Get\xc3", request, .{ .retry = true, .no_retry_on = neverStop }, &failure));
+        try testing.expectEqual(null, failure);
+        try testing.expectEqual(before, fake.requests.load(.monotonic));
+
+        // A binary value that is not UTF-8 still reaches the fake.
+        const info = try conn.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", request, .{ .binary_metadata = &.{.{ .key = "x-trace-bin", .value = "\xff\x00" }} }, null);
+        testing.allocator.free(info);
+        try testing.expectEqual(before + 1, fake.requests.load(.monotonic));
+    }
+    try testing.expectEqual(fake.requests.load(.monotonic), fake.responses.load(.monotonic));
 }
 
 test "connection options pass a gRPC override to the core" {

@@ -61,7 +61,9 @@ pub const DevServer = struct {
     server: bridge.EphemeralServer,
     namespace: []const u8,
 
-    ///
+    /// Every string, paths included, must be valid UTF-8, which sdk-core reads them as:
+    /// `start` returns `error.InvalidOptions` otherwise, logged with the field's name, before
+    /// a port is picked or a process spawned.
     pub const Options = struct {
         namespace: []const u8 = "default",
         search_attributes: []const bridge.EphemeralServer.SearchAttribute = &.{},
@@ -115,7 +117,7 @@ pub const DevServer = struct {
         const runtime = try bridge.Runtime.init(gpa, .{}, &message);
         errdefer runtime.deinit();
         const server = bridge.EphemeralServer.startDevServer(gpa, io, runtime, server_options, &message) catch |err| {
-            log.err("starting the dev server failed: {s}", .{message orelse @errorName(err)});
+            logStartFailure("starting the dev server failed: {s}", err, message);
             return err;
         };
         return .{ .runtime = runtime, .server = server, .namespace = options.namespace };
@@ -144,6 +146,8 @@ pub const TestServer = struct {
     runtime: bridge.Runtime,
     server: bridge.EphemeralServer,
 
+    /// Every string, paths included, must be valid UTF-8, as for `DevServer.Options`:
+    /// `start` returns `error.InvalidOptions` otherwise, logged with the field's name.
     pub const Options = struct {
         /// Path to a temporal-test-server binary; empty downloads one (cached).
         existing_path: []const u8 = "",
@@ -171,7 +175,7 @@ pub const TestServer = struct {
         const runtime = try bridge.Runtime.init(gpa, .{}, &message);
         errdefer runtime.deinit();
         const server = bridge.EphemeralServer.startTestServer(gpa, io, runtime, server_options, &message) catch |err| {
-            log.err("starting the time-skipping test server failed: {s}", .{message orelse @errorName(err)});
+            logStartFailure("starting the time-skipping test server failed: {s}", err, message);
             return err;
         };
         return .{ .runtime = runtime, .server = server };
@@ -209,6 +213,13 @@ fn startupTimeoutMs(comptime owner: []const u8, timeout: Io.Duration) error{Inva
         return error.InvalidOptions;
     }
     return std.math.cast(u64, @max(@divTrunc(timeout.nanoseconds, std.time.ns_per_ms), 1)) orelse std.math.maxInt(u64);
+}
+
+/// Logs a failed server start. Refused options are a warning, as `startupTimeoutMs` logs
+/// its refusal: the error return is what the caller acts on.
+fn logStartFailure(comptime format: []const u8, err: bridge.EphemeralServer.StartError, message: ?[]const u8) void {
+    const args = .{message orelse @errorName(err)};
+    if (err == error.InvalidOptions) log.warn(format, args) else log.err(format, args);
 }
 
 fn devServerOptions(options: DevServer.Options) error{InvalidOptions}!bridge.EphemeralServer.DevServerOptions {
@@ -347,7 +358,7 @@ fn serviceCallLogged(client: *client_mod.Client, service: bridge.Connection.Serv
             log.err("{s} {s} failed: {s} (gRPC status {d})", .{ @tagName(service), method, f.message, f.status_code });
             return error.RpcFailed;
         },
-        error.InvalidOptions => return error.RpcFailed,
+        error.InvalidOptions, error.InvalidArgument => return error.RpcFailed,
         else => |e| return e,
     };
     defer client.gpa.free(bytes);
@@ -431,7 +442,8 @@ pub const WorkflowEnvironment = struct {
         /// `.extra_args = &DevServer.standalone_activity_args` or
         /// `.cli_version = DevServer.nexus_context_cli_version`. The environment registers
         /// `custom_search_attributes` as well as `dev_server.search_attributes`, which must not
-        /// repeat their names. Borrowed: its strings and slices must outlive the environment.
+        /// repeat their names. Its strings must be valid UTF-8 (see `DevServer.Options`).
+        /// Borrowed: its strings and slices must outlive the environment.
         /// `startTimeSkippingWithOptions` returns `error.InvalidOptions` unless every field has
         /// its default.
         dev_server: DevServer.Options = .{},
@@ -1860,8 +1872,9 @@ pub const WorkflowReplayer = struct {
     /// The workflow ID replayed workflows see in `ctx.info().workflow_id` when a call doesn't
     /// name one. A history doesn't record its own workflow ID, so set this to the original
     /// run's ID when the workflow's commands depend on it (a child or activity ID derived
-    /// from it, for example), or replay fails with `error.Nondeterminism`. Borrowed: it must
-    /// outlive every replay call.
+    /// from it, for example), or replay fails with `error.Nondeterminism`. An ID that is not
+    /// valid UTF-8, which sdk-core cannot take, fails the replay with `error.ReplayFailed`
+    /// before it reaches the core. Borrowed: it must outlive every replay call.
     workflow_id: []const u8 = "replay",
     options: Options = .{},
 
@@ -5784,6 +5797,30 @@ test "worker deployment: a pinned run stays on its version across a rollout, an 
     var missing = try c.workerDeployment("no-such-deployment");
     defer missing.deinit();
     try testing.expectError(error.NotFound, missing.describe(a));
+}
+
+// The workflow ID of a replay reached sdk-core unchecked, where it is read as a Rust string:
+// a byte that is not UTF-8 was undefined behaviour in the core instead of a failed replay.
+test "WorkflowReplayer fails a replay whose workflow ID is not UTF-8 and replays the next history" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+    const hello = try history_mod.fromJson(a, hello_history);
+    const results = try r.replayHistories(a, &[_]history_mod.WorkflowHistory{
+        .{ .workflow_id = "hello-\xff", .history = hello },
+        .{ .workflow_id = "hello-é", .history = hello },
+    });
+    try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, error.ReplayFailed), results[0].err);
+    try testing.expectEqualStrings("pushing the history for replay failed: replay push argument workflow_id is not valid UTF-8", results[0].message);
+    try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), results[1].err);
+
+    r.workflow_id = "\xfe";
+    try testing.expectError(error.ReplayFailed, r.replayHistoryJson(hello_history));
+    r.workflow_id = "hello";
+    try r.replayHistoryJson(hello_history);
 }
 
 test "WorkflowReplayer replays a batch of histories through one worker and reports each outcome" {
@@ -12994,6 +13031,14 @@ test "a server's startup timeout reaches the bridge options unchanged" {
     try testing.expectError(error.InvalidOptions, testServerOptions(.{ .startup_timeout = .zero }));
     try testing.expectError(error.InvalidOptions, devServerOptions(.{ .startup_timeout = .fromMilliseconds(-1) }));
     try testing.expectError(error.InvalidOptions, testServerOptions(.{ .startup_timeout = .fromSeconds(-5) }));
+}
+
+// sdk-core reads the servers' option strings as Rust strings without checking them, so a byte
+// that is not UTF-8 was undefined behaviour in the core instead of an error here.
+test "DevServer and TestServer refuse an option string that is not UTF-8 before any server starts" {
+    testing.log_level = .err;
+    try testing.expectError(error.InvalidOptions, DevServer.start(testing.allocator, testing.io, .{ .namespace = "\xff" }));
+    try testing.expectError(error.InvalidOptions, TestServer.start(testing.allocator, testing.io, .{ .port = 1, .existing_path = "/nonexistent/\xff" }));
 }
 
 test "a zero startup timeout is refused before any server starts" {
