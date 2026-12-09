@@ -9,8 +9,11 @@
 //! the Web UI's origin, which a browser needs CORS headers for. Point the CLI at it with
 //! `temporal workflow show -w codecserver_workflowID --codec-endpoint http://localhost:8081/{namespace}`.
 //!
-//! The server doesn't check who is asking: put it behind a proxy that authenticates callers
-//! where the payloads are sensitive.
+//! The server doesn't check who is asking: it has no per-namespace JWT check. Verifying RS256
+//! tokens against a JWKS needs JWK parsing, RSA signature verification and key caching, which
+//! the SDK does not offer and a sample should not implement. Where the payloads are
+//! sensitive, run the server behind an authenticating proxy that checks the caller's token
+//! and namespace before forwarding.
 
 const std = @import("std");
 const temporal = @import("temporal");

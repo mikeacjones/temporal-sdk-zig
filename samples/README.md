@@ -62,3 +62,9 @@ A direction does not pair when the two programs differ: a workflow, activity, si
 | [timer](timer) | timer | both | The Go programs use workflow type `SampleTimerWorkflow`; the Zig port uses `Timer`. |
 | [updatabletimer](updatabletimer) | updatabletimer | Go starter with Zig worker | The Go starter only starts workflow `Workflow` and exits; the wake-up time is changed by the separate Go `updater` program, while the Zig starter queries, signals and waits for the workflow itself. |
 | [update](update) | update | Zig starter with Go worker | The Go update validator rejects a negative addend with the message `addend must be non-negative (-1)`; the Zig starter expects the Zig validator's `NegativeAddend`. |
+
+## Samples that leave out part of their samples-go sample
+
+| Sample | Left out | Reason |
+|--------|----------|--------|
+| [codec-server](codec-server) | The optional per-namespace OIDC check (`--provider` and `--audience` in samples-go `codec-server/codec-server/main.go`), which verifies the caller's JWT and its roles for the namespace before encoding or decoding. | Verifying RS256 tokens against a JWKS needs JWK parsing, RSA signature verification and key caching, which the SDK does not offer and a sample should not implement. The Zig server performs no authentication; to get the check, run it behind an authenticating proxy. |
