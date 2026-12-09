@@ -20,6 +20,11 @@ const verified_test_server_version = "v1.41.1";
 /// tools/samples_runner.zig run, as `build_options.server_image`.
 const server_image = "temporalio/server:1.32.2";
 
+/// The address the API reference (`zig build docs`) is published at, by the owner's GitHub
+/// Pages workflow. docs/concepts.md's links to declarations start with it, and
+/// `zig build docs-check` checks their fragments against `zig build api`'s list.
+const docs_url = "https://mikeacjones.github.io/temporal-sdk-zig/";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -110,6 +115,7 @@ pub fn build(b: *std.Build) void {
     temporal.addImport("core_c", core_c);
     temporal.addOptions("build_options", build_options);
     linkCoreLib(temporal, target, core.lib);
+    const docs = addDocsSteps(b, target, protobuf_dep.module("protobuf"), core_c, build_options);
 
     // zig build core: build only the Rust core library
     const core_step = b.step("core", "Build the sdk-core C bridge static library");
@@ -230,6 +236,7 @@ pub fn build(b: *std.Build) void {
         .core_c = core_c,
         .build_options = build_options,
         .core = core,
+        .docs = docs,
         .test_step = test_step,
         .test_filters = test_filters,
         .forwarded = forwarded,
@@ -557,6 +564,40 @@ fn addOpenTelemetry(
     return runTests(b, tests, in.hang_report);
 }
 
+// zig build docs
+/// Adds the `docs` step, which installs Zig's autodoc for the temporal module under
+/// zig-out/docs, and returns the emitted directory, which `check docs output` reads too. The
+/// docs compile has a module of its own, not `temporal`, which linkCoreLib has given the core
+/// library: emitting docs needs only the sources and the header, so the step runs no cargo, in
+/// a checkout and in a fetched package alike. Nothing asks for the object's binary, so the
+/// compile emits none.
+fn addDocsSteps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    protobuf_module: *std.Build.Module,
+    core_c: *std.Build.Module,
+    build_options: *std.Build.Step.Options,
+) std.Build.LazyPath {
+    const docs_module = b.createModule(.{
+        .root_source_file = b.path("src/temporal.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "protobuf", .module = protobuf_module },
+            .{ .name = "core_c", .module = core_c },
+        },
+    });
+    docs_module.addOptions("build_options", build_options);
+    // Autodoc shows the object's name as the module's, and uses it as the top directory of
+    // sources.tar and in every declaration's URL fragment (#temporal.workflow.Context).
+    const object = b.addObject(.{ .name = "temporal", .root_module = docs_module });
+    const emitted = object.getEmittedDocs();
+    const install = b.addInstallDirectory(.{ .source_dir = emitted, .install_dir = .prefix, .install_subdir = "docs" });
+    b.step("docs", "Install the API reference (Zig autodoc) for the temporal module under zig-out/docs").dependOn(&install.step);
+    return emitted;
+}
+
 /// The files under examples/readme whose regions README.md copies, in a fixed order.
 const readme_example_files = [_][]const u8{
     "examples/readme/quickstart.zig",
@@ -571,9 +612,14 @@ const readme_example_files = [_][]const u8{
     "examples/readme/tracing.zig",
 };
 
-/// README.md's code blocks are copies of regions in examples/readme, which `test` compiles and
-/// runs; `readme-check` fails when a copy differs, and `readme` rewrites the copies. A fetched
-/// package has no examples/, so these steps exist only in a checkout.
+/// The files under examples/readme whose regions docs/concepts.md copies. Not in
+/// readme_example_files, or README.md's run would report their regions as unused.
+const concepts_example_files = [_][]const u8{"examples/readme/concepts.zig"};
+
+/// The code blocks of README.md and docs/concepts.md are copies of regions in examples/readme,
+/// which `test` compiles and runs; `readme-check` fails when a copy differs, and `readme`
+/// rewrites the copies. A fetched package has no examples/, so these steps exist only in a
+/// checkout.
 fn addReadmeSteps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -595,7 +641,11 @@ fn addReadmeSteps(
         .filters = test_filters,
         .test_runner = testRunner(b),
     });
-    test_step.dependOn(&runTests(b, examples, hang_report).step);
+    const examples_run = runTests(b, examples, hang_report);
+    // The examples open files by paths relative to the build root (concepts.zig), and the build
+    // runner otherwise passes on the directory `zig build` was started from.
+    examples_run.setCwd(b.path("."));
+    test_step.dependOn(&examples_run.step);
 
     const tool_module = b.createModule(.{
         .root_source_file = b.path("tools/readme_examples.zig"),
@@ -607,18 +657,25 @@ fn addReadmeSteps(
     const tool = b.addExecutable(.{ .name = "readme-tool", .root_module = tool_module });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "readme-examples-tool", .root_module = tool_module, .filters = test_filters })).step);
 
-    inline for (.{ .{ "readme-check", "check", "Check that README.md's code blocks equal their regions in examples/readme, PARITY.md's feature table, and the default test server release README.md names" }, .{ "readme", "update", "Rewrite README.md's code blocks from their regions in examples/readme" } }) |s| {
-        const run = b.addRunArtifact(tool);
-        run.addArg(s[1]);
-        run.addDirectoryArg(b.path("."));
-        run.addArg("README.md");
-        run.addArgs(&readme_example_files);
-        // The tool reads the files itself, by path, so the run must not be cached.
-        run.has_side_effects = true;
+    inline for (.{ .{ "readme-check", "check", "Check that the code blocks of README.md and docs/concepts.md equal their regions in examples/readme, PARITY.md's feature table, and the default test server release README.md names" }, .{ "readme", "update", "Rewrite the code blocks of README.md and docs/concepts.md from their regions in examples/readme" } }) |s| {
         const step = b.step(s[0], s[2]);
-        step.dependOn(&run.step);
+        // One run per document, each given only the files its regions are in, so that each
+        // reports the regions it does not use.
+        for ([_]struct { []const u8, []const []const u8 }{
+            .{ "README.md", &readme_example_files },
+            .{ "docs/concepts.md", &concepts_example_files },
+        }) |doc| {
+            const run = b.addRunArtifact(tool);
+            run.addArg(s[1]);
+            run.addDirectoryArg(b.path("."));
+            run.addArg(doc[0]);
+            run.addArgs(doc[1]);
+            // The tool reads the files itself, by path, so the run must not be cached.
+            run.has_side_effects = true;
+            step.dependOn(&run.step);
+            if (std.mem.eql(u8, s[1], "check")) test_step.dependOn(&run.step);
+        }
         if (std.mem.eql(u8, s[1], "check")) {
-            test_step.dependOn(&run.step);
             // PARITY.md's feature table links README.md's sections, so the same check covers it,
             // as it covers the test server release README.md names as the default, which must be
             // `verified_test_server_version`. Only readme-check runs these (CI does), as they
@@ -649,6 +706,8 @@ const CheckInputs = struct {
     core_c: *std.Build.Module,
     build_options: *std.Build.Step.Options,
     core: Core,
+    /// What zig build docs installs: the docs object's getEmittedDocs().
+    docs: std.Build.LazyPath,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     /// The core options of this build, which a nested build repeats to link the same core.
@@ -851,6 +910,29 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
 
         break :api .{ lister, options };
     };
+
+    // zig build docs-check
+    {
+        const tool = checkTool(b, "docs-check", "tools/checks/docs_check.zig");
+        in.test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "docs-check-tool", .root_module = tool.root_module, .filters = in.test_filters })).step);
+        // The same emitted directory that zig build docs installs, read in the cache, so test
+        // and docs-check never write to zig-out/docs.
+        const output = addCheckCase(b, in.test_step, tool, "docs output", 0);
+        output.addArg("output");
+        output.addDirectoryArg(in.docs);
+        // The guide's declaration links are checked against the public names; this run's
+        // stdout is captured, unlike the api step's passthru run.
+        const api_list = b.addRunArtifact(api_lister).captureStdOut(.{});
+        const guide = addCheckCase(b, in.test_step, tool, "docs guide", 0);
+        guide.addArg("guide");
+        guide.addDirectoryArg(b.path("."));
+        guide.addArgs(&.{ "docs/concepts.md", "README.md" });
+        guide.addFileArg(api_list);
+        guide.addArg(docs_url);
+        const step = b.step("docs-check", "Check that zig build docs emits index.html and sources.tar for the temporal module, and docs/concepts.md's links");
+        step.dependOn(&output.step);
+        step.dependOn(&guide.step);
+    }
 
     // zig build api-diff
     {
