@@ -96,10 +96,11 @@ test "workflow, activity, and core metrics are scraped from the Prometheus expor
     var server = try testing_mod.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
     // The core's Prometheus exporter doesn't report the port it bound, so it is given one that
-    // is reserved until it binds it (see reserveLoopbackPort).
-    const port = try bridge.EphemeralServer.reserveLoopbackPort();
+    // is reserved and held until it has bound it (see reserveLoopbackPort).
+    const reserved = try bridge.EphemeralServer.reserveLoopbackPort();
+    defer reserved.release();
     var addr_buf: [32]u8 = undefined;
-    const bind_address = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
+    const bind_address = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{reserved.port});
     var options = server.clientOptions();
     options.metrics = .{
         .exporter = .{ .prometheus = .{ .bind_address = bind_address } },
