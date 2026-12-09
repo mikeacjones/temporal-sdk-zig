@@ -3740,6 +3740,9 @@ const SessionHost = struct {
 
     fn availableSlots(ptr: ?*anyopaque) ?usize {
         const h = fromPtr(ptr);
+        // An unlimited host has no free-slot count; sdk-core adds the count to its own
+        // unchecked, so reporting about `maxInt(usize)` would wrap its metric.
+        if (h.max_sessions == std.math.maxInt(usize)) return null;
         h.lockSlots();
         defer h.slots_mutex.unlock();
         return h.max_sessions -| (h.creation_permits +| h.recreated);
@@ -4347,6 +4350,19 @@ test "a session host grants creation slots only while recreated sessions leave r
     try testing.expectEqual(1, available(supplier.ptr));
     _ = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
     try testing.expectEqual(0, available(supplier.ptr));
+}
+
+test "a session host with no session limit reports no free-slot count" {
+    var host: SessionHost = .{ .gpa = testing.allocator, .io = testing.io, .max_sessions = std.math.maxInt(usize), .creation_queue = &.{}, .host_queue = &.{}, .host_name = &.{} };
+    defer host.open.deinit(testing.allocator);
+    const supplier = host.slotSupplier();
+    const ctx: SlotReserveContext = .{ .slot_type = .activity, .task_queue = "q__temporal_sessions", .worker_identity = "w", .worker_build_id = "", .is_sticky = false };
+    const available = supplier.vtable.availableSlots.?;
+
+    try testing.expectEqual(null, available(supplier.ptr));
+    const permit = supplier.vtable.tryReserve(supplier.ptr, ctx).?;
+    try testing.expectEqual(null, available(supplier.ptr));
+    supplier.vtable.release(supplier.ptr, permit, null);
 }
 
 test "session slot counts saturate instead of overflowing" {
