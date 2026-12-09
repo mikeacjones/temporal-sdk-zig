@@ -4855,9 +4855,9 @@ pub const CancelError = error{
     /// The server refused; logged with its reason.
     RpcFailed,
     /// No such workflow, no run of it with the given `run_id`, or its latest run is open and
-    /// it isn't the chain `first_execution_run_id` names. A run that has already closed is
-    /// not `NotFound`, whatever `first_execution_run_id` is: the call succeeds and changes
-    /// nothing.
+    /// it isn't the chain `first_execution_run_id` names. Once the workflow's latest run has
+    /// closed, a wrong `first_execution_run_id` is not `NotFound`: the call succeeds and
+    /// changes nothing.
     NotFound,
     InvalidResponse,
     CodecFailed,
