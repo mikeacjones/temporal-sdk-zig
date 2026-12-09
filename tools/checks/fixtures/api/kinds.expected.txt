@@ -1,0 +1,78 @@
+fixture.@"odd.name"	decl
+fixture.Any	decl
+fixture.Box	decl
+fixture.BoxOfMode	decl
+fixture.BoxOfMode.Item	generic
+fixture.BoxOfMode.Item.@"not ready"	enum_value
+fixture.BoxOfMode.Item.ready	enum_value
+fixture.BoxOfMode.get	generic
+fixture.BoxOfMode.value	field
+fixture.Choice	decl
+fixture.Choice.mode	field
+fixture.Choice.number	field
+fixture.Cycle	decl
+fixture.Cycle.Child	decl
+fixture.Cycle.Child.Parent	decl
+fixture.Cycle.Self	decl
+fixture.Cycle.next	field
+fixture.Empty	decl
+fixture.Errors	decl
+fixture.Errors.@"bad state"	error_member
+fixture.Errors.BadInput	error_member
+fixture.Handle	decl
+fixture.Handle.Id	decl
+fixture.Merged	decl
+fixture.Merged.@"bad state"	error_member
+fixture.Merged.BadInput	error_member
+fixture.Merged.Other	error_member
+fixture.MergedAlias	decl
+fixture.MergedAlias.@"bad state"	error_member
+fixture.MergedAlias.BadInput	error_member
+fixture.MergedAlias.Other	error_member
+fixture.Mode	decl
+fixture.Mode.@"not ready"	enum_value
+fixture.Mode.ready	enum_value
+fixture.Options	decl
+fixture.Options.@"odd field"	field
+fixture.Options.default	decl
+fixture.Options.mode	field
+fixture.Tuple	decl
+fixture.Tuple.@"0"	field
+fixture.Uri	decl
+fixture.Uri.Component	decl
+fixture.Uri.Format	decl
+fixture.Uri.ParseError	decl
+fixture.Uri.ResolveInPlaceError	decl
+fixture.Uri.fmt	decl
+fixture.Uri.format	decl
+fixture.Uri.fragment	field
+fixture.Uri.getHost	decl
+fixture.Uri.getHostAlloc	decl
+fixture.Uri.host	field
+fixture.Uri.parse	decl
+fixture.Uri.parseAfterScheme	decl
+fixture.Uri.password	field
+fixture.Uri.path	field
+fixture.Uri.percentDecodeBackwards	decl
+fixture.Uri.percentDecodeInPlace	decl
+fixture.Uri.port	field
+fixture.Uri.query	field
+fixture.Uri.resolveInPlace	decl
+fixture.Uri.scheme	field
+fixture.Uri.user	field
+fixture.Uri.writeToStream	decl
+fixture.counter	decl
+fixture.error_value	decl
+fixture.fallible	decl
+fixture.generated	decl
+fixture.generated_alias	decl
+fixture.instance	decl
+fixture.nested	decl
+fixture.nested.Errors	decl
+fixture.nested.Errors.@"bad state"	error_member
+fixture.nested.Errors.BadInput	error_member
+fixture.nested.Options	decl
+fixture.nested.Options.@"odd field"	field
+fixture.nested.Options.default	decl
+fixture.nested.Options.mode	field
+fixture.typeFactory	decl

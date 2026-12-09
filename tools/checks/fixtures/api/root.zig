@@ -58,3 +58,17 @@ const std = @import("std");
 
 /// A std type with declarations that evaluate to @compileError (getHost, getHostAlloc).
 pub const Uri = std.Uri;
+
+/// A type a generic function returns: autodoc cannot open the declarations inside it.
+pub fn Box(comptime T: type) type {
+    return struct {
+        value: T,
+
+        pub const Item = T;
+
+        pub fn get(box: @This()) T {
+            return box.value;
+        }
+    };
+}
+pub const BoxOfMode = Box(Mode);

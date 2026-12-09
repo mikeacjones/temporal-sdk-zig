@@ -1,5 +1,12 @@
 fixture.@"odd.name"
 fixture.Any
+fixture.Box
+fixture.BoxOfMode
+fixture.BoxOfMode.Item
+fixture.BoxOfMode.Item.@"not ready"
+fixture.BoxOfMode.Item.ready
+fixture.BoxOfMode.get
+fixture.BoxOfMode.value
 fixture.Choice
 fixture.Choice.mode
 fixture.Choice.number

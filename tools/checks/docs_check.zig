@@ -10,12 +10,17 @@
 //! `guide` reads its paths relative to the root. It checks that the guide has the sections
 //! `## The deterministic workflow Io`, `## Errors and failures` and `## Memory ownership`, each
 //! with at least one declaration link (a Markdown link whose target starts with `<docs url>#`);
-//! that every declaration link's fragment is a name in the api list (the stdout of
-//! `zig build api`, one name per line); that the guide has no `<!-- example: unchecked -->`
+//! that every declaration link's fragment is a name the api list (the stdout of
+//! `zig build api -- --kinds`, `<name>\t<kind>` per line) marks `decl`; that the guide has no `<!-- example: unchecked -->`
 //! marker, so readme-check compiles every Zig block in it; that the guide links README.md's
 //! section `#coming-from-another-temporal-sdk`; and that README.md has that section, links it
 //! before its `## Contents` line, and links docs/concepts.md. Lines inside fenced code blocks
 //! are not read for headings or links.
+//!
+//! Only `decl` names have a page in the API reference: Zig 0.17.1 autodoc opens neither
+//! struct or union fields, enum values, error-set members, nor declarations inside a type
+//! that a generic function returns, so a link to one of those lands on a page that says the
+//! name is not found. Each of those kinds is reported with what to link instead.
 //!
 //! Every problem is one stderr line, `docs-check: <path>:<line>: ...`, and all of them are
 //! listed before the tool exits 1. Exit 0: nothing found; 1: a problem found or an input
@@ -41,6 +46,9 @@ const sources_root = "temporal/temporal.zig";
 const read_limit: Io.Limit = .limited(16 * 1024 * 1024);
 
 const Problems = std.ArrayList([]const u8);
+
+/// What a name in `api-list --kinds` is. Only `decl` has a page in the API reference.
+pub const Kind = enum { decl, field, enum_value, error_member, generic };
 
 /// Checks the docs directory `dir`, named `dir_name` in the problems.
 pub fn checkOutput(arena: Allocator, io: Io, dir: Io.Dir, dir_name: []const u8, problems: *Problems) Allocator.Error!void {
@@ -91,16 +99,28 @@ pub const GuideInputs = struct {
     guide: []const u8,
     readme_path: []const u8,
     readme: []const u8,
-    /// `zig build api`'s output: one public name per line.
+    /// `api-list --kinds`' output: `<name>\t<kind>` per line.
     api_list: []const u8,
     docs_url: []const u8,
 };
 
 /// Checks the guide and README.md's links to and from it; appends one line per problem.
 pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Allocator.Error!void {
-    var names: std.StringHashMapUnmanaged(void) = .empty;
-    var api_lines = std.mem.tokenizeAny(u8, in.api_list, "\r\n");
-    while (api_lines.next()) |name| try names.put(arena, name, {});
+    var names: std.StringHashMapUnmanaged(Kind) = .empty;
+    var api_lines = std.mem.splitScalar(u8, in.api_list, '\n');
+    var api_line_number: usize = 0;
+    while (api_lines.next()) |raw| {
+        api_line_number += 1;
+        const text = std.mem.trimEnd(u8, raw, "\r");
+        if (text.len == 0) continue;
+        const name, const kind_word = std.mem.cutScalar(u8, text, '\t') orelse .{ "", "" };
+        const kind = std.meta.stringToEnum(Kind, kind_word);
+        if (name.len == 0 or kind == null) {
+            try problems.append(arena, try std.fmt.allocPrint(arena, "api list: line {d}: expected <name>\\t<kind> as api-list --kinds prints it", .{api_line_number}));
+            continue;
+        }
+        try names.put(arena, name, kind.?);
+    }
 
     const prefix = try std.fmt.allocPrint(arena, "{s}#", .{in.docs_url});
     var seen: [sections.len]?usize = @splat(null);
@@ -128,8 +148,17 @@ pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Alloca
             if (!std.mem.startsWith(u8, target, prefix)) continue;
             if (current) |i| linked[i] = true;
             const fragment = target[prefix.len..];
-            if (!names.contains(fragment))
+            const what: []const u8 = switch (names.get(fragment) orelse {
                 try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: links {s}, which is not a public name in zig build api's list; link a declaration it lists (nothing below temporal.proto)", .{ in.guide_path, line.number, fragment }));
+                continue;
+            }) {
+                .decl => continue,
+                .field => "a struct or union field; the API reference has no page for a field, so link the type that declares it",
+                .enum_value => "an enum value; the API reference has no page for an enum value, so link the enum",
+                .error_member => "a member of an error set; the API reference has no page for an error, so link the error set",
+                .generic => "a declaration inside a type that a generic function returns; the API reference cannot open it, so link the declaration that names the type",
+            };
+            try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: links {s}, {s}", .{ in.guide_path, line.number, fragment, what }));
         }
     }
     for (sections, seen, linked) |heading, maybe_line, has_link| {
@@ -320,22 +349,31 @@ const good_readme =
     \\## Coming from another Temporal SDK
     \\
 ;
-const good_list =
-    \\temporal.client.Client
-    \\temporal.client.Client.deinit
-    \\temporal.failure.chain
-    \\temporal.workflow.Context
-    \\
-;
+const good_list = "temporal.client.Client\tdecl\n" ++
+    "temporal.client.Client.deinit\tdecl\n" ++
+    "temporal.client.Options\tdecl\n" ++
+    "temporal.client.Options.namespace\tfield\n" ++
+    "temporal.common.Priority\tdecl\n" ++
+    "temporal.common.Priority.high\tenum_value\n" ++
+    "temporal.failure.chain\tdecl\n" ++
+    "temporal.failure.Error\tdecl\n" ++
+    "temporal.failure.Error.Canceled\terror_member\n" ++
+    "temporal.metrics.Counter\tdecl\n" ++
+    "temporal.metrics.Counter.deinit\tgeneric\n" ++
+    "temporal.workflow.Context\tdecl\n";
 
 fn guideProblems(arena: *std.heap.ArenaAllocator, guide: []const u8, readme: []const u8) ![]const []const u8 {
+    return guideProblemsWithList(arena, guide, readme, good_list);
+}
+
+fn guideProblemsWithList(arena: *std.heap.ArenaAllocator, guide: []const u8, readme: []const u8, api_list: []const u8) ![]const []const u8 {
     var problems: Problems = .empty;
     try checkGuide(arena.allocator(), .{
         .guide_path = "docs/concepts.md",
         .guide = guide,
         .readme_path = "README.md",
         .readme = readme,
-        .api_list = good_list,
+        .api_list = api_list,
         .docs_url = test_url,
     }, &problems);
     return problems.items;
@@ -387,6 +425,65 @@ test "guide: a link to a name the api list lacks is reported" {
     defer arena.deinit();
     const guide = try replace(&arena, good_guide, "#temporal.workflow.Context", "#temporal.workflow.Contexts");
     try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:7: links temporal.workflow.Contexts, which is not a public name");
+}
+
+test "guide: a link to a struct field is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const guide = try replace(&arena, good_guide, "#temporal.workflow.Context", "#temporal.client.Options.namespace");
+    try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:7: links temporal.client.Options.namespace, a struct or union field; the API reference has no page for a field, so link the type that declares it");
+}
+
+test "guide: a link to an enum value is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const guide = try replace(&arena, good_guide, "#temporal.workflow.Context", "#temporal.common.Priority.high");
+    try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:7: links temporal.common.Priority.high, an enum value; the API reference has no page for an enum value, so link the enum");
+}
+
+test "guide: a link to an error-set member is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const guide = try replace(&arena, good_guide, "#temporal.failure.chain", "#temporal.failure.Error.Canceled");
+    try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:11: links temporal.failure.Error.Canceled, a member of an error set; the API reference has no page for an error, so link the error set");
+}
+
+test "guide: a link to a declaration inside a generic-function type is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const guide = try replace(&arena, good_guide, "#temporal.client.Client.deinit", "#temporal.metrics.Counter.deinit");
+    try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:15: links temporal.metrics.Counter.deinit, a declaration inside a type that a generic function returns; the API reference cannot open it, so link the declaration that names the type");
+}
+
+test "guide: a link to the declaration that names a generic-function type passes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const guide = try replace(&arena, good_guide, "#temporal.client.Client.deinit", "#temporal.metrics.Counter");
+    try testing.expectEqual(0, (try guideProblems(&arena, guide, good_readme)).len);
+}
+
+test "guide: a malformed api list line is reported and ignored" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The old list format, a name without its kind, and an unknown kind word.
+    const list = try std.fmt.allocPrint(arena.allocator(), "{s}temporal.other\ntemporal.thing\tmethod\n", .{good_list});
+    const problems = try guideProblemsWithList(&arena, good_guide, good_readme, list);
+    if (problems.len != 2) {
+        for (problems) |p| std.debug.print("problem: {s}\n", .{p});
+        return error.TestExpectedProblem;
+    }
+    try testing.expectEqualStrings("api list: line 13: expected <name>\\t<kind> as api-list --kinds prints it", problems[0]);
+    try testing.expectEqualStrings("api list: line 14: expected <name>\\t<kind> as api-list --kinds prints it", problems[1]);
+}
+
+test "guide: a link to a name on a malformed api list line is reported as unknown" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = "temporal.client.Client\tdecl\ntemporal.client.Client.deinit\tdecl\ntemporal.failure.chain\tdecl\ntemporal.workflow.Context\n";
+    const problems = try guideProblemsWithList(&arena, good_guide, good_readme, list);
+    try testing.expectEqual(2, problems.len);
+    try testing.expectEqualStrings("api list: line 4: expected <name>\\t<kind> as api-list --kinds prints it", problems[0]);
+    try testing.expect(std.mem.find(u8, problems[1], "docs/concepts.md:7: links temporal.workflow.Context, which is not a public name") != null);
 }
 
 test "guide: the unchecked marker is reported" {
