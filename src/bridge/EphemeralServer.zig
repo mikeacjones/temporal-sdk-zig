@@ -1843,33 +1843,90 @@ test "a port held for the dev server passes the server's bind while a copy of th
                 try testing.expect(try localPort(fd.*) != picked.port);
             }
         }
-        {
-            const target = clientAddress(address);
-            const listener = switch (bindLocal(target, 0, false)) {
-                .bound => |fd| fd,
-                .failed => |err| {
-                    std.debug.print("binding the connect target failed: {t}\n", .{err});
-                    return error.TestUnexpectedResult;
-                },
-            };
-            defer _ = std.c.close(listener);
-            try testing.expectEqual(0, std.c.listen(listener, tries));
-            const target_port = try localPort(listener);
-            var fds: [tries]c_int = @splat(-1);
-            defer for (fds) |fd| if (fd >= 0) {
-                _ = std.c.close(fd);
-            };
-            for (&fds) |*fd| {
-                fd.* = switch (connectLocal(target, target_port)) {
-                    .connected => |connected| connected,
-                    .failed => |err| {
-                        std.debug.print("a connect failed: {t}\n", .{err});
-                        return error.TestUnexpectedResult;
-                    },
-                };
-                try testing.expect(try localPort(fd.*) != picked.port);
-            }
-        }
+        const target_port = try connectAutobinds(clientAddress(address), tries, picked.port);
+        // With the clients and the listener closed, the connections leave nothing on
+        // target_port that refuses a server's SO_REUSEADDR bind of it on [::]. Were they left
+        // closing, a later port-0 pick that does not see them (an AF_INET 0.0.0.0 pick and a
+        // ::1 connection) could land on the port and fail the server's bind.
+        try testing.expectEqual(std.c.E.SUCCESS, devServerListenError(.ip6_any, target_port));
+    }
+}
+
+/// Makes `tries` connections to a listener on `target`, port 0 and without SO_REUSEADDR,
+/// expecting the local port each connect autobinds not to be `avoid` and each to be a port of
+/// its own, then resets the connections and closes the clients and the listener. The
+/// listener's port.
+fn connectAutobinds(target: LocalAddress, comptime tries: usize, avoid: u16) !u16 {
+    const listener = switch (bindLocal(target, 0, false)) {
+        .bound => |fd| fd,
+        .failed => |err| {
+            std.debug.print("binding the connect target failed: {t}\n", .{err});
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer _ = std.c.close(listener);
+    try testing.expectEqual(0, std.c.listen(listener, tries));
+    const target_port = try localPort(listener);
+    var fds: [tries]c_int = @splat(-1);
+    defer for (fds) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+    // The accepted ends, closed before the clients (defers run in reverse). Each has SO_LINGER
+    // 0, so its close is a reset, not an orderly close: an orderly close would leave it in
+    // FIN_WAIT2 or TIME_WAIT on the listener's port for a minute, and a few hundred of those
+    // refuse a server's SO_REUSEADDR bind of that port, since the listener they came from has
+    // no SO_REUSEADDR. A reset leaves nothing, as closing the listener with the connections
+    // still queued did.
+    var accepted: [tries]c_int = @splat(-1);
+    defer for (accepted) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+    const abort: std.c.linger = .{ .onoff = 1, .linger = 0 };
+    for (&fds, &accepted) |*fd, *server_end| {
+        fd.* = switch (connectLocal(target, target_port)) {
+            .connected => |connected| connected,
+            .failed => |err| {
+                std.debug.print("a connect failed: {t}\n", .{err});
+                return error.TestUnexpectedResult;
+            },
+        };
+        try testing.expect(try localPort(fd.*) != avoid);
+        // Each connection is taken off the accept queue, whose length the kernel caps at
+        // net.core.somaxconn (128 on some hosts): left there, the connects after that many
+        // wait out their SYN retries and fail. Both ends stay open until after the loop: a
+        // client whose connection is reset gives up its autobound port, even with its fd
+        // open, and the next connect could then be given the same one.
+        server_end.* = std.c.accept4(listener, null, null, std.c.SOCK.CLOEXEC);
+        try testing.expect(server_end.* >= 0);
+        try testing.expectEqual(0, std.c.setsockopt(server_end.*, std.c.SOL.SOCKET, std.c.SO.LINGER, &abort, @sizeOf(std.c.linger)));
+    }
+    // Every connect was given a port of its own, and still holds it: getsockname still names
+    // a port the kernel has given up, so the hold is checked with a bind.
+    var ports: [tries]u16 = undefined;
+    for (fds, &ports) |fd, *port| {
+        port.* = try localPort(fd);
+        try testing.expectEqual(std.c.E.ADDRINUSE, bindError(target, port.*));
+    }
+    std.mem.sortUnstable(u16, &ports, {}, std.sort.asc(u16));
+    for (ports[0 .. tries - 1], ports[1..]) |lower, higher| try testing.expect(lower < higher);
+    return target_port;
+}
+
+test "the dev-server port-hold test leaves no port that a server's SO_REUSEADDR bind on [::] is refused" {
+    // Part (c) of the test above connects a few hundred times to one loopback port. Were those
+    // connections left closing (FIN_WAIT2 or TIME_WAIT) on that port, they would refuse a
+    // server's SO_REUSEADDR bind of it on [::] for a minute, and a later port-0 pick that does
+    // not see them (an AF_INET 0.0.0.0 pick and a ::1 connection) could land on the port and
+    // fail the server's bind, as part (a) did now and then when the test was run again. This
+    // makes the same connections and checks their port, so it needs no other test to run first.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]LocalAddress{ .{ .ip4 = 0x7f00_0001 }, .ip6_loopback }) |target| {
+        errdefer std.debug.print("connect target {any}\n", .{target});
+        const usable = bindError(target, 0);
+        if (target == .ip6 and (usable == .ADDRNOTAVAIL or ip6Refused(usable))) continue;
+        try testing.expectEqual(std.c.E.SUCCESS, usable);
+        const port = try connectAutobinds(target, 200, 0);
+        try testing.expectEqual(std.c.E.SUCCESS, devServerListenError(.ip6_any, port));
     }
 }
 
