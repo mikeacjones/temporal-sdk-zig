@@ -361,7 +361,7 @@ pub fn stopChain(client: *temporal.client.Client, workflow_id: []const u8, first
         .run_id = requester_run_id,
     } } }};
     // Only the chain of runs that began with `first_run_id`: if the workflow ID has since
-    // started a new chain, the call returns error.NotFound and changes nothing.
+    // started a new chain, the call changes nothing (error.NotFound while that chain is open).
     if (force) {
         try client.terminateWorkflowWithOptions(workflow_id, "", "forced stop", {}, .{
             .first_execution_run_id = first_run_id,

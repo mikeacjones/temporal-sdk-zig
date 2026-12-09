@@ -7168,7 +7168,7 @@ test "client: terminate with details and a first-execution run ID; unknown, clos
     try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions("no-such-workflow", "", "x", {}, .{}));
 }
 
-test "client: cancel with a first-execution run ID after continue-as-new, and links on cancel and terminate requests" {
+test "client: cancel with a first-execution run ID after continue-as-new and on a closed current run, and links on cancel and terminate requests" {
     var capture: RequestCapture = .{ .io = testing.io, .arena = .init(testing.allocator) };
     defer capture.arena.deinit();
     const interceptors = capture.interceptors();
@@ -7245,6 +7245,21 @@ test "client: cancel with a first-execution run ID after continue-as-new, and li
     try testing.expectEqual(1, try ResetFixtures.countEvents(c, a, chain.id, hopped, .workflow_execution_cancel_requested_event_attributes));
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.canceled, (try c.describeWorkflow(a, chain.id, hopped)).status);
     try testing.expectError(error.NotFound, c.cancelWorkflow(chain.id, try client_mod.uuid(a, testing.io), "unknown run"));
+
+    // Observed on dev server 1.32.2: once the chain's latest run has closed, a first-execution
+    // run ID that isn't the chain's first is no longer NotFound for a cancel: the call succeeds
+    // and changes nothing. A terminate of the closed run is NotFound with a wrong and with the
+    // right first-execution run ID. If this fails, the server changed: update the docs of
+    // cancelWorkflowWithOptions, CancelError.NotFound and the README note.
+    try c.cancelWorkflowWithOptions(chain.id, "", "later run, closed", .{ .first_execution_run_id = hopped });
+    try c.cancelWorkflowWithOptions(chain.id, "", "other chain, closed", .{ .first_execution_run_id = try client_mod.uuid(a, testing.io) });
+    try testing.expectEqual(1, try ResetFixtures.countEvents(c, a, chain.id, hopped, .workflow_execution_cancel_requested_event_attributes));
+    const closed = try c.describeWorkflow(a, chain.id, "");
+    try testing.expectEqualStrings(hopped, closed.run_id);
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.canceled, closed.status);
+    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(chain.id, "", "later run, closed", {}, .{ .first_execution_run_id = hopped }));
+    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(chain.id, "", "first run, closed", {}, .{ .first_execution_run_id = chain.run_id }));
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.canceled, (try c.describeWorkflow(a, chain.id, hopped)).status);
 
     // Links on a terminate reach its request.
     var run = try c.executeWorkflow(Fixtures.Hello, .{ .id = "terminate-links", .task_queue = "nobody-polls-this" }, .{"linked"});
