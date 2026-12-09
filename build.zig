@@ -188,7 +188,15 @@ pub fn build(b: *std.Build) void {
         .core_lib = core.lib,
         .forwarded = forwarded,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, test_step, test_filters, hang_report);
+    // The module temporal_workflowstreams has no lazy dependency, so it is published in every
+    // configuration and its tests run directly in test, with no nested build.
+    const workflowstreams = b.addModule("temporal_workflowstreams", .{
+        .root_source_file = b.path("contrib/workflowstreams/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -221,6 +229,24 @@ pub fn build(b: *std.Build) void {
             step.dependOn(&nested.step);
         }
         test_step.dependOn(step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/workflowstreams")) {
+        const tests = b.addTest(.{
+            .name = "contrib-workflowstreams-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/workflowstreams/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-workflowstreams", "Run contrib/workflowstreams' tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
     }
     if (pathExists(b, "tools/checks")) addCheckSteps(b, .{
         .target = target,
@@ -569,6 +595,7 @@ const readme_example_files = [_][]const u8{
     "examples/readme/observability.zig",
     "examples/readme/nexus.zig",
     "examples/readme/tracing.zig",
+    "examples/readme/workflowstreams.zig",
 };
 
 /// README.md's code blocks are copies of regions in examples/readme, which `test` compiles and
@@ -579,6 +606,7 @@ fn addReadmeSteps(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
+    workflowstreams: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     hang_report: u32,
@@ -590,7 +618,10 @@ fn addReadmeSteps(
             .target = target,
             .optimize = optimize,
             .error_tracing = testErrorTracing(optimize),
-            .imports = &.{.{ .name = "temporal", .module = temporal }},
+            .imports = &.{
+                .{ .name = "temporal", .module = temporal },
+                .{ .name = "temporal_workflowstreams", .module = workflowstreams },
+            },
         }),
         .filters = test_filters,
         .test_runner = testRunner(b),

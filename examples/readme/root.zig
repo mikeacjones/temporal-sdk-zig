@@ -13,4 +13,5 @@ test {
     _ = @import("testing.zig");
     _ = @import("observability.zig");
     _ = @import("tracing.zig");
+    _ = @import("workflowstreams.zig");
 }

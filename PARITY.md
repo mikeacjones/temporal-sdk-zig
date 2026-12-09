@@ -211,7 +211,7 @@ Nexus is GA in Go, Java, and Python, and since August 2026 in TypeScript and .NE
 
 | Feature | SDKs | Stage | Zig | Where |
 |---------|------|-------|-----|-------|
-| Workflow streams (Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | partial | `temporal-sdk-zig-d51.13.2`. Missing: the stream library; the signals, updates, and queries it is built on exist. |
+| Workflow streams (Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | partial | `temporal-sdk-zig-d51.16.74`. The module `temporal_workflowstreams` ([README](README.md#workflow-streams)) is wire-compatible with Go's contrib/workflowstreams v0.1.1. Missing: the sample. |
 | AI agent framework integrations (OpenAI Agents, Vercel AI SDK, and others) | Go, Java, Python, TypeScript, .NET | GA | not applicable | Each wraps an agent framework of its own language; Zig has no such framework to integrate. |
 
 ## Features only one SDK offers
