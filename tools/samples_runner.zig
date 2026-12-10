@@ -549,9 +549,11 @@ fn crossScope(arena: Allocator, samples: []const Sample) error{ OutOfMemory, NoC
 
 /// Why samples/README.md's table of samples that do not pair disagrees with the manifests of
 /// `samples[i]` for each i in `scope`, or null. A sample with an unpaired direction needs a
-/// row, a line starting "| [<name>](<name>) |"; a sample whose directions both run must have
-/// none. Samples whose manifest is missing or invalid are not checked.
+/// row under `## Samples that do not pair` (up to the next `## ` heading), a line starting
+/// "| [<name>](<name>) |"; a sample whose directions both run must have none there. Samples
+/// whose manifest is missing or invalid are not checked.
 fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sample, scope: []const usize) ?[]const u8 {
+    const section = unpairedSection(readme);
     for (scope) |i| {
         const sample = samples[i];
         if (sample.setup_failure != null) continue;
@@ -559,7 +561,7 @@ fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sam
         const unpaired = cross.go_starter == .unpaired or cross.go_worker == .unpaired;
         const row = std.fmt.allocPrint(arena, "| [{s}]({s}) |", .{ sample.name, sample.name }) catch return "out of memory";
         var listed = false;
-        var lines = std.mem.splitScalar(u8, readme, '\n');
+        var lines = std.mem.splitScalar(u8, section, '\n');
         while (lines.next()) |line| if (std.mem.startsWith(u8, line, row)) {
             listed = true;
             break;
@@ -570,6 +572,21 @@ fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sam
             return std.fmt.allocPrint(arena, "sample {s} is listed under \"Samples that do not pair\", but both its directions run; remove its row", .{sample.name}) catch "out of memory";
     }
     return null;
+}
+
+/// The lines of `readme` between the `## Samples that do not pair` heading and the next
+/// `## ` heading (or end of file), or empty when the heading is absent.
+fn unpairedSection(readme: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, readme, '\n');
+    while (lines.next()) |raw| {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, raw, "\r"), "## Samples that do not pair")) break;
+    } else return "";
+    const start = lines.index orelse return "";
+    while (lines.index) |line_start| {
+        const raw = lines.next().?;
+        if (std.mem.startsWith(u8, raw, "## ")) return readme[start..line_start];
+    }
+    return readme[start..];
 }
 
 /// Exits 1 with the reason when something accepts connections on port 7233 of 127.0.0.1 or
@@ -2287,6 +2304,8 @@ test "samples/README.md lists exactly the samples with an unpaired direction" {
     const readme =
         \\# Samples
         \\
+        \\## Samples that do not pair
+        \\
         \\Mentions [helloworld](helloworld) in prose, which is not a row.
         \\
         \\| Sample | samples-go sample | Direction | Reason |
@@ -2313,13 +2332,102 @@ test "samples/README.md lists exactly the samples with an unpaired direction" {
     const no_timer = [_]Sample{.{ .name = "timer", .manifest = unpaired }};
     try testing.expectEqualStrings(
         "sample timer has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives",
-        readmeDisagreement(a, "| [time](time) | time | both | reason |\n", &no_timer, &.{0}).?,
+        readmeDisagreement(a, "## Samples that do not pair\n| [time](time) | time | both | reason |\n", &no_timer, &.{0}).?,
     );
     // A row for a sample whose directions both run.
     const listed = [_]Sample{.{ .name = "timer", .manifest = paired }};
     try testing.expectEqualStrings(
         "sample timer is listed under \"Samples that do not pair\", but both its directions run; remove its row",
         readmeDisagreement(a, readme, &listed, &.{0}).?,
+    );
+}
+
+test "readmeDisagreement checks only rows under Samples that do not pair" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const readme =
+        \\# Samples
+        \\
+        \\## Earlier table
+        \\
+        \\| Sample | Note |
+        \\|--------|------|
+        \\| [before](before) | listed before the unpaired table |
+        \\
+        \\## Samples that do not pair
+        \\
+        \\| Sample | samples-go sample | Direction | Reason |
+        \\|--------|-------------------|-----------|--------|
+        \\| [timer](timer) | timer | Zig starter with Go worker | reason |
+        \\
+        \\### Subsection
+        \\
+        \\| [sub](sub) | sub | both | still in the unpaired section |
+        \\
+        \\## Samples that leave out part of their samples-go sample
+        \\
+        \\| Sample | Left out | Reason |
+        \\|--------|----------|--------|
+        \\| [codec-server](codec-server) | OIDC check | no JWKS in SDK |
+        \\
+    ;
+    const paired: Manifest = .{ .expect = &.{}, .cross = .{} };
+    const unpaired: Manifest = .{ .expect = &.{}, .cross = .{ .go_worker = .{ .unpaired = "reason" } } };
+
+    // Fully paired samples listed only in another section's table (before or after
+    // "Samples that do not pair") produce no disagreement.
+    const ok_samples = [_]Sample{
+        .{ .name = "before", .manifest = paired },
+        .{ .name = "timer", .manifest = unpaired },
+        .{ .name = "sub", .manifest = unpaired },
+        .{ .name = "codec-server", .manifest = paired },
+    };
+    try testing.expectEqual(null, readmeDisagreement(a, readme, &ok_samples, &.{ 0, 1, 2, 3 }));
+
+    // A fully paired sample listed in the unpaired section is still reported.
+    const listed_unpaired = [_]Sample{.{ .name = "timer", .manifest = paired }};
+    try testing.expectEqualStrings(
+        "sample timer is listed under \"Samples that do not pair\", but both its directions run; remove its row",
+        readmeDisagreement(a, readme, &listed_unpaired, &.{0}).?,
+    );
+
+    // An unpaired sample listed only in another section's table is still reported as missing.
+    const wrong_section = [_]Sample{.{ .name = "codec-server", .manifest = unpaired }};
+    try testing.expectEqualStrings(
+        "sample codec-server has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives",
+        readmeDisagreement(a, readme, &wrong_section, &.{0}).?,
+    );
+
+    // A heading that only extends the title does not start the section, and CRLF endings work.
+    const crlf =
+        "## Samples that do not pair yet\r\n" ++
+        "| [other](other) | other | both | wrong heading |\r\n" ++
+        "## Samples that do not pair\r\n" ++
+        "| [timer](timer) | timer | both | reason |\r\n" ++
+        "## Later\r\n" ++
+        "| [codec-server](codec-server) | OIDC check | no JWKS in SDK |\r\n";
+    const crlf_samples = [_]Sample{
+        .{ .name = "other", .manifest = paired },
+        .{ .name = "timer", .manifest = unpaired },
+        .{ .name = "codec-server", .manifest = paired },
+    };
+    try testing.expectEqual(null, readmeDisagreement(a, crlf, &crlf_samples, &.{ 0, 1, 2 }));
+
+    // Without the heading, rows in other tables are not counted.
+    const no_heading =
+        \\# Samples
+        \\
+        \\## Samples that leave out part of their samples-go sample
+        \\
+        \\| [codec-server](codec-server) | OIDC check | no JWKS in SDK |
+        \\
+    ;
+    const paired_codec = [_]Sample{.{ .name = "codec-server", .manifest = paired }};
+    try testing.expectEqual(null, readmeDisagreement(a, no_heading, &paired_codec, &.{0}));
+    try testing.expectEqualStrings(
+        "sample codec-server has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives",
+        readmeDisagreement(a, no_heading, &wrong_section, &.{0}).?,
     );
 }
 
