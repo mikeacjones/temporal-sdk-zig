@@ -1,0 +1,37 @@
+version = 1
+
+[runner]
+pool = "linux-heavy"
+timeout_minutes = 35
+caches = ["zig", "cargo"]
+
+[git]
+base_branch = "main"
+branch_prefix = "tsf/"
+
+[preflight]
+require_bins = ["zig", "cargo", "rustc"]
+commands = ["zig version", "rustc --version"]
+
+[[checks]]
+name = "format"
+tier = "hermetic"
+cmd = "zig build fmt"
+
+[[checks]]
+name = "changelog"
+tier = "hermetic"
+cmd = "scripts/changelog-check.sh"
+
+[[checks]]
+name = "unit-and-integration-debug"
+tier = "host"
+cmd = "zig build test --test-timeout 10m --summary all"
+
+[[checks]]
+name = "unit-and-integration-release-safe"
+tier = "host"
+cmd = "zig build test -Doptimize=ReleaseSafe --test-timeout 10m --summary all"
+
+[triage]
+flaky_reruns = 1
