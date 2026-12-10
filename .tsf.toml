@@ -24,6 +24,21 @@ tier = "hermetic"
 cmd = "scripts/changelog-check.sh"
 
 [[checks]]
+name = "readme-check"
+tier = "hermetic"
+cmd = "zig build readme-check"
+
+[[checks]]
+name = "docs-check"
+tier = "hermetic"
+cmd = "zig build docs-check"
+
+[[checks]]
+name = "lint"
+tier = "hermetic"
+cmd = "zig build lint"
+
+[[checks]]
 name = "unit-and-integration-debug"
 tier = "host"
 cmd = "zig build test --test-timeout 10m --summary all"
