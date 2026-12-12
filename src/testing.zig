@@ -2261,6 +2261,14 @@ pub const WorkflowReplayer = struct {
             }
             const started = startedEvent(history) orelse unreachable; // replayProblem checked it.
             result.run_id = try arena.dupe(u8, started.original_execution_run_id);
+            // Checked here as well as by `Replayer.push`, so that a history that is never pushed
+            // (one with no workflow task, below) is refused too. The session is untouched, so the
+            // next history still replays.
+            if (!std.unicode.utf8ValidateSlice(workflow_id)) {
+                result.err = error.ReplayFailed;
+                result.message = "the workflow ID to replay the history as is not valid UTF-8";
+                return result;
+            }
             // A run with no workflow task scheduled yet (a cron run waiting for its next fire,
             // a delayed start) has run no workflow code, so it has nothing to check; the core
             // would never activate or evict it, and replay would wait forever.
@@ -5854,6 +5862,49 @@ test "WorkflowReplayer replays a batch of histories through one worker and repor
     try testing.expectEqualStrings(hello_run_id, waiting[0].run_id);
     try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), waiting[1].err);
     try r.replayHistory(started_only);
+}
+
+// A history with no workflow task is never pushed to the core, so before Session.replay checked
+// the ID itself such a history replayed successfully under a workflow ID that is not UTF-8.
+test "WorkflowReplayer refuses a workflow ID that is not UTF-8 whether or not the history has a workflow task, and goes on replaying" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad_id: []const u8 = "\xff";
+    const message = "the workflow ID to replay the history as is not valid UTF-8";
+
+    const hello = try history_mod.fromJson(a, hello_history);
+    var started_only: history_mod.History = .{};
+    try started_only.events.append(a, hello.events.items[0]);
+    try testing.expect(!WorkflowReplayer.hasWorkflowTask(started_only));
+
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+
+    r.workflow_id = bad_id;
+    try testing.expectError(error.ReplayFailed, r.replayHistory(started_only));
+    try testing.expectError(error.ReplayFailed, r.replayHistory(hello));
+    r.workflow_id = "replay-é";
+    try r.replayHistory(started_only);
+    try r.replayHistory(hello);
+
+    // In one session, the refused histories don't stop the ones after them.
+    const results = try r.replayHistories(a, &[_]history_mod.WorkflowHistory{
+        .{ .workflow_id = bad_id, .history = started_only },
+        .{ .workflow_id = "waiting", .history = started_only },
+        .{ .workflow_id = bad_id, .history = hello },
+        .{ .workflow_id = "hello", .history = hello },
+    });
+    try testing.expectEqual(@as(usize, 4), results.len);
+    for ([_]usize{ 0, 2 }) |i| {
+        try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, error.ReplayFailed), results[i].err);
+        try testing.expectEqualStrings(message, results[i].message);
+    }
+    for ([_]usize{ 1, 3 }) |i| {
+        try testing.expectEqual(@as(?WorkflowReplayer.ReplayError, null), results[i].err);
+        try testing.expectEqualStrings("", results[i].message);
+    }
 }
 
 // The checks Session.replay makes before the core sees a history, which the core would panic
