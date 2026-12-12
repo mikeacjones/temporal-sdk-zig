@@ -1499,16 +1499,18 @@ pub const workflow_metadata_query = "__temporal_workflow_metadata";
 /// nothing, so a replayed run answers as the run that first got there did. Recording costs
 /// each wait a few stores (`WorkflowIo.Wait.Reason` and `Task.waiting_on`), and an activity's
 /// wait a copy of up to `max_wait_name` bytes of its type to the waiting coroutine's stack; it
-/// allocates nothing, so a long run grows no more for it. Stacks are unwound and debug info is
-/// read only when the query arrives. From the read of debug info to the end of the answer,
-/// `Scheduler.sdk_work` marks the time as SDK work, which the worker's deadlock detection
-/// doesn't count: the first read of debug info in a process can outlast
-/// `worker.Options.deadlock_detection_timeout`, and isn't workflow code. The stack trace text
-/// of a failed workflow, signal handler or update is built under the same mark
-/// (`failureTraceText`), but only once a read has ended: it doesn't wait for the first read,
-/// and the mark covers the lookups that follow it. When workflow code asks for the answer from
-/// its own coroutine (an interceptor calling `WorkflowInbound.Next.handleQuery`), the flag
-/// stays clear and the time counts as its own.
+/// allocates nothing, so a long run grows no more for it. Stacks are unwound and looked up in
+/// debug info only when the query arrives, and only once a read of the debug info has ended
+/// in the process (`call_sites.Lookup`): the process's first read takes seconds under load,
+/// and a query answered inside a workflow task that waited for it could outlast the workflow
+/// task timeout. Before then each coroutine's entry says the debug info is still being read
+/// (`call_sites.debug_info_loading`), and the read is started if nothing has started it. From
+/// the lookups to the end of the answer, `Scheduler.sdk_work` marks the time as SDK work,
+/// which the worker's deadlock detection doesn't count: it isn't workflow code. The stack
+/// trace text of a failed workflow, signal handler or update is built under the same mark
+/// (`failureTraceText`), also only once a read has ended. When workflow code asks for the
+/// answer from its own coroutine (an interceptor calling `WorkflowInbound.Next.handleQuery`),
+/// the flag stays clear and the time counts as its own.
 fn stackTrace(inst: *Instance, out: Allocator) error{OutOfMemory}![]const u8 {
     var text: std.Io.Writer.Allocating = .init(out);
     errdefer text.deinit();
@@ -1539,15 +1541,15 @@ fn writeStackTrace(inst: *Instance, out: Allocator, text: *std.Io.Writer.Allocat
     while (it) |f| : (it = f.live_next) count += 1;
     try w.print("workflow \"{f}\": {d} coroutine{s}\n", .{ call_sites.text(inst.info.workflow_type), count, if (count == 1) "" else "s" });
 
-    // Reading debug info the first time can take seconds, in one call into std; it isn't
-    // workflow code, so the deadlock detector doesn't count it. Workflow code can ask for the
-    // answer itself (an interceptor calling `WorkflowInbound.Next.handleQuery`); then the
-    // time is the workflow code's, and the flag stays clear, as it must while a fiber runs.
+    // Looking up call sites in debug info isn't workflow code, so the deadlock detector
+    // doesn't count it. Workflow code can ask for the answer itself (an interceptor calling
+    // `WorkflowInbound.Next.handleQuery`); then the time is the workflow code's, and the flag
+    // stays clear, as it must while a fiber runs.
     const sdk_work = inst.sched.currentFiber() == null;
     if (sdk_work) inst.sched.sdk_work.store(true, .release);
     defer if (sdk_work) inst.sched.sdk_work.store(false, .release);
-    var reader = try call_sites.Reader.init(out);
-    defer if (reader) |*r| r.deinit();
+    var lookup = try call_sites.Lookup.init(out);
+    defer lookup.deinit();
     const entries_end = inst.stack_trace_limit -| stack_trace_closing_reserve;
     var shown: usize = 0;
     it = inst.sched.firstLive();
@@ -1564,7 +1566,7 @@ fn writeStackTrace(inst: *Instance, out: Allocator, text: *std.Io.Writer.Allocat
         } else {
             try w.writeAll(", waits\n");
         }
-        try call_sites.write(if (reader) |*r| r else null, w, f, "  ");
+        try call_sites.write(&lookup, w, f, "  ");
         if (text.written().len > entries_end) {
             text.shrinkRetainingCapacity(start);
             break;
@@ -1583,8 +1585,9 @@ fn writeStackTrace(inst: *Instance, out: Allocator, text: *std.Io.Writer.Allocat
 /// are in that the worker can read (`call_sites.excerpts`). A closed workflow has no stacks.
 /// Memory comes from `out`.
 ///
-/// Read-only and marked as SDK work as `stackTrace` is; the source files are read inside the
-/// same mark.
+/// Read-only, marked as SDK work, and never waiting for a read of the debug info, as
+/// `stackTrace`: before a read has ended, each stack has no locations and there are no
+/// sources. The source files are read inside the same mark.
 fn enhancedStackTrace(inst: *Instance, out: Allocator) error{OutOfMemory}!workflow.EnhancedStackTrace {
     const T = workflow.EnhancedStackTrace;
     var trace: T = .{ .sdk = .{ .name = sdk_name, .version = sdk_version } };
@@ -1593,8 +1596,8 @@ fn enhancedStackTrace(inst: *Instance, out: Allocator) error{OutOfMemory}!workfl
     const sdk_work = inst.sched.currentFiber() == null;
     if (sdk_work) inst.sched.sdk_work.store(true, .release);
     defer if (sdk_work) inst.sched.sdk_work.store(false, .release);
-    var reader = try call_sites.Reader.init(out);
-    defer if (reader) |*r| r.deinit();
+    var lookup = try call_sites.Lookup.init(out);
+    defer lookup.deinit();
 
     var count: usize = 0;
     var it = inst.sched.firstLive();
@@ -1608,7 +1611,7 @@ fn enhancedStackTrace(inst: *Instance, out: Allocator) error{OutOfMemory}!workfl
         it = f.live_next;
         i += 1;
     }) {
-        const found = try call_sites.locations(if (reader) |*r| r else null, out, f);
+        const found = try call_sites.locations(&lookup, out, f);
         const locations = try out.alloc(T.Location, found.len);
         for (found, locations) |loc, *l| {
             l.* = .{

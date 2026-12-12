@@ -9,6 +9,9 @@ const workflow = @import("../workflow.zig");
 const Instance = @import("Instance.zig");
 const call_sites = @import("call_sites.zig");
 const interceptor = @import("../interceptor.zig");
+const failure = @import("../failure.zig");
+const debug_info = @import("../debug_info.zig");
+const debug_info_lock = @import("../debug_info_lock.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -39,9 +42,18 @@ fn commandsOf(c: done_pb.WorkflowActivationCompletion) []const cmd_pb.WorkflowCo
     return c.status.?.successful.commands.items;
 }
 
+/// Ends a read of the executable's debug info, as the worker's own read does: until one has
+/// ended in the process, an answer lists no call sites (`call_sites.debug_info_loading`).
+fn endRead() !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = try failure.addressesText(arena.allocator(), &.{@returnAddress()});
+}
+
 /// Sends the `__stack_trace` query to `inst` and returns the text it answers with, checking
-/// that the activation emits nothing else.
+/// that the activation emits nothing else. Ends a read of the debug info first (`endRead`).
 fn stackTrace(inst: *Instance, a: Allocator) ![]const u8 {
+    try endRead();
     var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_999 } };
     try act.jobs.append(a, .{ .variant = .{ .query_workflow = .{ .query_id = "q1", .query_type = "__stack_trace" } } });
     const cmds = commandsOf(try inst.activate(&act, a));
@@ -646,7 +658,7 @@ fn runFailing(case: FailCase, options: Instance.Options, sampler: *SdkWorkSample
     const a = scratch.allocator();
     // A failure's trace is empty until a read of the debug info has ended
     // (`failure.addressesTextIfLoaded`): end one here rather than depend on an earlier test.
-    _ = try @import("../failure.zig").addressesText(a, &.{@returnAddress()});
+    _ = try failure.addressesText(a, &.{@returnAddress()});
     const inst = try Instance.create(testing.allocator, switch (case) {
         .workflow => FailsWf.registered,
         .update => RejectsWf.registered,
@@ -736,8 +748,10 @@ test "a failed workflow's and a failed update's stack trace is built under the S
 // ---------------------------------------------------------------- __enhanced_stack_trace and __temporal_workflow_metadata
 
 /// Sends query `Query` (a `workflow.QueryDef`) to `inst` and returns the answer decoded,
-/// checking that the activation emits nothing else.
+/// checking that the activation emits nothing else. Ends a read of the debug info first
+/// (`endRead`).
 fn queryAnswer(comptime Query: type, inst: *Instance, a: Allocator) !Query.Result {
+    try endRead();
     var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_999 } };
     try act.jobs.append(a, .{ .variant = .{ .query_workflow = .{ .query_id = "q1", .query_type = Query.query_name } } });
     const cmds = commandsOf(try inst.activate(&act, a));
@@ -1060,4 +1074,250 @@ test "__enhanced_stack_trace and __temporal_workflow_metadata asked for from ins
     const metadata = try converter.fromPayload(proto.temporal.api.sdk.v1.WorkflowMetadata, a, try self_queries.metadata.?);
     try testing.expectEqualStrings("Waits", metadata.definition.?.type);
     try testing.expect(!inst.sched.sdk_work.load(.acquire));
+}
+
+// ---------------------------------------------------------------- while the debug info is still loading
+
+// Bead temporal-sdk-zig-sw8: the answers to `__stack_trace` and `__enhanced_stack_trace` read
+// the executable's debug info, through std's reader, inside the workflow task that carried
+// the query, and the process's first read of it takes seconds under load (past 10 s on an
+// x86_64 macOS runner): a query could outlast the workflow task timeout and turn into a task
+// timeout and a retry. Until a read has ended, an answer now lists each coroutine's wait with
+// a note in place of its call sites.
+
+/// Checks that `text` is the answer of a `Waits` run that lists each coroutine's wait with
+/// the `debug_info_loading` note under it and no call site.
+fn expectLoadingAnswer(text: []const u8) !void {
+    try testing.expect(std.mem.startsWith(u8, text, "workflow \"Waits\": 3 coroutines\n"));
+    for ([_][]const u8{
+        "coroutine 1 \"workflow\", the workflow function, waits on activity \"slow\"",
+        "coroutine 2 \"async\", started with io.async or io.concurrent, waits on a timer (1m)",
+        "coroutine 3 \"update\", update handler \"approve\" (update ID u1), waits on a condition (Context.await)",
+    }) |header| {
+        const e = try entry(text, header);
+        var lines = std.mem.splitScalar(u8, e, '\n');
+        _ = lines.next();
+        try testing.expectEqualStrings("  " ++ call_sites.debug_info_loading, lines.next() orelse "");
+    }
+    try testing.expect(std.mem.find(u8, text, "  at ") == null);
+    try testing.expect(std.mem.find(u8, text, call_sites.unknown_location) == null);
+}
+
+test "__stack_trace and __enhanced_stack_trace: a stack trace query while the executable's debug info is still loading lists each coroutine's wait without waiting for the read, and the call sites once a read has ended" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try Instance.create(testing.allocator, WaitsWf.registered, .{});
+    defer inst.destroy();
+    try startWaits(inst, a, false);
+
+    // An earlier test or worker has ended a read already (`stackTrace` ends one itself):
+    // answer as if none had.
+    debug_info.test_unloaded = true;
+    defer debug_info.test_unloaded = false;
+    const allocated = inst.allocated;
+    const loading = try stackTrace(inst, a);
+    try expectLoadingAnswer(loading);
+    const loading_trace = try queryAnswer(workflow.EnhancedStackTraceQuery, inst, a);
+    try testing.expectEqualStrings("temporal-zig", loading_trace.sdk.name);
+    try testing.expectEqualStrings(@import("build_options").version, loading_trace.sdk.version);
+    try testing.expectEqual(@as(usize, 3), loading_trace.stacks.len);
+    for (loading_trace.stacks) |stack| try testing.expectEqual(@as(usize, 0), stack.locations.len);
+    try testing.expectEqual(@as(usize, 0), loading_trace.sources.map.count());
+    try testing.expectEqual(allocated, inst.allocated);
+    try testing.expect(!inst.sched.sdk_work.load(.acquire));
+
+    // Once a read has ended, the same run's answers list the call sites again.
+    debug_info.test_unloaded = false;
+    const text = try stackTrace(inst, a);
+    try expectCallSite(try entry(text, "coroutine 1 \"workflow\", the workflow function, waits on activity \"slow\""), wait_lines.activity);
+    try expectCallSite(try entry(text, "coroutine 2 \"async\", started with io.async or io.concurrent, waits on a timer (1m)"), wait_lines.timer);
+    try expectCallSite(try entry(text, "coroutine 3 \"update\", update handler \"approve\" (update ID u1), waits on a condition (Context.await)"), wait_lines.condition);
+    try testing.expect(std.mem.find(u8, text, call_sites.debug_info_loading) == null);
+    const trace = try queryAnswer(workflow.EnhancedStackTraceQuery, inst, a);
+    try testing.expectEqual(@as(usize, 3), trace.stacks.len);
+    try expectLocation(trace, trace.stacks[0], wait_lines.activity);
+    try expectLocation(trace, trace.stacks[1], wait_lines.timer);
+    try expectLocation(trace, trace.stacks[2], wait_lines.condition);
+}
+
+/// Stands in for a process's first read of the debug info that takes seconds: holds the read
+/// `debug_info.start` started until `release`, or `hold_limit`.
+const HeldRead = struct {
+    const hold_limit: std.Io.Duration = .fromSeconds(20);
+
+    var held: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    /// Whether `hold` returned because `hold_limit` passed.
+    var timed_out = false;
+
+    fn hold() void {
+        held.set(testing.io);
+        release.waitTimeout(testing.io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            timed_out = true;
+        };
+    }
+};
+
+test "a stack trace query that finds no read of the debug info has ended starts the process's read without waiting for it" {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try Instance.create(testing.allocator, WaitsWf.registered, .{});
+    defer inst.destroy();
+    try startWaits(inst, a, false);
+
+    // A read an earlier test or worker started ends before the hold is installed.
+    debug_info.wait();
+    HeldRead.held = .unset;
+    HeldRead.release = .unset;
+    HeldRead.timed_out = false;
+    debug_info.test_start_hold = HeldRead.hold;
+    defer debug_info.test_start_hold = null;
+    // As if no read had run or ended in the process: no worker started one for this run.
+    debug_info.warm_done.store(false, .release);
+    debug_info.test_unloaded = true;
+    defer debug_info.test_unloaded = false;
+    defer debug_info.wait();
+    defer HeldRead.release.set(testing.io);
+
+    // The query returns while the read it started is still held.
+    try expectLoadingAnswer(try stackTrace(inst, a));
+    try HeldRead.held.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
+    try testing.expect(debug_info.running());
+    // A second query while it runs starts no other.
+    try expectLoadingAnswer(try stackTrace(inst, a));
+    HeldRead.release.set(testing.io);
+    debug_info.wait();
+    try testing.expect(!HeldRead.timed_out);
+    try testing.expect(debug_info.warm_done.load(.acquire));
+}
+
+/// A worker's answer to `__stack_trace` and `__enhanced_stack_trace` while the executable's
+/// debug info is still being read for the first time. Where a test can hold the readers'
+/// locks (`debug_info_lock.holdable`, macOS Debug), `hold` holds the SDK's reader the way a
+/// slow first read does and std's reader the way Debug allocations' stack captures do, from
+/// before the queries are sent until both are answered: an answer that read or waited for
+/// either would wait for the hold. Nothing here uses `testing.allocator` or `testing.io`,
+/// whose allocations capture stack traces under std's lock on macOS.
+const LoadingQuery = struct {
+    /// The most the test holds the locks: past the 10 s workflow task timeout, so a query
+    /// that waits for the hold fails the test with `timed_out` set.
+    const hold_limit: std.Io.Duration = .fromSeconds(20);
+
+    var io: std.Io = undefined;
+    var sdk_reader: ?*std.debug.SelfInfo = null;
+    var held: std.Io.Event = .unset;
+    var answered: std.Io.Event = .unset;
+    /// Whether `hold` let go because `hold_limit` passed, not because the queries were
+    /// answered.
+    var timed_out = false;
+    var wait_line: u32 = 0;
+    const nap: std.Io.Duration = .fromSeconds(3600);
+
+    fn idle(ctx: *workflow.Context) ![]const u8 {
+        wait_line = @src().line + 1;
+        try ctx.io().sleep(nap, .awake);
+        return "woke";
+    }
+    const Idle = workflow.Def("LoadingQueryIdle", idle);
+
+    /// Holds both readers' locks until `answered` is set or `hold_limit` passes. Allocates and
+    /// logs nothing while it holds them.
+    fn hold() void {
+        if (comptime !debug_info_lock.holdable) return;
+        const sdk_lock = debug_info_lock.mutex(sdk_reader.?);
+        const std_lock = debug_info_lock.stdMutex();
+        sdk_lock.lockUncancelable(io);
+        defer sdk_lock.unlock(io);
+        std_lock.lockUncancelable(io);
+        defer std_lock.unlock(io);
+        held.set(io);
+        answered.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            timed_out = true;
+        };
+    }
+
+    const Answers = struct {
+        text: []const u8,
+        trace: workflow.EnhancedStackTrace,
+    };
+
+    fn query(env: anytype, a: Allocator, id: []const u8) !Answers {
+        return .{
+            .text = try env.client.queryWorkflow(workflow.StackTraceQuery, a, id, "", .{}),
+            .trace = try env.client.queryWorkflow(workflow.EnhancedStackTraceQuery, a, id, "", .{}),
+        };
+    }
+
+    fn run() !void {
+        var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+        defer if (gpa_state.deinit() == .leak) @panic("LoadingQuery leaked");
+        const gpa = gpa_state.allocator();
+        var threaded: std.Io.Threaded = .init(gpa, .{ .environ = testing.environ });
+        defer threaded.deinit();
+        io = threaded.io();
+        held = .unset;
+        answered = .unset;
+        timed_out = false;
+
+        const env = try @import("../testing.zig").WorkflowEnvironment.start(gpa, io);
+        defer env.deinit();
+        try env.registerWorkflow(Idle);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var started = try env.startWorkflow(Idle, .{ .task_queue = "" }, .{});
+        defer started.deinit();
+        // Ends a read and finds the SDK's reader before the hold; from here on the answers
+        // are as if no read had ended.
+        _ = try failure.addressesText(a, &.{@returnAddress()});
+        sdk_reader = debug_info.loadedReader();
+        debug_info.test_unloaded = true;
+        defer debug_info.test_unloaded = false;
+
+        var holder: ?std.Io.Future(void) = if (comptime debug_info_lock.holdable) try io.concurrent(hold, .{}) else null;
+        defer if (holder) |*h| {
+            answered.set(io);
+            h.await(io);
+        };
+        if (holder != null) try held.wait(io);
+        const loading = try query(env, a, started.id);
+        if (holder) |*h| {
+            answered.set(io);
+            h.await(io);
+            holder = null;
+            if (timed_out) {
+                std.debug.print("the stack trace queries waited for the debug info readers\n", .{});
+                return error.TestUnexpectedResult;
+            }
+        }
+        const want = try std.fmt.allocPrint(a, "workflow \"LoadingQueryIdle\": 1 coroutine\n\ncoroutine 1 \"workflow\", the workflow function, waits on a timer ({f})\n  {s}\n", .{ nap, call_sites.debug_info_loading });
+        try testing.expectEqualStrings(want, loading.text);
+        try testing.expectEqualStrings("temporal-zig", loading.trace.sdk.name);
+        try testing.expectEqual(@as(usize, 1), loading.trace.stacks.len);
+        try testing.expectEqual(@as(usize, 0), loading.trace.stacks[0].locations.len);
+
+        // Once a read has ended, the workflow's frames.
+        debug_info.test_unloaded = false;
+        const after = try query(env, a, started.id);
+        if (builtin.mode == .debug) {
+            var buf: [64]u8 = undefined;
+            const site = try std.fmt.bufPrint(&buf, "stack_trace_test.zig:{d}:", .{wait_line});
+            if (std.mem.find(u8, after.text, site) == null) {
+                std.debug.print("expected a call site at {s} in:\n{s}\n", .{ site, after.text });
+                return error.TestExpectedCallSite;
+            }
+            try testing.expectEqual(@as(usize, 1), after.trace.stacks.len);
+            try testing.expect(after.trace.stacks[0].locations.len > 0);
+            try testing.expectEqual(@as(i32, @intCast(wait_line)), after.trace.stacks[0].locations[0].line);
+        }
+        try testing.expect(std.mem.find(u8, after.text, call_sites.debug_info_loading) == null);
+    }
+};
+
+test "a worker answers a stack trace query while the executable's debug info is still loading without waiting for the read, and lists the workflow's frames once a read has ended" {
+    if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
+    try LoadingQuery.run();
 }

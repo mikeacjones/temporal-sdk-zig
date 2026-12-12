@@ -893,6 +893,9 @@ test "workflows: the worker answers the stack trace query for every workflow" {
     const a = arena.allocator();
     var run = try env.startWorkflow(Reminder, .{}, .{60});
     defer run.deinit();
+    // An answer lists no call sites until a read of the executable's debug info has ended in
+    // the process: end one here rather than race the worker's own.
+    _ = try temporal.failure.addressesText(a, &.{@returnAddress()});
     // The workflow's first task may not have run yet; ask until it waits.
     const answer = for (0..200) |_| {
         const text = try whereIsIt(&env.client, a, run.id);

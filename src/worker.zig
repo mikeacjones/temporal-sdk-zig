@@ -32,6 +32,7 @@ const converter = @import("converter.zig");
 /// The codec and external storage pass over the worker's messages.
 const payload_pass = @import("converter/storage.zig");
 const failure_mod = @import("failure.zig");
+const debug_info = @import("debug_info.zig");
 const log_mod = @import("log.zig");
 const workflow = @import("workflow.zig");
 const activity = @import("activity.zig");
@@ -584,8 +585,8 @@ pub const Worker = struct {
     /// Holds `plugins`, `plugin_infos` and what the plugins' `configureWorker` allocated for
     /// `options`.
     plugin_arena: std.heap.ArenaAllocator,
-    /// Unused and always null. The read of the executable's debug info (`warmDebugInfo`)
-    /// belongs to the process, not to the worker that starts it (`DebugInfoRead`); the field
+    /// Unused and always null. The read of the executable's debug info (`debug_info.zig`)
+    /// belongs to the process, not to the worker that starts it; the field
     /// stays so that the Worker's public fields don't change.
     debug_info_read: ?std.Thread = null,
 
@@ -975,13 +976,13 @@ pub const Worker = struct {
         try checkOptions(w.logger(), w.options, w.task_queue, registered);
         const strategy = try w.versioningStrategy();
         // Read beside the worker, which polls without waiting for it: only the stack traces of
-        // failures need it (`warmDebugInfo`). On a thread of its own, not a task of the
+        // failures need it (`debug_info.zig`). On a thread of its own, not a task of the
         // worker's Io: the read uses std's debug Io, and as a task it would hold one of the
         // `concurrent` slots of an Io the user limited while the poll loops and the first
         // tasks need them all. Without a thread, failures don't read it: the traces of failed
         // activities, workflows, signal handlers and updates stay empty until a later `run`
         // starts the read or something else calls `failure.addressesText`.
-        if (w.readsDebugInfo()) DebugInfoRead.start();
+        if (w.readsDebugInfo()) debug_info.start();
         var core_options = w.mainCoreOptions(strategy, registered);
         const nondeterminism_types = try w.nondeterminismFailTypes();
         defer w.gpa.free(nondeterminism_types);
@@ -1191,7 +1192,7 @@ pub const Worker = struct {
     }
 
     /// Whether this worker puts stack traces in failures, which read the executable's debug
-    /// info (`warmDebugInfo`).
+    /// info (`debug_info.zig`).
     fn readsDebugInfo(w: *const Worker) bool {
         return w.options.failure_stack_traces and @errorReturnTrace() != null;
     }
@@ -2871,105 +2872,6 @@ fn polledTask(polled: bridge.Worker.Polled) ActivityRunner.Task {
 fn releasePolled(owner: [2]usize) void {
     const polled: bridge.Worker.Polled = .{ .array = @ptrFromInt(owner[0]), .runtime = @ptrFromInt(owner[1]) };
     polled.deinit();
-}
-
-/// Set once `warmDebugInfo` has read the executable's debug info, the first time in the
-/// process; stack traces resolve without loading it from then on.
-var debug_info_warm: std.atomic.Value(bool) = .init(false);
-
-/// The thread of the process's one read of the debug info (`warmDebugInfo`), started by the
-/// first worker that needs it. It belongs to the process, and no worker waits for it: the read
-/// is CPU-bound and its time grows with the executable and the machine's load, so it can
-/// outlast a whole worker. Bead temporal-sdk-zig-97h: when `Worker.deinit` joined it, a
-/// helloworldmtls worker under `zig build samples-test` logged "Stopped Worker" and then
-/// waited in that join past the runner's 20 s grace for SIGTERM. The thread detaches itself
-/// when the read ends, unless a test is joining it (`wait`); a process that exits during the
-/// read ends it with the process.
-const DebugInfoRead = struct {
-    /// A spin lock, because the reader thread has no `Io`. Held only to spawn the thread or
-    /// to hand it over.
-    var mutex: std.atomic.Mutex = .unlocked;
-    /// The reader, while it runs and nobody has taken it to join.
-    var thread: ?std.Thread = null;
-    /// Set while `wait` joins the reader, which then must not detach itself.
-    var joining = false;
-
-    fn lock() void {
-        while (!mutex.tryLock()) std.atomic.spinLoopHint();
-    }
-
-    /// Starts the read unless it is running or has ended. When the thread can't be spawned,
-    /// a later worker tries again; until a read ends, failed activities, workflows, signal
-    /// handlers and updates carry no stack trace.
-    fn start() void {
-        if (debug_info_warm.load(.acquire)) return;
-        lock();
-        defer mutex.unlock();
-        // The reader sets `debug_info_warm` before it gives up `thread`.
-        if (thread != null or joining or debug_info_warm.load(.acquire)) return;
-        thread = std.Thread.spawn(.{}, run, .{}) catch null;
-    }
-
-    fn run() void {
-        warmDebugInfo();
-        lock();
-        defer mutex.unlock();
-        if (joining) return;
-        // Not yet stored when the read ended before `spawn` returned: `start` holds the lock
-        // until it is.
-        thread.?.detach();
-        thread = null;
-    }
-
-    /// For tests: waits for a read in progress to end, so that once `debug_info_warm` is
-    /// cleared the next `start` reads again.
-    fn wait() void {
-        lock();
-        const t = thread orelse {
-            mutex.unlock();
-            return;
-        };
-        thread = null;
-        joining = true;
-        mutex.unlock();
-        t.join();
-        lock();
-        joining = false;
-        mutex.unlock();
-    }
-};
-
-// Test hook, read only when builtin.is_test. Tests that set it reset it.
-/// When set, `warmDebugInfo` calls it before it reads the debug info, standing in for a first
-/// read that takes seconds under load.
-var test_worker_start_hold: ?*const fn () void = null;
-
-/// Reads the executable's debug info for stack traces (`failure.addressesText`), so failed
-/// activities, workflows, signal handlers and updates get them. The first read loads and parses the debug info, and its time grows with
-/// the executable and the machine's load: bead temporal-sdk-zig-d51.1.34 measured 0.6 s alone
-/// and 2.1 s within the unit tests on an Apple-silicon Mac in Debug, all of it on the failed
-/// activity's thread before its completion, and on an x86_64 macOS runner the activity's
-/// 10 s StartToClose timeout ran out first. `Worker.run` starts it as the worker starts, on a
-/// thread of its own that takes no `concurrent` slot of the worker's Io, and polls without
-/// waiting for it: when `run` waited, bead temporal-sdk-zig-ww7 measured workers under
-/// `zig build samples-test` waiting 2.2 s on average and up to 9.4 s before their first poll,
-/// past the request deadline of a Nexus operation started beside them. An activity, workflow,
-/// signal handler or update that fails before the read has ended doesn't wait for it, and goes
-/// without a stack trace (`failure.addressesTextIfLoaded`): an activity's wait outlasted a 2 s
-/// heartbeat timeout, and a workflow task's the 10 s workflow task timeout, so the task's next
-/// attempt ran the workflow code, and logged, a second time.
-/// `DebugInfoRead` starts it and owns its thread.
-noinline fn warmDebugInfo() void {
-    defer debug_info_warm.store(true, .release);
-    if (builtin.is_test) if (test_worker_start_hold) |hold| hold();
-    // Scratch that belongs to no worker or activity, freed here.
-    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer scratch.deinit();
-    // An address in the SDK's code and one in std's: where a build has a compile unit per
-    // module, each unit's line table is parsed on its first lookup. `addressesText` looks up
-    // the byte before each address.
-    const addresses = [_]usize{ @intFromPtr(&warmDebugInfo) + 1, @intFromPtr(std.heap.page_allocator.vtable.alloc) + 1 };
-    _ = failure_mod.addressesText(scratch.allocator(), &addresses) catch {};
 }
 
 // ---------------------------------------------------------------- Nexus
@@ -6739,7 +6641,7 @@ test "a failed activity's completion doesn't wait for std's debug info lock, and
 }
 
 /// A worker that starts the process's first read of the executable's debug info, held by
-/// `test_worker_start_hold` the way a loaded machine stretches it (bead
+/// `debug_info.test_start_hold` the way a loaded machine stretches it (bead
 /// temporal-sdk-zig-ww7 measured up to 9 s in Debug under `zig build samples-test`), while a
 /// workflow calls a Nexus operation whose handler starts an activity on the same worker.
 const FirstReadTest = struct {
@@ -6792,13 +6694,13 @@ test "a worker polls for Nexus requests, workflows and activities while the proc
     const DevServer = @import("testing.zig").DevServer;
     // A reader an earlier test started ends before the hold is installed, so it neither
     // blocks on this test's release nor is counted as this test's read.
-    DebugInfoRead.wait();
+    debug_info.wait();
     FirstReadTest.reset();
-    test_worker_start_hold = FirstReadTest.hold;
-    defer test_worker_start_hold = null;
+    debug_info.test_start_hold = FirstReadTest.hold;
+    defer debug_info.test_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    debug_info_warm.store(false, .release);
-    defer DebugInfoRead.wait();
+    debug_info.warm_done.store(false, .release);
+    defer debug_info.wait();
     defer FirstReadTest.release.set(testing.io);
     const env = try Env.startWithOptions(testing.allocator, testing.io, .{ .dev_server = .{ .extra_args = &(DevServer.standalone_activity_args ++ DevServer.activity_callback_args) } });
     defer env.deinit();
@@ -6891,13 +6793,13 @@ const LimitedConcurrency = struct {
 test "a worker whose Io has no concurrency to spare polls and runs its tasks while the process's first read of its debug info is still running" {
     // A reader an earlier test started ends before the hold is installed, so it neither
     // blocks on this test's release nor is counted as this test's read.
-    DebugInfoRead.wait();
+    debug_info.wait();
     FirstReadTest.reset();
-    test_worker_start_hold = FirstReadTest.hold;
-    defer test_worker_start_hold = null;
+    debug_info.test_start_hold = FirstReadTest.hold;
+    defer debug_info.test_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    debug_info_warm.store(false, .release);
-    defer DebugInfoRead.wait();
+    debug_info.warm_done.store(false, .release);
+    defer debug_info.wait();
     defer FirstReadTest.release.set(testing.io);
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
@@ -6956,13 +6858,13 @@ const DeinitDuringReadTest = struct {
 test "Worker.deinit returns while the process's first read of its debug info is still running" {
     // A reader an earlier test started ends before the hold is installed, so it neither
     // blocks on this test's release nor is counted as this test's read.
-    DebugInfoRead.wait();
+    debug_info.wait();
     FirstReadTest.reset();
-    test_worker_start_hold = FirstReadTest.hold;
-    defer test_worker_start_hold = null;
+    debug_info.test_start_hold = FirstReadTest.hold;
+    defer debug_info.test_start_hold = null;
     // As if no worker of this process had read it yet, so this one starts the read.
-    debug_info_warm.store(false, .release);
-    defer DebugInfoRead.wait();
+    debug_info.warm_done.store(false, .release);
+    defer debug_info.wait();
     // Never connects: the worker is stopped before it runs, so `run` returns before connecting.
     var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = "127.0.0.1:1", .core_log_level = null });
     defer client.close();
