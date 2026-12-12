@@ -1860,8 +1860,9 @@ pub const WorkflowReplayer = struct {
     /// The workflow ID replayed workflows see in `ctx.info().workflow_id` when a call doesn't
     /// name one. A history doesn't record its own workflow ID, so set this to the original
     /// run's ID when the workflow's commands depend on it (a child or activity ID derived
-    /// from it, for example), or replay fails with `error.Nondeterminism`. Borrowed: it must
-    /// outlive every replay call.
+    /// from it, for example), or replay fails with `error.Nondeterminism`. It must be valid
+    /// UTF-8, or replay fails with `error.ReplayFailed` and a message saying so. Borrowed: it
+    /// must outlive every replay call.
     workflow_id: []const u8 = "replay",
     options: Options = .{},
 

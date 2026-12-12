@@ -167,8 +167,16 @@ pub const Replayer = struct {
     pusher: ?*c.TemporalCoreWorkerReplayPusher,
 
     /// Pushes a serialized temporal.api.history.v1.History to replay as `workflow_id`.
-    pub fn push(r: Replayer, gpa: Allocator, workflow_id: []const u8, history: []const u8, failure: ?*?[]u8) error{ReplayPushFailed}!void {
+    /// Returns `error.InvalidArgument` when `workflow_id` is not valid UTF-8, before reaching
+    /// the core, which reads it as a Rust string without checking; `failure` (if given) then
+    /// receives a message naming `workflow_id`, without its bytes. On `error.ReplayPushFailed`
+    /// it receives the core's message.
+    pub fn push(r: Replayer, gpa: Allocator, workflow_id: []const u8, history: []const u8, failure: ?*?[]u8) error{ InvalidArgument, ReplayPushFailed }!void {
         clearFailure(gpa, failure);
+        if (!std.unicode.utf8ValidateSlice(workflow_id)) {
+            if (failure) |f| f.* = gpa.dupe(u8, "workflow_id is not valid UTF-8") catch null;
+            return error.InvalidArgument;
+        }
         const result = c.temporal_core_worker_replay_push(r.worker.ptr, r.pusher, bytes.ref(workflow_id), bytes.ref(history));
         const fail = bytes.Owned.take(r.worker.runtime.ptr, result.fail) orelse return;
         defer fail.deinit();
@@ -392,7 +400,11 @@ pub fn recordActivityHeartbeat(w: Worker, gpa: Allocator, heartbeat: []const u8,
 }
 
 /// Asks the core to evict a workflow run from its cache; an eviction activation follows.
-pub fn requestWorkflowEviction(w: Worker, run_id: []const u8) void {
+/// Returns `error.InvalidArgument`, and asks nothing, when `run_id` is not valid UTF-8: the
+/// core reads it as a Rust string without checking. Run IDs from the core's own activations
+/// always are.
+pub fn requestWorkflowEviction(w: Worker, run_id: []const u8) error{InvalidArgument}!void {
+    if (!std.unicode.utf8ValidateSlice(run_id)) return error.InvalidArgument;
     c.temporal_core_worker_request_workflow_eviction(w.ptr, bytes.ref(run_id));
 }
 
@@ -575,6 +587,11 @@ fn expectReplayerStarts(options: Options) !void {
     const rt = try testRuntime();
     defer rt.deinit();
     var replayer = try Worker.initReplayer(testing.allocator, rt, options, null);
+    try shutDownReplayer(&replayer);
+}
+
+/// Stops pushing to `replayer`, shuts its worker down and frees it.
+fn shutDownReplayer(replayer: *Replayer) !void {
     replayer.finishPushing();
     replayer.worker.initiateShutdown();
     while (try replayer.worker.pollWorkflowActivation(testing.allocator, testing.io, null)) |polled| polled.deinit();
@@ -635,6 +652,33 @@ test "worker options with non-ASCII UTF-8 strings still create a worker" {
     options.plugins = &.{.{ .name = "插件", .version = "1.0-β" }};
     options.storage_drivers = &.{"größe"};
     try expectReplayerStarts(options);
+}
+
+// The core reads the workflow ID as a Rust string without checking it. Bytes that are not a
+// History make the core fail the push, so `error.InvalidArgument` shows it never got there.
+test "Replayer.push refuses a workflow ID that is not UTF-8" {
+    const rt = try testRuntime();
+    defer rt.deinit();
+    var replayer = try Worker.initReplayer(testing.allocator, rt, replay_options, null);
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidArgument, replayer.push(testing.allocator, "wf-\xff", "\xff\xff", &failure));
+    try testing.expectEqualStrings("workflow_id is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+    try testing.expectError(error.InvalidArgument, replayer.push(testing.allocator, "\xc0", "", null));
+    // A valid non-ASCII ID reaches the core as before, which refuses the bytes as a history.
+    try testing.expectError(error.ReplayPushFailed, replayer.push(testing.allocator, "ключ-é", "\xff\xff", &failure));
+    try testing.expect(std.mem.startsWith(u8, failure orelse return error.TestExpectedMessage, "Worker replay init failed"));
+    try shutDownReplayer(&replayer);
+}
+
+test "requestWorkflowEviction refuses a run ID that is not UTF-8" {
+    const rt = try testRuntime();
+    defer rt.deinit();
+    var replayer = try Worker.initReplayer(testing.allocator, rt, replay_options, null);
+    try testing.expectError(error.InvalidArgument, replayer.worker.requestWorkflowEviction("run-\xff"));
+    // The core ignores a request for a run it doesn't have.
+    try replayer.worker.requestWorkflowEviction("запуск-é");
+    try shutDownReplayer(&replayer);
 }
 
 /// A custom slot supplier that never grants a slot.

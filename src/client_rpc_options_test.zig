@@ -191,6 +191,28 @@ test "every typed call through a view sends the view's timeout and metadata, mer
     try testing.expectEqualStrings("60000000u", Recorder.value(authorized[0], "grpc-timeout").?);
 }
 
+// The key used to reach sdk-core unchecked on a connected client, where bytes that are not
+// UTF-8 were undefined behaviour, and to fail only the next connect on an unconnected one.
+test "updateApiKey refuses a key that is not UTF-8, connected or not" {
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
+    try c.updateApiKey("before");
+    try testing.expectError(error.InvalidOptions, c.updateApiKey("key-\xff"));
+    try testing.expectEqualStrings("before", c.shared.pending_connection.?.options.api_key);
+    try c.updateApiKey("ключ-é");
+    try testing.expectEqualStrings("ключ-é", c.shared.pending_connection.?.options.api_key);
+
+    var recorder: Recorder = .{};
+    defer recorder.deinit();
+    try connectToRecorder(&c, &recorder);
+    try testing.expectError(error.InvalidOptions, c.updateApiKey("\xc0"));
+    try testing.expectError(error.NotFound, c.countWorkflows(""));
+    const calls = recorder.take();
+    defer Recorder.free(calls);
+    try testing.expectEqualStrings("Bearer secret", Recorder.value(calls[0], "authorization").?);
+    try c.updateApiKey("ключ-é");
+}
+
 test "a view of a client for another namespace sends its options in that namespace" {
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
     defer c.close();
