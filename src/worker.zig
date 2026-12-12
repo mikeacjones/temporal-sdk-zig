@@ -1897,7 +1897,9 @@ fn processActivation(runner: *WorkflowRunner, core: bridge.Worker, io: Io, polle
 /// Called before each workflow activation completion that is the run's progress is sent to
 /// the core: every one but an eviction's, the completion of an activation that only answers
 /// queries, failed or not, and the successful completion of an activation that replays
-/// history (`is_replaying`), such as the replay and answer of a query of a closed run.
+/// history (`is_replaying`), such as the replay and answer of a query of a closed run. The
+/// failed completion that replaces one the core rejected is progress only when the rejected
+/// one was.
 pub const WorkflowCompletionHook = struct {
     ctx: *anyopaque,
     /// `closing` is null for a completion that leaves the run open (commands without a
@@ -2106,7 +2108,11 @@ pub const WorkflowRunner = struct {
                         response = .{ .evict = .{ .run_id = run_id.?, .reason = "the core rejected the fallback failed completion" } };
                         continue;
                     }
+                    // The fallback leaves the run open, and is progress only when the
+                    // rejected completion was: not the answer of an activation that only
+                    // answers queries.
                     response = fallbackCompletion(run_id, @errorName(err), fallback_buf);
+                    if (response == .completion) response.completion.progress = c.progress;
                     continue;
                 };
                 return;
@@ -8826,34 +8832,55 @@ test "a fallback failed completion after encoding an early task failure's attrib
     try testing.expect(fallbacks > 0);
 }
 
-// A core worker with workflows disabled rejects every workflow completion, which drives
-// `process` through each of its send paths with a real core.
+/// A core worker with workflows disabled, on a dev server of its own: it rejects every
+/// workflow activation completion, which drives `WorkflowRunner.process` through each of its
+/// send paths with a real core. Started in place, as the client's logger points into it.
+const RejectingCore = struct {
+    rt: bridge.Runtime,
+    server: bridge.EphemeralServer,
+    /// The core logs the eviction requests it can't act on; they go here, not to std.log.
+    client_sink: RecordingSink,
+    client: client_mod.Client,
+    core: bridge.Worker,
+
+    fn start(rc: *RejectingCore) !void {
+        rc.rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+        errdefer rc.rt.deinit();
+        rc.server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rc.rt, .{}, null);
+        errdefer rc.server.shutdown(testing.io, null) catch {};
+        rc.client_sink = .{};
+        errdefer rc.client_sink.deinit();
+        rc.client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = rc.server.target, .logger = rc.client_sink.sink() });
+        errdefer rc.client.close();
+        var message: ?[]u8 = null;
+        defer if (message) |m| testing.allocator.free(m);
+        rc.core = try bridge.Worker.init(testing.allocator, try rc.client.currentConnection(), .{
+            .namespace = "default",
+            .task_queue = "rejecting",
+            .task_types = .{ .workflows = false, .remote_activities = true, .local_activities = false, .nexus = false },
+        }, &message);
+    }
+
+    fn stop(rc: *RejectingCore) void {
+        rc.core.initiateShutdown();
+        while (rc.core.pollActivityTask(testing.allocator, testing.io, null) catch null) |polled| polled.deinit();
+        rc.core.finalizeShutdown(testing.allocator, testing.io, null) catch {};
+        rc.core.deinit();
+        rc.client.close();
+        rc.client_sink.deinit();
+        rc.server.shutdown(testing.io, null) catch {};
+        rc.rt.deinit();
+    }
+};
+
 test "a completion the core rejects falls back to a failed completion, then to an eviction request" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
-    defer rt.deinit();
-    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {};
-    // The core logs the eviction request it can't act on; that goes here, not to std.log.
-    var client_sink: RecordingSink = .{};
-    defer client_sink.deinit();
-    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target, .logger = client_sink.sink() });
-    defer client.close();
-    var message: ?[]u8 = null;
-    defer if (message) |m| testing.allocator.free(m);
-    const core = try bridge.Worker.init(testing.allocator, try client.currentConnection(), .{
-        .namespace = "default",
-        .task_queue = "rejecting",
-        .task_types = .{ .workflows = false, .remote_activities = true, .local_activities = false, .nexus = false },
-    }, &message);
-    defer core.deinit();
-    defer {
-        core.initiateShutdown();
-        while (core.pollActivityTask(testing.allocator, testing.io, null) catch null) |polled| polled.deinit();
-        core.finalizeShutdown(testing.allocator, testing.io, null) catch {};
-    }
+    var rejecting: RejectingCore = undefined;
+    try rejecting.start();
+    defer rejecting.stop();
+    const core = rejecting.core;
 
     var workflows = try ParallelTest.registry(testing.allocator);
     defer workflows.deinit(testing.allocator);
@@ -8895,6 +8922,40 @@ test "a completion the core rejects falls back to a failed completion, then to a
     var no_message: ?[]u8 = null;
     try testing.expectError(error.CompletionFailed, runner.sendCompletion(core, testing.io, completion.written(), &no_message));
     try testing.expect(no_message == null);
+}
+
+// The fallback that replaces a rejected completion is the run's progress only when that
+// completion was: the time-skipping environment's hook must not see the failed answer of an
+// activation that only answers queries as progress.
+test "the fallback for a rejected query-only completion calls no completion hook" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rejecting: RejectingCore = undefined;
+    try rejecting.start();
+    defer rejecting.stop();
+
+    var workflows = try ParallelTest.registry(testing.allocator);
+    defer workflows.deinit(testing.allocator);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    defer runner.deinit();
+    var hook_calls: RecordingCompletionHook = .{ .arena = a };
+    runner.workflow_completion_hook = hook_calls.hook();
+
+    // A query of a run that isn't cached here: a failed answer, not progress. The core
+    // rejects it, then the fallback, then the eviction request follows.
+    var query: act_pb.WorkflowActivation = .{ .run_id = "run-q", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try query.jobs.append(a, .{ .variant = .{ .query_workflow = .{ .query_id = "q-1", .query_type = "__stack_trace" } } });
+    runner.process(rejecting.core, testing.io, try ParallelTest.encode(a, query));
+    try testing.expectEqual(0, hook_calls.calls.items.len);
+    const run_q = [_]log_mod.Field{.{ .key = "run_id", .value = "run-q" }};
+    try testing.expectEqual(2, sink.countAt(.err, "the core rejected a workflow activation completion", &run_q));
+    try testing.expectEqual(1, sink.countAt(.err, "no completion could be delivered for a workflow activation; asked the core to evict the run", &.{
+        .{ .key = "run_id", .value = "run-q" },
+        .{ .key = "reason", .value = "the core rejected the fallback failed completion" },
+    }));
 }
 
 test "a run ID is read from an activation's bytes without decoding it" {
