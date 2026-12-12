@@ -195,14 +195,14 @@ counts<TAB>failing=<n><TAB>uncovered=<n><TAB>unknown-row=<n>
 - `unknown-row`: a parity_map.zon entry names a row text PARITY.md's feature table lacks.
 - `counts`: always the last line; `failing` counts lines, not rows.
 
-Supported rows come first in table order, then the `unknown-row` lines by feature path. Rows that are partial, missing, or not applicable print nothing. The command exits non-zero when there is a `failing` or `unknown-row` line, and also, with nothing on stdout, when the map check fails, when the suite run fails, or when the report or PARITY.md's feature table cannot be read. A feature that fails doesn't fail the suite run: it reaches the comparison as a `fail` status. It takes no `-Dfeature`, and fails at once if given one. On main it exits non-zero while supported rows map to unwritten features, which is expected: each `failing ... unwritten` line is a feature still to write.
+Supported rows come first in table order, then the `unknown-row` lines by feature path. Rows that are partial, missing, or not applicable print nothing. The command exits non-zero when there is a `failing` or `unknown-row` line, and also, with nothing on stdout, when the map check fails, when the suite run fails, or when the report or PARITY.md's feature table cannot be read. A feature that fails doesn't fail the suite run: it reaches the comparison as a `fail` status. It takes no `-Dfeature`, and fails at once if given one. On main it exits 0: every written feature passes and the map matches PARITY.md, so stdout holds only `uncovered` lines and the counts line. A non-zero exit there is a regression: a `failing` or `unknown-row` line, or a failed map check, suite run, or read of the report or PARITY.md.
 
 - When to run: When changing PARITY.md's statuses, parity_map.zon, or before claiming a row as supported.
 - Run time: about 2.5 min (149 to 152 s) on a repeat run, almost all of it the suite run.
 
 ### `zig build conformance-map`
 
-Checks `conformance/parity_map.zon` against the suite's features and `conformance/not_applicable.zon`, without starting a server or writing a report. It reports a duplicate entry, an entry for a feature the suite lacks, a not-applicable feature mapped to a row, a `.none` with an empty reason, and a suite feature with no entry, and on success prints one line to standard error: `./conformance/parity_map.zon: 84 entries, 77 mapped to 31 PARITY.md rows, 7 none`. It doesn't read PARITY.md, and `-Dfeature` has no effect.
+Checks `conformance/parity_map.zon` against the suite's features and `conformance/not_applicable.zon`, without starting a server or writing a report. It reports a duplicate entry, an entry for a feature the suite lacks, a not-applicable feature mapped to a row, a `.none` with an empty reason, and a suite feature with no entry, and on success prints one line to standard error: `./conformance/parity_map.zon: <entries> entries, <mapped> mapped to <rows> PARITY.md rows, <none> none`, with the counts of the map's entries, of those mapped to a row, of the distinct rows they name, and of the `.none` entries. It doesn't read PARITY.md, and `-Dfeature` has no effect.
 
 - When to run: After editing parity_map.zon or moving to a new suite commit.
 - Run time: about 15 s (14 to 16 s) on a repeat run.
