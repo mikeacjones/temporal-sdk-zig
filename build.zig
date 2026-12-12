@@ -143,34 +143,43 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{ .root_module = test_module, .filters = test_filters, .test_runner = testRunner(b) });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&runTests(b, unit_tests, hang_report).step);
-    // CI runs the unit tests on Linux too, so on another host compile EphemeralServer's tests
-    // for Linux (no binary, so no Linux core library is needed): a std.c name that is void
-    // there, such as std.c.Stat or std.c.fstat, fails here instead of only in CI.
-    if (target.result.os.tag != .linux) {
-        const linux_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    // zig build test-compile-linux: the whole unit-test module, analysed for each Linux target CI
+    // tests on. A std.c name that is void on Linux, such as std.c.Stat or std.c.fstat, then
+    // fails on a macOS host instead of only in CI's Linux jobs. Nothing takes the binary, so the
+    // build runner passes -fno-emit-bin: no code generation, no link, no Linux core library.
+    // Never filtered, so -Dtest-filter can't hide such a test.
+    const compile_linux_step = b.step("test-compile-linux", "Compile every unit test for aarch64-linux-gnu and x86_64-linux-gnu without linking or running them");
+    for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |arch| {
+        const linux_target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .gnu });
         const linux_core_c = b.addTranslateC(.{
             .root_source_file = core.header,
             .target = linux_target,
             .optimize = optimize,
         }).createModule();
+        const linux_protobuf = b.dependency("protobuf", .{ .target = linux_target, .optimize = optimize });
         const linux_module = b.createModule(.{
             .root_source_file = b.path("src/temporal.zig"),
             .target = linux_target,
             .optimize = optimize,
+            .error_tracing = testErrorTracing(optimize),
             .link_libc = true,
             .imports = &.{
-                .{ .name = "protobuf", .module = protobuf_dep.module("protobuf") },
+                .{ .name = "protobuf", .module = linux_protobuf.module("protobuf") },
                 .{ .name = "core_c", .module = linux_core_c },
             },
         });
         linux_module.addOptions("build_options", build_options);
+        // Not "test": build/memory.zig bounds that name by the native root's measured peak,
+        // and these analysis-only compiles fit sdk_default.
         const linux_tests = b.addTest(.{
-            .name = "unit-tests-ephemeral-server-linux-compile",
+            .name = b.fmt("unit-tests-{t}-linux-compile", .{arch}),
             .root_module = linux_module,
-            .filters = if (test_filters.len > 0) test_filters else &.{"bridge.EphemeralServer.test."},
+            .test_runner = testRunner(b),
         });
-        test_step.dependOn(&linux_tests.step);
+        compile_linux_step.dependOn(&linux_tests.step);
     }
+    // A Linux target's own unit-test compile already covers its target.
+    if (target.result.os.tag != .linux) test_step.dependOn(compile_linux_step);
 
     // opentelemetry-zig is fetched only with -Dopentelemetry; null too while it is being
     // fetched. In a root checkout the contrib tests, the OTLP collector's tests and the samples
