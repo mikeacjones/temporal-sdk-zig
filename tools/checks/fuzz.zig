@@ -217,6 +217,11 @@ fn runTarget(io: Io, arena: Allocator, run: Run, target: []const u8, out: *Io.Wr
             showOutput(io, target, result.output);
             return false;
         }
+        if (result.not_started) {
+            try out.print("{s}: the fuzzer did not start within {d} s\n", .{ target, run.seconds });
+            showOutput(io, target, result.output);
+            return false;
+        }
     }
     try out.print("{s}: no crash in {d} s\n", .{ target, run.seconds });
     return true;
@@ -227,6 +232,8 @@ const BuildResult = struct {
     problem: ?[]const u8,
     /// Set when the fuzzer stopped making progress and the nested build was stopped for it.
     hang: ?Hang,
+    /// Set when the deadline passed before the fuzzer had written an input file.
+    not_started: bool,
 };
 
 const Hang = struct { input: anyerror![]const u8 };
@@ -329,24 +336,32 @@ fn runBuild(io: Io, arena: Allocator, run: Run, target: []const u8, args: []cons
             .output = .{ try reader.toOwnedSlice(0), try reader.toOwnedSlice(1) },
             .problem = try std.fmt.allocPrint(arena, "a process of group {d} did not exit within {d} s of SIGKILL: {t}", .{ group, exit_seconds, err }),
             .hang = null,
+            .not_started = false,
         };
     };
     // Only a hang whose processes have all exited is reported as one: the fuzzer is then
     // dead and its input file holds the last input it was given. A failed stop stays a
     // problem, so a hang never leaves a process running unreported.
     const hang: ?Hang = if (hung and problem == null) .{ .input = progress.input(io, arena) } else null;
-    return .{ .output = .{ try reader.toOwnedSlice(0), try reader.toOwnedSlice(1) }, .problem = problem, .hang = hang };
+    const not_started = if (watched) |outcome| outcome == .not_started else |_| false;
+    return .{
+        .output = .{ try reader.toOwnedSlice(0), try reader.toOwnedSlice(1) },
+        .problem = problem,
+        .hang = hang,
+        .not_started = not_started,
+    };
 }
 
 /// How often a running nested build's progress is sampled.
 const poll_ms = 250;
 
-const Outcome = enum { ended, deadline, hung };
+const Outcome = enum { ended, deadline, not_started, hung };
 
 /// Reads the nested build's output until it ends, the deadline passes, or its fuzzer goes
 /// `hang` without progress. At the deadline a fuzzer that has already stalled is watched
 /// on, until it either moves (the run ends clean) or stalls for `hang` (it hung), so a box
-/// shorter than the hang limit still reports a hang.
+/// shorter than the hang limit still reports a hang; a fuzzer that has written no input
+/// file by then never started.
 fn watchBuild(io: Io, reader: *Io.File.MultiReader, progress: *Progress, deadline: Io.Timeout, hang: Io.Duration) !Outcome {
     const poll: Io.Duration = .fromMilliseconds(poll_ms);
     var next_sample: Io.Clock.Timestamp = .now(io, .awake);
@@ -359,8 +374,9 @@ fn watchBuild(io: Io, reader: *Io.File.MultiReader, progress: *Progress, deadlin
             if (progress.stalledFor(io)) |stall| if (stall.nanoseconds >= hang.nanoseconds) return .hung;
         }
         if (deadline == .deadline and deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) {
-            const stall = progress.stalledFor(io) orelse return .deadline;
-            if (stall.nanoseconds < 2 * poll.nanoseconds) return .deadline;
+            // Samples are a poll apart, so look once more for an input file that just appeared.
+            if (progress.stalledFor(io) == null) progress.sample(io) catch {};
+            if (atDeadline(progress.stalledFor(io), poll)) |outcome| return outcome;
         }
         // The deadline is checked after every fill, so a pipe that is always readable
         // cannot starve it or the sampling.
@@ -373,6 +389,14 @@ fn watchBuild(io: Io, reader: *Io.File.MultiReader, progress: *Progress, deadlin
             else => |e| return e,
         };
     }
+}
+
+/// The outcome of a run whose deadline has passed, given how long its fuzzer has gone
+/// without progress (null before it wrote an input file); null to watch it on.
+fn atDeadline(stall: ?Io.Duration, poll: Io.Duration) ?Outcome {
+    const s = stall orelse return .not_started;
+    if (s.nanoseconds < 2 * poll.nanoseconds) return .deadline;
+    return null;
 }
 
 /// A little-endian mirror of `std.Build.abi.fuzz.MmapInputHeader`, the header of the
@@ -839,6 +863,14 @@ test "findTestTimeout reads the build runner's timeout report" {
     try std.testing.expect(findTestTimeout("fuzz\nerror: 'targets.test.fuzz hangs_on_corpus' timed out after 2.999s\nfailed command: x\n"));
     try std.testing.expect(!findTestTimeout("error: 'x' terminated with signal ABRT; input saved to 'f/crash'\n"));
     try std.testing.expect(!findTestTimeout("note: 'x' timed out after 3s\n"));
+}
+
+test "atDeadline tells a fuzzer that never started from a clean or stalled one" {
+    const poll: Io.Duration = .fromMilliseconds(poll_ms);
+    try std.testing.expectEqual(Outcome.not_started, atDeadline(null, poll).?);
+    try std.testing.expectEqual(Outcome.deadline, atDeadline(.fromMilliseconds(0), poll).?);
+    try std.testing.expectEqual(Outcome.deadline, atDeadline(.fromMilliseconds(2 * poll_ms - 1), poll).?);
+    try std.testing.expect(atDeadline(.fromMilliseconds(2 * poll_ms), poll) == null);
 }
 
 test "isInputName matches only a fuzzer's input files" {
