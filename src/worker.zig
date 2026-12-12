@@ -399,7 +399,11 @@ pub const PollerBehavior = union(enum) {
 /// tuner that mixes them is a composite tuner.
 pub const Tuner = struct {
     /// While `max_cached_workflows` is above 0, a `fixed` count or `resource_based.maximum_slots`
-    /// of 1 is refused, as `max_concurrent_workflow_task_executions = 1` is.
+    /// of 1 is refused, as `max_concurrent_workflow_task_executions = 1` is. A `resource_based`
+    /// minimum of 0 or 1 is not: sdk-core's resource-based workflow supplier always grants the
+    /// first sticky slot and the first non-sticky slot, whatever the usage and the minimum, so
+    /// neither queue's poll waits for a slot the other holds. With a maximum of 1 that
+    /// guarantee would hand out two slots, above the maximum.
     workflow: SlotSupplier = .{ .fixed = 100 },
     /// Also sizes the slot pool of session activities (`Options.sessions`), which the host
     /// queue runs beside this one: a `fixed` count or a `resource_based.maximum_slots`, plus
@@ -433,7 +437,10 @@ pub const SlotSupplier = union(enum) {
 pub const ResourceBasedSlots = struct {
     /// Slots handed out whatever the usage. Null: 5 for workflow tasks, 1 for activities,
     /// local activities and Nexus tasks. Must not be above `maximum_slots`, and must be at
-    /// least 1 for local activities, whose slots a stopping worker waits for.
+    /// least 1 for local activities, whose slots a stopping worker waits for. For workflow
+    /// tasks sdk-core also grants, whatever the usage and this minimum, one slot to the sticky
+    /// queue and one to the normal queue while that queue holds none, so a minimum below 2
+    /// does not leave either queue waiting on the other with the workflow cache on.
     minimum_slots: ?usize = null,
     /// Slots never handed out beyond, whatever the usage; must be positive.
     maximum_slots: usize = 500,
@@ -1306,7 +1313,12 @@ pub const Worker = struct {
         }
         // The single-workflow-slot rule of `checkOptions`, for the tuner's workflow supplier:
         // with the cache on, a sticky or normal-queue poll holding the only slot leaves the
-        // other queue's tasks waiting. A custom supplier's count is its own to keep.
+        // other queue's tasks waiting. A custom supplier's count is its own to keep. A
+        // resource-based supplier's minimum is not checked: sdk-core's resource-based
+        // workflow supplier always grants the first sticky and the first non-sticky slot
+        // (`StickySlotAccounting` in its tuner/resource_based.rs), whatever the usage and the
+        // minimum, so a loaded host still leaves each queue a slot. Its maximum still must
+        // be 2 or more, since that guarantee skips the maximum and would hand out 2 slots.
         const workflow_slots: ?usize = switch (t.workflow) {
             .fixed => |n| n,
             .resource_based => |r| r.maximum_slots,
@@ -4563,6 +4575,35 @@ test "worker options reject invalid tuners and a tuner with a max_concurrent_*_e
         .{ .tuner = .{ .resource_targets = targets, .activity = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } } } },
     };
     for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
+}
+
+// sdk-core's resource-based workflow supplier grants the first sticky and the first
+// non-sticky slot whatever the usage and the minimum, so a low minimum cannot leave one queue
+// waiting on the other; only a maximum of 1 is refused, as that guarantee would exceed it.
+test "a resource-based workflow minimum below 2 is accepted with the cache on and reaches the core unchanged" {
+    const all: Worker.Registered = .{ .workflows = true, .activities = true, .nexus = true };
+    const targets: ResourceTargets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.9 };
+    const valid = [_]Options{
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 2 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 2 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 2, .maximum_slots = 2 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 1 } } }, .max_cached_workflows = 0 },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 2 } } }, .max_cached_workflows = 0 },
+    };
+    for (valid) |options| try Worker.checkOptions(.{}, options, "q", all);
+
+    const one_slot = [_]Options{
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 1, .maximum_slots = 1 } } } },
+        .{ .tuner = .{ .resource_targets = targets, .workflow = .{ .resource_based = .{ .minimum_slots = 0, .maximum_slots = 1 } } }, .max_cached_workflows = 1 },
+        .{ .tuner = .{ .workflow = .{ .fixed = 1 } } },
+    };
+    for (one_slot) |options| try testing.expectError(error.InvalidOptions, Worker.checkOptions(.{}, options, "q", all));
+
+    const R = @FieldType(bridge.Worker.Options.SlotSupplier, "resource_based");
+    const core = Worker.coreOptions(valid[0], "ns", "q", .{ .none = .{} }, all);
+    try testing.expectEqual(R{ .minimum_slots = 1, .maximum_slots = 2, .ramp_throttle_ms = 0, .target_memory_usage = 0.8, .target_cpu_usage = 0.9 }, core.tuner.workflow.resource_based);
+    try testing.expectEqual(1000, core.max_cached_workflows);
 }
 
 test "a worker with a tuner and a max_concurrent_*_executions option refuses to run" {
