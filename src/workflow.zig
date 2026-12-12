@@ -325,6 +325,7 @@
 const std = @import("std");
 const converter = @import("converter.zig");
 const failure_mod = @import("failure.zig");
+const failure_internal = @import("failure/internal.zig");
 const log = @import("log.zig");
 const proto = @import("proto.zig");
 const proto_time = @import("proto_time.zig");
@@ -1055,7 +1056,7 @@ pub const Context = struct {
     /// trace is the return trace of the error the workflow function or handler returns (see
     /// `worker.Options.failure_stack_traces`).
     pub fn fail(ctx: *Context, a: failure_mod.Application) error{ApplicationFailure} {
-        const app = failure_mod.keep(ctx.allocator(), a) catch blk: {
+        const app = failure_internal.keep(ctx.allocator(), a) catch blk: {
             ctx.instance.logger.warn("out of memory copying the details and cause of a workflow failure; the failure is sent without them", .{ .message = a.message });
             var bare = a;
             bare.details = &.{};

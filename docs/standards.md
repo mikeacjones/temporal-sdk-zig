@@ -76,7 +76,8 @@ placement of a test. The examples come from the SDK source.
   outlive the core buffer. [src/bridge/bytes.zig](../src/bridge/bytes.zig)
 - Take an `Allocator` named `arena` for results and scratch allocations the
   caller can release together. `copyChain` takes that allocator interface and
-  deep-copies a failure's cause chain into it. [src/failure.zig](../src/failure.zig)
+  deep-copies a failure's cause chain into it.
+  [src/failure/internal.zig](../src/failure/internal.zig)
 - In workflow code use `Context.allocator()` for memory that lives while the
   run is cached. Inside a query handler it gives you query memory, released
   after the answer is sent. [src/workflow.zig](../src/workflow.zig)
