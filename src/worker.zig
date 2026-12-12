@@ -195,9 +195,10 @@ pub const Options = struct {
     /// `workflow_stack_size` for each coroutine stack the run holds, running or kept for
     /// reuse. The figure depends on what the workflow did, so a run rebuilt by replay counts
     /// the same as one cached since its start, with one exception: a `ctx.sideEffect` value,
-    /// and a `ctx.mutableSideEffect` value that changed, is encoded and recorded only when it
-    /// first runs, so a cached run counts those encodings and a replayed one doesn't. A run within that margin of the limit can fail
-    /// its task on the worker that has it cached and pass once evicted and replayed.
+    /// and a `ctx.mutableSideEffect` value that changed, are encoded and recorded only when
+    /// they first run, so a cached run counts those encodings and a replayed one doesn't. A
+    /// run within that margin of the limit can fail its task on the worker that has it cached
+    /// and pass once evicted and replayed.
     ///
     /// Checked once at the end of each activation that runs workflow code, after every
     /// coroutine has blocked. A run over the limit fails that workflow task with an

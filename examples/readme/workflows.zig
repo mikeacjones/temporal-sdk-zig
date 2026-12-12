@@ -752,7 +752,8 @@ fn quotePrices(ctx: *workflow.Context, prices: []const u32) ![]const u8 {
     for (prices) |price| {
         // Recorded on the first call and whenever the setting changes; other calls add nothing.
         const discount = try ctx.mutableSideEffect(u32, "discount", {}, readDiscount, sameDiscount);
-        try quotes.print(ctx.allocator(), "{d} ", .{price * (100 - discount) / 100});
+        const off = @min(discount, 100); // a bad setting must not panic the workflow
+        try quotes.print(ctx.allocator(), "{d} ", .{@as(u64, price) * (100 - off) / 100});
     }
     return quotes.items;
 }
@@ -768,6 +769,15 @@ test "workflows: a mutable side effect" {
     defer arena.deinit();
     const result = try env.executeWorkflow(QuotePrices, .{&.{ 100, 200 }}, arena.allocator(), null);
     try testing.expectEqualStrings("90 180 ", result);
+
+    // Neither a setting over 100 nor a price whose hundredfold overflows u32 panics.
+    defer discount_percent.store(10, .monotonic);
+    discount_percent.store(150, .monotonic);
+    const over = try env.executeWorkflow(QuotePrices, .{&.{100}}, arena.allocator(), null);
+    try testing.expectEqualStrings("0 ", over);
+    discount_percent.store(1, .monotonic);
+    const large = try env.executeWorkflow(QuotePrices, .{&.{std.math.maxInt(u32)}}, arena.allocator(), null);
+    try testing.expectEqualStrings("4252017622 ", large);
 }
 
 // example: workflow-session
