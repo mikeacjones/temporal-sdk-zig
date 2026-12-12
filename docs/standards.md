@@ -95,9 +95,17 @@ placement of a test. The examples come from the SDK source.
 - Put focused tests beside the code, as with `newlineMap`, or put tests that
   exercise an API across modules in a `src/*_test.zig` file.
   [src/bridge/bytes.zig](../src/bridge/bytes.zig)
+- Put a standalone suite for one subsystem's internals in that subsystem's
+  directory, beside the modules it tests, as `src/<subsystem>/*_test.zig`.
+  `src/workflow/stack_trace_test.zig` tests the `__stack_trace` query that
+  `Instance` answers, and `src/worker/activity_runner_test.zig` tests the
+  activity runner through its declarations alone. A suite that reaches a
+  subsystem only through the public API still goes in `src/*_test.zig`.
+  [src/workflow/stack_trace_test.zig](../src/workflow/stack_trace_test.zig)
 - The root test block uses `refAllDecls` to reach public modules such as
   `activity` and references the private `bridge` module explicitly. Import
-  standalone suites in that block, as for `client_service_test.zig`, so
+  every standalone suite in that block, a subdirectory suite included, as for
+  `client_service_test.zig` and `workflow/stack_trace_test.zig`, so
   `zig build test` discovers them.
   [src/temporal.zig](../src/temporal.zig)
 - Use `snake_case` for standalone test files. `zig build lint` checks namespace
