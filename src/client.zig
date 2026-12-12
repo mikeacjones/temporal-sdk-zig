@@ -974,7 +974,7 @@ pub const Client = struct {
                 if (message) |m|
                     sdk_log.print(.err, "creating the core runtime failed: {f}", .{log_mod.escaped(m)})
                 else
-                    sdk_log.print(.err, "creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, or histogram buckets are not finite and strictly increasing", .{});
+                    sdk_log.print(.err, "creating the core runtime failed: an option is out of range, a metrics global tag, OpenTelemetry header, or histogram bucket override contains a newline, a metrics string is not valid UTF-8, or histogram buckets are not finite and strictly increasing", .{});
                 return error.InvalidOptions;
             },
             error.RuntimeInitFailed => {
@@ -1505,7 +1505,13 @@ pub const Client = struct {
         };
         if (updates == null or c.shared.pending_updates != updates.?) {
             const latest = c.shared.pending_connection.?.options;
-            conn.setApiKey(latest.api_key);
+            // `updateApiKey` refuses a key that isn't UTF-8, so this fails only for one the
+            // client was created with, which the attempt would have refused first.
+            conn.setApiKey(latest.api_key) catch {
+                conn.deinit();
+                logConnectFailure(c.sdkLog(), attempt, latest.host_port, "connection option api_key is not valid UTF-8");
+                return error.InvalidOptions;
+            };
             setConnectionHeaders(conn, c.gpa, latest.headers) catch |err| {
                 conn.deinit();
                 return err;
@@ -1617,11 +1623,16 @@ pub const Client = struct {
     /// workers; empty sends none. Calls already sent keep the key they had. Use it to rotate a
     /// key before it expires. On a client that hasn't connected yet (see `init`), it is the
     /// key the client connects with. A later `reconnect` sends its own
-    /// `ConnectionOptions.api_key` instead. Thread-safe.
-    pub fn updateApiKey(c: *Client, api_key: []const u8) error{OutOfMemory}!void {
+    /// `ConnectionOptions.api_key` instead. Returns `error.InvalidOptions` (logged) for a key
+    /// that is not valid UTF-8, connected or not; the key is then unchanged. Thread-safe.
+    pub fn updateApiKey(c: *Client, api_key: []const u8) error{ OutOfMemory, InvalidOptions }!void {
+        if (!std.unicode.utf8ValidateSlice(api_key)) {
+            c.sdkLog().print(.warn, "updating the client's API key failed: the key is not valid UTF-8", .{});
+            return error.InvalidOptions;
+        }
         c.shared.connection_mutex.lockUncancelable(c.io);
         defer c.shared.connection_mutex.unlock(c.io);
-        if (c.shared.connection) |conn| return conn.setApiKey(api_key);
+        if (c.shared.connection) |conn| return conn.setApiKey(api_key) catch return error.InvalidOptions;
         var options = c.shared.pending_connection.?.options;
         options.api_key = api_key;
         try c.replacePending(options);

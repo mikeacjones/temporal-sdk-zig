@@ -526,22 +526,33 @@ pub fn deinit(conn: Connection) void {
     conn.runtime.release(.{ .connection = conn.ptr });
 }
 
-/// Replaces the gRPC headers sent with every call.
-pub fn setMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) bytes.EncodeError!void {
+pub const SetMetadataError = bytes.EncodeError || error{InvalidArgument};
+
+/// Replaces the gRPC headers sent with every call. Returns `error.InvalidArgument` when a key
+/// or value is not valid UTF-8, and `error.NewlineInKey` when a key holds a newline; the
+/// headers are then unchanged. The core reads both as Rust strings without checking them.
+pub fn setMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) SetMetadataError!void {
+    bytes.checkUtf8(gpa, "header", entries, &.{}, null) catch return error.InvalidArgument;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     c.temporal_core_client_update_metadata(conn.ptr, try bytes.metadata(arena_state.allocator(), entries));
 }
 
-/// Replaces the binary gRPC headers sent with every call.
-pub fn setBinaryMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) bytes.EncodeError!void {
+/// Replaces the binary gRPC headers sent with every call. Values may hold any bytes; a key
+/// that is not valid UTF-8 returns `error.InvalidArgument`, and one that holds a newline
+/// `error.NewlineInKey`, and the headers are then unchanged.
+pub fn setBinaryMetadata(conn: Connection, gpa: Allocator, entries: []const bytes.MetadataEntry) SetMetadataError!void {
+    bytes.checkUtf8(gpa, "binary header", entries, &.{"[].value"}, null) catch return error.InvalidArgument;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     c.temporal_core_client_update_binary_metadata(conn.ptr, try bytes.metadata(arena_state.allocator(), entries));
 }
 
-/// Replaces the API key. Empty stops sending one.
-pub fn setApiKey(conn: Connection, api_key: []const u8) void {
+/// Replaces the API key. Empty stops sending one. Returns `error.InvalidArgument`, and keeps
+/// the current key, when `api_key` is not valid UTF-8: the core reads it as a Rust string
+/// without checking.
+pub fn setApiKey(conn: Connection, api_key: []const u8) error{InvalidArgument}!void {
+    if (!std.unicode.utf8ValidateSlice(api_key)) return error.InvalidArgument;
     c.temporal_core_client_update_api_key(conn.ptr, bytes.ref(api_key));
 }
 
@@ -601,6 +612,11 @@ pub const CallError = error{ OutOfMemory, InvalidOptions, Canceled, RpcFailed };
 /// (if given) receives the last attempt's status. Canceling the calling task cancels the
 /// call in the core, or the wait between two attempts.
 ///
+/// Returns `error.InvalidOptions` without making the call when `rpc`, a key or value of
+/// `options.metadata`, or a key of `options.binary_metadata` is not valid UTF-8 (the core
+/// reads them as Rust strings without checking), or when a metadata key holds a newline.
+/// Binary metadata values may hold any bytes.
+///
 /// `failure` is not cleared on entry, unlike the `?*?[]u8` slots of this module: it must be
 /// null when passed, and `call` never frees what it holds. It is written only when
 /// `error.RpcFailed` is returned, and the caller frees it with `RpcFailure.deinit` and `gpa`.
@@ -616,6 +632,7 @@ pub fn call(
     options: CallOptions,
     failure: ?*?RpcFailure,
 ) CallError![]u8 {
+    try bytes.checkUtf8(gpa, "call", .{ .rpc = rpc, .metadata = options.metadata, .binary_metadata = options.binary_metadata }, &.{"binary_metadata[].value"}, null);
     const no_retry_on = options.no_retry_on orelse return conn.callOnce(gpa, io, service, rpc, request, options, failure);
     if (!options.retry) return conn.callOnce(gpa, io, service, rpc, request, options, failure);
 
@@ -881,7 +898,7 @@ test "connect to a dev server and make typed calls through raw bytes" {
 
     // Header and API key updates apply to later calls.
     try e.conn.setMetadata(testing.allocator, &.{.{ .key = "x-test", .value = "1" }});
-    e.conn.setApiKey("");
+    try e.conn.setApiKey("");
     const again = try e.conn.call(testing.allocator, testing.io, .workflow, "GetSystemInfo", try encode(wfs.GetSystemInfoRequest{}, a), .{ .metadata = &.{.{ .key = "x-call", .value = "2" }} }, null);
     testing.allocator.free(again);
 }
@@ -1005,6 +1022,149 @@ test "binary metadata values and TLS data that are not UTF-8 reach the core" {
     }, &failure));
     defer if (failure) |f| testing.allocator.free(f);
     try testing.expectEqualStrings("connection option binary_metadata[0].key is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+}
+
+/// Answers every call with success, and keeps the headers named in `names` of the last call
+/// other than connect's GetSystemInfo, and the number of those calls.
+const HeaderRecorder = struct {
+    mutex: std.Io.Mutex = .init,
+    calls: u32 = 0,
+    values: [names.len]?[]u8 = @splat(null),
+    override: GrpcOverride = .{ .handle = handle },
+
+    const names = [_][]const u8{ "authorization", "x-team", "trace-bin" };
+
+    fn connect(r: *HeaderRecorder, rt: Runtime) !Connection {
+        r.override.ctx = r;
+        return Connection.connect(testing.allocator, testing.io, rt, .{
+            .target_url = "http://127.0.0.1:1",
+            .identity = "test@zig",
+            .grpc_override = &r.override,
+        }, null);
+    }
+
+    fn deinit(r: *HeaderRecorder) void {
+        for (r.values) |v| if (v) |s| testing.allocator.free(s);
+    }
+
+    fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
+        const r: *HeaderRecorder = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.eql(u8, req.rpc(), "GetSystemInfo")) {
+            r.mutex.lockUncancelable(testing.io);
+            defer r.mutex.unlock(testing.io);
+            r.calls += 1;
+            for (names, &r.values) |name, *v| {
+                if (v.*) |old| testing.allocator.free(old);
+                v.* = if (req.header(name)) |found| testing.allocator.dupe(u8, found) catch null else null;
+            }
+        }
+        req.respond(testing.allocator, .{});
+    }
+
+    /// Makes a call that `handle` records, and returns how many it has recorded.
+    fn call(r: *HeaderRecorder, conn: Connection, options: CallOptions) !u32 {
+        const response = try conn.call(testing.allocator, testing.io, .workflow, "DescribeNamespace", "", options, null);
+        testing.allocator.free(response);
+        return r.count();
+    }
+
+    fn count(r: *HeaderRecorder) u32 {
+        r.mutex.lockUncancelable(testing.io);
+        defer r.mutex.unlock(testing.io);
+        return r.calls;
+    }
+
+    /// The last recorded call's header `name`, as `expected` must equal it, or null.
+    fn expectHeader(r: *HeaderRecorder, comptime name: []const u8, expected: ?[]const u8) !void {
+        r.mutex.lockUncancelable(testing.io);
+        defer r.mutex.unlock(testing.io);
+        const i = comptime for (names, 0..) |n, i| {
+            if (std.mem.eql(u8, n, name)) break i;
+        } else @compileError("not recorded: " ++ name);
+        const got = r.values[i];
+        if (expected) |e| return testing.expectEqualStrings(e, got orelse return error.TestExpectedHeader);
+        try testing.expectEqual(null, got);
+    }
+};
+
+// The core reads the key as a Rust string without checking it, so bytes that are not UTF-8
+// were undefined behaviour there instead of an error here.
+test "setApiKey refuses an API key that is not UTF-8" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var recorder: HeaderRecorder = .{};
+    defer recorder.deinit();
+    const conn = try recorder.connect(rt);
+    defer conn.deinit();
+
+    try conn.setApiKey("key-1");
+    _ = try recorder.call(conn, .{});
+    try recorder.expectHeader("authorization", "Bearer key-1");
+
+    // Refused, and the connection keeps sending the key it had.
+    try testing.expectError(error.InvalidArgument, conn.setApiKey("key-\xff"));
+    _ = try recorder.call(conn, .{});
+    try recorder.expectHeader("authorization", "Bearer key-1");
+
+    // Valid non-ASCII UTF-8 is accepted as before (the core sends no header it can't encode).
+    try conn.setApiKey("ключ-é");
+    try conn.setApiKey("");
+    _ = try recorder.call(conn, .{});
+    try recorder.expectHeader("authorization", null);
+}
+
+test "setMetadata refuses a header that is not UTF-8" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var recorder: HeaderRecorder = .{};
+    defer recorder.deinit();
+    const conn = try recorder.connect(rt);
+    defer conn.deinit();
+
+    try conn.setMetadata(testing.allocator, &.{.{ .key = "x-team", .value = "blue" }});
+    _ = try recorder.call(conn, .{});
+    try recorder.expectHeader("x-team", "blue");
+
+    // A value or a key that is not UTF-8 is refused, and the headers stay as they were.
+    try testing.expectError(error.InvalidArgument, conn.setMetadata(testing.allocator, &.{.{ .key = "x-team", .value = "gr\xfcn" }}));
+    try testing.expectError(error.InvalidArgument, conn.setMetadata(testing.allocator, &.{ .{ .key = "x-team", .value = "red" }, .{ .key = "x-\xff", .value = "v" } }));
+    _ = try recorder.call(conn, .{});
+    try recorder.expectHeader("x-team", "blue");
+
+    // Binary values may hold any bytes; a binary key may not.
+    try conn.setBinaryMetadata(testing.allocator, &.{.{ .key = "trace-bin", .value = "\x00\xff\xfe" }});
+    try testing.expectError(error.InvalidArgument, conn.setBinaryMetadata(testing.allocator, &.{.{ .key = "trace-\xff-bin", .value = "v" }}));
+
+    // Valid non-ASCII UTF-8 passes the check and reaches the core as before, which keeps
+    // its headers when given one it can't send.
+    try conn.setMetadata(testing.allocator, &.{.{ .key = "x-team", .value = "ключ-é" }});
+    try testing.expectError(error.NewlineInKey, conn.setMetadata(testing.allocator, &.{.{ .key = "x\nteam", .value = "v" }}));
+}
+
+test "a raw call refuses an rpc name or metadata that is not UTF-8" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var recorder: HeaderRecorder = .{};
+    defer recorder.deinit();
+    const conn = try recorder.connect(rt);
+    defer conn.deinit();
+
+    const made = try recorder.call(conn, .{ .metadata = &.{.{ .key = "x-team", .value = "blue" }} });
+    try recorder.expectHeader("x-team", "blue");
+
+    // Each is refused before the call is made: the handler sees none of them.
+    try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "Describe\xffNamespace", "", .{}, null));
+    try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "DescribeNamespace", "", .{ .metadata = &.{.{ .key = "x-team", .value = "\xc3" }} }, null));
+    try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "DescribeNamespace", "", .{ .metadata = &.{.{ .key = "x-\xfe", .value = "v" }} }, null));
+    try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "DescribeNamespace", "", .{ .binary_metadata = &.{.{ .key = "trace-\xff-bin", .value = "v" }} }, null));
+    // With a retry predicate too, whose attempts are driven from Zig.
+    try testing.expectError(error.InvalidOptions, conn.call(testing.allocator, testing.io, .workflow, "Describe\xffNamespace", "", .{ .retry = true, .no_retry_on = neverStop }, null));
+    try testing.expectEqual(made, recorder.count());
+
+    // A binary value that is not UTF-8 is still sent, and so is non-ASCII UTF-8.
+    try testing.expectEqual(made + 1, try recorder.call(conn, .{ .binary_metadata = &.{.{ .key = "trace-bin", .value = "\x00\xff\xfe" }} }));
+    try recorder.expectHeader("trace-bin", "AP/+");
+    try testing.expectEqual(made + 2, try recorder.call(conn, .{ .metadata = &.{.{ .key = "x-label", .value = "插件" }} }));
 }
 
 test "connection options reach the core's C structs" {
