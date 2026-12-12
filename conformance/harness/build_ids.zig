@@ -41,6 +41,29 @@ pub fn resetStickyQueue(ctx: *Context, workflow_id: []const u8, run_id: []const 
     return resetSticky(ctx, ctx.client, workflow_id, run_id);
 }
 
+/// Checks that every workflow task of the run was completed by build `expected` (empty for
+/// an unversioned worker), as the `worker_version` of each WorkflowTaskCompleted event says:
+/// a query that goes unanswered does not show which worker ran a task.
+pub fn expectAllCompletedBy(ctx: *Context, workflow_id: []const u8, run_id: []const u8, expected: []const u8) (temporal.client.HistoryError || error{FeatureFailed})!void {
+    return expectCompletedBy(ctx, try ctx.fetchHistory(workflow_id, run_id), expected);
+}
+
+fn expectCompletedBy(ctx: *Context, recorded: temporal.history.History, expected: []const u8) error{FeatureFailed}!void {
+    var completed: usize = 0;
+    for (recorded.events.items) |event| {
+        if (event.event_type != .EVENT_TYPE_WORKFLOW_TASK_COMPLETED) continue;
+        completed += 1;
+        const attributes = switch (event.attributes orelse return ctx.fail("event {d}, a workflow task completion, has no attributes", .{event.event_id})) {
+            .workflow_task_completed_event_attributes => |a| a,
+            else => return ctx.fail("event {d} is a workflow task completion without its attributes", .{event.event_id}),
+        };
+        const actual = if (attributes.worker_version) |v| v.build_id else "";
+        if (!std.mem.eql(u8, actual, expected))
+            return ctx.fail("workflow task completed at event {d} by build \"{s}\"; expected build \"{s}\"", .{ event.event_id, actual, expected });
+    }
+    if (completed == 0) return ctx.fail("history has no completed workflow task", .{});
+}
+
 /// `client` is a `*temporal.client.Client`, or a test's stand-in with its `callService`.
 fn updateSets(ctx: *Context, client: anytype, operation: Request.operation_union) Error!void {
     var failure: ?temporal.client.RpcFailure = null;
@@ -154,4 +177,57 @@ test "conformance build_ids reports a refused call with the server's message" {
     try std.testing.expectError(error.Canceled, updateSets(&ctx, &server, .{ .add_new_build_id_in_new_default_set = "1.0" }));
     server.result = error.OutOfMemory;
     try std.testing.expectError(error.OutOfMemory, resetSticky(&ctx, &server, "workflow", "run"));
+}
+
+test "conformance build_ids expectCompletedBy checks the build of every completed workflow task" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = testContext(arena.allocator());
+    const completed_by = struct {
+        fn event(id: i64, build_id: ?[]const u8) temporal.history.HistoryEvent {
+            return .{
+                .event_id = id,
+                .event_type = .EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+                .attributes = .{ .workflow_task_completed_event_attributes = .{
+                    .worker_version = if (build_id) |b| .{ .build_id = b, .use_versioning = true } else null,
+                } },
+            };
+        }
+    }.event;
+    const started: temporal.history.HistoryEvent = .{
+        .event_id = 1,
+        .event_type = .EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+        .attributes = .{ .workflow_execution_started_event_attributes = .{ .workflow_type = .{ .name = "Workflow" } } },
+    };
+
+    var versioned = [_]temporal.history.HistoryEvent{ started, completed_by(4, "2.1"), completed_by(8, "2.1") };
+    try expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&versioned) }, "2.1");
+    var unversioned = [_]temporal.history.HistoryEvent{ started, completed_by(4, null) };
+    try expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&unversioned) }, "");
+    try std.testing.expectEqual(null, ctx.failure_message_);
+
+    var other_build = [_]temporal.history.HistoryEvent{ started, completed_by(4, "2.1"), completed_by(8, "2.0") };
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&other_build) }, "2.1"));
+    try std.testing.expectEqualStrings("workflow task completed at event 8 by build \"2.0\"; expected build \"2.1\"", ctx.failure_message_.?);
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&unversioned) }, "2.1"));
+    try std.testing.expectEqualStrings("workflow task completed at event 4 by build \"\"; expected build \"2.1\"", ctx.failure_message_.?);
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&versioned) }, ""));
+    try std.testing.expectEqualStrings("workflow task completed at event 4 by build \"2.1\"; expected build \"\"", ctx.failure_message_.?);
+
+    var no_attributes = [_]temporal.history.HistoryEvent{ started, .{ .event_id = 4, .event_type = .EVENT_TYPE_WORKFLOW_TASK_COMPLETED } };
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&no_attributes) }, "2.1"));
+    try std.testing.expectEqualStrings("event 4, a workflow task completion, has no attributes", ctx.failure_message_.?);
+    var wrong_attributes = [_]temporal.history.HistoryEvent{ started, .{
+        .event_id = 4,
+        .event_type = .EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+        .attributes = .{ .workflow_task_started_event_attributes = .{} },
+    } };
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&wrong_attributes) }, "2.1"));
+    try std.testing.expectEqualStrings("event 4 is a workflow task completion without its attributes", ctx.failure_message_.?);
+
+    var none_completed = [_]temporal.history.HistoryEvent{started};
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{ .events = .fromOwnedSlice(&none_completed) }, "2.1"));
+    try std.testing.expectEqualStrings("history has no completed workflow task", ctx.failure_message_.?);
+    try std.testing.expectError(error.FeatureFailed, expectCompletedBy(&ctx, .{}, ""));
+    try std.testing.expectEqualStrings("history has no completed workflow task", ctx.failure_message_.?);
 }

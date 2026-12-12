@@ -73,7 +73,7 @@ fn execute(ctx: *harness.Context) !void {
         const message = if (run.failure()) |failure| failure.message else "no failure details";
         return ctx.fail("workflow returned error.{t}: {s}", .{ err, message });
     };
-    try expectAllCompletedBy(ctx, run.id, run.run_id, "2.1");
+    try harness.build_ids.expectAllCompletedBy(ctx, run.id, run.run_id, "2.1");
 }
 
 /// Queries "waiting" every 50 ms until it answers true, for at most 5 s, as the suite's
@@ -110,24 +110,4 @@ fn mustNotAnswer(ctx: *harness.Context, workflow_id: []const u8, run_id: []const
         else => return,
     };
     return ctx.fail(who ++ " should not have gotten a task, but answered query \"waiting\" with {}", .{answer});
-}
-
-/// Checks that every workflow task of the run was completed by build `expected` (empty for
-/// an unversioned worker), as the `worker_version` of each WorkflowTaskCompleted event says:
-/// a query that goes unanswered does not show which worker ran a task.
-fn expectAllCompletedBy(ctx: *harness.Context, workflow_id: []const u8, run_id: []const u8, comptime expected: []const u8) !void {
-    const recorded = try ctx.fetchHistory(workflow_id, run_id);
-    var completed: usize = 0;
-    for (recorded.events.items) |event| {
-        if (event.event_type != .EVENT_TYPE_WORKFLOW_TASK_COMPLETED) continue;
-        completed += 1;
-        const attributes = switch (event.attributes orelse return ctx.fail("event {d}, a workflow task completion, has no attributes", .{event.event_id})) {
-            .workflow_task_completed_event_attributes => |a| a,
-            else => return ctx.fail("event {d} is a workflow task completion without its attributes", .{event.event_id}),
-        };
-        const actual = if (attributes.worker_version) |v| v.build_id else "";
-        if (!std.mem.eql(u8, actual, expected))
-            return ctx.fail("workflow task completed at event {d} by build \"{s}\"; expected build \"" ++ expected ++ "\"", .{ event.event_id, actual });
-    }
-    if (completed == 0) return ctx.fail("history has no completed workflow task", .{});
 }
