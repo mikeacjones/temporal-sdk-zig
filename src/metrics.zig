@@ -123,6 +123,13 @@ pub const Options = struct {
     pub const BucketOverride = bridge.Runtime.Metrics.BucketOverride;
 };
 
+/// What creating a metric or an attribute set through a `Handler` returns:
+/// `error.InvalidArgument` when the handler refuses a string. A client's handler
+/// (`client.metrics()`, and `ctx.metrics()` on its workers) refuses a metric name,
+/// description, unit, attribute key or string attribute value that is not valid UTF-8,
+/// before it reaches sdk-core; a custom `VTable` returns it for the strings it refuses.
+pub const Error = error{ OutOfMemory, InvalidArgument };
+
 /// Options of a new metric.
 pub const MetricOptions = struct {
     description: []const u8 = "",
@@ -146,8 +153,9 @@ pub const Handler = struct {
 
     /// Returns a handler that adds `attributes` (a struct literal or slice of `Attribute`) to
     /// everything recorded through it, after this handler's. Free it with `deinit` once the
-    /// metrics created from it are freed.
-    pub fn with(h: Handler, attributes: anytype) error{OutOfMemory}!Handler {
+    /// metrics created from it are freed. Returns `error.InvalidArgument` when the handler
+    /// refuses an attribute key or string value (see `Error`).
+    pub fn with(h: Handler, attributes: anytype) Error!Handler {
         var buf: AttributeArray(@TypeOf(attributes)) = undefined;
         const list = attributeList(&buf, attributes);
         var result = h;
@@ -163,36 +171,36 @@ pub const Handler = struct {
     }
 
     /// A monotonic counter of whole numbers.
-    pub fn counter(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!Counter {
+    pub fn counter(h: Handler, name: []const u8, options: MetricOptions) Error!Counter {
         return .init(h, name, options);
     }
 
     /// A counter that also goes down.
-    pub fn upDownCounter(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!UpDownCounter {
+    pub fn upDownCounter(h: Handler, name: []const u8, options: MetricOptions) Error!UpDownCounter {
         return .init(h, name, options);
     }
 
     /// A distribution of whole numbers.
-    pub fn histogram(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!Histogram {
+    pub fn histogram(h: Handler, name: []const u8, options: MetricOptions) Error!Histogram {
         return .init(h, name, options);
     }
 
-    pub fn histogramFloat(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!HistogramFloat {
+    pub fn histogramFloat(h: Handler, name: []const u8, options: MetricOptions) Error!HistogramFloat {
         return .init(h, name, options);
     }
 
     /// A distribution of durations, kept as whole milliseconds (or seconds with
     /// `durations_as_seconds`).
-    pub fn histogramDuration(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!HistogramDuration {
+    pub fn histogramDuration(h: Handler, name: []const u8, options: MetricOptions) Error!HistogramDuration {
         return .init(h, name, options);
     }
 
     /// The last value set, a whole number.
-    pub fn gauge(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!Gauge {
+    pub fn gauge(h: Handler, name: []const u8, options: MetricOptions) Error!Gauge {
         return .init(h, name, options);
     }
 
-    pub fn gaugeFloat(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!GaugeFloat {
+    pub fn gaugeFloat(h: Handler, name: []const u8, options: MetricOptions) Error!GaugeFloat {
         return .init(h, name, options);
     }
 };
@@ -205,10 +213,13 @@ pub const HistogramDuration = Metric(.histogram_duration);
 pub const Gauge = Metric(.gauge);
 pub const GaugeFloat = Metric(.gauge_float);
 
-/// A metric created by a `Handler`. Counters `add`, histograms `record`, and gauges `set`;
-/// each takes the value and attributes (a struct literal or slice of `Attribute`) added after
-/// the handler's. Free it with `deinit` before its handler. Recording never fails: a value
-/// whose attributes can't be allocated is dropped.
+/// A metric created by a `Handler`; the `Handler` functions that create one return
+/// `error.InvalidArgument` when the handler refuses its name, description or unit (see
+/// `Error`). Counters `add`, histograms `record`, and gauges `set`; each takes the value and
+/// attributes (a struct literal or slice of `Attribute`) added after the handler's. Free it
+/// with `deinit` before its handler. Recording never fails: a value whose attributes can't be
+/// allocated, or whose attributes the handler refuses (a key or string value that is not
+/// valid UTF-8, on a client's handler), is dropped.
 pub fn Metric(comptime kind: Kind) type {
     return struct {
         const Self = @This();
@@ -223,7 +234,7 @@ pub fn Metric(comptime kind: Kind) type {
             .histogram_duration => Duration,
         };
 
-        fn init(h: Handler, name: []const u8, options: MetricOptions) error{OutOfMemory}!Self {
+        fn init(h: Handler, name: []const u8, options: MetricOptions) Error!Self {
             var handler = h;
             handler.owned = false;
             return .{ .handler = handler, .metric = try h.vtable.newMetric(h.ptr, .{
@@ -265,6 +276,7 @@ pub fn Metric(comptime kind: Kind) type {
             var buf: AttributeArray(@TypeOf(attributes)) = undefined;
             const list = attributeList(&buf, attributes);
             if (list.len == 0) return h.vtable.record(h.ptr, m.metric, value, h.attributes);
+            // Out of memory, or `error.InvalidArgument`: the value is dropped, as documented.
             const set_ = h.vtable.newAttributes(h.ptr, h.attributes, list) catch return;
             defer h.vtable.freeAttributes(h.ptr, set_);
             h.vtable.record(h.ptr, m.metric, value, set_);
@@ -432,4 +444,44 @@ test "a replaying handler drops records and noop records nothing" {
     const g = try scoped.gauge("g", .{});
     defer g.deinit();
     g.set(5, .{ .b = 2 });
+}
+
+test "a handler over the core meter refuses strings that are not valid UTF-8 before sdk-core and drops such records" {
+    var recorder: TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    const custom = try bridge.metric.CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{});
+    const rt = try bridge.Runtime.init(testing.allocator, .{
+        .metrics = .{ .exporter = .{ .custom = custom } },
+        .worker_heartbeat_interval_ms = 0,
+    }, null);
+    {
+        defer rt.deinit();
+        const meter = (try bridge.metric.Meter.create(testing.allocator, rt)).?;
+        defer meter.destroy();
+        const h: Handler = .{ .ptr = meter, .vtable = &bridge.metric.Meter.vtable };
+
+        try testing.expectError(error.InvalidArgument, h.counter("\xff", .{}));
+        try testing.expectError(error.InvalidArgument, h.upDownCounter("ok", .{ .description = "\xff" }));
+        try testing.expectError(error.InvalidArgument, h.histogram("ok", .{ .unit = "\xff" }));
+        try testing.expectError(error.InvalidArgument, h.histogramFloat("\xff", .{}));
+        try testing.expectError(error.InvalidArgument, h.histogramDuration("\xff", .{}));
+        try testing.expectError(error.InvalidArgument, h.gauge("\xff", .{}));
+        try testing.expectError(error.InvalidArgument, h.gaugeFloat("\xff", .{}));
+        try testing.expectError(error.InvalidArgument, h.with(.{ .region = "\xff" }));
+        try testing.expectError(error.InvalidArgument, h.with(&[_]Attribute{.{ .key = "\xff", .value = .{ .bool = true } }}));
+        try testing.expect(!recorder.hasMetric("ok"));
+
+        const runs = try h.counter("runs", .{ .description = "grün" });
+        defer runs.deinit();
+        runs.add(1, .{ .region = "\xff" });
+        runs.add(2, .{ .region = "grün" });
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const records = try recorder.recordsOf(arena.allocator(), "runs");
+        try testing.expectEqual(1, records.len);
+        try testing.expectEqual(Value{ .unsigned = 2 }, records[0].value);
+        try testing.expectEqualStrings("grün", records[0].get("region").?.string);
+    }
+    try testing.expectEqual(0, recorder.live_metrics);
+    try testing.expectEqual(0, recorder.live_attributes);
 }

@@ -885,7 +885,16 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         .{ .key = "activity_type", .value = .{ .string = start.activity_type } },
         .{ .key = "workflow_type", .value = .{ .string = start.workflow_type } },
     };
-    ctx.metrics_ = try r.options.metrics.with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]);
+    ctx.metrics_ = r.options.metrics.with(metric_attributes[0..if (execution.workflow_id.len > 0) 4 else 3]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A client's handler refuses strings that are not UTF-8, which the server doesn't
+        // send; a custom handler may refuse others. The attempt fails rather than record
+        // the activity's metrics without them.
+        error.InvalidArgument => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
+            .message = try std.fmt.allocPrint(a, "activity {s}: the metrics handler refused its metric attributes (namespace, task_queue, activity_type, workflow_type) with error.InvalidArgument", .{start.activity_id}),
+            .type = "InvalidMetricAttributes",
+        }) } } },
+    };
     defer ctx.metrics_.deinit();
     {
         run.heartbeats.mutex.lockUncancelable(r.options.io);

@@ -62,13 +62,17 @@ pub const Definition = struct {
 /// A metrics implementation. Metrics and attribute sets are opaque handles it creates and
 /// frees. Every function may be called concurrently from any thread. Strings passed in are
 /// only valid during the call.
+///
+/// `newMetric` and `newAttributes` return `error.InvalidArgument` for a string they refuse:
+/// the core meter (`Meter.vtable`) refuses one that is not valid UTF-8. An implementation
+/// that never refuses may return `error{OutOfMemory}` alone; its functions still coerce.
 pub const VTable = struct {
     /// Creates a metric.
-    newMetric: *const fn (ptr: ?*anyopaque, definition: Definition) error{OutOfMemory}!*anyopaque,
+    newMetric: *const fn (ptr: ?*anyopaque, definition: Definition) error{ OutOfMemory, InvalidArgument }!*anyopaque,
     freeMetric: *const fn (ptr: ?*anyopaque, metric: *anyopaque) void,
     /// Creates an attribute set: those of `base` (null for none), then `attributes`; a key
     /// given again replaces the earlier value.
-    newAttributes: *const fn (ptr: ?*anyopaque, base: ?*anyopaque, attributes: []const Attribute) error{OutOfMemory}!*anyopaque,
+    newAttributes: *const fn (ptr: ?*anyopaque, base: ?*anyopaque, attributes: []const Attribute) error{ OutOfMemory, InvalidArgument }!*anyopaque,
     freeAttributes: *const fn (ptr: ?*anyopaque, attributes: *anyopaque) void,
     /// Records `value`, whose tag matches the metric's kind, with `attributes` (null for
     /// none).
@@ -86,6 +90,11 @@ pub fn durationMs(d: Duration) u64 {
 /// The runtime's meter. User metric names are not prefixed (`Runtime.Metrics.prefix` applies
 /// to the core's own metrics); attribute sets start with the runtime's default attributes
 /// (`service_name`, unless turned off). Thread-safe. Destroy it before the runtime.
+///
+/// `vtable.newMetric` returns `error.InvalidArgument` when the name, description or unit is
+/// not valid UTF-8, and `vtable.newAttributes` when an attribute key or string value is not,
+/// before reaching the core: the core reads them as Rust strings without checking them (see
+/// `bytes.checkUtf8`).
 pub const Meter = struct {
     gpa: Allocator,
     ptr: *c.TemporalCoreMetricMeter,
@@ -124,8 +133,9 @@ pub const Meter = struct {
         return @ptrCast(@alignCast(ptr.?));
     }
 
-    fn newMetric(ptr: ?*anyopaque, definition: Definition) error{OutOfMemory}!*anyopaque {
+    fn newMetric(ptr: ?*anyopaque, definition: Definition) error{ OutOfMemory, InvalidArgument }!*anyopaque {
         const m = cast(ptr);
+        bytes.checkUtf8(m.gpa, "metric", definition, &.{}, null) catch return error.InvalidArgument;
         const options: c.TemporalCoreMetricOptions = .{
             .name = bytes.ref(definition.name),
             .description = bytes.ref(definition.description),
@@ -139,8 +149,9 @@ pub const Meter = struct {
         c.temporal_core_metric_free(@ptrCast(metric));
     }
 
-    fn newAttributes(ptr: ?*anyopaque, base: ?*anyopaque, attributes: []const Attribute) error{OutOfMemory}!*anyopaque {
+    fn newAttributes(ptr: ?*anyopaque, base: ?*anyopaque, attributes: []const Attribute) error{ OutOfMemory, InvalidArgument }!*anyopaque {
         const m = cast(ptr);
+        bytes.checkUtf8(m.gpa, "metric attribute", attributes, &.{}, null) catch return error.InvalidArgument;
         // The core reads the array as a Rust slice, which may not be null even when empty.
         var buf: [16]c.TemporalCoreMetricAttribute = undefined;
         const list = if (attributes.len <= buf.len) buf[0..attributes.len] else try m.gpa.alloc(c.TemporalCoreMetricAttribute, attributes.len);
@@ -216,6 +227,8 @@ pub const CustomMeter = struct {
         OutOfMemory,
         /// `max_custom_meters` runtimes with a custom meter already exist in this process.
         TooManyCustomMeters,
+        /// `vtable.newAttributes` refused the global tags.
+        InvalidArgument,
     };
 
     /// `ptr` and `vtable` must stay valid until the core frees the meter; they are called
@@ -779,4 +792,80 @@ test "a custom meter refused for want of a slot frees its tags" {
     try testing.expectError(error.TooManyCustomMeters, CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{.{ .key = "k", .value = "v" }}));
     // The tags-only set was freed; the leak check covers the copied tags.
     try testing.expectEqual(0, recorder.live_attributes);
+}
+
+test "the core meter refuses a metric or attribute string that is not valid UTF-8 before sdk-core" {
+    var recorder: TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    const custom = try CustomMeter.create(testing.allocator, &recorder, &TestRecorder.vtable, &.{});
+    const rt = try Runtime.init(testing.allocator, .{
+        .metrics = .{ .exporter = .{ .custom = custom } },
+        .worker_heartbeat_interval_ms = 0,
+    }, null);
+    {
+        defer rt.deinit();
+        const meter = (try Meter.create(testing.allocator, rt)).?;
+        defer meter.destroy();
+        const v = &Meter.vtable;
+        const metrics_before = recorder.metrics.items.len;
+        const sets_before = recorder.live_attributes;
+
+        try testing.expectError(error.InvalidArgument, v.newMetric(meter, .{ .name = "\xff", .kind = .counter }));
+        try testing.expectError(error.InvalidArgument, v.newMetric(meter, .{ .name = "ok", .description = "\xff", .kind = .counter }));
+        try testing.expectError(error.InvalidArgument, v.newMetric(meter, .{ .name = "ok", .unit = "ms\xff", .kind = .histogram }));
+        // The recorder saw none of them: the core was never asked.
+        try testing.expectEqual(metrics_before, recorder.metrics.items.len);
+        try testing.expect(!recorder.hasMetric("ok"));
+
+        try testing.expectError(error.InvalidArgument, v.newAttributes(meter, null, &.{.{ .key = "\xff", .value = .{ .int = 1 } }}));
+        try testing.expectError(error.InvalidArgument, v.newAttributes(meter, null, &.{
+            .{ .key = "fine", .value = .{ .string = "fine" } },
+            .{ .key = "bad", .value = .{ .string = "\xc3" } },
+        }));
+        const base = try v.newAttributes(meter, null, &.{.{ .key = "region", .value = .{ .string = "west" } }});
+        defer v.freeAttributes(meter, base);
+        try testing.expectError(error.InvalidArgument, v.newAttributes(meter, base, &.{.{ .key = "k", .value = .{ .string = "\xff" } }}));
+        try testing.expectEqual(sets_before + 1, recorder.live_attributes);
+
+        // Valid UTF-8, empty strings included, and values that are not strings still pass.
+        const counter = try v.newMetric(meter, .{ .name = "grün", .description = "", .unit = "", .kind = .counter });
+        defer v.freeMetric(meter, counter);
+        const set = try v.newAttributes(meter, base, &.{
+            .{ .key = "farbe", .value = .{ .string = "grün" } },
+            .{ .key = "empty", .value = .{ .string = "" } },
+            .{ .key = "", .value = .{ .int = -1 } },
+            .{ .key = "f", .value = .{ .float = 0.5 } },
+            .{ .key = "b", .value = .{ .bool = true } },
+        });
+        defer v.freeAttributes(meter, set);
+        v.record(meter, counter, .{ .unsigned = 1 }, set);
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const records = try recorder.recordsOf(arena.allocator(), "grün");
+        try testing.expectEqual(1, records.len);
+        try testing.expectEqualStrings("grün", records[0].get("farbe").?.string);
+        try testing.expectEqualStrings("", records[0].get("empty").?.string);
+        try testing.expectEqual(-1, records[0].get("").?.int);
+        try testing.expectEqual(0.5, records[0].get("f").?.float);
+        try testing.expect(records[0].get("b").?.bool);
+        try testing.expectEqualStrings("west", records[0].get("region").?.string);
+    }
+    try testing.expectEqual(0, recorder.live_metrics);
+    try testing.expectEqual(0, recorder.live_attributes);
+}
+
+test "a custom meter whose handler refuses the global tags is not created" {
+    const Refusing = struct {
+        fn newAttributes(_: ?*anyopaque, _: ?*anyopaque, _: []const Attribute) error{ OutOfMemory, InvalidArgument }!*anyopaque {
+            return error.InvalidArgument;
+        }
+    };
+    var recorder: TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    var vtable = TestRecorder.vtable;
+    vtable.newAttributes = Refusing.newAttributes;
+    try testing.expectError(error.InvalidArgument, CustomMeter.create(testing.allocator, &recorder, &vtable, &.{.{ .key = "k", .value = "v" }}));
+    // The slot stayed free; the leak check covers the copied tags.
+    for (custom_slots) |slot| try testing.expect(slot.load(.acquire) == null);
 }
