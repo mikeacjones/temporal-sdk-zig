@@ -1421,6 +1421,7 @@ Notes:
 - `patched` records a marker the first time; on replay it is true only if history has the marker.
 - Retire a patch by replacing it with `ctx.deprecatePatch` and dropping the old path, then remove that call later.
 - `getVersion` returns `workflow.default_version` for runs that passed before the change; `error.UnsupportedVersion` fails the task for retry.
+- Each new patch ID is added to the `TemporalChangeVersion` search attribute until its list of patch IDs would reach 2048 bytes; after that the core skips the update, so later patch IDs don't show in visibility, while their markers, `patched` and replay work as before. `mutableSideEffect` changes add entries to the same list.
 
 #### Side effects, memo, and search attributes
 `workflow.Context.sideEffect` records a nondeterministic value once; the memo and search attributes hold values about the workflow, the latter indexed.
@@ -1465,7 +1466,8 @@ fn quotePrices(ctx: *workflow.Context, prices: []const u32) ![]const u8 {
     for (prices) |price| {
         // Recorded on the first call and whenever the setting changes; other calls add nothing.
         const discount = try ctx.mutableSideEffect(u32, "discount", {}, readDiscount, sameDiscount);
-        try quotes.print(ctx.allocator(), "{d} ", .{price * (100 - discount) / 100});
+        const off = @min(discount, 100); // a bad setting must not panic the workflow
+        try quotes.print(ctx.allocator(), "{d} ", .{@as(u64, price) * (100 - off) / 100});
     }
     return quotes.items;
 }
@@ -1475,7 +1477,7 @@ pub const QuotePrices = workflow.Def("quote_prices", quotePrices);
 Notes:
 - The function and the comparison don't run on replay; every call returns the recorded value, decoded again.
 - An unchanged call adds no history events and reaches no interceptor.
-- Each change records two markers and an update of the `TemporalChangeVersion` search attribute, which lists a `__temporal_mse:<id>:<n>` entry per change; the core stops updating it once the list passes 2048 bytes.
+- Each change records two markers and an update of the `TemporalChangeVersion` search attribute, which lists a `__temporal_mse:<id>:<n>` entry per change beside the workflow's own patch IDs. Once that list would reach 2048 bytes the core stops updating the attribute, for the workflow's later patch IDs from `patched`, `deprecatePatch` and `getVersion` as well as for these entries, so many changes can keep those patch IDs out of visibility. The markers are still recorded, so `patched` and replay work as before.
 - Patch IDs starting with `__temporal_mse:` belong to the SDK: don't pass one to `patched`, `deprecatePatch` or `getVersion`.
 - Query handlers and update validators get `error.SideEffectFailed`.
 

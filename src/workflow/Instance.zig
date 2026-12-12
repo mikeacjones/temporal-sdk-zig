@@ -5111,6 +5111,24 @@ const MutableSideEffects = struct {
 };
 const MutableSideEffectsWf = workflow.Def("MutableSideEffects", MutableSideEffects.run);
 
+// Two coroutines read the same ID at once and see the same value: the second must wait for
+// the first one's recording rather than record its own.
+const MutableSideEffectsConcurrent = struct {
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var first = io.async(read, .{ctx});
+        var second = io.async(read, .{ctx});
+        const a = try first.await(io);
+        const b = try second.await(io);
+        return std.fmt.allocPrint(ctx.allocator(), "{d} {d}", .{ a, b });
+    }
+
+    fn read(ctx: *workflow.Context) workflow.Context.SideEffectError!u32 {
+        return ctx.mutableSideEffect(u32, "cfg", {}, MutableSideEffects.seven, MutableSideEffects.eqlU32);
+    }
+};
+const MutableSideEffectsConcurrentWf = workflow.Def("MutableSideEffectsConcurrent", MutableSideEffectsConcurrent.run);
+
 // An unchanged mutable side effect call: returns how many more bytes the run holds after it.
 const MutableSideEffectMemory = struct {
     fn run(ctx: *workflow.Context) !usize {
@@ -5165,6 +5183,26 @@ test "patches: a mutable side effect records its first value and not an unchange
     const sched = first[1].variant.?.schedule_local_activity;
     try testing.expectEqualStrings(side_effect_activity_type, sched.activity_type);
     try testing.expectEqualStrings("7", sched.arguments.items[0].data);
+    const done = commandsOf(try inst.activate(&try resolveLocal(a, sched.seq, .{ .completed = .{ .result = try converter.toPayload(a, @as(u32, 7)) } }), a));
+    try testing.expectEqual(@as(usize, 1), done.len);
+    try testing.expectEqualStrings("\"7 7\"", done[0].variant.?.complete_workflow_execution.result.?.data);
+}
+
+test "patches: a second mutable side effect call waits for the recording in flight and returns its value" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const inst = try create(testing.allocator, MutableSideEffectsConcurrentWf.registered, .{});
+    defer inst.destroy();
+    // One recording only: a second call that didn't wait would add a cfg:2 marker and a
+    // side effect of its own.
+    const first = commandsOf(try inst.activate(&try initActivation(a, "MutableSideEffectsConcurrent", .{}), a));
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try expectMarker(first[0], mutable_side_effect_patch_prefix ++ "cfg:1", false);
+    const sched = first[1].variant.?.schedule_local_activity;
+    try testing.expectEqualStrings(side_effect_activity_type, sched.activity_type);
+    try testing.expectEqualStrings("7", sched.arguments.items[0].data);
+    // Once it resolves, the waiting call takes its value and records nothing.
     const done = commandsOf(try inst.activate(&try resolveLocal(a, sched.seq, .{ .completed = .{ .result = try converter.toPayload(a, @as(u32, 7)) } }), a));
     try testing.expectEqual(@as(usize, 1), done.len);
     try testing.expectEqualStrings("\"7 7\"", done[0].variant.?.complete_workflow_execution.result.?.data);
