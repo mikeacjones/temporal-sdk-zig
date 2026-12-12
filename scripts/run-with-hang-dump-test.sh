@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Tests scripts/run-with-hang-dump.sh: a command that exits within its limit, and one that
-# times out while an unrelated process runs from a .zig-cache/o/ path. The timeout must dump and
-# kill the command's tree, including a grandchild in a process group of its own, and leave the
-# unrelated process alone. Stubs for sample, gdb and sudo log the PIDs they are given instead of
-# attaching a debugger. Everything runs under a fresh temporary directory, so two runs at once
-# don't meet. zig build test runs it.
+# Tests scripts/run-with-hang-dump.sh: a command that exits within its limit, one that times out
+# while an unrelated process runs from a .zig-cache/o/ path, and SIGHUP and SIGQUIT sent to the
+# script. The timeout must dump and kill the command's tree, including a grandchild in a process
+# group of its own, and a signal must kill the tree and exit 128 plus the signal's number; both
+# leave the unrelated process alone. Stubs for sample, gdb and sudo log the PIDs they are given
+# instead of attaching a debugger. Everything runs under a fresh temporary directory, so two runs
+# at once don't meet. zig build test runs it.
 #
 # Usage: bash scripts/run-with-hang-dump-test.sh
 set -euo pipefail
@@ -18,8 +19,11 @@ probe_pgid=$(bash -c 'set -m; sleep 5 </dev/null & p=$!; set +m; g=$(ps -o pgid=
 
 work="$(mktemp -d)"
 unrelated=""
+started="" # the group (as -<pgid>) and PIDs the running signal case started
 cleanup() {
   if [ -n "$unrelated" ]; then kill -KILL "$unrelated" 2>/dev/null || true; fi
+  local pid
+  for pid in $started; do kill -KILL -- "$pid" 2>/dev/null || true; done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -99,32 +103,72 @@ grep -qE "^(sample|gdb) $unrelated\$" "$work/dump.log" &&
   fail timeout "the unrelated sleep $unrelated was dumped"
 kill -0 "$unrelated" 2>/dev/null || fail timeout "the unrelated sleep $unrelated was killed"
 
-# (c) A hangup sent to the script's process group, as a shell does to its jobs when its terminal
-# closes. The command runs in a group of its own, so it no longer gets that SIGHUP itself: the
-# script must kill the command's tree rather than die and leave it running with no time limit.
-cases=$((cases + 1))
-set -m
-# shellcheck disable=SC2016 # expanded by the wrapped shell
-"$root/scripts/run-with-hang-dump.sh" 60 sh -c '"$1" 300 & echo $! >"$2"; wait' \
-  sh "$work/.zig-cache/o/wrapped/sleep" "$work/hup.pid" >"$work/c.out" 2>&1 &
-script_pid=$!
-set +m
-for _ in $(seq 1 100); do [ -s "$work/hup.pid" ] && break; sleep 0.1; done
-hup_child=$(cat "$work/hup.pid" 2>/dev/null || true)
-kill -HUP -- -"$script_pid" 2>/dev/null || true
-wait "$script_pid" 2>/dev/null || true
-if [ -z "$hup_child" ]; then
-  fail hangup "the wrapped command did not record its PID: $(cat "$work/c.out")"
-else
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    kill -0 "$hup_child" 2>/dev/null || break
-    sleep 0.5
-  done
-  if kill -0 "$hup_child" 2>/dev/null; then
-    fail hangup "the wrapped sleep $hup_child still runs after SIGHUP to the script's group"
-    kill -KILL "$hup_child" 2>/dev/null || true
+# Runs the script on a wrapped sleep in a process group of its own, as a shell runs a job, and
+# sends it <signal>: to its whole group (as a terminal does to its foreground job, or a shell to
+# its jobs on a hangup) or to its PID alone. The command runs in a group of its own, so it never
+# gets that signal itself: the script must kill the command's tree and exit <status> rather than
+# die and leave it running with no time limit. Waits are bounded, so a script that ignores the
+# signal fails the case instead of blocking it for the script's limit.
+signal_case() { # <case> <signal> <group|pid> <status>
+  local case=$1 signal=$2 target=$3 expected=$4 pid_file="$work/$1.pid" script_pid child status
+  set -m
+  # A shell without job control starts its background jobs with SIGQUIT ignored, which a script
+  # cannot trap; with job control on it doesn't. ulimit -c 0 keeps the script's `sleep 1`, which
+  # a signal to the group also hits, from leaving a core file.
+  # shellcheck disable=SC2016 # expanded by the wrapped shell
+  (
+    ulimit -c 0
+    cd "$work" && exec "$root/scripts/run-with-hang-dump.sh" 60 \
+      sh -c '"$1" 300 & echo $! >"$2"; wait' sh "$work/.zig-cache/o/wrapped/sleep" "$pid_file"
+  ) >"$work/$case.out" 2>&1 &
+  script_pid=$!
+  set +m
+  started="$started -$script_pid $script_pid"
+  for _ in $(seq 1 100); do [ -s "$pid_file" ] && break; sleep 0.1; done
+  child=$(cat "$pid_file" 2>/dev/null || true)
+  [ -n "$child" ] && started="$started $child"
+  if [ "$target" = group ]; then
+    kill -"$signal" -- -"$script_pid" 2>/dev/null || true
+  else
+    kill -"$signal" "$script_pid" 2>/dev/null || true
   fi
-fi
+  for _ in $(seq 1 100); do kill -0 "$script_pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$script_pid" 2>/dev/null; then
+    fail "$case" "the script still runs 10s after SIG$signal to its $target: $(cat "$work/$case.out")"
+    kill -KILL -- -"$script_pid" 2>/dev/null || true
+  fi
+  status=0
+  wait "$script_pid" 2>/dev/null || status=$?
+  [ "$status" -eq "$expected" ] ||
+    fail "$case" "expected exit $expected after SIG$signal to the script's $target, got $status: $(cat "$work/$case.out")"
+  if [ -z "$child" ]; then
+    fail "$case" "the wrapped command did not record its PID: $(cat "$work/$case.out")"
+  else
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$child" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      fail "$case" "the wrapped sleep $child still runs after SIG$signal to the script's $target"
+      kill -KILL "$child" 2>/dev/null || true
+    fi
+  fi
+  kill -0 "$unrelated" 2>/dev/null || fail "$case" "the unrelated sleep $unrelated was killed"
+  started="" # all gone by now, so cleanup must not signal their PIDs if the system reuses them
+}
+
+# (c) A hangup sent to the script's process group, as a shell does to its jobs when its terminal
+# closes.
+cases=$((cases + 1))
+signal_case hangup HUP group 129
+
+# (d) Ctrl-\ on a terminal: SIGQUIT to the foreground process group, the script's.
+cases=$((cases + 1))
+signal_case quit-group QUIT group 131
+
+# (e) SIGQUIT sent to the script's PID alone.
+cases=$((cases + 1))
+signal_case quit-pid QUIT pid 131
 
 if [ "$failures" -ne 0 ]; then
   echo "$name: $failures checks failed in $cases cases"
