@@ -437,7 +437,9 @@ pub const SlotSupplier = union(enum) {
 pub const ResourceBasedSlots = struct {
     /// Slots handed out whatever the usage. Null: 5 for workflow tasks, 1 for activities,
     /// local activities and Nexus tasks. Must not be above `maximum_slots`, and must be at
-    /// least 1 for local activities, whose slots a stopping worker waits for. For workflow
+    /// least 1 for local activities, whose slots a stopping worker waits for. That minimum
+    /// keeps the wait finite, not short: once it is in use, the wait can last until a running
+    /// local activity frees its slot and then up to `ramp_throttle`. For workflow
     /// tasks sdk-core also grants, whatever the usage and this minimum, one slot to the sticky
     /// queue and one to the normal queue while that queue holds none, so a minimum below 2
     /// does not leave either queue waiting on the other with the workflow cache on.
@@ -446,7 +448,11 @@ pub const ResourceBasedSlots = struct {
     maximum_slots: usize = 500,
     /// The least wait between new slots above the minimum, so the usage a slot's task
     /// causes shows before the next is handed out. Null: zero for workflow tasks, 50 ms for
-    /// the others. Must not be negative; counted in whole milliseconds.
+    /// the others. Must not be negative; counted in whole milliseconds. For local activities
+    /// it also delays stop: a stopping worker waits for the slot of every local activity it
+    /// has asked for, and once `minimum_slots` are in use, it can wait for a running local
+    /// activity to free its slot and then up to `ramp_throttle` before `Worker.run` returns,
+    /// so a local-activity `ramp_throttle` of minutes delays that return by up to minutes.
     ramp_throttle: ?Io.Duration = null,
 };
 
@@ -1345,7 +1351,10 @@ pub const Worker = struct {
                     const minimum = resourceMinimumSlots(r, slot_type);
                     // Shutdown doesn't cancel a local activity's reservation: the core waits
                     // for its grant, which a supplier over its targets gives only below the
-                    // minimum. Without one, `run` would never return after `stop`.
+                    // minimum. Without one, `run` would never return after `stop`. A minimum
+                    // of 1 keeps the wait finite but not prompt: once the minimum is in use,
+                    // the grant can wait for a running local activity to free its slot and then
+                    // up to `ramp_throttle`, which stays accepted however long it is.
                     if (slot_type == .local_activity and minimum == 0) {
                         sdk_log.print(.warn, "worker for task queue {f}: " ++ name ++ ".resource_based.minimum_slots is 0; it must be at least 1, or a worker stopped while the host is over its targets waits forever for a local activity's slot", .{log_mod.escaped(task_queue)});
                         return error.InvalidOptions;
