@@ -38,6 +38,7 @@ const converter = @import("converter.zig");
 const client_mod = @import("client.zig");
 const outcome = @import("nexus/outcome.zig");
 const failure_mod = @import("failure.zig");
+const failure_internal = @import("failure/internal.zig");
 const interceptor = @import("interceptor.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
@@ -886,7 +887,7 @@ pub const Context = struct {
     /// The exceptions are the `a.details` list and the `a.cause` chain, which are copied into
     /// `ctx.allocator()` memory here.
     pub fn fail(ctx: *Context, a: failure_mod.Application) error{OperationFailed} {
-        const app = failure_mod.keep(ctx.arena, a) catch blk: {
+        const app = failure_internal.keep(ctx.arena, a) catch blk: {
             ctx.logger_.warn("out of memory copying the details and cause of a Nexus operation failure; the failure is sent without them", .{ .message = a.message });
             var bare = a;
             bare.details = &.{};
@@ -912,7 +913,7 @@ pub const Context = struct {
     /// are copied here.
     pub fn handlerError(ctx: *Context, e: HandlerError) error{HandlerError} {
         var kept = e;
-        if (e.cause) |c| kept.cause = failure_mod.keep(ctx.arena, c) catch blk: {
+        if (e.cause) |c| kept.cause = failure_internal.keep(ctx.arena, c) catch blk: {
             ctx.logger_.warn("out of memory copying the cause of a Nexus handler error; the error is sent without it", .{ .message = e.message });
             break :blk null;
         };

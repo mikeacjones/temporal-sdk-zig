@@ -30,6 +30,7 @@ const proto = @import("../proto.zig");
 const proto_time = @import("../proto_time.zig");
 const converter = @import("../converter.zig");
 const failure_mod = @import("../failure.zig");
+const failure_internal = @import("../failure/internal.zig");
 const log = @import("../log.zig");
 const workflow = @import("../workflow.zig");
 const client = @import("../client.zig");
@@ -2095,7 +2096,7 @@ fn handlerMain(inst: *Instance, run: *HandlerRun) void {
             inst.removeHandler(run);
             result catch |err| {
                 if (inst.evicting) return;
-                if (inst.failure_stack_traces) run.trace = failure_mod.captureTrace(inst.arena(), @errorReturnTrace()) catch &.{};
+                if (inst.failure_stack_traces) run.trace = failure_internal.captureTrace(inst.arena(), @errorReturnTrace()) catch &.{};
                 if (inst.root_outcome == null) {
                     inst.root_outcome = .{ .failed = err };
                     inst.failed_handler = run;
@@ -2117,7 +2118,7 @@ fn handlerMain(inst: *Instance, run: *HandlerRun) void {
                     inst.failTaskWith("update handler \"{s}\" (update ID {s})", .{ u.update.name, u.update.id }, err);
                     return;
                 }
-                if (inst.failure_stack_traces) run.trace = failure_mod.captureTrace(a, @errorReturnTrace()) catch &.{};
+                if (inst.failure_stack_traces) run.trace = failure_internal.captureTrace(a, @errorReturnTrace()) catch &.{};
                 const rejected = inst.updateFailure(a, run, err) catch {
                     inst.task_failure = "out of memory rejecting an update whose handler failed";
                     return;
@@ -2470,7 +2471,7 @@ fn rootMain(inst: *Instance) void {
     else |err| if (err == error.ContinueAsNew and inst.continue_as_new != null)
         .continued_as_new
     else blk: {
-        if (inst.failure_stack_traces) inst.root_trace = failure_mod.captureTrace(inst.arena(), @errorReturnTrace()) catch &.{};
+        if (inst.failure_stack_traces) inst.root_trace = failure_internal.captureTrace(inst.arena(), @errorReturnTrace()) catch &.{};
         break :blk .{ .failed = err };
     };
     // A signal handler's error may have finished the workflow first.

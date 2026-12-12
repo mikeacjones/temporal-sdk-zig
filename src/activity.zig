@@ -66,6 +66,7 @@ const std = @import("std");
 const converter = @import("converter.zig");
 const client_mod = @import("client.zig");
 const failure_mod = @import("failure.zig");
+const failure_internal = @import("failure/internal.zig");
 const log = @import("log.zig");
 const propagation = @import("propagation.zig");
 const interceptor = @import("interceptor.zig");
@@ -353,7 +354,7 @@ pub const Context = struct {
     /// function, as `allocator()` memory does. The failure's stack trace is the return trace
     /// of the error the activity function returns (see `worker.Options.failure_stack_traces`).
     pub fn fail(ctx: *Context, a: failure_mod.Application) error{ApplicationFailure} {
-        const app = failure_mod.keep(ctx.arena, a) catch blk: {
+        const app = failure_internal.keep(ctx.arena, a) catch blk: {
             ctx.logger_.warn("out of memory copying the details and cause of an activity failure; the failure is sent without them", .{ .message = a.message });
             var bare = a;
             bare.details = &.{};

@@ -8,8 +8,9 @@
 //!   converter.fromPayloads, converter.toFields, converter.fieldValue,
 //!   converter.Header.fromEntries, converter.Header.toEntries, converter.HeaderWriter.put,
 //!   converter.StorageReference.encode, converter.StorageReference.decode
-//! - failure.fromError, failure.application, failure.copyChain, failure.encodeAttributes,
+//! - failure.fromError, failure.application, failure.encodeAttributes,
 //!   failure.decodeAttributes
+//! - failure.internal.copyChain
 //! - history.fromJson
 //! - protojson.encode, protojson.decode
 //! - search_attributes.toProto, search_attributes.encodeValue,
@@ -43,6 +44,7 @@ const alloc_failures = @import("alloc_failures");
 const converter = @import("converter.zig");
 const proto = @import("proto.zig");
 const failure = @import("failure.zig");
+const failure_internal = @import("failure/internal.zig");
 const history = @import("history.zig");
 const protojson = @import("protojson.zig");
 const search_attributes = @import("search_attributes.zig");
@@ -264,7 +266,7 @@ fn failureApplication(a: Allocator, cause: *const Failure) !void {
 }
 
 fn failureCopyChain(a: Allocator, cause: *const Failure) !void {
-    _ = try failure.copyChain(a, cause);
+    _ = try failure_internal.copyChain(a, cause);
 }
 
 fn failureEncodeAttributes(a: Allocator, request: FailedRequest) !void {
@@ -288,11 +290,11 @@ test "failure.application" {
     try alloc_failures.run("failure.application", .arena, failureApplication, .{chain});
 }
 
-test "failure.copyChain" {
+test "failure.internal.copyChain" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const chain = try failureChain(arena.allocator());
-    try alloc_failures.run("failure.copyChain", .arena, failureCopyChain, .{chain});
+    try alloc_failures.run("failure.internal.copyChain", .arena, failureCopyChain, .{chain});
 }
 
 test "failure.encodeAttributes" {

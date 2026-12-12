@@ -20,6 +20,7 @@ const proto_time = @import("../proto_time.zig");
 const converter = @import("../converter.zig");
 const payload_pass = @import("../converter/storage.zig");
 const failure_mod = @import("../failure.zig");
+const failure_internal = @import("../failure/internal.zig");
 const log_mod = @import("../log.zig");
 const activity = @import("../activity.zig");
 const client_mod = @import("../client.zig");
@@ -918,7 +919,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
     const next: interceptor.ActivityInbound.Next = .{ .chain = inbound.items, .root = .{ .ptr = &call, .vtable = &ActivityCall.vtable } };
     // The activity's failure gets the frames its own error recorded, not earlier ones of the
     // pooled thread it runs on.
-    const trace_scope: failure_mod.TraceScope = .begin(@errorReturnTrace());
+    const trace_scope: failure_internal.TraceScope = .begin(@errorReturnTrace());
     defer trace_scope.end();
     const payload = user: {
         const sdk = r.options.io.swapCancelProtection(.unblocked);
@@ -950,7 +951,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
             .failure_info = .{ .canceled_failure_info = .{} },
         } } } };
         // Copied before anything else can return an error and add to the trace.
-        const trace = if (r.options.failure_stack_traces) try failure_mod.captureTrace(a, @errorReturnTrace()) else &.{};
+        const trace = if (r.options.failure_stack_traces) try failure_internal.captureTrace(a, @errorReturnTrace()) else &.{};
         var f = if (ctx.pending_failure) |p| try failure_mod.application(a, p) else try failure_mod.fromError(a, err);
         // Before a read of the debug info has ended (`warmDebugInfo` in worker.zig), the
         // failure goes out without a stack trace rather than waiting: the wait outlasted a 2 s
