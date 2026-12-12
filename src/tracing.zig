@@ -328,6 +328,11 @@ pub const WorkflowSpanOptions = struct {
 /// added or removed without breaking the replay of existing histories. A span still open
 /// when the workflow function returns is ended then, without a failure.
 ///
+/// A span started in a query handler or an update validator lives in that call's own
+/// memory, not the run's, so queries and rejected updates leave nothing in the run. One the
+/// handler or validator leaves open is ended, without a failure, when it returns; `end` on
+/// a copy of it after that does nothing.
+///
 /// A coroutine started with `io.async`, `io.concurrent`, a `Group` or a `Select` does not
 /// see its starter's open span: its outbound calls are children of the `RunWorkflow` span.
 /// A span started while replaying and ended in live code is not emitted. Workflow code on
@@ -341,24 +346,30 @@ pub fn startSpan(ctx: *workflow.Context, name: []const u8, options: WorkflowSpan
 /// Experimental: may change or be removed without notice. A span workflow code started with
 /// `startSpan`. A small value; copy freely: copies are the same span. `.{}` is inert.
 pub const WorkflowSpan = struct {
-    record: ?*Record = null,
+    /// The run that started it; null for an inert span.
+    run: ?*WorkflowRun = null,
+    /// The span's number in its run (`WorkflowRun.last_id`). The span is open while a
+    /// `Record` with this ID is linked into the run, so ending it reads no memory of the span
+    /// itself, which may be gone: a query's or validator's span ends when that call returns.
+    id: u64 = 0,
 
     /// Ends the span. A second call, or a call on an inert span, does nothing.
     pub fn end(s: WorkflowSpan) void {
-        const r = s.record orelse return;
-        r.run.endFrame(r, .{});
+        const run = s.run orelse return;
+        run.endApplication(s.id, .{});
     }
 
     /// Ends the span as failed; `failure` is borrowed for the call (it becomes
     /// `FinishSpanOptions.failure`). While the run is evicted, the span ends without one.
     pub fn endWithFailure(s: WorkflowSpan, failure: []const u8) void {
-        const r = s.record orelse return;
-        r.run.endFrame(r, r.run.finishFailure(failure));
+        const run = s.run orelse return;
+        run.endApplication(s.id, run.finishFailure(failure));
     }
 };
 
 /// An open span of a run's coroutine: an inbound call's, on that call's stack, or one
-/// `startSpan` started, in run arena memory never freed on its own. Linked into
+/// `startSpan` started, in the memory of the query handler or update validator it was
+/// started in, else in run arena memory never freed on its own. Linked into
 /// `WorkflowRun.newest` while open, so recording an inbound call's span allocates nothing:
 /// a query leaves no memory in the run.
 const Record = struct {
@@ -367,9 +378,22 @@ const Record = struct {
     owner: u32,
     kind: enum { inbound, application },
     span: Span,
-    ended: bool = false,
+    /// An application span's `WorkflowSpan.id`; 0 for an inbound call's.
+    id: u64 = 0,
+    /// The read-only section of a query handler's or update validator's inbound frame.
+    section: ?Section = null,
+    /// The inbound frame of the query handler or update validator an application span was
+    /// started in, which ends the span when the call returns.
+    opened_in: ?*const Record = null,
     /// The next older open span of the run.
     older: ?*Record = null,
+
+    const Section = struct {
+        /// `Instance.readOnly()` while the call runs, compared by identity only.
+        id: *const anyopaque,
+        /// The memory of the application spans started in the call, freed once it returns.
+        memory: Allocator,
+    };
 };
 
 /// The run `startSpan` traces into, set by `Interceptor.interceptWorkflow`.
@@ -515,6 +539,8 @@ const WorkflowRun = struct {
     run_context: SpanContext,
     /// The newest open span of the run's coroutines; the others follow by `Record.older`.
     newest: ?*Record = null,
+    /// The ID of the last application span started; IDs count from 1.
+    last_id: u64 = 0,
     /// Set once `executeWorkflow` has returned: `startSpan` is inert from then on.
     closed: bool = false,
 
@@ -574,9 +600,8 @@ const WorkflowRun = struct {
         return frame;
     }
 
-    /// Unlinks `f`, found by identity, and marks it ended.
+    /// Unlinks `f`, found by identity.
     fn removeFrame(r: *WorkflowRun, f: *Record) void {
-        f.ended = true;
         var link = &r.newest;
         while (link.*) |item| : (link = &item.older) if (item == f) {
             link.* = item.older;
@@ -584,19 +609,63 @@ const WorkflowRun = struct {
         };
     }
 
-    /// Ends an application span once: `WorkflowSpan.end` and `endWithFailure`.
-    fn endFrame(r: *WorkflowRun, f: *Record, options: FinishSpanOptions) void {
-        if (f.ended) return;
-        r.removeFrame(f);
-        r.tracer().finishSpan(f.span, options);
+    /// Ends the open application span numbered `id` once: `WorkflowSpan.end` and
+    /// `endWithFailure`. Nothing when it has ended already.
+    fn endApplication(r: *WorkflowRun, id: u64, options: FinishSpanOptions) void {
+        var link = &r.newest;
+        while (link.*) |item| : (link = &item.older) if (item.kind == .application and item.id == id) {
+            link.* = item.older;
+            r.tracer().finishSpan(item.span, options);
+            return;
+        };
+    }
+
+    /// Marks `frame`, the inbound frame of a query handler or update validator, as the
+    /// read-only section running now, whose application spans come from `memory`. Outside a
+    /// read-only section the frame stays as it is, and spans come from the run's arena.
+    fn openSection(r: *WorkflowRun, frame: *Record, memory: Allocator) void {
+        const section = r.ctx.instance.readOnly() orelse return;
+        frame.section = .{ .id = section, .memory = memory };
+    }
+
+    /// Ends, without a failure and newest first, every application span still open that was
+    /// started in `frame`'s query handler or update validator, whose memory goes once it
+    /// returns; then unlinks `frame`.
+    fn closeSection(r: *WorkflowRun, frame: *Record) void {
+        var link = &r.newest;
+        while (link.*) |f| {
+            if (f.opened_in != frame) {
+                link = &f.older;
+                continue;
+            }
+            link.* = f.older;
+            r.tracer().finishSpan(f.span, .{});
+        }
+        r.removeFrame(frame);
+    }
+
+    /// The inbound frame of the read-only section running now, or null outside one or when
+    /// this run's `handleQuery` or `validateUpdate` is not on the call's path.
+    fn sectionFrame(r: *const WorkflowRun) ?*Record {
+        const section = r.ctx.instance.readOnly() orelse return null;
+        var at = r.newest;
+        while (at) |f| : (at = f.older) if (f.section) |s| if (s.id == @as(*const anyopaque, section)) return f;
+        return null;
     }
 
     /// `startSpan` for this run; see there for when the span is inert.
     fn startApplication(r: *WorkflowRun, name: []const u8, attributes: []const Field) WorkflowSpan {
         const inst = r.ctx.instance;
         if (inst.evicting or r.closed) return .{};
-        if (r.ctx.isReplaying() and inst.readOnly() == null) return .{};
-        const a = inst.arena();
+        const read_only = inst.readOnly() != null;
+        if (r.ctx.isReplaying() and !read_only) return .{};
+        // A query or a rejected update is not in history: its spans take the call's memory,
+        // since what they took from the run's arena would stay there for good and differ
+        // from a replay of the same history. Ahead of this run's frame for the call (in
+        // another interceptor's code) there is no such memory, and the span is inert.
+        const section = r.sectionFrame();
+        if (read_only and section == null) return .{};
+        const a = if (section) |f| f.section.?.memory else inst.arena();
         const info = r.ctx.info();
         const tags = a.alloc(Field, attributes.len + 2) catch return r.applicationOutOfMemory(name);
         defer a.free(tags);
@@ -609,9 +678,10 @@ const WorkflowRun = struct {
             a.destroy(frame);
             return r.applicationOutOfMemory(name);
         };
-        frame.* = .{ .run = r, .owner = 0, .kind = .application, .span = span };
+        r.last_id += 1;
+        frame.* = .{ .run = r, .owner = 0, .kind = .application, .span = span, .id = r.last_id, .opened_in = section };
         r.pushFrame(frame);
-        return .{ .record = frame };
+        return .{ .run = r, .id = r.last_id };
     }
 
     fn applicationOutOfMemory(r: *WorkflowRun, name: []const u8) WorkflowSpan {
@@ -630,7 +700,6 @@ const WorkflowRun = struct {
                 continue;
             }
             link.* = f.older;
-            f.ended = true;
             r.tracer().finishSpan(f.span, .{});
         }
     }
@@ -674,7 +743,8 @@ const WorkflowRun = struct {
         defer r.tracer().finishSpan(span, .{ .failure = failure });
         var frame_memory: Record = undefined;
         const frame = r.pushInbound(&frame_memory, span);
-        defer r.removeFrame(frame);
+        r.openSection(frame, input.arena);
+        defer r.closeSection(frame);
         return next.handleQuery(input) catch |err| {
             failure = failureOf(err);
             return err;
@@ -685,9 +755,14 @@ const WorkflowRun = struct {
         const span = try r.startInbound(r.ctx.allocator(), .validate_update, input.update_name, input.header, input.update_id, null);
         var failure: ?[]const u8 = null;
         defer r.tracer().finishSpan(span, .{ .failure = failure });
+        // A validator has no memory of its own (`ctx.allocator()` is the run's there): its
+        // spans get this, freed once they have ended.
+        var memory: std.heap.ArenaAllocator = .init(r.ctx.instance.gpa);
+        defer memory.deinit();
         var frame_memory: Record = undefined;
         const frame = r.pushInbound(&frame_memory, span);
-        defer r.removeFrame(frame);
+        r.openSection(frame, memory.allocator());
+        defer r.closeSection(frame);
         return next.validateUpdate(input) catch |err| {
             failure = failureOf(err);
             return err;
