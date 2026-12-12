@@ -600,7 +600,7 @@ try handle.delete();
 ```
 Notes:
 - An ID in use returns `error.ScheduleAlreadyExists`; an invalid spec is `error.RpcFailed`, logged.
-- `ScheduleHandle.update` is read-modify-write: its callback edits the description and returns a `schedule.Update`. If the schedule changed since that describe, it returns `error.ScheduleConflict`; call `update` again. `Update.memo` replaces the memo, on a server whose schedules run on its CHASM scheduler. `backfill` takes past periods' actions.
+- `ScheduleHandle.update` is read-modify-write: its callback edits the description and returns a `schedule.Update`. If the schedule changed since that describe, it returns `error.ScheduleConflict`; call `update` again. The client may resend the request after a transient failure, so the conflict can be this update's own first attempt, already applied: have the callback check the re-described schedule for its change and return null when it is there, rather than making it twice. `Update.memo` replaces the memo, on a server whose schedules run on its CHASM scheduler. `backfill` takes past periods' actions.
 - The start action's `retry_policy`, `priority` and `header` (`schedule.StartWorkflowOptions`) apply to each workflow the schedule starts. Header fields skip the payload codecs.
 - `Client.getScheduleHandle` and `Client.listSchedules` find existing schedules. Deleting a schedule leaves its workflows running.
 
