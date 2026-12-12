@@ -108,7 +108,18 @@ pub const DevServer = struct {
     /// Nexus handler's response then carries (`nexus.Context.signalWorkflow`).
     pub const signal_link_args = [_][]const u8{ "--dynamic-config-value", "history.enableCHASMSignalBacklinks=true" };
 
-    pub fn start(gpa: Allocator, io: Io, options: Options) !DevServer {
+    /// What `start` returns:
+    /// - `InvalidOptions`: an option was rejected, such as a `startup_timeout` that isn't
+    ///   positive (logged) or a string that isn't valid UTF-8.
+    /// - `RuntimeInitFailed`: the core runtime couldn't be created.
+    /// - `TooManyLogForwarders`: the process already has as many runtimes that forward core
+    ///   logs as it can.
+    /// - `StartFailed`: the server couldn't be downloaded, started, or reached within
+    ///   `startup_timeout` (logged with the reason).
+    /// - `OutOfMemory`.
+    pub const StartError = error{ OutOfMemory, InvalidOptions, RuntimeInitFailed, TooManyLogForwarders, StartFailed };
+
+    pub fn start(gpa: Allocator, io: Io, options: Options) StartError!DevServer {
         const server_options = try devServerOptions(options);
         var message: ?[]u8 = null;
         defer if (message) |m| gpa.free(m);
@@ -164,7 +175,10 @@ pub const TestServer = struct {
         startup_timeout: Io.Duration = .fromMilliseconds(bridge.EphemeralServer.default_startup_timeout_ms),
     };
 
-    pub fn start(gpa: Allocator, io: Io, options: Options) !TestServer {
+    /// What `start` returns: the same failures as `DevServer.start`.
+    pub const StartError = DevServer.StartError;
+
+    pub fn start(gpa: Allocator, io: Io, options: Options) StartError!TestServer {
         const server_options = try testServerOptions(options);
         var message: ?[]u8 = null;
         defer if (message) |m| gpa.free(m);
@@ -474,21 +488,28 @@ pub const WorkflowEnvironment = struct {
         metrics: ?metrics_mod.Options = null,
     };
 
+    /// What `start`, `startWithOptions`, `startTimeSkipping` and
+    /// `startTimeSkippingWithOptions` return: the server's `DevServer.StartError`, or the
+    /// client's `client.ConnectError` (`ConnectFailed` when the client couldn't reach the
+    /// server; `Canceled` is in the client's set, though a connection made here waits
+    /// without cancellation).
+    pub const StartError = DevServer.StartError || client_mod.ConnectError;
+
     /// Starts the environment on a dev server. Allocated so the worker's pointer to the
     /// client stays valid. Free with `deinit`.
-    pub fn start(gpa: Allocator, io: Io) !*WorkflowEnvironment {
+    pub fn start(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
         return create(gpa, io, .dev, .{});
     }
 
     /// `start` with options. `test_server` is for the time-skipping test server only: one
     /// that isn't all defaults returns `error.InvalidOptions` before any server starts.
-    pub fn startWithOptions(gpa: Allocator, io: Io, options: Options) !*WorkflowEnvironment {
+    pub fn startWithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startWithOptions", "test_server", "startTimeSkippingWithOptions", options.test_server);
         return create(gpa, io, .dev, options);
     }
 
     /// Starts the environment on the time-skipping test server. Free with `deinit`.
-    pub fn startTimeSkipping(gpa: Allocator, io: Io) !*WorkflowEnvironment {
+    pub fn startTimeSkipping(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
         return create(gpa, io, .time_skipping, .{});
     }
 
@@ -497,7 +518,7 @@ pub const WorkflowEnvironment = struct {
     /// client interceptors, and metrics, as `startWithOptions` takes them. `dev_server` is for
     /// the dev server only: one that isn't all defaults returns `error.InvalidOptions` before
     /// any server starts.
-    pub fn startTimeSkippingWithOptions(gpa: Allocator, io: Io, options: Options) !*WorkflowEnvironment {
+    pub fn startTimeSkippingWithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startTimeSkippingWithOptions", "dev_server", "startWithOptions", options.dev_server);
         return create(gpa, io, .time_skipping, options);
     }
@@ -527,7 +548,7 @@ pub const WorkflowEnvironment = struct {
     /// the dev server. Use `startTimeSkipping` for time skipping. The server needs whatever
     /// the test uses that `start` sets up on its own dev server, such as
     /// `custom_search_attributes`. Free with `deinit`.
-    pub fn fromClient(gpa: Allocator, io: Io, client: *client_mod.Client) !*WorkflowEnvironment {
+    pub fn fromClient(gpa: Allocator, io: Io, client: *client_mod.Client) error{ OutOfMemory, InvalidOptions }!*WorkflowEnvironment {
         const env = try gpa.create(WorkflowEnvironment);
         errdefer gpa.destroy(env);
         env.* = .{ .gpa = gpa, .io = io, .server = .existing, .client = try client.forNamespace(client.namespace), .worker = undefined, .task_queue = undefined };
@@ -539,7 +560,7 @@ pub const WorkflowEnvironment = struct {
     /// The servers an environment starts for itself.
     const OwnServer = enum { dev, time_skipping };
 
-    fn create(gpa: Allocator, io: Io, kind: OwnServer, options: Options) !*WorkflowEnvironment {
+    fn create(gpa: Allocator, io: Io, kind: OwnServer, options: Options) StartError!*WorkflowEnvironment {
         const env = try gpa.create(WorkflowEnvironment);
         errdefer gpa.destroy(env);
         env.gpa = gpa;
@@ -605,53 +626,53 @@ pub const WorkflowEnvironment = struct {
         env.gpa.destroy(env);
     }
 
-    pub fn registerWorkflow(env: *WorkflowEnvironment, comptime Workflow: type) !void {
+    pub fn registerWorkflow(env: *WorkflowEnvironment, comptime Workflow: type) error{ OutOfMemory, AlreadyRegistered }!void {
         return env.worker.registerWorkflow(Workflow);
     }
 
-    pub fn registerActivity(env: *WorkflowEnvironment, comptime Activity: type) !void {
+    pub fn registerActivity(env: *WorkflowEnvironment, comptime Activity: type) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivity(Activity);
     }
 
     /// Registers a method activity bound to `receiver`. See `Worker.registerActivityWith`.
     /// Naming rules: see `temporal.activity.Def`.
-    pub fn registerActivityWith(env: *WorkflowEnvironment, comptime Activity: type, receiver: *Activity.Receiver) !void {
+    pub fn registerActivityWith(env: *WorkflowEnvironment, comptime Activity: type, receiver: *Activity.Receiver) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivityWith(Activity, receiver);
     }
 
     /// Registers several method activities bound to one receiver. See
     /// `Worker.registerActivitiesWith`. Naming rules: see `temporal.activity.Def`.
-    pub fn registerActivitiesWith(env: *WorkflowEnvironment, receiver: anytype, comptime activities: anytype) !void {
+    pub fn registerActivitiesWith(env: *WorkflowEnvironment, receiver: anytype, comptime activities: anytype) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivitiesWith(receiver, activities);
     }
 
     /// Registers every activity method of the struct `impl` points to, under the names of
     /// `acts`, the `temporal.activity.defs` value workflows call them through. See
     /// `Worker.registerActivities`.
-    pub fn registerActivities(env: *WorkflowEnvironment, impl: anytype, comptime acts: anytype) !void {
+    pub fn registerActivities(env: *WorkflowEnvironment, impl: anytype, comptime acts: anytype) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivities(impl, acts);
     }
 
     /// Registers `impl` in place of `Activity`: workflows calling `Activity` run `impl`.
     /// `impl` takes the same parameters. It takes `Activity`'s name, so `Activity` itself
     /// must not be registered too (`error.AlreadyRegistered`).
-    pub fn registerActivityAs(env: *WorkflowEnvironment, comptime Activity: type, comptime impl: anytype) !void {
+    pub fn registerActivityAs(env: *WorkflowEnvironment, comptime Activity: type, comptime impl: anytype) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivityAs(Activity, impl);
     }
 
     /// Registers a dynamic workflow. See `Worker.registerDynamicWorkflow`.
-    pub fn registerDynamicWorkflow(env: *WorkflowEnvironment, comptime Dynamic: type) !void {
+    pub fn registerDynamicWorkflow(env: *WorkflowEnvironment, comptime Dynamic: type) error{AlreadyRegistered}!void {
         return env.worker.registerDynamicWorkflow(Dynamic);
     }
 
     /// Registers a dynamic activity. See `Worker.registerDynamicActivity`.
-    pub fn registerDynamicActivity(env: *WorkflowEnvironment, comptime Dynamic: type) !void {
+    pub fn registerDynamicActivity(env: *WorkflowEnvironment, comptime Dynamic: type) error{AlreadyRegistered}!void {
         return env.worker.registerDynamicActivity(Dynamic);
     }
 
     /// Registers a dynamic activity that is a method, bound to `receiver`. See
     /// `Worker.registerDynamicActivityWith`.
-    pub fn registerDynamicActivityWith(env: *WorkflowEnvironment, comptime Dynamic: type, receiver: *Dynamic.Receiver) !void {
+    pub fn registerDynamicActivityWith(env: *WorkflowEnvironment, comptime Dynamic: type, receiver: *Dynamic.Receiver) error{AlreadyRegistered}!void {
         return env.worker.registerDynamicActivityWith(Dynamic, receiver);
     }
 
@@ -661,14 +682,14 @@ pub const WorkflowEnvironment = struct {
     /// `Worker.registerNexusService`. Call it before the worker starts (the first workflow
     /// the environment starts); returns `error.AlreadyRegistered` for a service name
     /// registered already.
-    pub fn registerNexusService(env: *WorkflowEnvironment, comptime Handler: type) !void {
+    pub fn registerNexusService(env: *WorkflowEnvironment, comptime Handler: type) worker_mod.Worker.RegisterNexusServiceError!void {
         return env.worker.registerNexusService(Handler);
     }
 
     /// Registers a Nexus service handler whose handlers take a receiver, bound to `receiver`,
     /// which must outlive the environment and be safe to use from several requests at once.
     /// See `Worker.registerNexusServiceWith` and `registerNexusService`.
-    pub fn registerNexusServiceWith(env: *WorkflowEnvironment, comptime Handler: type, receiver: *Handler.Receiver) !void {
+    pub fn registerNexusServiceWith(env: *WorkflowEnvironment, comptime Handler: type, receiver: *Handler.Receiver) worker_mod.Worker.RegisterNexusServiceError!void {
         return env.worker.registerNexusServiceWith(Handler, receiver);
     }
 
@@ -1945,7 +1966,9 @@ pub const WorkflowReplayer = struct {
         return .{ .sink = r.options.logger orelse .std_log };
     }
 
-    pub fn registerWorkflow(r: *WorkflowReplayer, comptime Workflow: type) !void {
+    /// Registers `Workflow` for the histories of its type. Registering a type name again
+    /// replaces the earlier registration.
+    pub fn registerWorkflow(r: *WorkflowReplayer, comptime Workflow: type) error{OutOfMemory}!void {
         try r.workflows.put(r.gpa, Workflow.workflow_name, Workflow.registered);
     }
 
