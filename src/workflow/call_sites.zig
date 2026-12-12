@@ -11,17 +11,31 @@
 //! nearest workflow caller that wasn't inlined. When no frame remains, the answer says
 //! `unknown_location` instead.
 //!
+//! The debug info is read through the SDK's own reader (`debug_info.loadedReader`), the one
+//! the worker loads as it starts, and only once a read of it has ended in
+//! the process: the first read takes seconds under load, past the workflow task timeout on a
+//! loaded runner, and the answer is given inside a workflow task. Before then the answer
+//! doesn't wait: each coroutine gets the `debug_info_loading` line instead of its call sites,
+//! and the read is started if nothing has started it.
+//!
 //! Every string written that the SDK didn't write itself goes through `text`, so the answer
 //! is valid UTF-8 and only the SDK starts its lines.
 
 const std = @import("std");
 const Scheduler = @import("Scheduler.zig");
+const debug_info = @import("../debug_info.zig");
 const Allocator = std.mem.Allocator;
 
 /// The line written for a coroutine whose call site in workflow code can't be read: the
 /// build has no debug info (or the target can't unwind a stack), or optimization inlined the
 /// workflow frames away.
 pub const unknown_location = "at an unknown location: no debug information covers this call site in workflow code (a build without debug info, or optimization inlined it)";
+
+/// The line written for each coroutine in place of its call sites while the worker is still
+/// reading the executable's debug info for the first time in the process (seconds in a large
+/// Debug build, more under load). The answer doesn't wait for that read; a later one lists
+/// the call sites.
+pub const debug_info_loading = "call sites not shown yet: the worker is still reading the executable's debug info; ask again once it has";
 
 /// Return addresses read from one coroutine's stack. Deeper frames are left out.
 const max_frames = 64;
@@ -31,8 +45,39 @@ const max_lines = 16;
 const enabled = std.options.allow_stack_tracing and std.debug.SelfInfo != void and
     std.debug.cpu_context.Native != noreturn;
 
-/// Reads source locations. Create one per answer with `init`, from a thread's own stack:
-/// reading debug info takes more stack than a coroutine has, and file I/O the first time.
+/// What an answer can read call sites with: a `Reader`, or why it has none. Create one per
+/// answer with `init`, from a thread's own stack: a lookup in debug info takes more stack
+/// than a coroutine has.
+pub const Lookup = union(enum) {
+    reader: Reader,
+    /// The build or target gives no source locations.
+    unavailable,
+    /// No read of the executable's debug info has ended in the process yet: the answer
+    /// doesn't wait for one, and says so (`debug_info_loading`).
+    loading,
+
+    /// Never waits for a read of the debug info. When none has ended, starts the process's
+    /// read (`debug_info.start`) unless it is running, so later answers have call sites also
+    /// where no worker started it (`worker.Options.failure_stack_traces = false`, a build
+    /// without error return traces, an `Instance` outside a worker). `out` holds the roots.
+    pub fn init(out: Allocator) error{OutOfMemory}!Lookup {
+        if (comptime !enabled) return .unavailable;
+        const di = debug_info.loadedReader() orelse {
+            debug_info.start();
+            return .loading;
+        };
+        return if (try Reader.init(out, di)) |r| .{ .reader = r } else .unavailable;
+    }
+
+    pub fn deinit(l: *Lookup) void {
+        switch (l.*) {
+            .reader => |*r| r.deinit(),
+            .unavailable, .loading => {},
+        }
+    }
+};
+
+/// Reads source locations through a debug info reader whose first read has ended.
 pub const Reader = struct {
     di: if (enabled) *std.debug.SelfInfo else void,
     /// The directory holding this SDK's source files, and the standard library's, as debug
@@ -44,13 +89,12 @@ pub const Reader = struct {
     scratch: std.heap.ArenaAllocator,
     prev_protection: std.Io.CancelProtection,
 
-    /// Null when the build or target gives no source locations. `out` holds the roots.
-    pub fn init(out: Allocator) error{OutOfMemory}!?Reader {
-        if (comptime !enabled) return null;
-        const di = std.debug.getSelfDebugInfo() catch return null;
+    /// Null when the debug info doesn't resolve this file's or std's addresses. `out` holds
+    /// the roots.
+    fn init(out: Allocator, di: *std.debug.SelfInfo) error{OutOfMemory}!?Reader {
         const io = std.Options.debug_io;
-        // As `failure.addressesText`: a cancel pending on this thread would fail the debug-info
-        // file open, and std caches that failure.
+        // As `failure.addressesText`: a cancel pending on this thread would fail a debug-info
+        // file open, and the reader caches that failure.
         var r: Reader = .{
             .di = di,
             .sdk_root = "",
@@ -137,9 +181,10 @@ fn eachFrame(r: *Reader, fiber: *const Scheduler.Fiber, visitor: anytype) !bool 
 
 /// Writes the workflow frames of blocked `fiber`, one line each ("at path/to/file.zig:12:5 in
 /// function", the path and name through `text`), each starting with `indent`, or one
-/// `unknown_location` line. Past `max_lines` call sites, a last line says the deeper ones
+/// `unknown_location` line, or while the debug info is still being read one
+/// `debug_info_loading` line. Past `max_lines` call sites, a last line says the deeper ones
 /// were left out.
-pub fn write(reader: ?*Reader, w: *std.Io.Writer, fiber: *const Scheduler.Fiber, indent: []const u8) (error{OutOfMemory} || std.Io.Writer.Error)!void {
+pub fn write(lookup: *Lookup, w: *std.Io.Writer, fiber: *const Scheduler.Fiber, indent: []const u8) (error{OutOfMemory} || std.Io.Writer.Error)!void {
     const Lines = struct {
         w: *std.Io.Writer,
         indent: []const u8,
@@ -151,8 +196,10 @@ pub fn write(reader: ?*Reader, w: *std.Io.Writer, fiber: *const Scheduler.Fiber,
         }
     };
     var lines: Lines = .{ .w = w, .indent = indent };
-    if (reader) |r| {
-        if (try eachFrame(r, fiber, &lines)) try w.print("{s}... deeper call sites left out\n", .{indent});
+    switch (lookup.*) {
+        .reader => |*r| if (try eachFrame(r, fiber, &lines)) try w.print("{s}... deeper call sites left out\n", .{indent}),
+        .loading => return w.print("{s}{s}\n", .{ indent, debug_info_loading }),
+        .unavailable => {},
     }
     if (lines.count == 0) try w.print("{s}{s}\n", .{ indent, unknown_location });
 }
@@ -166,9 +213,13 @@ pub const Location = struct {
 };
 
 /// The workflow frames of blocked `fiber` that `write` writes, innermost first, at most
-/// `max_lines`, as locations in `out`. Empty when `reader` is null or no frame resolves.
-pub fn locations(reader: ?*Reader, out: Allocator, fiber: *const Scheduler.Fiber) error{OutOfMemory}![]Location {
-    const r = reader orelse return &.{};
+/// `max_lines`, as locations in `out`. Empty when `lookup` has no reader (the build gives no
+/// source locations, or the debug info is still being read) or no frame resolves.
+pub fn locations(lookup: *Lookup, out: Allocator, fiber: *const Scheduler.Fiber) error{OutOfMemory}![]Location {
+    const r = switch (lookup.*) {
+        .reader => |*r| r,
+        .unavailable, .loading => return &.{},
+    };
     const Collect = struct {
         out: Allocator,
         list: std.ArrayList(Location) = .empty,

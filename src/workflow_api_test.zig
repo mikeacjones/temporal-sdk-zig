@@ -765,6 +765,9 @@ test "workflow: the worker answers __enhanced_stack_trace and __temporal_workflo
     defer cached_run.deinit();
     var rebuilt_run = try env.startWorkflow(DescribedBlocked, .{ .task_queue = uncached_queue }, .{});
     defer rebuilt_run.deinit();
+    // An answer lists no locations until a read of the debug info has ended in the process
+    // (`call_sites.debug_info_loading`): end one here rather than race the worker's own.
+    _ = try failure_mod.addressesText(a, &.{@returnAddress()});
 
     const trace = try twoStacks(env, a, cached_run.id);
     try testing.expectEqualStrings("temporal-zig", trace.sdk.name);

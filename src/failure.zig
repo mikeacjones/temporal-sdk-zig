@@ -26,6 +26,7 @@ const std = @import("std");
 const proto = @import("proto.zig");
 const proto_time = @import("proto_time.zig");
 const converter = @import("converter.zig");
+const debug_info = @import("debug_info.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Failure = proto.temporal.api.failure.v1.Failure;
@@ -201,25 +202,9 @@ pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{
     return addressesText(arena, t.instruction_addresses[0..@min(t.instruction_addresses.len, t.index)]);
 }
 
-/// The SDK's own reader of the executable's debug info, which `addressesText` reads through.
-/// Not std's (`std.debug.getSelfDebugInfo`): std's holds its one mutex for the whole of a
-/// lookup, the first of which loads and parses the executable's debug info, and in a Debug
-/// build every allocation's stack capture takes that mutex too (on macOS, once per frame).
-/// Measured for bead temporal-sdk-zig-d51.1.34: a failed activity's first trace took 2.1 s of
-/// the unit tests on an Apple-silicon Mac, with every allocation of the process waiting
-/// behind it, and on an x86_64 macOS runner it outlasted the activity's 10 s StartToClose
-/// timeout. With an instance of its own the SDK neither waits for nor holds std's mutex, and
-/// the worker starts loading it as it starts (`worker.zig`'s `warmDebugInfo`), on a thread
-/// beside its poll loops. The trace of a failed activity, workflow, signal handler or update
-/// doesn't wait for that read (`addressesTextIfLoaded`). It is never freed, like std's.
-var sdk_debug_info: if (std.debug.SelfInfo == void) void else std.debug.SelfInfo = if (std.debug.SelfInfo == void) {} else .init;
-
-/// Set once a call of `addressesText` has finished its lookups through `sdk_debug_info`.
-var debug_info_loaded: std.atomic.Value(bool) = .init(false);
-
-// Test hook, read only when builtin.is_test. Tests that set it reset it.
-/// When set, `addressesTextIfLoaded` answers as if no read had ended.
-var test_debug_info_unloaded: bool = false;
+/// The SDK's own reader of the executable's debug info, which `addressesText` reads through
+/// (`debug_info.reader`, whose comment says why it isn't std's).
+const sdk_debug_info = &debug_info.reader;
 
 /// `addressesText`, unless no read of the executable's debug info has ended in this process
 /// yet: then "" at once, without reading it or waiting for a read in progress. For code that
@@ -228,8 +213,8 @@ var test_debug_info_unloaded: bool = false;
 pub fn addressesTextIfLoaded(arena: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
     if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return "";
     if (addresses.len == 0) return "";
-    if (@import("builtin").is_test and test_debug_info_unloaded) return "";
-    if (!debug_info_loaded.load(.acquire)) return "";
+    if (@import("builtin").is_test and debug_info.test_unloaded) return "";
+    if (!debug_info.loaded.load(.acquire)) return "";
     return addressesText(arena, addresses);
 }
 
@@ -237,7 +222,7 @@ pub fn addressesTextIfLoaded(arena: Allocator, addresses: []const usize) error{O
 pub fn addressesText(arena: Allocator, addresses: []const usize) error{OutOfMemory}![]const u8 {
     if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return "";
     if (addresses.len == 0) return "";
-    const di = &sdk_debug_info;
+    const di = sdk_debug_info;
     const io = std.Options.debug_io;
     // As std's own trace printers do: a cancel pending on this thread (an activity's) would
     // otherwise fail the debug-info file open, and the reader caches that failure, losing
@@ -266,7 +251,7 @@ pub fn addressesText(arena: Allocator, addresses: []const usize) error{OutOfMemo
         }
     }
     // Also after lookups that failed: the reader caches that failure, so later ones are quick.
-    debug_info_loaded.store(true, .release);
+    debug_info.loaded.store(true, .release);
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1153,7 +1138,7 @@ const DebugInfoLock = struct {
 
     /// The reader's lock. Only call it where `holdable` is true.
     fn mutex() *std.Io.Mutex {
-        return debug_info_lock.mutex(&sdk_debug_info);
+        return debug_info_lock.mutex(sdk_debug_info);
     }
 };
 
@@ -1228,8 +1213,8 @@ test "an activity that fails while the executable's debug info is still loading 
     SlowFirstRead.seen = .unset;
     SlowFirstRead.timed_out = false;
     // An earlier test or worker may have ended a read already: answer as if none had.
-    test_debug_info_unloaded = true;
-    defer test_debug_info_unloaded = false;
+    debug_info.test_unloaded = true;
+    defer debug_info.test_unloaded = false;
     const env = try @import("testing.zig").WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(SlowFirstRead.Order);
@@ -1257,7 +1242,7 @@ test "an activity that fails while the executable's debug info is still loading 
     }
     try testing.expectEqualStrings("", first);
 
-    test_debug_info_unloaded = false;
+    debug_info.test_unloaded = false;
     // Ends a read, as the worker's own read does once it finishes.
     _ = try addressesText(arena.allocator(), &.{@returnAddress()});
     const trace = try env.executeWorkflow(SlowFirstRead.Order, .{}, arena.allocator(), null);
@@ -1327,8 +1312,8 @@ test "a workflow that fails while the executable's debug info is still loading c
     SlowFirstRead.seen = .unset;
     SlowFirstRead.timed_out = false;
     // An earlier test or worker may have ended a read already: answer as if none had.
-    test_debug_info_unloaded = true;
-    defer test_debug_info_unloaded = false;
+    debug_info.test_unloaded = true;
+    defer debug_info.test_unloaded = false;
     // The workflow logs at error level, which fails a Zig test through `std.log`; the recorder
     // keeps the records instead. It must outlive the environment.
     var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
@@ -1363,7 +1348,7 @@ test "a workflow that fails while the executable's debug info is still loading c
     try testing.expectEqual(1, recorder.count(.err, SlowFirstReadWorkflow.message));
     try testing.expectEqualStrings("", failure.?.stack_trace);
 
-    test_debug_info_unloaded = false;
+    debug_info.test_unloaded = false;
     // Ends a read, as the worker's own read does once it finishes.
     _ = try addressesText(a, &.{@returnAddress()});
     failure = null;
@@ -1379,8 +1364,8 @@ test "an update that fails while the executable's debug info is still loading is
     if (comptime !std.options.allow_stack_tracing or std.debug.SelfInfo == void) return error.SkipZigTest;
     if (@errorReturnTrace() == null) return error.SkipZigTest;
     // An earlier test or worker may have ended a read already: answer as if none had.
-    test_debug_info_unloaded = true;
-    defer test_debug_info_unloaded = false;
+    debug_info.test_unloaded = true;
+    defer debug_info.test_unloaded = false;
     const env = try @import("testing.zig").WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(SlowFirstReadWorkflow.Store);
