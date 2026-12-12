@@ -1,0 +1,1 @@
+On a time-skipping `testing.WorkflowEnvironment`, when the core rejects the failed answer of a workflow activation that only answers queries, the failed completion the worker sends in its place no longer counts as the run's progress, so a query of an awaited run that has closed can no longer let time skip again before its result is read.
