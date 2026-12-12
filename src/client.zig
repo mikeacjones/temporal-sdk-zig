@@ -642,6 +642,10 @@ pub fn runtimeMetrics(gpa: Allocator, options: metrics_mod.Options, logger: log_
                 logger.print(.err, "creating the core runtime failed: {d} clients or replayers in this process already have a custom metrics handler; close one", .{bridge.metric.max_custom_meters});
                 return error.RuntimeInitFailed;
             },
+            error.InvalidArgument => {
+                logger.print(.err, "creating the core runtime failed: the custom metrics handler's newAttributes refused metrics.Options.global_tags with error.InvalidArgument", .{});
+                return error.RuntimeInitFailed;
+            },
         } },
     };
     return .{
@@ -8174,8 +8178,9 @@ const config_log: log_mod.Logger = .{};
 /// paths (`Options.Tls.client_cert_path`, ...) and read when the client connects. A config
 /// that can't be read or parsed, a missing named profile, a key `strict` rejects, `path`
 /// and `data` both set for one certificate, or a TEMPORAL_TLS other than `true`, `false`,
-/// `1` or `0` (in any case; the empty string included), or another TEMPORAL_ variable that
-/// isn't UTF-8, return `error.InvalidConfig`, with the reason logged. Each
+/// `1` or `0` (in any case; the empty string included), another TEMPORAL_ variable that
+/// isn't UTF-8, or a `LoadOptions.profile` or `LoadOptions.config_file` that isn't UTF-8
+/// (checked before anything is read), return `error.InvalidConfig`, with the reason logged. Each
 /// TEMPORAL_GRPC_META_<NAME> becomes a header named <name> in lower case with `_` as `-`
 /// (an empty value removes the profile's header), its value kept as bytes, so it is checked
 /// with the other `Options.headers` when the client is created. Then each of
@@ -8209,6 +8214,12 @@ fn loadOptionsLogged(arena: Allocator, options: LoadOptions, unsupported_log: lo
             return error.InvalidConfig;
         };
     }
+    // sdk-core reads both as Rust strings without checking them, the profile even with
+    // `disable_file` (see `bridge.bytes.checkUtf8`).
+    inline for (.{ "profile", "config_file" }) |field| if (!std.unicode.utf8ValidateSlice(@field(options, field))) {
+        config_log.print(.warn, "loading client configuration failed: LoadOptions." ++ field ++ " is not valid UTF-8", .{});
+        return error.InvalidConfig;
+    };
     if (!options.disable_env) {
         const tls_env: ?[]const u8 = if (options.env) |env|
             env.get("TEMPORAL_TLS")
@@ -9140,6 +9151,26 @@ test "invalid configs fail: strict keys, missing profiles, conflicting sources, 
     // A missing file is no error; a named profile in it is.
     try testing.expectEqualStrings("localhost:7233", (try loadOptions(a, .{ .config_file = "/does/not/exist.toml", .disable_env = true })).host_port);
     try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .profile = "prod", .config_file = "/does/not/exist.toml", .disable_env = true }));
+}
+
+test "loadOptions refuses a profile or config file path that is not valid UTF-8 before sdk-core" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    // sdk-core would ignore both here (the file is disabled, or doesn't exist) and succeed.
+    try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .profile = "\xff", .disable_file = true, .env = &env }));
+    try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .config_file = "\xff", .env = &env }));
+    try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .profile = "gr\xc3", .config_data = "[profile.default]\n", .disable_env = true }));
+
+    // Valid UTF-8 and empty values load as before, and config_data is not checked here.
+    try testing.expectEqualStrings("localhost:7233", (try loadOptions(a, .{ .config_file = "/does/not/exist-grün.toml", .env = &env })).host_port);
+    try testing.expectEqualStrings("localhost:7233", (try loadOptions(a, .{ .profile = "", .config_file = "", .disable_file = true, .env = &env })).host_port);
+    const named = try loadOptions(a, .{ .profile = "grün", .config_data = "[profile.\"grün\"]\naddress = \"localhost:7234\"\n", .disable_env = true });
+    try testing.expectEqualStrings("localhost:7234", named.host_port);
+    // A config_data that isn't UTF-8 is still sdk-core's to refuse, which it does cleanly.
+    try testing.expectError(error.InvalidConfig, loadOptions(a, .{ .config_data = "\xff", .disable_env = true }));
 }
 
 const codec_unsupported = "the profile sets codec (a remote codec endpoint), which this SDK does not apply: set Options.codecs, for example with converter.RemoteCodec";

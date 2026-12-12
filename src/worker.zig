@@ -3253,7 +3253,12 @@ fn handleNexusRequest(w: *Worker, req: *NexusRequest) NexusOutcome {
         .nexus_endpoint = req.endpoint,
         .nexus_service = service,
         .nexus_operation = operation,
-    }) catch return oom;
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return oom,
+        // The client's handler refuses strings that are not UTF-8, which the server doesn't
+        // send.
+        error.InvalidArgument => return .{ .failed = .{ .type = .bad_request, .message = "the Nexus request's endpoint, service or operation name is not valid UTF-8", .retry = .non_retryable } },
+    };
     defer {
         ctx.metrics_.deinit();
         ctx.metrics_ = .noop;
