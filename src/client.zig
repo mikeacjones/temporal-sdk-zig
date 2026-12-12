@@ -6456,6 +6456,14 @@ pub const ScheduleHandle = struct {
     /// without an error. The server applies the update's search attributes a moment after
     /// the call returns.
     ///
+    /// The client's RPC layer may resend the UpdateSchedule request after a transient
+    /// failure. When the first attempt was already applied, the resent request carries a
+    /// conflict token that change made stale, so `error.ScheduleConflict` can mean this
+    /// update's own change is already in place. Write `f` so that, when `update` is called
+    /// again, it checks the re-described schedule for its change and returns null when the
+    /// change is already there, rather than making it a second time. The example below
+    /// does: it adds its interval only when no interval with the same `every` exists.
+    ///
     /// The start action's header goes back as the callback leaves `action.header`; one left
     /// as described sends the description's `raw` header instead, so a change made there in
     /// place is sent too. Either way, each field left unchanged goes back as the server
@@ -6466,6 +6474,9 @@ pub const ScheduleHandle = struct {
     ///
     ///     try handle.update(Io.Duration.fromSeconds(3600), struct {
     ///         fn f(every: Io.Duration, arena: Allocator, d: *schedule.Description) !?schedule.Update {
+    ///             for (d.schedule.spec.intervals) |interval| {
+    ///                 if (interval.every.nanoseconds == every.nanoseconds) return null; // already applied
+    ///             }
     ///             const intervals = try arena.alloc(schedule.Interval, d.schedule.spec.intervals.len + 1);
     ///             @memcpy(intervals[1..], d.schedule.spec.intervals);
     ///             intervals[0] = .{ .every = every };
@@ -6707,6 +6718,9 @@ pub const UpdateScheduleError = ScheduleError || error{
     /// A search attribute value in the update the server can't index (logged).
     InvalidSearchAttribute,
     /// The schedule changed between `update`'s describe and its write. Call `update` again: it re-describes.
+    /// The change can be this update's own first attempt, already applied before the client
+    /// resent the request after a transient failure, so the callback should check the
+    /// re-described schedule for its change before making it again.
     ScheduleConflict,
 };
 
