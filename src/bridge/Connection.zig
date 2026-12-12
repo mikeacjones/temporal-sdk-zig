@@ -190,30 +190,39 @@ pub const GrpcRequest = struct {
 
     /// Completes the call and frees the request; `r` and everything read from it is invalid
     /// afterwards. The core copies `response` before this returns. `gpa` is used only while
-    /// encoding the response headers: if that fails (out of memory, or a newline in a key),
-    /// the call fails with INTERNAL instead.
+    /// encoding the response headers. The call fails with INTERNAL and a fixed message
+    /// instead when encoding them fails (out of memory, or a newline in a key), when a
+    /// response header key is not valid UTF-8, or when `status_code` is not 0 and `message`
+    /// is not valid UTF-8: the core reads both as Rust strings without checking them (see
+    /// `bytes.checkUtf8`). Header values, `proto` and `details` may hold any bytes.
     pub fn respond(r: GrpcRequest, gpa: Allocator, response: GrpcResponse) void {
+        if (response.status_code != 0 and !std.unicode.utf8ValidateSlice(response.message))
+            return r.respondInternal("gRPC override response: the failure message is not valid UTF-8");
+        for (response.headers) |h| if (!std.unicode.utf8ValidateSlice(h.key))
+            return r.respondInternal("gRPC override response: a response header key is not valid UTF-8");
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
-        const md = bytes.metadata(arena_state.allocator(), response.headers) catch |err| {
-            c.temporal_core_client_grpc_override_request_respond(r.ptr, .{
-                .status_code = grpc_internal,
-                .headers = bytes.refArray(&.{}),
-                .success_proto = bytes.ref(""),
-                .fail_message = bytes.ref(switch (err) {
-                    error.OutOfMemory => "gRPC override response: out of memory encoding the response headers",
-                    error.NewlineInKey, error.NewlineInValue => "gRPC override response: a response header key contains a newline",
-                }),
-                .fail_details = bytes.ref(""),
-            });
-            return;
-        };
+        const md = bytes.metadata(arena_state.allocator(), response.headers) catch |err| return r.respondInternal(switch (err) {
+            error.OutOfMemory => "gRPC override response: out of memory encoding the response headers",
+            error.NewlineInKey, error.NewlineInValue => "gRPC override response: a response header key contains a newline",
+        });
         c.temporal_core_client_grpc_override_request_respond(r.ptr, .{
             .status_code = @bitCast(response.status_code),
             .headers = md,
             .success_proto = bytes.ref(response.proto),
             .fail_message = bytes.ref(response.message),
             .fail_details = bytes.ref(response.details),
+        });
+    }
+
+    /// Fails the call with INTERNAL and `message`, which must be valid UTF-8.
+    fn respondInternal(r: GrpcRequest, message: []const u8) void {
+        c.temporal_core_client_grpc_override_request_respond(r.ptr, .{
+            .status_code = grpc_internal,
+            .headers = bytes.refArray(&.{}),
+            .success_proto = bytes.ref(""),
+            .fail_message = bytes.ref(message),
+            .fail_details = bytes.ref(""),
         });
     }
 
@@ -1269,6 +1278,15 @@ const FakeService = struct {
         }
         if (std.mem.eql(u8, rpc, "DeleteWorkflowExecution"))
             return f.respond(req, .{ .headers = &.{.{ .key = "bad\nkey", .value = "v" }} });
+        if (std.mem.eql(u8, rpc, "TerminateWorkflowExecution"))
+            return f.respond(req, .{ .status_code = 5, .message = "not found \xff", .details = "\x08\x05" });
+        if (std.mem.eql(u8, rpc, "ResetStickyTaskQueue"))
+            return f.respond(req, .{ .headers = &.{.{ .key = "x-\xff", .value = "v" }} });
+        if (std.mem.eql(u8, rpc, "RequestCancelWorkflowExecution"))
+            return f.respond(req, .{ .status_code = 9, .message = "grün", .headers = &.{.{ .key = "x-raw", .value = "v\xff" }} });
+        // A success's message is ignored, so it may hold any bytes.
+        if (std.mem.eql(u8, rpc, "RespondQueryTaskCompleted"))
+            return f.respond(req, .{ .message = "\xff", .headers = &.{.{ .key = "x-ok", .value = "1" }} });
         f.respond(req, .{ .status_code = 12, .message = "unimplemented" });
     }
 };
@@ -1331,6 +1349,45 @@ test "a gRPC override serves the connection's calls from Zig and answers each on
     }
     try testing.expectEqual(fake.requests.load(.monotonic), fake.responses.load(.monotonic));
     try testing.expect(fake.requests.load(.monotonic) >= 6);
+}
+
+test "a gRPC override response whose message or header key is not valid UTF-8 fails the call with INTERNAL before sdk-core" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var fake: FakeService = .{};
+    fake.override.ctx = &fake;
+    {
+        const conn = try connect(testing.allocator, testing.io, rt, .{
+            .target_url = "http://127.0.0.1:1",
+            .identity = "test@zig",
+            .grpc_override = &fake.override,
+        }, null);
+        defer conn.deinit();
+
+        // A failure message or a header key that is not UTF-8 becomes INTERNAL, with a fixed
+        // message that doesn't echo the bytes.
+        for ([_][]const u8{ "TerminateWorkflowExecution", "ResetStickyTaskQueue" }) |rpc| {
+            var failure: ?RpcFailure = null;
+            defer if (failure) |f| f.deinit(testing.allocator);
+            try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, rpc, "", .{}, &failure));
+            try testing.expectEqual(@as(u32, 13), failure.?.status_code);
+            try testing.expect(std.mem.indexOf(u8, failure.?.message, "not valid UTF-8") != null);
+            try testing.expect(std.unicode.utf8ValidateSlice(failure.?.message));
+            try testing.expectEqualStrings("", failure.?.details);
+        }
+
+        // UTF-8 failure messages and header values of any bytes reach the caller as before.
+        var failure: ?RpcFailure = null;
+        defer if (failure) |f| f.deinit(testing.allocator);
+        try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "RequestCancelWorkflowExecution", "", .{}, &failure));
+        try testing.expectEqual(@as(u32, 9), failure.?.status_code);
+        try testing.expectEqualStrings("grün", failure.?.message);
+
+        // A success ignores its message, whatever its bytes.
+        const ok = try conn.call(testing.allocator, testing.io, .workflow, "RespondQueryTaskCompleted", "", .{}, null);
+        testing.allocator.free(ok);
+    }
+    try testing.expectEqual(fake.requests.load(.monotonic), fake.responses.load(.monotonic));
 }
 
 test "connection options pass a gRPC override to the core" {

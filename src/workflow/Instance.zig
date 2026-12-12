@@ -2398,11 +2398,19 @@ fn initialize(inst: *Instance, init: *const act_pb.InitializeWorkflow, run_id: [
         .WorkflowID = inst.info.workflow_id,
         .RunID = inst.info.run_id,
     });
-    inst.metrics = try inst.metrics.with(.{
+    if (inst.metrics.with(.{
         .namespace = inst.namespace,
         .task_queue = inst.task_queue,
         .workflow_type = inst.info.workflow_type,
-    });
+    })) |scoped| inst.metrics = scoped else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The worker's handler refuses strings that are not UTF-8, which the core doesn't
+        // send. The task fails rather than record the run's metrics without them.
+        error.InvalidArgument => {
+            inst.task_failure = "the metrics handler refused the workflow's metric attributes (namespace, task_queue, workflow_type) with error.InvalidArgument";
+            inst.task_failure_type = "InvalidMetricAttributes";
+        },
+    }
     inst.metrics.replaying = if (inst.metrics_during_replay) null else &inst.replaying;
     if (init.memo) |m| {
         const fields = try a.alloc(converter.Field, m.fields.items.len);
