@@ -1,0 +1,1 @@
+`temporal_opentelemetry.Tracer.spanExporter` wraps the exporter of the provider's batching processor and frees the tracer's copies of a span's name, attributes and status text once the span has been exported, so a long-running worker's tracer no longer holds them until `Tracer.deinit`. See [Tracing](https://github.com/mikeacjones/temporal-sdk-zig/blob/main/README.md#tracing).

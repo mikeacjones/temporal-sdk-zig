@@ -1,5 +1,7 @@
 //! The OpenTelemetry setup the tracing samples share: a tracer provider with a batching
-//! processor and an exporter, the Temporal tracer on it, and the tracing interceptor.
+//! processor and an exporter, wrapped by the Temporal tracer on the provider so that the
+//! tracer frees its copies of each span's strings once the span is exported, and the
+//! tracing interceptor.
 //!
 //! Spans go out over OTLP (HTTP/protobuf) when the environment sets
 //! OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, and to the exporter
@@ -93,26 +95,28 @@ pub const Tracing = struct {
         };
         errdefer t.deinitExporter();
 
+        t.provider = try otel.trace.TracerProvider.init(gpa, io, .{ .Random = .init(t.source.interface()) });
+        errdefer t.provider.deinit();
+        t.tracer = try t.provider.getTracer(.{ .name = options.scope_name });
+        t.temporal_tracer = .init(gpa, io, t.tracer);
+        t.interceptor = .init(t.temporal_tracer.tracer());
+
+        // The processor exports through the Temporal tracer's exporter, which frees the
+        // tracer's copies of a span's strings once the span has been exported.
         // OTEL_BSP_* set its queue and batch sizes and its delays.
         const bsp = t.config.trace_config;
-        t.processor = try otel.trace.BatchingProcessor.init(gpa, io, span_exporter, .{
+        t.processor = try otel.trace.BatchingProcessor.init(gpa, io, t.temporal_tracer.spanExporter(span_exporter), .{
             .max_queue_size = bsp.bsp_max_queue_size,
             .scheduled_delay_millis = bsp.bsp_schedule_delay_ms,
             .export_timeout_millis = bsp.bsp_export_timeout_ms,
             .max_export_batch_size = bsp.bsp_max_export_batch_size,
         });
-        // Runs after the provider's: once the provider has it, the provider shuts it down.
+        // Runs before the provider's: the provider shuts down only the processors it has.
         errdefer {
             t.processor.asSpanProcessor().shutdown() catch {};
             t.processor.deinit();
         }
-        t.provider = try otel.trace.TracerProvider.init(gpa, io, .{ .Random = .init(t.source.interface()) });
-        errdefer t.provider.deinit();
         try t.provider.addSpanProcessor(t.processor.asSpanProcessor());
-
-        t.tracer = try t.provider.getTracer(.{ .name = options.scope_name });
-        t.temporal_tracer = .init(gpa, io, t.tracer);
-        t.interceptor = .init(t.temporal_tracer.tracer());
         return t;
     }
 
@@ -120,7 +124,8 @@ pub const Tracing = struct {
     /// it after the workers and the client that use `interceptor` are closed.
     pub fn destroy(t: *Tracing) void {
         t.provider.shutdown();
-        // After the shutdown: the spans it exported borrowed the strings this frees.
+        // After the shutdown, which exports the last spans: this frees the strings of any
+        // span the exporter never got, such as one the processor dropped.
         t.temporal_tracer.deinit();
         t.provider.deinit();
         t.processor.deinit();

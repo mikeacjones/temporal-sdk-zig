@@ -4,15 +4,21 @@
 //!
 //!     var otel_tracer: temporal_opentelemetry.Tracer = .init(gpa, io, try provider.getTracer(.{ .name = "orders" }));
 //!     defer otel_tracer.deinit(); // after provider.shutdown()
+//!     const processor = try otel.trace.BatchingProcessor.init(gpa, io, otel_tracer.spanExporter(exporter.asSpanExporter()), .{});
+//!     try provider.addSpanProcessor(processor.asSpanProcessor());
 //!     var tracing: temporal.tracing.Interceptor = .init(otel_tracer.tracer());
 //!
 //! Span contexts travel as W3C trace context: the fields `traceparent` and, when not empty,
 //! `tracestate`.
 //!
 //! Upstream borrows a span's name, attribute keys and values and status description until
-//! the span has been exported, which happens after it ends, so this tracer keeps its copies
-//! of them until `Tracer.deinit`: memory grows by the size of those strings (tens of bytes)
-//! for every span the tracer starts.
+//! the span has been exported, which happens after it ends, so this tracer keeps copies of
+//! them. The exporter from `Tracer.spanExporter` releases a span's copies once the exporter
+//! it wraps has returned from exporting the span, whether or not that succeeded. The copies
+//! of a span that is not recording go when it finishes. Those of a span upstream drops
+//! without exporting it (its batching processor's queue is full, or the provider is shut
+//! down), and all of them when no processor exports through `Tracer.spanExporter`, stay
+//! until `Tracer.deinit`.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -30,11 +36,13 @@ pub const Tracer = struct {
     otel_tracer: *trace.Tracer,
     /// Held around upstream's `startSpan`, which draws span IDs outside any lock of its own.
     start_mutex: std.Io.Mutex = .init,
-    /// Guards `kept`.
-    kept_mutex: std.Io.Mutex = .init,
-    /// The copies of span names, attribute keys and values and failure texts, which upstream
-    /// borrows until it has exported the span. Freed by `deinit`.
-    kept: std.ArrayList([]u8) = .empty,
+    /// Guards `pending`.
+    pending_mutex: std.Io.Mutex = .init,
+    /// The copies of the spans upstream may still read, by the address of their name
+    /// (`Copies.bytes`), which is the `name` of every copy of the span upstream makes.
+    pending: std.AutoHashMapUnmanaged(usize, *Copies) = .empty,
+    /// The exporter `spanExporter` wraps; null until it is called.
+    inner_exporter: ?otel.trace.SpanExporter = null,
 
     /// `gpa` holds each span, and the copies of its strings, and must be thread-safe.
     /// `tracer` comes from the caller's `otel.trace.TracerProvider.getTracer` and is
@@ -43,11 +51,13 @@ pub const Tracer = struct {
         return .{ .gpa = gpa, .io = io, .otel_tracer = tracer_ };
     }
 
-    /// Frees the strings of finished spans. Call it after the provider's `shutdown` (so
-    /// every span has been exported) and after the Temporal client and workers are closed.
+    /// Frees the strings of the spans not yet released. Call it after the provider's
+    /// `shutdown` (so every span has been exported) and after the Temporal client and
+    /// workers are closed.
     pub fn deinit(t: *Tracer) void {
-        for (t.kept.items) |block| t.gpa.free(block);
-        t.kept.deinit(t.gpa);
+        var it = t.pending.valueIterator();
+        while (it.next()) |copies| copies.*.destroy(t.gpa);
+        t.pending.deinit(t.gpa);
         t.* = undefined;
     }
 
@@ -56,11 +66,49 @@ pub const Tracer = struct {
         return tracing.Tracer.from(Tracer, t);
     }
 
-    /// Keeps `block` until `deinit`.
-    fn keep(t: *Tracer, block: []u8) error{OutOfMemory}!void {
-        t.kept_mutex.lockUncancelable(t.io);
-        defer t.kept_mutex.unlock(t.io);
-        try t.kept.append(t.gpa, block);
+    /// An exporter that passes each batch to `inner` and then releases the copies of the
+    /// batch's spans, which upstream no longer reads once `inner` has returned. Give it to
+    /// the processor of the provider `init`'s tracer comes from, in place of `inner`: the
+    /// batching processor, or the simple one. Spans of other tracers pass through untouched.
+    /// Call it once, before that processor is created; `inner` is borrowed, and its
+    /// `shutdown` is the returned exporter's. Every processor that exports this tracer's
+    /// spans must export them through this exporter: a span exported elsewhere as well
+    /// could have its copies released while another exporter still reads them.
+    pub fn spanExporter(t: *Tracer, inner: otel.trace.SpanExporter) otel.trace.SpanExporter {
+        t.inner_exporter = inner;
+        return .{ .ptr = t, .vtable = &.{ .exportSpansFn = exportSpans, .shutdownFn = shutdownExporter } };
+    }
+
+    fn exportSpans(ctx: *anyopaque, spans: []trace.Span) anyerror!void {
+        const t: *Tracer = @ptrCast(@alignCast(ctx));
+        // Once the inner exporter returns, its error included, upstream frees its copy of
+        // each span in the batch and reads none of the strings again.
+        defer {
+            t.pending_mutex.lockUncancelable(t.io);
+            defer t.pending_mutex.unlock(t.io);
+            for (spans) |span| t.releaseLocked(@intFromPtr(span.name.ptr));
+        }
+        return t.inner_exporter.?.exportSpans(spans);
+    }
+
+    fn shutdownExporter(ctx: *anyopaque) anyerror!void {
+        const t: *Tracer = @ptrCast(@alignCast(ctx));
+        return t.inner_exporter.?.shutdown();
+    }
+
+    /// Frees the copies whose name is at `key`, if they are pending. Spans that are not
+    /// this tracer's have no entry. Holds `pending_mutex`.
+    fn releaseLocked(t: *Tracer, key: usize) void {
+        const entry = t.pending.fetchRemove(key) orelse return;
+        entry.value.destroy(t.gpa);
+        // An idle tracer holds no memory.
+        if (t.pending.count() == 0) t.pending.clearAndFree(t.gpa);
+    }
+
+    fn release(t: *Tracer, copies: *Copies) void {
+        t.pending_mutex.lockUncancelable(t.io);
+        defer t.pending_mutex.unlock(t.io);
+        t.releaseLocked(copies.key());
     }
 
     pub fn startSpan(t: *Tracer, arena: Allocator, options: tracing.StartSpanOptions) error{OutOfMemory}!tracing.Span {
@@ -68,13 +116,20 @@ pub const Tracer = struct {
         const name = try options.spanName(arena);
         var size = name.len;
         for (options.tags) |tag| size += tag.name.len + tag.value.len;
-        const block = try t.gpa.alloc(u8, size);
-        // Kept from here on, whatever happens to the span: upstream may have borrowed it.
-        t.keep(block) catch |err| {
-            t.gpa.free(block);
-            return err;
-        };
-        var rest = block;
+        const copies = try Copies.create(t.gpa, size);
+        {
+            t.pending_mutex.lockUncancelable(t.io);
+            defer t.pending_mutex.unlock(t.io);
+            t.pending.putNoClobber(t.gpa, copies.key(), copies) catch |err| {
+                copies.destroy(t.gpa);
+                return err;
+            };
+        }
+        // Until upstream has the span, nothing borrows the copies.
+        var started = false;
+        defer if (!started) t.release(copies);
+
+        var rest = copies.bytes();
         const owned_name = take(&rest, name);
         const attributes = try arena.alloc(otel.Attribute, options.tags.len);
         for (attributes, options.tags) |*attribute, tag| {
@@ -104,43 +159,91 @@ pub const Tracer = struct {
             c.deinit();
         };
 
-        const span = try t.gpa.create(trace.Span);
-        errdefer t.gpa.destroy(span);
-        span.* = blk: {
+        const handle = try t.gpa.create(Handle);
+        handle.copies = copies;
+        handle.span = blk: {
             t.start_mutex.lockUncancelable(t.io);
             defer t.start_mutex.unlock(t.io);
-            break :blk t.otel_tracer.startSpan(t.gpa, owned_name, start) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    log.warn("starting the OpenTelemetry span {s} failed: {t}; the call goes on untraced", .{ owned_name, err });
-                    t.gpa.destroy(span);
-                    return .{};
-                },
+            break :blk t.otel_tracer.startSpan(t.gpa, owned_name, start) catch |err| {
+                t.gpa.destroy(handle);
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        log.warn("starting the OpenTelemetry span {s} failed: {t}; the call goes on untraced", .{ owned_name, err });
+                        return .{};
+                    },
+                }
             };
         };
-        const context = fromSpanContext(arena, span.span_context) catch |err| {
-            span.end(null);
-            span.deinit();
+        // From here on, `finishSpan` releases the copies or leaves them to the exporter.
+        started = true;
+        const context = fromSpanContext(arena, handle.span.span_context) catch |err| {
+            t.finishSpan(.{ .handle = handle }, .{});
             return err;
         };
-        return .{ .handle = span, .context = context };
+        return .{ .handle = handle, .context = context };
     }
 
     pub fn finishSpan(t: *Tracer, s: tracing.Span, options: tracing.FinishSpanOptions) void {
-        const span: *trace.Span = @ptrCast(@alignCast(s.handle orelse return));
-        if (options.failure) |failure| {
+        const handle: *Handle = @ptrCast(@alignCast(s.handle orelse return));
+        defer t.gpa.destroy(handle);
+        const span = &handle.span;
+        const copies = handle.copies;
+        // Upstream hands only a recording span to its processors, so a span that is not
+        // recording is never exported and nothing borrows its copies once it has ended.
+        const exported = span.isRecording();
+        if (exported) if (options.failure) |failure| {
+            // `end` may export the span and release `copies` before it returns.
             const description: []const u8 = if (t.gpa.dupe(u8, failure)) |copy| blk: {
-                t.keep(copy) catch {
-                    t.gpa.free(copy);
-                    break :blk "out of memory recording the failure";
-                };
+                copies.failure = copy;
                 break :blk copy;
             } else |_| "out of memory recording the failure";
             span.setStatus(trace.Status.error_with_description(description));
-        }
+        };
         span.end(null);
         span.deinit();
-        t.gpa.destroy(span);
+        if (!exported) t.release(copies);
+    }
+
+    /// The span behind a `tracing.Span`'s handle.
+    const Handle = struct {
+        span: trace.Span,
+        copies: *Copies,
+    };
+};
+
+/// The strings upstream borrows from one span: its name and its tags' names and values,
+/// stored after this header in the same allocation, and its failure text. The header makes
+/// the address of the name unique among pending spans even when the name is empty.
+const Copies = struct {
+    len: usize,
+    failure: []u8 = &.{},
+
+    fn create(gpa: Allocator, len: usize) error{OutOfMemory}!*Copies {
+        const all = try gpa.alignedAlloc(u8, .of(Copies), @sizeOf(Copies) + len);
+        const c: *Copies = @ptrCast(all.ptr);
+        c.* = .{ .len = len };
+        return c;
+    }
+
+    fn block(c: *Copies) []align(@alignOf(Copies)) u8 {
+        const start: [*]align(@alignOf(Copies)) u8 = @ptrCast(c);
+        return start[0 .. @sizeOf(Copies) + c.len];
+    }
+
+    /// The name, then the tags' names and values.
+    fn bytes(c: *Copies) []u8 {
+        return c.block()[@sizeOf(Copies)..];
+    }
+
+    /// The address of the name.
+    fn key(c: *Copies) usize {
+        return @intFromPtr(c.bytes().ptr);
+    }
+
+    fn destroy(c: *Copies, gpa: Allocator) void {
+        gpa.free(c.failure);
+        gpa.free(c.block());
     }
 };
 
