@@ -201,15 +201,20 @@ pub fn deinit(s: *EphemeralServer) void {
 pub const ServerOutput = enum {
     /// Keep it out of this process's output. While the server starts, fds 1 and 2 point at an
     /// unnamed (already unlinked) temporary file, and on a failed start the last part of what
-    /// it holds (at most 4 KiB) is appended to the failure message. The file is shared by every
-    /// start that overlaps in this process, so the reported text can hold another server's
-    /// lines and is not guaranteed to be this server's output alone. The server keeps the file
-    /// as its stdout and stderr for its whole life: output it writes after startup stays in the
-    /// unlinked file (emptied of the startup output once the start ends) until the server
-    /// exits. If the file cannot be created, output goes to /dev/null instead. A server that
-    /// outlives this process (if the process crashes) holds no pipe of its parent's open
-    /// either way; `zig build` waits for a test's output pipes to close, so an inherited pipe
-    /// turns a crashed test into a hung build.
+    /// it holds (at most 4 KiB, from a line start unless the last line alone is longer) is
+    /// appended to the failure message. The file is shared by every start that overlaps in this
+    /// process, so the reported text can hold another server's lines and is not guaranteed to
+    /// be this server's output alone. The server keeps the file as its stdout and stderr for
+    /// its whole life: output it writes after startup stays in the unlinked file (emptied of
+    /// the startup output once the start ends) until the server exits. If the file cannot be
+    /// created, output goes to /dev/null instead, and the failure message says the output was
+    /// not captured. A `.discard` start that overlaps one begun with `.stderr`, whose mode then
+    /// applies, sends its output to this process's stderr and has no file, so its failure
+    /// message, like a `.stderr` start's, gives the core's message and the attempt line and no
+    /// server output; so does a `.discard` start that could not point fds 1 and 2 elsewhere and
+    /// fell back to `.stderr`. A server that outlives this process (if the process crashes)
+    /// holds no pipe of its parent's open either way; `zig build` waits for a test's output
+    /// pipes to close, so an inherited pipe turns a crashed test into a hung build.
     discard,
     /// Send the server's stdout (its startup banner and logs) to this process's stderr. Never
     /// leave it on stdout when stdout carries data: the Zig test runner uses it for its
@@ -232,6 +237,10 @@ const RedirectState = struct {
     /// The `.discard` capture file of this overlap window (3 or above, close-on-exec,
     /// O_RDWR | O_APPEND, already unlinked), or -1.
     capture_fd: c_int = -1,
+    /// True when fds 1 and 2 point at the capture file or /dev/null in this window, so the
+    /// output of a `.discard` start that joins it is hidden; false when it reaches this
+    /// process's own fds (a `.stderr` first start, or a `.discard` one that fell back to it).
+    hidden: bool = false,
 };
 /// The most bytes of server output a failure message reports.
 const capture_tail_max = 4096;
@@ -243,12 +252,14 @@ var test_capture_dir: ?[*:0]const u8 = null;
 
 /// What `OutputRedirect.readTail` found.
 const CaptureTail = union(enum) {
-    /// The start was not a `.discard` start: no output is reported.
+    /// No output is reported: the start was not a `.discard` start, or it joined a window
+    /// whose output reaches this process's stdout or stderr.
     no_capture_file,
-    /// A `.discard` start whose capture file could not be made or read.
+    /// A `.discard` start whose output was hidden but whose capture file could not be made or
+    /// read.
     not_captured,
-    /// The last part of the capture file (trailing whitespace removed, and cut forward to a
-    /// line start when the file was longer than `capture_tail_max`) and the file's size.
+    /// The last part of the capture file, as `OutputRedirect.readTailOf` cuts it, and the
+    /// file's size.
     text: struct { bytes: []const u8, total: u64 },
 };
 /// A `RedirectState.saved_out` / `saved_err` value: that fd was closed before the start
@@ -273,7 +284,7 @@ const OutputRedirect = struct {
         defer unlock();
         if (redirect_state.active == 0) {
             const saved = redirectLocked(mode);
-            redirect_state = .{ .active = 1, .saved_out = saved.out, .saved_err = saved.err, .capture_fd = saved.capture };
+            redirect_state = .{ .active = 1, .saved_out = saved.out, .saved_err = saved.err, .capture_fd = saved.capture, .hidden = saved.hidden };
         } else {
             redirect_state.active += 1;
         }
@@ -303,30 +314,49 @@ const OutputRedirect = struct {
         if (!r.counted or !r.discard) return .no_capture_file;
         lock();
         defer unlock();
-        const fd = redirect_state.capture_fd;
+        if (!redirect_state.hidden) return .no_capture_file;
+        return readTailOf(redirect_state.capture_fd, buf);
+    }
+
+    /// The last `capture_tail_max` bytes of `fd`'s file at most, with trailing whitespace
+    /// removed. When the file is longer, the window is cut forward to the next line start
+    /// unless the byte before it ends a line, and kept whole when that cut would leave nothing
+    /// but whitespace: part of a long last line beats none of it.
+    fn readTailOf(fd: c_int, buf: *[capture_tail_max]u8) CaptureTail {
         if (fd < 0) return .not_captured;
         const end_offset = std.c.lseek(fd, 0, std.c.SEEK.END);
         if (end_offset < 0) return .not_captured;
         const total: u64 = @intCast(end_offset);
         const want: usize = @intCast(@min(total, capture_tail_max));
+        const got = preadFull(fd, buf[0..want], total - want) orelse return .not_captured;
+        var text: []const u8 = buf[0..got];
+        if (total > capture_tail_max) {
+            var before: [1]u8 = undefined;
+            const at_line_start = (preadFull(fd, &before, total - want - 1) orelse return .not_captured) == 1 and before[0] == '\n';
+            if (!at_line_start) if (std.mem.indexOfScalar(u8, text, '\n')) |nl| {
+                const rest = text[nl + 1 ..];
+                if (std.mem.trimEnd(u8, rest, &std.ascii.whitespace).len > 0) text = rest;
+            };
+        }
+        text = std.mem.trimEnd(u8, text, &std.ascii.whitespace);
+        return .{ .text = .{ .bytes = text, .total = total } };
+    }
+
+    /// Reads into `dest` from `offset` until it is full or the file ends, retrying EINTR.
+    /// The byte count, or null on a read error.
+    fn preadFull(fd: c_int, dest: []u8, offset: u64) ?usize {
         var got: usize = 0;
-        while (got < want) {
-            const offset: std.c.off_t = @intCast(total - want + got);
-            const n = std.c.pread(fd, buf[got..].ptr, want - got, offset);
+        while (got < dest.len) {
+            const n = std.c.pread(fd, dest[got..].ptr, dest.len - got, @intCast(offset + got));
             if (n > 0) {
                 got += @intCast(n);
             } else if (n == 0) {
                 break;
             } else if (std.c.errno(n) != .INTR) {
-                return .not_captured;
+                return null;
             }
         }
-        var text: []const u8 = buf[0..got];
-        if (total > capture_tail_max) {
-            if (std.mem.indexOfScalar(u8, text, '\n')) |nl| text = text[nl + 1 ..];
-        }
-        text = std.mem.trimEnd(u8, text, &std.ascii.whitespace);
-        return .{ .text = .{ .bytes = text, .total = total } };
+        return got;
     }
 
     fn lock() void {
@@ -338,11 +368,11 @@ const OutputRedirect = struct {
     }
 
     /// Points fds 1 and 2 by `mode` and returns copies of the fds it replaced (-1 for one it
-    /// left alone) and the capture file it opened (-1 for none). On failure it falls back from
-    /// the capture file to /dev/null, from `.discard` to `.stderr`, and then to nothing,
-    /// closing what it opened. Writes to no global but `capture_seq`; the caller holds
-    /// `redirect_mutex`.
-    fn redirectLocked(mode: ServerOutput) struct { out: c_int, err: c_int, capture: c_int = -1 } {
+    /// left alone), the capture file it opened (-1 for none), and whether fds 1 and 2 now hide
+    /// the output (the capture file or /dev/null). On failure it falls back from the capture
+    /// file to /dev/null, from `.discard` to `.stderr`, and then to nothing, closing what it
+    /// opened. Writes to no global but `capture_seq`; the caller holds `redirect_mutex`.
+    fn redirectLocked(mode: ServerOutput) struct { out: c_int, err: c_int, capture: c_int = -1, hidden: bool = false } {
         switch (mode) {
             .inherit => return .{ .out = -1, .err = -1 },
             .stderr => {
@@ -387,7 +417,7 @@ const OutputRedirect = struct {
                     dropSaved(err);
                     return redirectLocked(.stderr);
                 }
-                return .{ .out = out, .err = err, .capture = capture };
+                return .{ .out = out, .err = err, .capture = capture, .hidden = true };
             },
         }
     }
@@ -3067,6 +3097,115 @@ fn checkLongTail(r: *const OutputRedirect) !void {
 
 test "a capture tail over 4096 bytes starts at a line start" {
     try withDiscardRedirect(checkLongTail, .{});
+}
+
+/// A fresh unlinked capture file holding exactly `data`, written to it directly, so no other
+/// thread's output lands in it. The caller closes it.
+fn captureFileWith(data: []const u8) !c_int {
+    OutputRedirect.lock();
+    const fd = OutputRedirect.openCaptureFile();
+    OutputRedirect.unlock();
+    if (fd < 0) return error.TestUnexpectedResult;
+    errdefer _ = std.c.close(fd);
+    try writeAll(fd, data);
+    return fd;
+}
+
+fn expectTailOf(data: []const u8, want: []const u8) !void {
+    const fd = try captureFileWith(data);
+    defer _ = std.c.close(fd);
+    var buf: [capture_tail_max]u8 = undefined;
+    const tail = OutputRedirect.readTailOf(fd, &buf);
+    try testing.expect(tail == .text);
+    try testing.expectEqual(@as(u64, data.len), tail.text.total);
+    try testing.expectEqualStrings(want, tail.text.bytes);
+}
+
+/// `count` lines of 32 bytes each, the last ending in a newline.
+fn numberedLines(out: []u8, count: usize) []const u8 {
+    for (0..count) |i| {
+        const line = std.fmt.bufPrint(out[i * 32 ..][0..32], "line {d:0>4} of the server output.\n", .{i}) catch unreachable;
+        std.debug.assert(line.len == 32);
+    }
+    return out[0 .. count * 32];
+}
+
+test "a capture tail over 4096 bytes whose window begins at a line start keeps its first line" {
+    // 128 lines of 32 bytes fill the window exactly; the byte before it is a newline.
+    var lines_buf: [capture_tail_max]u8 = undefined;
+    const lines = numberedLines(&lines_buf, 128);
+    var data_buf: [capture_tail_max + 16]u8 = undefined;
+    for ([_][]const u8{ "\n", "an earlier line\n" }) |before| {
+        const data = std.fmt.bufPrint(&data_buf, "{s}{s}", .{ before, lines }) catch unreachable;
+        try expectTailOf(data, std.mem.trimEnd(u8, lines, "\n"));
+    }
+    // Exactly 4096 bytes: nothing is cut. One byte more that is not a newline: the window
+    // begins mid-line, so the rest of that line goes.
+    try expectTailOf(lines, std.mem.trimEnd(u8, lines, "\n"));
+    const mid = std.fmt.bufPrint(&data_buf, "x{s}", .{lines}) catch unreachable;
+    try expectTailOf(mid, std.mem.trimEnd(u8, lines[32..], "\n"));
+}
+
+test "a capture tail whose last line alone is over 4096 bytes keeps the end of that line" {
+    const gpa = testing.allocator;
+    const first = "first line\n";
+    for ([_]usize{ capture_tail_max, capture_tail_max + 1, 6000 }) |line_len| for ([_][]const u8{ "\n", "\n \n" }) |after| {
+        const data = try gpa.alloc(u8, first.len + line_len + after.len);
+        defer gpa.free(data);
+        @memcpy(data[0..first.len], first);
+        const line = data[first.len..][0..line_len];
+        for (line, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 26));
+        @memcpy(data[data.len - after.len ..], after);
+        // The window is the line's last bytes and what follows it, trimmed.
+        const kept = capture_tail_max - after.len;
+        try expectTailOf(data, line[line.len - kept ..]);
+
+        const fd = try captureFileWith(data);
+        defer _ = std.c.close(fd);
+        var buf: [capture_tail_max]u8 = undefined;
+        const message = try failureMessage(gpa, "core", 1, .fromMilliseconds(0), OutputRedirect.readTailOf(fd, &buf), null);
+        defer gpa.free(message);
+        const want = try std.fmt.allocPrint(gpa, "core\nstart attempt 1 failed after 0.000 s\nserver output (stdout and stderr, the last {d} of {d} bytes):\n{s}", .{ kept, data.len, line[line.len - kept ..] });
+        defer gpa.free(want);
+        try testing.expectEqualStrings(want, message);
+    };
+}
+
+test "a capture tail of exactly 4096 bytes is whole, and one of 4097 after a newline loses no line" {
+    var data: [capture_tail_max + 1]u8 = undefined;
+    @memset(&data, 'y');
+    data[0] = '\n';
+    data[capture_tail_max] = '\n';
+    // 4096 bytes: the whole file, its leading newline kept.
+    try expectTailOf(data[0..capture_tail_max], data[0..capture_tail_max]);
+    // 4097 bytes whose first byte is a newline: the window starts at offset 1, at a line start.
+    try expectTailOf(&data, data[1..capture_tail_max]);
+}
+
+test "a discard start that joins a stderr window reports the core's message alone" {
+    // Repair copies, so the runner's stdout protocol and stderr survive a failed check.
+    const repair_out = std.c.dup(1);
+    try testing.expect(repair_out >= 0);
+    defer _ = std.c.close(repair_out);
+    const repair_err = std.c.dup(2);
+    try testing.expect(repair_err >= 0);
+    defer _ = std.c.close(repair_err);
+
+    const first: OutputRedirect = .begin(.stderr);
+    const joined: OutputRedirect = .begin(.discard);
+    var buf: [capture_tail_max]u8 = undefined;
+    const tail = joined.readTail(&buf);
+    const capture = redirect_state.capture_fd;
+    joined.end();
+    first.end();
+    _ = std.c.dup2(repair_out, 1);
+    _ = std.c.dup2(repair_err, 2);
+
+    try testing.expectEqual(-1, capture);
+    try testing.expect(tail == .no_capture_file);
+    const message = try failureMessage(testing.allocator, "core", 1, .fromMilliseconds(0), tail, null);
+    defer testing.allocator.free(message);
+    try testing.expectEqualStrings("core\nstart attempt 1 failed after 0.000 s", message);
 }
 
 test "failure messages give the server output in each form" {
