@@ -9,7 +9,7 @@
 //! error.Canceled, and early returns. Every program is valid workflow code: a Future, a stack
 //! Select and a Group are awaited or canceled before their frame ends on every path that is
 //! not an error.Canceled return. A stack Select is left on that return only by the root, and
-//! only where nothing that can block runs on the way out, as TimerRace in Instance.zig does: a
+//! only where nothing that can block runs on the way out, as TimerRace in instance_test.zig does: a
 //! helper that leaves one returns while the program goes on, and its cases would then write
 //! into a freed stack without any eviction. What a program can leave behind is what such code
 //! leaves when its run is evicted mid-wait.
@@ -20,7 +20,7 @@
 //! the root and handler coroutines touch, kept per program in the arena or on the root's
 //! stack. The root may publish a Group or Select of its own (on its stack, in the arena, or,
 //! for a Select, `split`: in the arena with its result buffer on the root's stack, as
-//! SplitSelect in Instance.zig) for as long as its scope lasts, and a handler then adds
+//! SplitSelect in instance_test.zig) for as long as its scope lasts, and a handler then adds
 //! members or cases to it (HandlerAddsMembers' shape). The root withdraws it before the scope
 //! starts to end, so no add reaches an object being canceled or awaited. Some programs lead
 //! with SplitSelect's own shape: the root takes the one case of a published split Select,
@@ -35,7 +35,7 @@
 //! nothing but a cancel ends their touch: no op sets a shared Event or signals the shared
 //! Condition, the shared Queue is only got from or only put into, and each wait on the set
 //! propagates error.Canceled. Each handler leads with such a wait, alone or in one of the
-//! shapes of FramePrimitive and AwaitedFramePrimitive in Instance.zig (bead
+//! shapes of FramePrimitive and AwaitedFramePrimitive in instance_test.zig (bead
 //! temporal-sdk-zig-cfy): inside the only hold of a shared Mutex, in the child of a future it
 //! awaits and never cancels, or, for a put-only Queue, as puts that fill it and block on the
 //! next. A handler that leads with the future runs on while the child waits, so its own ops
@@ -352,7 +352,7 @@ const Gen = struct {
     /// The handler body being generated led with the `future` shape: its other ops use `own`.
     lead_awaits: bool = false,
 
-    /// The shapes of FramePrimitive and AwaitedFramePrimitive in Instance.zig, each ended only
+    /// The shapes of FramePrimitive and AwaitedFramePrimitive in instance_test.zig, each ended only
     /// by a cancel once the root has returned.
     const LeadShape = enum {
         /// The plain leading wait.
@@ -1156,7 +1156,7 @@ const Interp = struct {
                 heap.* = .init(env.io, try a.alloc(SelectResult, select_capacity));
                 break :sel heap;
             },
-            // SplitSelect's shape in Instance.zig.
+            // SplitSelect's shape in instance_test.zig.
             .split => sel: {
                 const heap = try a.create(Sel);
                 heap.* = .init(env.io, &stack_buffer);
@@ -1557,7 +1557,7 @@ test "the generator is deterministic and its default seeds cover every op" {
 }
 
 /// Whether `ops`, one of the root's own lists, holds a published `split` Select it leaves on
-/// error.Canceled (`normal_path`): SplitSelect.workflowOwns' shape in Instance.zig. A deferred
+/// error.Canceled (`normal_path`): SplitSelect.workflowOwns' shape in instance_test.zig. A deferred
 /// cancelDiscard waits for every case, so only such a Select lets its owner return while a
 /// case added by a handler can still write into the buffer on the owner's stack.
 fn leavesPublishedSplit(ops: []const Op) bool {

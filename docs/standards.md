@@ -38,17 +38,14 @@ placement of a test. The examples come from the SDK source.
 
 ## Error sets
 
-- Declare a narrow error set on every public function so callers can handle
-  the outcomes of the operation. `Client.checkHealth` returns
-  `CheckHealthError`. [src/client.zig](../src/client.zig) The public
-  functions of src/testing.zig follow the same rule, wrappers included:
-  `WorkflowEnvironment.start` returns `WorkflowEnvironment.StartError`, and
-  `WorkflowEnvironment.registerActivity` returns the set of the
-  `Worker.registerActivity` it forwards to.
+- Declare a narrow error set at application-facing SDK boundaries so callers
+  can handle the outcomes of the operation. `Client.checkHealth` returns
+  `CheckHealthError`. [src/client.zig](../src/client.zig)
+- Use inferred `!T` for local helpers whose callers can follow the operations
+  inside them, such as `registeredNames`. [src/worker.zig](../src/worker.zig)
+- Test helpers can also infer the errors they forward, including public
+  wrappers such as `WorkflowEnvironment.registerWorkflow`.
   [src/testing.zig](../src/testing.zig)
-- Use inferred `!T` only for non-public helpers, whose callers can follow the
-  operations inside them, such as `registeredNames`.
-  [src/worker.zig](../src/worker.zig)
 - Use `anyerror` where a callback adapter must carry arbitrary user errors.
   `Def(...).invoke` forwards errors from the registered activity's code.
   [src/activity.zig](../src/activity.zig)
