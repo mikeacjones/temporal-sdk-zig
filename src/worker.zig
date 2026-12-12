@@ -2057,9 +2057,15 @@ pub const WorkflowRunner = struct {
     pub fn requestEvictionOfAll(r: *WorkflowRunner, core: bridge.Worker, io: Io) usize {
         r.mutex.lockUncancelable(io);
         defer r.mutex.unlock(io);
+        var asked: usize = 0;
         var it = r.runs.keyIterator();
-        while (it.next()) |key| core.requestWorkflowEviction(key.*);
-        return r.runs.count();
+        // The keys are run IDs from the core's activations, which are UTF-8, so none is
+        // refused; one that were could not be evicted and is not counted.
+        while (it.next()) |key| {
+            core.requestWorkflowEviction(key.*) catch continue;
+            asked += 1;
+        }
+        return asked;
     }
 
     fn destroyRun(r: *WorkflowRunner, key: []const u8, run: CachedRun) void {
@@ -2112,7 +2118,13 @@ pub const WorkflowRunner = struct {
                 return;
             },
             .evict => |e| {
-                core.requestWorkflowEviction(e.run_id);
+                core.requestWorkflowEviction(e.run_id) catch |err| {
+                    r.logger.log(.err, "no completion could be delivered for a workflow activation, and the core can't be asked to evict the run: its run ID is not valid UTF-8", &.{
+                        .{ .key = "error", .value = @errorName(err) },
+                        .{ .key = "reason", .value = e.reason },
+                    });
+                    return;
+                };
                 r.logger.log(.err, "no completion could be delivered for a workflow activation; asked the core to evict the run", &.{
                     .{ .key = "run_id", .value = e.run_id },
                     .{ .key = "reason", .value = e.reason },

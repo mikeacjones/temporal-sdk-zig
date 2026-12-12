@@ -106,10 +106,14 @@ const sdk_version = @import("../temporal.zig").version;
 /// given) receives the last attempt's message, allocated with `gpa`. With `options.port` 0 on
 /// Linux and a literal `options.ip`, the port is picked here rather than by sdk-core and held
 /// until the start returns (see `pickDevServerPort`); when it cannot be picked,
-/// `error.StartFailed` comes back with the reason in `failure`. `failure` is cleared on entry
-/// (see the module doc comment).
+/// `error.StartFailed` comes back with the reason in `failure`. A string in `options` that is
+/// not valid UTF-8 (the core reads them as Rust strings without checking) returns
+/// `error.InvalidOptions` before a port is picked, and `failure` receives "dev server option
+/// <path> is not valid UTF-8" (see `bytes.checkUtf8`). `failure` is cleared on entry (see the
+/// module doc comment).
 pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
     bytes.clearFailure(gpa, failure);
+    try bytes.checkUtf8(gpa, "dev server option", options, &.{}, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -142,10 +146,13 @@ pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServ
 /// Linux the port stays held until the start returns. When none can be picked,
 /// `error.StartFailed` comes back with the reason in `failure`. Each attempt waits,
 /// uncancelably, up to the startup timeout (`TestServerOptions.startup_timeout_ms`, 60 s by
-/// default) for the server to accept a connection. `failure` is cleared on entry (see the
-/// module doc comment).
+/// default) for the server to accept a connection. A string in `options` that is not valid
+/// UTF-8 returns `error.InvalidOptions` before a port is picked, and `failure` receives "test
+/// server option <path> is not valid UTF-8". `failure` is cleared on entry (see the module doc
+/// comment).
 pub fn startTestServer(gpa: Allocator, io: Io, runtime: Runtime, options: TestServerOptions, failure: ?*?[]u8) StartError!EphemeralServer {
     bytes.clearFailure(gpa, failure);
+    try bytes.checkUtf8(gpa, "test server option", options, &.{}, failure);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1560,6 +1567,74 @@ test "arguments with newlines are rejected" {
     try testing.expectError(error.InvalidOptions, startDevServer(testing.allocator, testing.io, rt, .{
         .extra_args = &.{"--bad\narg"},
     }, null));
+}
+
+/// Expects `startDevServer` to refuse `options` before picking a port or reaching the core,
+/// with `message`.
+fn expectDevServerRefuses(rt: Runtime, message: []const u8, options: DevServerOptions) !void {
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, startDevServer(testing.allocator, testing.io, rt, options, &failure));
+    try testing.expectEqualStrings(message, failure orelse return error.TestExpectedMessage);
+}
+
+// sdk-core turns the servers' option strings into Rust &str without checking them, so bytes
+// that are not UTF-8 were undefined behaviour in the core instead of an error here. Past the
+// check, each start here fails with `error.StartFailed` (the address is not this host's and
+// the executable doesn't exist), so `error.InvalidOptions` shows the check came first.
+test "server options with a string that is not UTF-8 are refused" {
+    const rt = try Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    const base: DevServerOptions = .{ .executable = .{ .existing_path = "/nonexistent/temporal" }, .ip = "192.0.2.1" };
+    var o = base;
+    o.namespace = "default\xff";
+    try expectDevServerRefuses(rt, "dev server option namespace is not valid UTF-8", o);
+    o = base;
+    o.ip = "127.0.0.\xc1";
+    try expectDevServerRefuses(rt, "dev server option ip is not valid UTF-8", o);
+    o = base;
+    o.database_filename = "db-\xfe.sqlite";
+    try expectDevServerRefuses(rt, "dev server option database_filename is not valid UTF-8", o);
+    o = base;
+    o.log_format = "\x80";
+    try expectDevServerRefuses(rt, "dev server option log_format is not valid UTF-8", o);
+    o = base;
+    o.log_level = "warn\xff";
+    try expectDevServerRefuses(rt, "dev server option log_level is not valid UTF-8", o);
+    o = base;
+    o.executable = .{ .existing_path = "/usr/bin/\xfftemporal" };
+    try expectDevServerRefuses(rt, "dev server option executable.existing_path is not valid UTF-8", o);
+    o = base;
+    o.executable = .{ .download = .{ .version = "1.\xff" } };
+    try expectDevServerRefuses(rt, "dev server option executable.download.version is not valid UTF-8", o);
+    o = base;
+    o.executable = .{ .download = .{ .dest_dir = "/tmp/\xfe" } };
+    try expectDevServerRefuses(rt, "dev server option executable.download.dest_dir is not valid UTF-8", o);
+    o = base;
+    o.search_attributes = &.{ .{ .name = "Fine", .type = .Keyword }, .{ .name = "Bad\xff", .type = .Text } };
+    try expectDevServerRefuses(rt, "dev server option search_attributes[1].name is not valid UTF-8", o);
+    o = base;
+    o.extra_args = &.{ "--headless", "--x=\xc0" };
+    try expectDevServerRefuses(rt, "dev server option extra_args[1] is not valid UTF-8", o);
+
+    // Port 0 would pick a port here first; the check runs before that.
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, startTestServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .existing_path = "/nonexistent/temporal-test-server" },
+        .extra_args = &.{"\xff"},
+    }, &failure));
+    try testing.expectEqualStrings("test server option extra_args[0] is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+    try testing.expectError(error.InvalidOptions, startTestServer(testing.allocator, testing.io, rt, .{
+        .executable = .{ .download = .{ .dest_dir = "\xfe" } },
+    }, &failure));
+    try testing.expectEqualStrings("test server option executable.download.dest_dir is not valid UTF-8", failure orelse return error.TestExpectedMessage);
+
+    // Valid non-ASCII strings pass the check and fail later, as before.
+    o = base;
+    o.namespace = "пространство-é";
+    o.search_attributes = &.{.{ .name = "插件", .type = .Keyword }};
+    try testing.expectError(error.StartFailed, startDevServer(testing.allocator, testing.io, rt, o, &failure));
 }
 
 // The starts and `shutdown` wrote the slot only on a core failure, so a reused slot kept an

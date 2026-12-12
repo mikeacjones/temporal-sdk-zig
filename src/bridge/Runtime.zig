@@ -207,7 +207,11 @@ pub const InitError = error{
 /// Creates a runtime. On `error.RuntimeInitFailed`, `failure` (if given) receives the core's
 /// message, allocated with `gpa`; the caller frees it. On `error.InvalidOptions` from a histogram
 /// bucket override, `failure` (if given) receives a message naming the metric, allocated with
-/// `gpa`. `failure` is cleared on entry (see the module doc comment).
+/// `gpa`. A string in `options` that is not valid UTF-8 (the core reads them as Rust strings
+/// without checking) returns `error.InvalidOptions` before anything else is done, and
+/// `failure` receives "runtime option <path> is not valid UTF-8" (see `bytes.checkUtf8`); a
+/// custom metric meter is freed then, as on every error. `failure` is cleared on entry (see
+/// the module doc comment).
 ///
 /// Outside Windows, the core's threads run with SIGPIPE blocked, so a write by sdk-core to a
 /// connection its peer has closed fails with EPIPE instead of raising SIGPIPE, whose default
@@ -223,6 +227,7 @@ pub fn init(gpa: Allocator, options: Options, failure: ?*?[]u8) InitError!Runtim
         else => null,
     } else null;
     errdefer if (custom_meter) |m| m.meter_free.?(m);
+    try bytes.checkUtf8(gpa, "runtime option", options, &.{}, failure);
 
     // Everything the core reads from the options only needs to live through this call.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -505,6 +510,7 @@ fn rejectBuckets(gpa: Allocator, failure: ?*?[]u8, comptime fmt: []const u8, arg
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const metric = @import("metric.zig");
 
 test "a runtime with default options starts and stops" {
     const rt = try Runtime.init(testing.allocator, .{}, null);
@@ -681,6 +687,71 @@ test "valid and empty bucket overrides are accepted by both exporters" {
     } } } }, &message);
     otel.deinit();
     try testing.expect(message == null);
+}
+
+/// Expects `init` to refuse `options` before reaching the core, with `message`.
+fn expectInitRefuses(message: []const u8, options: Options) !void {
+    var failure: ?[]u8 = try testing.allocator.dupe(u8, "an earlier failure");
+    defer if (failure) |f| testing.allocator.free(f);
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, options, &failure));
+    try testing.expectEqualStrings(message, failure orelse return error.TestExpectedMessage);
+}
+
+// sdk-core turns the runtime's strings into Rust &str without checking them, so bytes that
+// are not UTF-8 were undefined behaviour in the core instead of an error here.
+test "Runtime.init refuses an option string that is not UTF-8" {
+    const forward: Forward = .{ .ctx = @ptrCast(&ignore_log_ctx), .func = ignoreLog };
+    const prometheus: Metrics.Exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } };
+    // More refusals than there are log forwarding slots: none may stay claimed.
+    for (0..max_forwarders + 1) |_|
+        try expectInitRefuses("runtime option logging.filter is not valid UTF-8", .{ .logging = .{ .filter = "WARN\xff", .forward = forward } });
+    const rt = try Runtime.init(testing.allocator, .{ .logging = .{ .forward = forward } }, null);
+    rt.deinit();
+
+    try expectInitRefuses("runtime option metrics.prefix is not valid UTF-8", .{ .metrics = .{ .exporter = prometheus, .prefix = "temporal_\xc3" } });
+    try expectInitRefuses("runtime option metrics.global_tags[1].value is not valid UTF-8", .{ .metrics = .{
+        .exporter = prometheus,
+        .global_tags = &.{ .{ .key = "region", .value = "west" }, .{ .key = "team", .value = "\xfe" } },
+    } });
+    try expectInitRefuses("runtime option metrics.global_tags[0].key is not valid UTF-8", .{ .metrics = .{
+        .exporter = prometheus,
+        .global_tags = &.{.{ .key = "\x80", .value = "v" }},
+    } });
+    try expectInitRefuses("runtime option metrics.exporter.prometheus.bind_address is not valid UTF-8", .{ .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:\xff" } },
+    } });
+    try expectInitRefuses("runtime option metrics.exporter.prometheus.histogram_bucket_overrides[0].metric is not valid UTF-8", .{ .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0", .histogram_bucket_overrides = &.{.{ .metric = "\xff", .buckets = &.{1} }} } },
+    } });
+    try expectInitRefuses("runtime option metrics.exporter.opentelemetry.url is not valid UTF-8", .{ .metrics = .{
+        .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317/\xff" } },
+    } });
+    try expectInitRefuses("runtime option metrics.exporter.opentelemetry.headers[0].value is not valid UTF-8", .{ .metrics = .{
+        .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317", .headers = &.{.{ .key = "authorization", .value = "Bearer \xc0" }} } },
+    } });
+    try expectInitRefuses("runtime option metrics.exporter.opentelemetry.histogram_bucket_overrides[1].metric is not valid UTF-8", .{ .metrics = .{
+        .exporter = .{ .opentelemetry = .{ .url = "http://localhost:4317", .histogram_bucket_overrides = &.{
+            .{ .metric = "fine", .buckets = &.{1} },
+            .{ .metric = "bad\xfe", .buckets = &.{1} },
+        } } },
+    } });
+
+    // A custom meter handed to a refused `init` is freed: the leak check covers its memory.
+    var recorder: metric.TestRecorder = .init(testing.allocator);
+    defer recorder.deinit();
+    const custom = try metric.CustomMeter.create(testing.allocator, &recorder, &metric.TestRecorder.vtable, &.{});
+    try expectInitRefuses("runtime option metrics.prefix is not valid UTF-8", .{ .metrics = .{ .exporter = .{ .custom = custom }, .prefix = "\xff" } });
+
+    // Without a failure slot the error is the same.
+    try testing.expectError(error.InvalidOptions, Runtime.init(testing.allocator, .{ .logging = .{ .filter = "\xff" } }, null));
+}
+
+test "a runtime with non-ASCII UTF-8 option strings still starts" {
+    const rt = try Runtime.init(testing.allocator, .{ .metrics = .{
+        .exporter = .{ .prometheus = .{ .bind_address = "127.0.0.1:0" } },
+        .global_tags = &.{ .{ .key = "region", .value = "插件" }, .{ .key = "team", .value = "ключ-é" } },
+    } }, null);
+    rt.deinit();
 }
 
 test "bucket overrides are encoded as the core expects" {
