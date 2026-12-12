@@ -1,6 +1,7 @@
 //! The OpenTelemetry tracer against a local OTLP HTTP receiver: spans started and finished
 //! through `temporal.tracing.Tracer` arrive over HTTP/protobuf with their names, kinds,
-//! attributes, parent and status.
+//! attributes, parent and status. The tracer's copies of a span's strings are released once
+//! its exporter has exported the span, and not before.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -110,7 +111,7 @@ fn attribute(span: proto.trace_v1.Span, key: []const u8) ?[]const u8 {
 }
 
 /// A provider exporting over OTLP HTTP/protobuf to a `Receiver`, and the tracer on it.
-/// Initialized in place, since the provider borrows `prng` and the tracer `t`.
+/// Initialized in place, since the provider borrows `prng` and the processor `t`.
 const Export = struct {
     env_map: std.process.Environ.Map,
     config: *otel.otlp.ConfigOptions,
@@ -121,7 +122,12 @@ const Export = struct {
     provider: *otel.trace.TracerProvider,
     t: root.Tracer,
 
-    fn start(e: *Export, receiver: *const Receiver) !void {
+    const Options = struct {
+        /// The tracer's allocator.
+        tracer_gpa: std.mem.Allocator = testing.allocator,
+    };
+
+    fn start(e: *Export, receiver: *const Receiver, options: Options) !void {
         const io = testing.io;
         const gpa = testing.allocator;
         e.env_map = .init(gpa);
@@ -132,13 +138,16 @@ const Export = struct {
         try testing.expectEqual(otel.otlp.Protocol.http_protobuf, e.config.protocol);
         e.exporter = try otel.trace.OTLPExporter.init(gpa, io, e.config);
         errdefer e.exporter.deinit();
-        e.processor = try otel.trace.BatchingProcessor.init(gpa, io, e.exporter.asSpanExporter(), .{});
-        errdefer e.processor.deinit();
         e.prng = .init(0x7e57);
         e.provider = try otel.trace.TracerProvider.init(gpa, io, .{ .Random = .init(e.prng.random()) });
         errdefer e.provider.deinit();
+        e.t = .init(options.tracer_gpa, io, try e.provider.getTracer(.{ .name = "temporal-test" }));
+        e.processor = try otel.trace.BatchingProcessor.init(gpa, io, e.t.spanExporter(e.exporter.asSpanExporter()), .{});
+        errdefer {
+            e.processor.asSpanProcessor().shutdown() catch {};
+            e.processor.deinit();
+        }
         try e.provider.addSpanProcessor(e.processor.asSpanProcessor());
-        e.t = .init(gpa, io, try e.provider.getTracer(.{ .name = "temporal-test" }));
     }
 
     /// Shuts the provider down, exporting what is left, and frees everything.
@@ -160,7 +169,7 @@ test "spans started through temporal.tracing.Tracer arrive at an OTLP HTTP recei
     try receiver.start(io);
     defer receiver.stop();
     var e: Export = undefined;
-    try e.start(&receiver);
+    try e.start(&receiver, .{});
     defer e.stop();
     const provider = e.provider;
     const tracer = e.t.tracer();
@@ -224,7 +233,7 @@ test "a span workflow code started arrives with its bare name, its attributes, k
     try receiver.start(io);
     defer receiver.stop();
     var e: Export = undefined;
-    try e.start(&receiver);
+    try e.start(&receiver, .{});
     defer e.stop();
     const tracer = e.t.tracer();
 
@@ -278,4 +287,357 @@ test "a traceparent round-trips through spanContext and fromSpanContext" {
     try testing.expectEqual(@as(?otel.api.trace.SpanContext, null), try root.spanContext(a, .{ .fields = &bad }));
     const invalid = otel.api.trace.SpanContext.init(.zero(), .zero(), .default(), .init(a), false);
     try testing.expect((try root.fromSpanContext(a, invalid)).isEmpty());
+}
+
+/// An allocator counting what is live in it, for the tracer: the copies of span strings it
+/// keeps, and the spans it starts. Thread-safe, as `testing.allocator` is.
+const Counting = struct {
+    allocations: std.atomic.Value(usize) = .init(0),
+    bytes: std.atomic.Value(usize) = .init(0),
+
+    const Live = struct { allocations: usize, bytes: usize };
+
+    fn allocator(c: *Counting) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn live(c: *const Counting) Live {
+        return .{ .allocations = c.allocations.load(.acquire), .bytes = c.bytes.load(.acquire) };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = testing.allocator.rawAlloc(len, alignment, ret_addr) orelse return null;
+        _ = c.allocations.fetchAdd(1, .acq_rel);
+        _ = c.bytes.fetchAdd(len, .acq_rel);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        if (!testing.allocator.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        c.moved(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        const p = testing.allocator.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        c.moved(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        testing.allocator.rawFree(memory, alignment, ret_addr);
+        _ = c.allocations.fetchSub(1, .acq_rel);
+        _ = c.bytes.fetchSub(memory.len, .acq_rel);
+    }
+
+    fn moved(c: *Counting, old_len: usize, new_len: usize) void {
+        if (new_len > old_len) {
+            _ = c.bytes.fetchAdd(new_len - old_len, .acq_rel);
+        } else {
+            _ = c.bytes.fetchSub(old_len - new_len, .acq_rel);
+        }
+    }
+};
+
+/// A span exporter that keeps the name and status text of every span it is given, read at
+/// export time, and fails each export when `fail` is set.
+const Recorder = struct {
+    io: Io,
+    arena: std.heap.ArenaAllocator,
+    fail: bool = false,
+    mutex: Io.Mutex = .init,
+    names: std.ArrayList([]const u8) = .empty,
+    statuses: std.ArrayList([]const u8) = .empty,
+
+    fn init(io: Io, fail: bool) Recorder {
+        return .{ .io = io, .arena = .init(testing.allocator), .fail = fail };
+    }
+
+    fn deinit(r: *Recorder) void {
+        r.arena.deinit();
+    }
+
+    fn spanExporter(r: *Recorder) otel.trace.SpanExporter {
+        return .{ .ptr = r, .vtable = &.{ .exportSpansFn = exportSpans, .shutdownFn = shutdown } };
+    }
+
+    fn exportSpans(ctx: *anyopaque, spans: []otel.api.trace.Span) anyerror!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        const a = r.arena.allocator();
+        for (spans) |span| {
+            try r.names.append(a, try a.dupe(u8, span.name));
+            const status = if (span.status) |st| st.description else "";
+            try r.statuses.append(a, try a.dupe(u8, status));
+        }
+        if (r.fail) return error.TestExportFailed;
+    }
+
+    fn shutdown(_: *anyopaque) anyerror!void {}
+
+    fn count(r: *Recorder, name: []const u8, status: []const u8) usize {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        var n: usize = 0;
+        for (r.names.items, r.statuses.items) |got, st| {
+            if (std.mem.eql(u8, got, name) and std.mem.eql(u8, st, status)) n += 1;
+        }
+        return n;
+    }
+};
+
+/// A provider whose one processor exports to a `Recorder`, through the tracer's exporter
+/// unless `wrap` is false, and the tracer on it, which allocates from `counting`.
+/// Initialized in place, since the provider borrows `prng` and the processor `t`.
+const Local = struct {
+    counting: Counting,
+    recorder: Recorder,
+    prng: std.Random.DefaultPrng,
+    provider: *otel.trace.TracerProvider,
+    processor: union(enum) {
+        batching: *otel.trace.BatchingProcessor,
+        simple: otel.trace.SimpleProcessor,
+        quiet: Quiet,
+    },
+    t: root.Tracer,
+
+    /// Exports each span as it ends, as upstream's simple processor does, but drops a
+    /// failed export without logging it, which would fail the test.
+    const Quiet = struct {
+        exporter: otel.trace.SpanExporter,
+
+        fn asSpanProcessor(q: *Quiet) otel.trace.SpanProcessor {
+            return .{ .ptr = q, .vtable = &.{ .onStartFn = onStart, .onEndFn = onEnd, .shutdownFn = noop, .forceFlushFn = noop } };
+        }
+
+        fn onStart(_: *anyopaque, _: *otel.api.trace.Span, _: otel.api.context.Context) void {}
+
+        fn onEnd(ctx: *anyopaque, span: otel.api.trace.Span) void {
+            const q: *Quiet = @ptrCast(@alignCast(ctx));
+            var spans = [_]otel.api.trace.Span{span};
+            q.exporter.exportSpans(&spans) catch {};
+        }
+
+        fn noop(_: *anyopaque) anyerror!void {}
+    };
+
+    const Options = struct {
+        processor: enum { batching, simple, quiet } = .batching,
+        batching: otel.trace.BatchingProcessor.Config = .{},
+        wrap: bool = true,
+        fail: bool = false,
+    };
+
+    fn start(l: *Local, options: Options) !void {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        l.counting = .{};
+        l.recorder = .init(io, options.fail);
+        errdefer l.recorder.deinit();
+        l.prng = .init(0x10ca1);
+        l.provider = try otel.trace.TracerProvider.init(gpa, io, .{ .Random = .init(l.prng.random()) });
+        errdefer l.provider.deinit();
+        l.t = .init(l.counting.allocator(), io, try l.provider.getTracer(.{ .name = "temporal-test" }));
+        const exporter = if (options.wrap) l.t.spanExporter(l.recorder.spanExporter()) else l.recorder.spanExporter();
+        switch (options.processor) {
+            .batching => {
+                const p = try otel.trace.BatchingProcessor.init(gpa, io, exporter, options.batching);
+                l.processor = .{ .batching = p };
+            },
+            .simple => l.processor = .{ .simple = .init(gpa, io, exporter) },
+            .quiet => l.processor = .{ .quiet = .{ .exporter = exporter } },
+        }
+        errdefer l.deinitProcessor();
+        try l.provider.addSpanProcessor(switch (l.processor) {
+            .batching => |p| p.asSpanProcessor(),
+            .simple => |*p| p.asSpanProcessor(),
+            .quiet => |*p| p.asSpanProcessor(),
+        });
+    }
+
+    fn deinitProcessor(l: *Local) void {
+        switch (l.processor) {
+            .batching => |p| {
+                p.asSpanProcessor().shutdown() catch {};
+                p.deinit();
+            },
+            .simple, .quiet => {},
+        }
+    }
+
+    fn startSpan(l: *Local, arena: std.mem.Allocator, name: []const u8, tags: []const tracing.Field) !tracing.Span {
+        return l.t.tracer().startSpan(arena, .{ .operation = .application, .name = name, .tags = tags });
+    }
+
+    /// Shuts the provider down, exporting what is left, and frees everything. What the
+    /// tracer still holds after its `deinit` fails the test as a leak of `testing.allocator`.
+    fn stop(l: *Local) void {
+        l.provider.shutdown();
+        l.t.deinit();
+        l.provider.deinit();
+        l.deinitProcessor();
+        l.recorder.deinit();
+    }
+};
+
+test "the tracer releases a span's string copies once the batching processor has exported it" {
+    const io = testing.io;
+    var receiver: Receiver = undefined;
+    try receiver.start(io);
+    defer receiver.stop();
+    var counting: Counting = .{};
+    var e: Export = undefined;
+    try e.start(&receiver, .{ .tracer_gpa = counting.allocator() });
+    defer e.stop();
+    const tracer = e.t.tracer();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nothing: Counting.Live = .{ .allocations = 0, .bytes = 0 };
+    try testing.expectEqual(nothing, counting.live());
+
+    // Every second span has tags, every third fails.
+    const n = 6;
+    var spans: [n]tracing.Span = undefined;
+    for (&spans, 0..) |*span, i| {
+        const name = try std.fmt.allocPrint(a, "Order{d}", .{i});
+        const id = try std.fmt.allocPrint(a, "order-{d}", .{i});
+        const tags: []const tracing.Field = if (i % 2 == 0) &.{.{ .name = "temporalWorkflowID", .value = id }} else &.{};
+        span.* = try tracer.startSpan(a, .{ .operation = .run_workflow, .name = name, .tags = tags });
+    }
+    // The copies are live while the spans are open.
+    try testing.expect(counting.live().allocations >= n);
+    for (spans, 0..) |span, i| {
+        const failure = try std.fmt.allocPrint(a, "Declined{d}", .{i});
+        tracer.finishSpan(span, .{ .failure = if (i % 3 == 0) failure else null });
+    }
+
+    try e.provider.forceFlush();
+    // Exported: every copy has been released, before `Tracer.deinit`.
+    try testing.expectEqual(nothing, counting.live());
+
+    // And the receiver got the strings intact.
+    for (0..n) |i| {
+        const name = try std.fmt.allocPrint(a, "RunWorkflow:Order{d}", .{i});
+        const got = receiver.find(name) orelse return error.TestSpanNotReceived;
+        if (i % 2 == 0) {
+            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "order-{d}", .{i}), attribute(got, "temporalWorkflowID").?);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), attribute(got, "temporalWorkflowID"));
+        }
+        if (i % 3 == 0) {
+            try testing.expectEqual(proto.trace_v1.Status.StatusCode.STATUS_CODE_ERROR, got.status.?.code);
+            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Declined{d}", .{i}), got.status.?.message);
+        } else {
+            try testing.expect(got.status == null or got.status.?.code != .STATUS_CODE_ERROR);
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), receiver.rejected);
+}
+
+test "the tracer releases a span's string copies once an export through the simple processor returns, and once a failed export returns" {
+    // The quiet processor exports as the simple one does, without logging the failure.
+    for ([_]Local.Options{ .{ .processor = .simple }, .{ .processor = .quiet, .fail = true } }) |options| {
+        var l: Local = undefined;
+        try l.start(options);
+        defer l.stop();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const charge = try l.startSpan(a, "charge", &.{.{ .name = "step", .value = "1" }});
+        const refund = try l.startSpan(a, "", &.{});
+        try testing.expect(l.counting.live().allocations > 0);
+        l.t.tracer().finishSpan(charge, .{ .failure = "Declined" });
+        l.t.tracer().finishSpan(refund, .{});
+        // Each span was exported as it ended, its strings intact.
+        try testing.expectEqual(@as(usize, 1), l.recorder.count("charge", "Declined"));
+        try testing.expectEqual(@as(usize, 1), l.recorder.count("", ""));
+        try testing.expectEqual(Counting.Live{ .allocations = 0, .bytes = 0 }, l.counting.live());
+    }
+}
+
+test "the tracer releases the string copies of a span that is not recording, or that upstream refused to start, at once" {
+    var l: Local = undefined;
+    try l.start(.{});
+    defer l.stop();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    l.provider.sampler = .always_off;
+    const dropped = try l.startSpan(a, "dropped", &.{.{ .name = "step", .value = "1" }});
+    try testing.expect(dropped.handle != null);
+    try testing.expect(l.counting.live().allocations > 0);
+    l.t.tracer().finishSpan(dropped, .{ .failure = "Declined" });
+    try testing.expectEqual(Counting.Live{ .allocations = 0, .bytes = 0 }, l.counting.live());
+
+    l.provider.shutdown();
+    const refused = try l.startSpan(a, "refused", &.{.{ .name = "step", .value = "1" }});
+    try testing.expectEqual(@as(?*anyopaque, null), refused.handle);
+    try testing.expectEqual(Counting.Live{ .allocations = 0, .bytes = 0 }, l.counting.live());
+    try testing.expectEqual(@as(usize, 0), l.recorder.count("dropped", "Declined") + l.recorder.count("refused", ""));
+}
+
+test "without the tracer's exporter, the string copies stay until Tracer.deinit" {
+    var l: Local = undefined;
+    try l.start(.{ .wrap = false });
+    defer l.stop();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const span = try l.startSpan(arena.allocator(), "charge", &.{.{ .name = "step", .value = "1" }});
+    l.t.tracer().finishSpan(span, .{ .failure = "Declined" });
+    try l.provider.forceFlush();
+    try testing.expectEqual(@as(usize, 1), l.recorder.count("charge", "Declined"));
+    // Exported, but the tracer cannot tell, so it keeps the copies.
+    try testing.expect(l.counting.live().allocations > 0);
+    // `Tracer.deinit` in `l.stop`, after the provider's shutdown, frees them, or the test
+    // fails with a leak.
+}
+
+test "the tracer releases the string copies of spans finished on many threads while batches export" {
+    var l: Local = undefined;
+    // Small batches, exported soon, so threads finish spans while a batch is exporting.
+    try l.start(.{ .batching = .{ .max_export_batch_size = 4, .scheduled_delay_millis = 1 } });
+    defer l.stop();
+
+    const threads = 4;
+    const per_thread = 50;
+    const Worker = struct {
+        fn run(local: *Local, index: usize) !void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            for (0..per_thread) |i| {
+                const name = try std.fmt.allocPrint(a, "span-{d}-{d}", .{ index, i });
+                const span = try local.startSpan(a, name, &.{.{ .name = "index", .value = name }});
+                local.t.tracer().finishSpan(span, .{ .failure = if (i % 2 == 0) name else null });
+            }
+        }
+    };
+    var handles: [threads]std.Thread = undefined;
+    var results: [threads]anyerror!void = @splat({});
+    const Run = struct {
+        fn run(local: *Local, index: usize, result: *anyerror!void) void {
+            result.* = Worker.run(local, index);
+        }
+    };
+    for (&handles, 0..) |*h, i| h.* = try std.Thread.spawn(.{}, Run.run, .{ &l, i, &results[i] });
+    for (handles) |h| h.join();
+    for (results) |r| try r;
+
+    try l.provider.forceFlush();
+    try testing.expectEqual(Counting.Live{ .allocations = 0, .bytes = 0 }, l.counting.live());
+    // Each span arrived with its own name and status text, not freed memory.
+    var buffer: [32]u8 = undefined;
+    for (0..threads) |index| for (0..per_thread) |i| {
+        const name = try std.fmt.bufPrint(&buffer, "span-{d}-{d}", .{ index, i });
+        try testing.expectEqual(@as(usize, 1), l.recorder.count(name, if (i % 2 == 0) name else ""));
+    };
 }
