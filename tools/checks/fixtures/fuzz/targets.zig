@@ -61,3 +61,13 @@ fn hangsWhenFuzzed(_: void, smith: *std.testing.Smith) !void {
         while (true) std.atomic.spinLoopHint();
     }
 }
+
+// Never fuzzed in the timed run: the fixture's build stops that run before the test starts.
+test "fuzz never_starts" {
+    try std.testing.fuzz({}, neverStarts, .{});
+}
+
+fn neverStarts(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [16]u8 = undefined;
+    _ = smith.slice(&buffer);
+}

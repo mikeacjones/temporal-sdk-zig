@@ -1232,11 +1232,13 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         // entry when the build runner replays the corpus as a plain test, which only the test
         // timeout stops; hangs_when_fuzzed hangs on the same entry only inside the fuzzer, in
         // the warm-up; hangs_late passes the warm-up and hangs early in the timed run.
-        // The timed run's box (`seconds`) counts from the spawn of the nested build, and at its
-        // deadline a fuzzer that has not started or not yet stalled is reported as `no crash`.
-        // A case that expects a hang in the timed run needs a box far above the nested build's
-        // start-up time, which is seconds on a loaded runner; a detected hang ends the run, so a
-        // long box costs nothing when the case passes.
+        // The timed run's box (`seconds`) counts from the spawn of the nested build. At its
+        // deadline a fuzzer that has not yet stalled is reported as `no crash`, and one that has
+        // written no input file as `the fuzzer did not start within <n> s`, a failure:
+        // never_starts's fixture build stops its timed run before the test, so its fuzzer never
+        // starts however long the box. A case that expects a hang in the timed run needs a box
+        // far above the nested build's start-up time, which is seconds on a loaded runner; a
+        // detected hang ends the run, so a long box costs nothing when the case passes.
         for ([_]struct { name: []const u8, target: []const u8, seconds: []const u8, stdout: []const u8, stderr: []const u8 }{
             .{
                 .name = "fuzz hang in warm-up",
@@ -1258,6 +1260,13 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
                 .seconds = "60",
                 .stdout = "hangs_late: hung while fuzzing (no progress for 3 s); input saved to ",
                 .stderr = "fuzz: hangs_late: fuzzing for 60 s in process group ",
+            },
+            .{
+                .name = "fuzz fuzzer did not start",
+                .target = "never_starts",
+                .seconds = "3",
+                .stdout = "never_starts: the fuzzer did not start within 3 s\n",
+                .stderr = "fuzz: never_starts: fuzzing for 3 s in process group ",
             },
         }) |case| {
             // A fresh directory per build: concurrent and successive builds share .zig-cache.
