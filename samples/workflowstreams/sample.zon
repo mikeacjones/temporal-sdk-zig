@@ -2,7 +2,8 @@
 // the starter's output contains each `expect` line before `timeout_seconds`. The starter runs
 // the four scenarios one after another; only the lines that don't depend on timing are
 // expected: scenario 1's six lines, scenario 2's phase markers, the publisher's close in
-// scenario 3, and the start of the late subscriber's fast-forward line in scenario 4.
+// scenario 3, and in scenario 4 the fast subscriber's first tick, which it reads before the
+// ticker's first truncation, and the start of the late subscriber's fast-forward line.
 .{
     .expect = .{
         "[status]   received: order=order-42",
@@ -15,6 +16,7 @@
         "--- disconnected; will resume from offset 2 ---",
         "--- phase 2: reconnected subscriber ---",
         "[publisher]  signaled close",
+        "[fast] offset=  0  n=0",
         "[late] requested offset 1 but it was truncated; fast-forwarded to offset",
     },
     .timeout_seconds = 120,
