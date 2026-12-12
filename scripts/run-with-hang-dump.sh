@@ -9,9 +9,10 @@
 # process that happens to run from a .zig-cache.
 #
 # Usage: scripts/run-with-hang-dump.sh <seconds> <command> [args...]
-# Exits with the command's status, 124 after a timeout, and 129 on SIGHUP, 130 on SIGINT or
-# 143 on SIGTERM, after killing the command's tree. The command no longer shares the script's
-# process group, so the script passes a terminal's hangup on to it rather than leave it running.
+# Exits with the command's status, 124 after a timeout, and 129 on SIGHUP, 130 on SIGINT, 131 on
+# SIGQUIT or 143 on SIGTERM, after killing the command's tree. The command no longer shares the
+# script's process group, so a terminal's hangup, Ctrl-C or Ctrl-\ reaches only the script, which
+# passes it on to the command rather than leave it running with no time limit.
 set -uo pipefail
 
 limit=$1
@@ -58,6 +59,7 @@ on_signal() { # <exit status>
 }
 trap 'on_signal 129' HUP
 trap 'on_signal 130' INT
+trap 'on_signal 131' QUIT
 trap 'on_signal 143' TERM
 
 waited=0
