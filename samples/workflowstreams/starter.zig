@@ -240,6 +240,15 @@ fn truncatingTicker(client: *Client, io: Io, arena: Allocator) anyerror!void {
 
 const last_n = tick_count - 1;
 
+/// Zig prints a `+` before a signed integer formatted with a width, so an offset is printed
+/// as unsigned. A stream's offsets start at 0; a negative one is an error, not a panic.
+fn printableOffset(offset: i64) error{NegativeStreamOffset}!u64 {
+    return std.math.cast(u64, offset) orelse {
+        std.log.err("the stream returned the negative offset {d}; offsets start at 0", .{offset});
+        return error.NegativeStreamOffset;
+    };
+}
+
 /// Reads from the beginning and keeps up with every tick.
 fn fastSubscriber(client: *Client, workflow_id: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(client.gpa);
@@ -251,7 +260,7 @@ fn fastSubscriber(client: *Client, workflow_id: []const u8) !void {
     defer sub.deinit();
     while (try sub.next()) |item| {
         const event = try fromPayload(streams.TickEvent, arena_state.allocator(), item.data);
-        std.log.info("[fast] offset={d:>3}  n={d}", .{ item.offset, event.n });
+        std.log.info("[fast] offset={d:>3}  n={d}", .{ try printableOffset(item.offset), event.n });
         if (event.n == last_n) return;
     }
     return error.StreamEndedEarly;
@@ -285,7 +294,7 @@ fn lateSubscriber(client: *Client, io: Io, workflow_id: []const u8) !void {
             }
             first = false;
         }
-        std.log.info("[late] offset={d:>3}  n={d}", .{ item.offset, event.n });
+        std.log.info("[late] offset={d:>3}  n={d}", .{ try printableOffset(item.offset), event.n });
         if (event.n == last_n) return;
     }
     return error.StreamEndedEarly;
