@@ -489,6 +489,45 @@ test "tracing: a run rebuilt from history for an update after its first workflow
     try testing.expectEqual(@as(usize, 1), runs);
 }
 
+test "tracing: a run rebuilt from history after a first workflow task that handled a signal and sent no commands repeats its HandleSignal span" {
+    const s = try Setup.start();
+    defer s.deinit();
+    var w = try worker_probe.Worker.init(testing.allocator, testing.io, &s.env.client, "tracing-rebuilt-signal", .{ .max_cached_workflows = 0 });
+    defer w.deinit();
+    try w.registerWorkflow(Fixtures.Handled);
+    var running = try testing.io.concurrent(runWorkerProbe, .{&w});
+    defer {
+        w.stop();
+        running.await(testing.io) catch {};
+    }
+    const a = s.arena.allocator();
+    // The first task handles the signal and waits for the update: it sends no commands.
+    var run = try s.env.client.signalWithStartWorkflow(Fixtures.Handled, .{ .task_queue = "tracing-rebuilt-signal" }, .{}, Fixtures.Go, .{});
+    defer run.deinit();
+    try awaitFirstTaskCompleted(&s.env.client, run.id, run.run_id);
+    var update = try s.env.client.updateWorkflow(Fixtures.Set, run.id, "", .{"v"}, .{});
+    defer update.deinit();
+    try testing.expectEqualStrings("v", try update.get(a));
+    try testing.expectEqualStrings("v", try run.get(a));
+
+    const t = &s.tracer;
+    t.mutex.lockUncancelable(t.io);
+    defer t.mutex.unlock(t.io);
+    var runs: usize = 0;
+    var signals: usize = 0;
+    for (t.spans.items) |span| {
+        if (std.mem.eql(u8, span.name, "RunWorkflow:TracedHandled")) runs += 1;
+        if (std.mem.eql(u8, span.name, "HandleSignal:go")) signals += 1;
+    }
+    if (runs != 1 or signals != 2) t.dumpLocked();
+    try testing.expectEqual(@as(usize, 1), runs);
+    // The limit README.md's Tracing notes state: sdk-core runs the first task again live,
+    // merged with the update's, and delivers the signal again as new work. The activation
+    // reports the signal's event ID but not that of the last completed task, so nothing
+    // tells the redelivered signal from one that arrived since, and it gets a second span.
+    try testing.expectEqual(@as(usize, 2), signals);
+}
+
 const AppSpans = struct {
     const Outside = activity.Def("TracedOutside", Fixtures.hello);
 
