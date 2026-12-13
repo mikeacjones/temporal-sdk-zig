@@ -10860,6 +10860,167 @@ test "signal-with-start: a valid retry policy with defaults is sent" {
     try testing.expect(cmds[0].variant.? == .schedule_nexus_operation);
 }
 
+/// A workflow that signals-with-start `Target` with `options`, which the test sets before it
+/// creates the run; it completes with the error `get` returned, and waits when it was sent.
+const SignalWithStartCase = struct {
+    var options: workflow.SignalWithStartOptions = .{ .id = "t" };
+    var by_name = false;
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const f = if (by_name)
+            ctx.signalWithStartWorkflowByName("Target", options, .{"go"}, "add", .{"one"})
+        else
+            ctx.signalWithStartWorkflow(SignalWithStartWf.Target, options, .{"go"}, SignalWithStartWf.Add, .{"one"});
+        _ = f.get() catch |err| return @errorName(err);
+        return "sent";
+    }
+    const Def = workflow.Def("SignalWithStartCase", run);
+
+    /// Runs the first activation with `opts` and checks that `get` returned
+    /// `error.InvalidOptions`, that nothing was scheduled, and that the one warning logged
+    /// names `option`.
+    fn expectRefused(opts: workflow.SignalWithStartOptions, option: []const u8) !void {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        options = opts;
+        defer options = .{ .id = "t" };
+        var recorder: LogRecorder = .{ .arena = .init(testing.allocator), .min = .warn };
+        defer recorder.arena.deinit();
+        const inst = try create(testing.allocator, Def.registered, .{ .logger = recorder.sink() });
+        defer inst.destroy();
+        const cmds = commandsOf(try inst.activate(&try initActivation(a, "SignalWithStartCase", .{}), a));
+        for (cmds) |c| try testing.expect(c.variant.? != .schedule_nexus_operation);
+        try testing.expectEqual(@as(usize, 1), cmds.len);
+        try testing.expectEqualStrings("\"InvalidOptions\"", cmds[0].variant.?.complete_workflow_execution.result.?.data);
+        try testing.expectEqual(@as(usize, 1), recorder.count);
+        if (std.mem.find(u8, recorder.message, option) == null) {
+            std.debug.print("the warning \"{s}\" doesn't name {s}\n", .{ recorder.message, option });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    /// Runs the first activation with `opts`, checks that it scheduled the signal-with-start
+    /// and nothing else, and returns the request it sent (memory from `a`).
+    fn expectSent(a: Allocator, opts: workflow.SignalWithStartOptions) !system.SignalWithStartRequest {
+        options = opts;
+        defer options = .{ .id = "t" };
+        const inst = try create(testing.allocator, Def.registered, .{});
+        defer inst.destroy();
+        const cmd = try signalWithStartCommand(inst, a, "SignalWithStartCase");
+        return (try system.decode(a, cmd.input.?)).signal_with_start_request;
+    }
+};
+
+test "signal-with-start: maximum_interval below the default 1s initial interval is InvalidOptions and sends nothing" {
+    // The server gives a retry policy without an initial interval its default of 1s before
+    // it compares the two, and refuses the command on every workflow task: `get` would never
+    // return.
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .maximum_interval = .fromMilliseconds(500) } }, "retry_policy");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .maximum_interval = .fromNanoseconds(std.time.ns_per_s - 1) } }, "retry_policy");
+}
+
+test "signal-with-start: maximum_interval below 1s with a zero initial_interval is InvalidOptions" {
+    // A zero interval is the server's default, as an unset one is.
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .initial_interval = .zero, .maximum_interval = .fromMilliseconds(500) } }, "retry_policy");
+}
+
+test "signal-with-start: maximum_interval below 1s with a smaller initial_interval is sent" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const req = try SignalWithStartCase.expectSent(a, .{ .id = "t", .retry_policy = .{ .initial_interval = .fromMilliseconds(100), .maximum_interval = .fromMilliseconds(500) } });
+    try testing.expectEqual(@as(i32, 100_000_000), req.retry_policy.?.initial_interval.?.nanos);
+    try testing.expectEqual(@as(i32, 500_000_000), req.retry_policy.?.maximum_interval.?.nanos);
+}
+
+test "signal-with-start: reject_duplicate with terminate_existing is InvalidOptions and sends nothing" {
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .id_reuse_policy = .reject_duplicate, .id_conflict_policy = .terminate_existing }, "id_reuse_policy");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .id_reuse_policy = .reject_duplicate, .id_conflict_policy = .terminate_existing }, "id_conflict_policy");
+}
+
+test "signal-with-start: the by-name form refuses the same options" {
+    SignalWithStartCase.by_name = true;
+    defer SignalWithStartCase.by_name = false;
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .id_reuse_policy = .reject_duplicate, .id_conflict_policy = .terminate_existing }, "id_conflict_policy");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .maximum_interval = .fromMilliseconds(500) } }, "retry_policy");
+}
+
+test "signal-with-start: non-UTF-8 memo keys and non-retryable error types are InvalidOptions and send nothing" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const value = try converter.toPayload(a, @as([]const u8, "x"));
+    // Core refuses a completion whose command carries a string that isn't UTF-8, so the run
+    // would make no progress.
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .memo = &.{ .{ .name = "ok", .value = value }, .{ .name = "n\xff", .value = value } } }, "memo");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .memo = &.{.{ .name = "\xc3", .value = value }} }, "memo");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .non_retryable_error_types = &.{ "Fatal", "Bad\xff" } } }, "retry_policy.non_retryable_error_types");
+    try SignalWithStartCase.expectRefused(.{ .id = "t", .retry_policy = .{ .non_retryable_error_types = &.{"\xe2\x82"} } }, "retry_policy.non_retryable_error_types");
+}
+
+test "signal-with-start: valid UTF-8 memo keys and non-retryable error types, non-ASCII included, are sent" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const value = try converter.toPayload(a, @as([]const u8, "x"));
+    const req = try SignalWithStartCase.expectSent(a, .{
+        .id = "t",
+        .memo = &.{ .{ .name = "note", .value = value }, .{ .name = "caf\xc3\xa9", .value = value } },
+        .retry_policy = .{ .non_retryable_error_types = &.{ "Fatal", "\xe2\x82\xac" } },
+    });
+    try testing.expectEqualStrings("caf\xc3\xa9", req.memo.?.fields.items[1].key);
+    try testing.expectEqualStrings("\xe2\x82\xac", req.retry_policy.?.non_retryable_error_types.items[1]);
+}
+
+test "signal-with-start: maximum_interval of 1s without initial_interval and reject_duplicate with use_existing are sent" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const at_default = try SignalWithStartCase.expectSent(a, .{ .id = "t", .retry_policy = .{ .maximum_interval = .fromSeconds(1) } });
+    try testing.expectEqual(@as(i64, 1), at_default.retry_policy.?.maximum_interval.?.seconds);
+    try testing.expect(at_default.retry_policy.?.initial_interval == null);
+    const no_maximum = try SignalWithStartCase.expectSent(a, .{ .id = "t", .retry_policy = .{ .maximum_attempts = 2 } });
+    try testing.expect(no_maximum.retry_policy.?.maximum_interval == null);
+    const use_existing = try SignalWithStartCase.expectSent(a, .{ .id = "t", .id_reuse_policy = .reject_duplicate, .id_conflict_policy = .use_existing });
+    try testing.expect(use_existing.workflow_id_reuse_policy == .WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE);
+    try testing.expect(use_existing.workflow_id_conflict_policy == .WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING);
+}
+
+test "signal-with-start: the other reuse and conflict policy pairs with reject_duplicate or terminate_existing are sent" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const unspecified = try SignalWithStartCase.expectSent(a, .{ .id = "t", .id_reuse_policy = .reject_duplicate });
+    try testing.expect(unspecified.workflow_id_reuse_policy == .WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE);
+    try testing.expect(unspecified.workflow_id_conflict_policy == .WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED);
+    for ([_]@FieldType(workflow.SignalWithStartOptions, "id_reuse_policy"){ .unspecified, .allow_duplicate, .allow_duplicate_failed_only }) |reuse| {
+        const req = try SignalWithStartCase.expectSent(a, .{ .id = "t", .id_reuse_policy = reuse, .id_conflict_policy = .terminate_existing });
+        try testing.expect(req.workflow_id_conflict_policy == .WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING);
+    }
+}
+
+test "signal-with-start: a refused call takes no sequence number from the next one" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const W = struct {
+        fn run(ctx: *workflow.Context) ![]const u8 {
+            const refused = ctx.signalWithStartWorkflow(SignalWithStartWf.Target, .{ .id = "t", .id_reuse_policy = .reject_duplicate, .id_conflict_policy = .terminate_existing }, .{"go"}, SignalWithStartWf.Add, .{"one"});
+            if (refused.get()) |_| return "sent" else |err| if (err != error.InvalidOptions) return @errorName(err);
+            const r = try ctx.signalWithStartWorkflow(SignalWithStartWf.Target, .{ .id = "t" }, .{"go"}, SignalWithStartWf.Add, .{"one"}).get();
+            return r.run_id;
+        }
+        const Def = workflow.Def("RefusedThenSentSignalWithStart", run);
+    };
+    const inst = try create(testing.allocator, W.Def.registered, .{});
+    defer inst.destroy();
+    const cmd = try signalWithStartCommand(inst, a, "RefusedThenSentSignalWithStart");
+    try testing.expectEqual(@as(u32, 1), cmd.seq);
+    const response = try system.envelope(a, system.SignalWithStartResponse{ .run_id = "run-1", .started = true });
+    try testing.expectEqualStrings("\"run-1\"", nexusResultOf(try inst.activate(&try nexusResolved(a, 1, .{ .completed = response }), a)));
+}
+
 // ---------------------------------------------------------------- Nexus serialization context
 
 /// A value whose payload names the context it was encoded with, after `text`, and which
