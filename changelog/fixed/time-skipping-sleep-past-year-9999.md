@@ -1,0 +1,1 @@
+On the time-skipping server, `WorkflowEnvironment.sleep` with a duration that would end after 9999-12-31T00:00:00Z, such as `Duration.max`, now ends the skip at that instant, and the environment stays usable; before, the skip moved the server's clock past the last time it can report, and every later call on the environment returned `error.RpcFailed`.
