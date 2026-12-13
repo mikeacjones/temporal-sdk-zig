@@ -383,7 +383,10 @@ pub const CoreObject = union(enum) {
 //   its connect fails (only tests use overrides);
 // - a worker call that fails drops a temporary one to allocate its failure message: a failed
 //   `validate`, poll, completion, `finalizeShutdown` or `replaceClient`, and an activity
-//   heartbeat that doesn't decode.
+//   heartbeat that doesn't decode. `worker.Worker.run` describes the namespace itself before
+//   creating a core worker, so a namespace that doesn't exist fails there, not in `validate`;
+//   a failed `Connection.call` drops no clone. `client.Options.core_log_level` documents the
+//   rest for users.
 /// Also what slot supplier adapters are allocated from: a forwarding runtime keeps them past
 /// their worker's `deinit`, until `deinit` or `abandon`, so they can't come from an allocator
 /// the worker's owner may end first.
