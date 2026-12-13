@@ -1,0 +1,1 @@
+`Worker.run` for a namespace that doesn't exist no longer ends the forwarding of sdk-core's logs (`client.Options.core_log_level`) for its client and every client sharing its runtime; it still returns `error.ValidationFailed`. `client.Options.core_log_level` lists the sdk-core failures that still end forwarding.

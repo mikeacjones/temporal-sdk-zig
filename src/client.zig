@@ -116,6 +116,19 @@ pub const Options = struct {
     logger: ?log_mod.Sink = null,
     /// The least severe sdk-core log level forwarded to `logger`; null leaves sdk-core's logs
     /// off. Logs from libraries sdk-core uses are forwarded from `warn` up.
+    ///
+    /// Known limit: forwarding ends for good, for this client and every client sharing its
+    /// runtime (`Client.forNamespace`, `Client.withRpcOptions`), when sdk-core fails a call
+    /// of a worker on it: a poll it gives up on (`worker.Worker.run` returns
+    /// `error.PollFailed`), a task completion or activity heartbeat sdk-core refuses or
+    /// can't decode, a failed shutdown
+    /// (`error.ShutdownFailed`), a `Client.reconnect` that can't move a running worker, or
+    /// sdk-core's own worker validation failing after the namespace was found (`run` checks
+    /// the namespace itself first, so a namespace that doesn't exist leaves forwarding on).
+    /// sdk-core allocates each such failure message through a temporary clone of its runtime,
+    /// and its `Drop for Runtime` turns forwarding off for every clone when any one is
+    /// dropped, with no call to turn it back on. The SDK's own log lines are not affected;
+    /// make a new client to forward sdk-core's logs again.
     core_log_level: ?log_mod.Level = .warn,
     /// Context propagators, run in order: they write the `.context` values of each call that
     /// carries a header into that header, and every worker on this client reads them back out
@@ -1726,6 +1739,36 @@ pub const Client = struct {
         };
         // Nothing holds it: free it now, outside `connection_mutex`.
         unused.deinit();
+    }
+
+    /// For `worker.Worker.run`: asks the server over `connection` to describe this client's
+    /// namespace (the workflow service's DescribeNamespace), the call sdk-core's worker
+    /// validation makes. Returns null when the server answered, else the reason, allocated
+    /// with `gpa`. A core worker whose validation fails ends the runtime's log forwarding
+    /// inside sdk-core (see `bridge.Runtime.kept_allocator`); a failed call made here
+    /// doesn't, so `run` can refuse a namespace the server rejects before any core worker
+    /// exists. Retried with the client's retry policy, within the call deadline, with a
+    /// view's metadata; bypasses `Options.interceptors`, as sdk-core's validation does.
+    /// Canceling the calling task cancels the call. Thread-safe.
+    pub fn describeNamespaceOn(c: *Client, gpa: Allocator, connection: bridge.Connection) error{ OutOfMemory, Canceled }!?[]u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var encoded: Io.Writer.Allocating = .init(a);
+        (wfs.DescribeNamespaceRequest{ .namespace = c.namespace }).encode(&encoded.writer, a) catch return error.OutOfMemory;
+        var failure: ?bridge.Connection.RpcFailure = null;
+        defer if (failure) |f| f.deinit(gpa);
+        const bytes = connection.call(gpa, c.io, .workflow, "DescribeNamespace", encoded.written(), c.callOptions(true, null, c.callDeadlineMs()), &failure) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            error.InvalidOptions => return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: sdk-core rejected the call's metadata", .{c.namespace}),
+            error.RpcFailed => {
+                const f = failure.?;
+                if (f.status_code == 0) return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: {s}", .{ c.namespace, f.message });
+                return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: {s} (gRPC status {d})", .{ c.namespace, f.message, f.status_code });
+            },
+        };
+        gpa.free(bytes);
+        return null;
     }
 
     /// For `worker.Worker.run`: registers a core worker it created on `created_on`, so
