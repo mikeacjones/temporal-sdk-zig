@@ -1591,9 +1591,14 @@ pub const Context = struct {
     /// and is retried until the setting is turned on, and `get` waits meanwhile.
     ///
     /// Options the SDK can check are checked before anything is sent: `error.InvalidOptions`
-    /// (logged) for an empty ID or name, `.fail` as the conflict policy, a negative timeout or
-    /// start delay, `start_delay` with `cron_schedule`, strings that aren't UTF-8, a retry
-    /// policy the server refuses, or a search attribute value that can't be indexed. Other
+    /// (logged, naming the option) for an empty ID or name, `.fail` as the conflict policy,
+    /// `.reject_duplicate` as the reuse policy with `.terminate_existing` as the conflict
+    /// policy, a negative timeout or start delay, `start_delay` with `cron_schedule`, a string
+    /// that isn't UTF-8 (the ID, task queue, cron schedule, workflow type, signal name, a memo
+    /// field name, or a retry policy's non-retryable error type), a retry policy the server
+    /// refuses (including a `maximum_interval` below 1s, the server's default initial
+    /// interval, with no `initial_interval`), or a search attribute value that can't be
+    /// indexed. Other
     /// request errors only the server finds (a search attribute it doesn't know, a workflow
     /// ID over its length limit, a reserved task queue) refuse the workflow task the same way
     /// as the missing setting, as for child workflows: the task is retried and `get` waits.
@@ -2590,16 +2595,22 @@ pub const SignalWithStartOptions = struct {
     cron_schedule: []const u8 = "",
     /// Whether a closed run's ID may be used again. `.unspecified` uses the server's default,
     /// `.allow_duplicate`. A closed run the policy keeps from being reused makes `get` return
-    /// `error.WorkflowExecutionAlreadyStarted`.
+    /// `error.WorkflowExecutionAlreadyStarted`. `.reject_duplicate` with `id_conflict_policy`
+    /// `.terminate_existing` is `error.InvalidOptions` (logged), because the server refuses
+    /// the pair.
     id_reuse_policy: enum { unspecified, allow_duplicate, allow_duplicate_failed_only, reject_duplicate } = .unspecified,
     /// `.unspecified` and `.use_existing` signal a running target. `.terminate_existing`
     /// replaces it. `.fail` is `error.InvalidOptions` (logged), because the server refuses it
     /// for signal-with-start.
     id_conflict_policy: enum { unspecified, fail, use_existing, terminate_existing } = .unspecified,
-    /// How the server retries the target when a run fails or times out. Null retries none.
+    /// How the server retries the target when a run fails or times out. Null retries none. A
+    /// policy the server refuses is `error.InvalidOptions` (logged), such as one whose
+    /// `maximum_interval` is below its `initial_interval`, or below 1s, the server's default,
+    /// when `initial_interval` is null or zero.
     retry_policy: ?RetryPolicy = null,
     /// Non-indexed values recorded with the target, built with `converter.toFields`, as for
-    /// `ChildWorkflowOptions.memo`.
+    /// `ChildWorkflowOptions.memo`. A field name that isn't UTF-8 is `error.InvalidOptions`
+    /// (logged).
     memo: []const converter.Field = &.{},
     /// The target's search attributes, built with `search_attributes.Key.set`; unsets are
     /// ignored. A value that can't be indexed is `error.InvalidOptions` (logged).
