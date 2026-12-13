@@ -1280,9 +1280,12 @@ pub const WorkflowEnvironment = struct {
 
     /// Lets `duration` of server time pass. On the time-skipping server this skips time
     /// (workflows see their timers fire) and returns as soon as server time has advanced; on
-    /// the dev server it is a real sleep. On the time-skipping server a duration longer than
-    /// protobuf can carry (about 10,000 years), such as `Duration.max`, skips the longest one
-    /// it can.
+    /// the dev server it is a real sleep. On the time-skipping server a skip that would end
+    /// after 9999-12-31T00:00:00Z, such as one of `Duration.max`, ends at that instant
+    /// instead (it skips nothing once server time is past it). The server fails every call
+    /// once its clock passes 9999-12-31T23:59:59.999999999Z, the last time protobuf can
+    /// carry, and its clock goes on at wall-clock speed after a skip, so the environment
+    /// stays usable for a day of real time after such a skip.
     pub fn sleep(env: *WorkflowEnvironment, duration: Io.Duration) !void {
         try env.checkTimeLock();
         switch (env.server) {
@@ -1290,9 +1293,26 @@ pub const WorkflowEnvironment = struct {
             .time_skipping => {
                 var scratch: std.heap.ArenaAllocator = .init(env.gpa);
                 defer scratch.deinit();
-                _ = try env.testService(ts.SleepResponse, "UnlockTimeSkippingWithSleep", ts.SleepRequest{ .duration = proto_time.durationToProto(duration).? }, scratch.allocator());
+                const left = (try env.serverTime(scratch.allocator())).durationTo(time_skipping_sleep_end_max);
+                const skip: Io.Duration = .{ .nanoseconds = @min(duration.nanoseconds, @max(left.nanoseconds, 0)) };
+                _ = try env.testService(ts.SleepResponse, "UnlockTimeSkippingWithSleep", ts.SleepRequest{ .duration = proto_time.durationToProto(skip).? }, scratch.allocator());
             },
         }
+    }
+
+    /// The latest instant a time-skipping `sleep` ends at: 9999-12-31T00:00:00Z, a day before
+    /// the time-skipping server's clock leaves protobuf's Timestamp range.
+    const time_skipping_sleep_end_max: Io.Timestamp = .fromNanoseconds(@as(i96, proto_time.max_timestamp_seconds + 1 - std.time.s_per_day) * std.time.ns_per_s);
+
+    /// The time-skipping server's current time (GetCurrentTime). The response is read from
+    /// `arena`.
+    fn serverTime(env: *WorkflowEnvironment, arena: Allocator) !Io.Timestamp {
+        const response = try env.testService(ts.GetCurrentTimeResponse, "GetCurrentTime", proto.google.protobuf.Empty{}, arena);
+        const t = response.time orelse {
+            log.err("GetCurrentTime returned no time", .{});
+            return error.InvalidResponse;
+        };
+        return proto_time.timestampFromProto(t).?;
     }
 
     /// The server's current time: skipped time included on the time-skipping server, the
@@ -1307,12 +1327,7 @@ pub const WorkflowEnvironment = struct {
             .time_skipping => {
                 var scratch: std.heap.ArenaAllocator = .init(env.gpa);
                 defer scratch.deinit();
-                const response = try env.testService(ts.GetCurrentTimeResponse, "GetCurrentTime", proto.google.protobuf.Empty{}, scratch.allocator());
-                const t = response.time orelse {
-                    log.err("GetCurrentTime returned no time", .{});
-                    return error.InvalidResponse;
-                };
-                return .fromNanoseconds(@as(i96, t.seconds) * std.time.ns_per_s + t.nanos);
+                return env.serverTime(scratch.allocator());
             },
         }
     }
@@ -8919,6 +8934,31 @@ test "time-skipping WorkflowEnvironment: an update handler's hour-long sleep pas
     try testing.expectEqual(@as(i64, 0), try env.updateWorkflow(UpdateFixtures.Nap, a, run.id, .{0}, null));
     try env.signalWorkflow(UpdateFixtures.Done, run.id, .{});
     try env.getResult(UpdateFixtures.Napper, &run, a, null);
+}
+
+test "time-skipping WorkflowEnvironment: a sleep past year 9999 stops within it and leaves the environment usable" {
+    const env = try WorkflowEnvironment.startTimeSkipping(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(Fixtures.Sleeper);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const year_9999: Io.Timestamp = .fromNanoseconds(@as(i96, proto_time.daysFromCivil(9999, 1, 1)) * std.time.ns_per_day);
+
+    try env.sleep(.max);
+    const first = try env.now();
+    try testing.expect(first.nanoseconds >= year_9999.nanoseconds);
+    try testing.expect(first.nanoseconds <= proto_time.max_timestamp.nanoseconds);
+
+    var run = try env.startWorkflow(Fixtures.Sleeper, .{ .task_queue = "" }, .{60});
+    defer run.deinit();
+    try testing.expect(try env.getResult(Fixtures.Sleeper, &run, a, null) >= 60);
+
+    // Nothing is left to skip, and the environment stays usable.
+    try env.sleep(.max);
+    const second = try env.now();
+    try testing.expect(second.nanoseconds >= first.nanoseconds);
+    try testing.expect(second.nanoseconds <= proto_time.max_timestamp.nanoseconds);
 }
 
 test "WorkflowEnvironment signal-with-start starts the worker and defaults the ID and task queue" {
