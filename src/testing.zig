@@ -113,7 +113,8 @@ pub const DevServer = struct {
     ///   positive (logged) or a string that isn't valid UTF-8.
     /// - `RuntimeInitFailed`: the core runtime couldn't be created.
     /// - `TooManyLogForwarders`: the process already has as many runtimes that forward core
-    ///   logs as it can.
+    ///   logs as it can, counting those a `client.Client.close` left to a connection attempt
+    ///   still running, which keep theirs for good.
     /// - `StartFailed`: the server couldn't be downloaded, started, or reached within
     ///   `startup_timeout` (logged with the reason).
     /// - `OutOfMemory`.
