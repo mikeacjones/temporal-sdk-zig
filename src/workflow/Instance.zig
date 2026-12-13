@@ -506,6 +506,12 @@ pub const SdkFlag = enum(u32) {
     /// arrival order, until each returns or first blocks before `run` is called, for a struct
     /// that declares `init`.
     struct_handlers_run_first = 3,
+    /// A coroutine canceled after a futex wake (a std.Io.Condition signal, a Mutex unlock)
+    /// chose it, before it ran, doesn't pass the wake on to the next waiter when another
+    /// waiter on the same primitive resumed after the wake and re-examined it: a timed
+    /// Condition waiter then isn't woken spuriously, which would cancel and restart its timer.
+    /// See `WorkflowIo.Wait.futex_covered`.
+    covered_futex_wakes_dropped = 4,
 };
 
 /// Whether `flag`'s behaviour applies now: recorded for this task, or the task is not a
@@ -4585,6 +4591,7 @@ const host_vtable: WorkflowIo.Host.VTable = .{
     .now = hostNow,
     .startTimer = hostStartTimer,
     .cancelTimer = hostCancelTimer,
+    .dropCoveredWake = hostDropCoveredWake,
 };
 
 fn hostNow(ctx: *anyopaque) std.Io.Timestamp {
@@ -4623,6 +4630,13 @@ fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Du
     } } }) catch {
         inst.task_failure = "out of memory starting a timer";
     };
+}
+
+/// Consulted only when a covered wake is about to be dropped, so a task that drops none
+/// doesn't record the flag.
+fn hostDropCoveredWake(ctx: *anyopaque) bool {
+    const inst: *Instance = @ptrCast(@alignCast(ctx));
+    return inst.hasSdkFlag(.covered_futex_wakes_dropped);
 }
 
 fn hostCancelTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer) void {
