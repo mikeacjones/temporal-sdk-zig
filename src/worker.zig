@@ -1053,11 +1053,14 @@ pub const Worker = struct {
             },
         };
         defer if (refusal) |m| w.gpa.free(m);
-        if (w.stopping.load(.acquire)) {
-            w.logger().info("Worker stopped before it was validated", .{ .TaskQueue = w.task_queue });
-            return;
-        }
         if (refusal) |m| {
+            // Stopped meanwhile: there is no core to shut down, so the stop wins over the
+            // refusal. Once the namespace is found, a stop goes on as one before `run` does:
+            // the cores are created and polled only to shut them down.
+            if (w.stopping.load(.acquire)) {
+                w.logger().info("Worker stopped before it was validated", .{ .TaskQueue = w.task_queue });
+                return;
+            }
             w.logger().print(.err, "worker validation for task queue {f} failed: {f}", .{ log_mod.escaped(w.task_queue), log_mod.escaped(m) });
             return error.ValidationFailed;
         }
