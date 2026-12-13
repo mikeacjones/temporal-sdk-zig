@@ -849,7 +849,10 @@ pub const Worker = struct {
     ///   couldn't, or the calling task was canceled while it connected (the cancel request
     ///   is kept); the reason is logged, and the client tries again on its next call.
     /// - `WorkerInitFailed`, `ValidationFailed`: the core rejected the worker or the server
-    ///   rejected its namespace or task queue (the core's message is logged). The core
+    ///   rejected its namespace or task queue (the core's or the server's message is logged).
+    ///   `run` describes the client's namespace before it creates a core worker, so a
+    ///   namespace that doesn't exist fails without one and leaves the client's core log
+    ///   forwarding on (`client.Options.core_log_level`). The core
     ///   refuses a second running worker on one `client.Client` for the same namespace and
     ///   task queue, with the same `Options.deployment` build ID or none, when their task
     ///   types overlap (`Options.build_id`, with or without `use_build_id_versioning`, does
@@ -861,7 +864,9 @@ pub const Worker = struct {
     ///   `Client.forNamespace` or `Client.withRpcOptions` shares its client's workers.
     /// - `ConcurrencyUnavailable`: the worker's Io couldn't start a poll loop.
     /// - `PollFailed`: the core gave up polling for tasks; `fatalMessage` has its text.
-    /// - `ShutdownFailed`: finalizing a core worker failed (logged).
+    /// - `ShutdownFailed`: finalizing a core worker failed (logged). This and `PollFailed`,
+    ///   like a completion or heartbeat sdk-core fails, also end the client's sdk-core log
+    ///   forwarding for good: see `client.Options.core_log_level`.
     /// - `OutOfMemory`.
     pub const RunError = error{ OutOfMemory, NothingRegistered, WorkerInitFailed, InvalidOptions, ConnectFailed, ValidationFailed, ShutdownFailed, ConcurrencyUnavailable, PollFailed };
 
@@ -1034,6 +1039,28 @@ pub const Worker = struct {
         // for the whole run would keep a retired connection alive.
         var holding = true;
         defer if (holding) w.client.releaseConnection(created_on);
+        // The core's validation describes the namespace too, but its failure inside sdk-core
+        // ends the client's core log forwarding for good (see `bridge.Runtime.kept_allocator`),
+        // while a failed call from here doesn't. The core still validates afterwards.
+        const refusal = w.client.describeNamespaceOn(w.gpa, created_on) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                // `run` can't return Canceled: keep the request for the caller's next
+                // cancelation point.
+                w.io.recancel();
+                w.logger().print(.err, "worker validation for task queue {f} failed: canceled while describing namespace \"{f}\"", .{ log_mod.escaped(w.task_queue), log_mod.escaped(w.client.namespace) });
+                return error.ValidationFailed;
+            },
+        };
+        defer if (refusal) |m| w.gpa.free(m);
+        if (w.stopping.load(.acquire)) {
+            w.logger().info("Worker stopped before it was validated", .{ .TaskQueue = w.task_queue });
+            return;
+        }
+        if (refusal) |m| {
+            w.logger().print(.err, "worker validation for task queue {f} failed: {f}", .{ log_mod.escaped(w.task_queue), log_mod.escaped(m) });
+            return error.ValidationFailed;
+        }
         // Set once the finalizing below has run. A return before it frees cores that never
         // polled: they are shut down first, because `bridge.Runtime.release` may keep a freed
         // core worker, and one not shut down stays registered with the client.
@@ -5981,10 +6008,9 @@ test "run shuts down the started workflow loop when the activity loop can't star
 
 // No loop polls the core worker when the first loop can't start, so `run` frees a core worker
 // that was created and validated but never polled. One that polls activities must not wait,
-// while it is freed, for pollers that never ran: `run` returns the error. A worker whose
-// validation fails (a namespace that doesn't exist) is freed the same way. Freeing it must
-// not end the client's core log forwarding either: sdk-core turns forwarding off for the
-// whole runtime when any core worker's runtime clone is dropped.
+// while it is freed, for pollers that never ran: `run` returns the error. Freeing it must not
+// end the client's core log forwarding: the runtime keeps the freed core worker, and its
+// runtime clone, until the runtime itself is freed.
 test "run returns when the Io of a worker with activities can't start its first poll loop" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
@@ -6022,6 +6048,58 @@ test "run returns when the Io of a worker with activities can't start its first 
         running.await(testing.io) catch {};
     }
     var run = try client.executeWorkflow(HelloTest.Hello, .{ .id = "after-no-concurrency", .task_queue = "after-no-concurrency" }, .{"Temporal"});
+    defer run.deinit();
+    try testing.expectEqualStrings("Hello Temporal!", try run.get(arena.allocator()));
+    try client_sink.waitForCoreRecordsPast(seen, .fromSeconds(30));
+}
+
+// sdk-core's validation of a core worker ends the runtime's log forwarding when it fails (its
+// failure message is allocated through a runtime clone it drops), so `run` describes the
+// namespace from Zig first and never creates a core worker for one that doesn't exist.
+test "core log records still reach the client's logger after a worker on a missing namespace fails validation" {
+    const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
+    defer rt.deinit();
+    var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
+    defer server.shutdown(testing.io, null) catch {};
+    var client_sink: RecordingSink = .{};
+    defer client_sink.deinit();
+    var client = try client_mod.Client.connect(testing.allocator, testing.io, .{
+        .host_port = server.target,
+        .logger = client_sink.sink(),
+        .core_log_level = .debug,
+    });
+    defer client.close();
+
+    {
+        var missing = try client.forNamespace("zig-sdk-no-such-namespace-422");
+        defer missing.close();
+        var worker_sink: RecordingSink = .{};
+        defer worker_sink.deinit();
+        var w = try Worker.init(testing.allocator, testing.io, &missing, "missing-namespace", .{ .logger = worker_sink.sink() });
+        defer w.deinit();
+        try w.registerWorkflow(HelloTest.Hello);
+        try w.registerActivity(HelloTest.Greet);
+        try testing.expectError(error.ValidationFailed, w.run());
+        const logged = for (worker_sink.records.items) |r| {
+            if (r.level == .err and std.mem.startsWith(u8, r.message, "worker validation for task queue missing-namespace failed: describing namespace zig-sdk-no-such-namespace-422 failed: ")) break true;
+        } else false;
+        try testing.expect(logged);
+    }
+
+    // A core record while another worker runs on the same client shows forwarding went on.
+    const seen = client_sink.coreRecords();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var w = try Worker.init(testing.allocator, testing.io, &client, "after-missing-namespace", .{});
+    defer w.deinit();
+    try w.registerWorkflow(HelloTest.Hello);
+    try w.registerActivity(HelloTest.Greet);
+    var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
+    defer {
+        w.stop();
+        running.await(testing.io) catch {};
+    }
+    var run = try client.executeWorkflow(HelloTest.Hello, .{ .id = "after-missing-namespace", .task_queue = "after-missing-namespace" }, .{"Temporal"});
     defer run.deinit();
     try testing.expectEqualStrings("Hello Temporal!", try run.get(arena.allocator()));
     try client_sink.waitForCoreRecordsPast(seen, .fromSeconds(30));
