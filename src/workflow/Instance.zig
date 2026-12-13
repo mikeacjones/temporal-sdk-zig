@@ -4043,6 +4043,10 @@ fn sendSignalWithStart(
         inst.logger.warn("signalWithStartWorkflow: SignalWithStartOptions.id_conflict_policy .fail is refused by the server for signal-with-start; use .use_existing", fields);
         return error.InvalidOptions;
     }
+    if (options.id_reuse_policy == .reject_duplicate and options.id_conflict_policy == .terminate_existing) {
+        inst.logger.warn("signalWithStartWorkflow: SignalWithStartOptions.id_reuse_policy .reject_duplicate can't be used with id_conflict_policy .terminate_existing; the server refuses the pair", fields);
+        return error.InvalidOptions;
+    }
     inline for (.{ "execution_timeout", "run_timeout", "task_timeout", "start_delay" }) |name| {
         if (@field(options, name)) |d| if (d.nanoseconds < 0) {
             inst.logger.warn("signalWithStartWorkflow: SignalWithStartOptions." ++ name ++ " is negative; leave it null for none", fields);
@@ -4065,6 +4069,14 @@ fn sendSignalWithStart(
         inst.logger.warn("signalWithStartWorkflowByName: the workflow type or signal name is not valid UTF-8", fields);
         return error.InvalidOptions;
     }
+    for (options.memo) |f| if (!std.unicode.utf8ValidateSlice(f.name)) {
+        inst.logger.warn("signalWithStartWorkflow: a SignalWithStartOptions.memo field name is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    };
+    if (options.retry_policy) |rp| for (rp.non_retryable_error_types) |t| if (!std.unicode.utf8ValidateSlice(t)) {
+        inst.logger.warn("signalWithStartWorkflow: a SignalWithStartOptions.retry_policy.non_retryable_error_types entry is not valid UTF-8", fields);
+        return error.InvalidOptions;
+    };
     if (options.retry_policy) |rp| if (retryPolicyError(rp)) |problem| {
         inst.logger.warn("signalWithStartWorkflow: SignalWithStartOptions.retry_policy is one the server refuses", .{ .WorkflowID = options.id, .WorkflowType = workflow_type, .Problem = problem });
         return error.InvalidOptions;
@@ -4129,8 +4141,14 @@ fn retryPolicyError(rp: workflow.RetryPolicy) ?[]const u8 {
     if (initial < 0) return "initial_interval is negative";
     if (maximum < 0) return "maximum_interval is negative";
     if (maximum > 0 and maximum < initial) return "maximum_interval is less than initial_interval";
+    // The server fills in its default initial interval before it compares the two.
+    if (maximum > 0 and initial == 0 and maximum < default_initial_interval_ns) return "maximum_interval is less than the server's default initial_interval of 1s; set initial_interval too";
     return null;
 }
+
+/// The initial interval the server gives a workflow retry policy that sets none (its
+/// default workflow retry settings).
+const default_initial_interval_ns: i96 = std.time.ns_per_s;
 
 // ---------------------------------------------------------------- external workflows
 
