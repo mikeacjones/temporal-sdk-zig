@@ -80,7 +80,9 @@ pub const Options = struct {
     /// waits behind the poll on the other. `run` returns `error.InvalidOptions` otherwise.
     max_concurrent_workflow_task_executions: usize = 100,
     /// How many activities the worker runs at once, each on its own task; must be positive.
-    /// `run` returns `error.InvalidOptions` for 0.
+    /// `run` returns `error.InvalidOptions` for 0. Each running attempt holds two threads of
+    /// the worker's `std.Io`, the activity's and its supervisor's; an attempt refused either
+    /// fails with a retryable `NoThreadAvailable` failure.
     max_concurrent_activity_executions: usize = 100,
     /// How many local activities the worker runs at once, each on its own task: a fixed slot
     /// count, separate from `max_concurrent_activity_executions`. A local activity waits for a
@@ -89,7 +91,9 @@ pub const Options = struct {
     max_concurrent_local_activity_executions: usize = 100,
     /// How many Nexus requests (starts and cancels of operations) the worker handles at
     /// once, each on its own task. Only used with a registered Nexus service, but must be
-    /// positive either way; `run` returns `error.InvalidOptions` for 0.
+    /// positive either way; `run` returns `error.InvalidOptions` for 0. Each request handled
+    /// holds two threads of the worker's `std.Io`, the handler's and its supervisor's; a
+    /// request refused either fails as a retryable `resource_exhausted`.
     max_concurrent_nexus_task_executions: usize = 100,
     /// The slot suppliers that decide how many tasks of each kind run at once (`Tuner`).
     /// Null: fixed suppliers of the four `max_concurrent_*_executions` options, which a tuner
