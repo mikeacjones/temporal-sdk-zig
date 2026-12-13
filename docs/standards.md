@@ -9,6 +9,43 @@ placement of a test. The examples come from the SDK source.
   comment. `WorkflowExecutionIterator` owns its query and page token
   through the client's allocator and tells the caller to call `deinit`.
   [src/client.zig](../src/client.zig)
+- Name the release method for what it ends. `deinit` is the default for a new
+  owning type: it frees what the value owns (memory, core objects, nested
+  handles) and leaves the value undefined. Handles, iterators, histories,
+  recorders, `Worker.deinit`, `WorkflowEnvironment.deinit`,
+  `WorkflowReplayer.deinit` and the bridge types use it.
+  [src/client.zig](../src/client.zig) [src/testing.zig](../src/testing.zig)
+- Use `close` instead when the value is a connection or session: `close` ends
+  it and frees the value, and no `deinit` follows. `Client.close` drops the
+  client's share of its connection and runtime, freeing them with the last
+  client that shares them, and frees the client.
+  `Client.releaseConnection` is not a release of the client: it ends one
+  `acquireConnection` hold, and is named after the call it pairs with.
+  [src/client.zig](../src/client.zig)
+- Use `stop` when the value runs background work or a managed process: `stop`
+  ends that work, and `deinit` follows when the type owns more. `Worker.stop`
+  asks `run` to return, and `Worker.deinit` then frees the worker.
+  [src/worker.zig](../src/worker.zig)
+- `DevServer.stop` and `TestServer.stop` are the exception to `stop` then
+  `deinit`: stopping the server's process is all their release does beyond
+  freeing the runtime, so `stop` also frees the value and they have no
+  `deinit`. The names stay because what the caller ends is a running process,
+  which is what `stop` means here, and because renaming a public declaration
+  is a breaking change ([releasing.md](releasing.md)) that would buy nothing.
+  The bridge's `EphemeralServer.shutdown`, which they call, is internal and
+  keeps the name of the core function it wraps,
+  `temporal_core_ephemeral_server_shutdown`; its `deinit` frees the server
+  without stopping it. [src/testing.zig](../src/testing.zig)
+  [src/bridge/EphemeralServer.zig](../src/bridge/EphemeralServer.zig)
+- Methods that end something other than the value's ownership keep the verb of
+  what they do and are not release methods: the `cancel` methods
+  (`ActivityEnvironment.cancel`, `CancelExternalFuture.cancel`,
+  `Operation.cancel`) ask for work to be canceled, `ActivityEnvironment.stopWorker`
+  fires the worker-stop signal, `WorkflowSpan.end` ends a tracing span,
+  `CustomSlotSupplier.VTable.release` returns a slot permit, and
+  `metrics.VTable.freeMetric` and `freeAttributes` are callbacks a custom
+  metrics handler implements. [src/tracing.zig](../src/tracing.zig)
+  [src/worker.zig](../src/worker.zig) [src/metrics.zig](../src/metrics.zig)
 - Document a resource's lifecycle method at creation. `Client.connect` tells
   the caller to release the returned client with `close`.
   [src/client.zig](../src/client.zig)
