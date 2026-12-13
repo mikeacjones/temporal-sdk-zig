@@ -983,7 +983,7 @@ pub const Client = struct {
         const runtime_metrics = if (options.metrics) |m| try runtimeMetrics(gpa, m, sdk_log) else null;
         const runtime = bridge.Runtime.init(gpa, .{ .logging = logging, .metrics = runtime_metrics, .worker_heartbeat_interval_ms = heartbeat_ms }, &message) catch |err| switch (err) {
             error.TooManyLogForwarders => {
-                sdk_log.print(.err, "creating the core runtime failed: {d} clients in this process already forward sdk-core's logs; close one, or set Options.core_log_level to null", .{bridge.Runtime.max_forwarders});
+                sdk_log.print(.err, "creating the core runtime failed: {d} runtimes in this process already forward sdk-core's logs: those of open clients, and those of clients whose close abandoned the runtime to a connection attempt still running, which keep their slots for good; close a client, or set Options.core_log_level to null", .{bridge.Runtime.max_forwarders});
                 return error.RuntimeInitFailed;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -1315,15 +1315,18 @@ pub const Client = struct {
     /// first client's `Options.logger`. A connection `reconnect` replaced while something
     /// held it is freed by its last `releaseConnection`, or by this `close` at the latest.
     ///
-    /// A first connection attempt that every call gave up on (see `init`), or one a
-    /// `reconnect` gave up on at its deadline, may still be running in sdk-core, which has no deadline of its own for it (a server that
-    /// never answers a TLS handshake keeps it running for good). sdk-core's task uses the
-    /// client's runtime until the attempt ends, so `close` then leaves the runtime to it
-    /// instead of freeing it: the runtime, its threads, and the attempt stay allocated for
-    /// the rest of the process (the attempt frees itself if it ends). sdk-core's logs stop
-    /// reaching `Options.logger` when the last client sharing the runtime closes, but a
-    /// custom metrics handler (`Options.metrics`) stays in use by that runtime, so it must
-    /// then outlive the process.
+    /// A first connection attempt that every call gave up on (see `init`), or one a `reconnect`
+    /// gave up on at its deadline, may still be running in sdk-core, which has no deadline of its
+    /// own for it (a server that never answers a TLS handshake keeps it running for good).
+    /// sdk-core's task uses the client's runtime until the attempt ends, so `close` then leaves the
+    /// runtime to it instead of freeing it: the runtime, its threads, and the attempt stay
+    /// allocated for the rest of the process (the attempt frees itself if it ends). sdk-core's logs
+    /// stop reaching `Options.logger` when the last client sharing the runtime closes, but with
+    /// `Options.core_log_level` set the runtime keeps its log-forwarding slot, one of 32 in the
+    /// process, so after enough such closes `init` and `connect` with `core_log_level` set fail
+    /// with `error.RuntimeInitFailed`. With a custom metrics exporter (`Options.metrics`), the
+    /// runtime goes on calling the custom metrics handler and allocating from the `gpa` the client
+    /// was created with, so both must then outlive the process, and `gpa` must stay thread-safe.
     pub fn close(c: *Client) void {
         // A client made by `forNamespace` shares the connection and the runtime: the last
         // client to close frees them. Acquire pairs with the releases of the clients closed

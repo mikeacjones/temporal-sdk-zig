@@ -200,7 +200,8 @@ pub const InitError = error{
     OutOfMemory,
     InvalidOptions,
     RuntimeInitFailed,
-    /// `max_forwarders` runtimes that forward core logs already exist in this process.
+    /// `max_forwarders` runtimes that forward core logs already exist in this process,
+    /// counting those given up with `abandon`, which keep their slots for good.
     TooManyLogForwarders,
 };
 
@@ -798,6 +799,55 @@ test "release keeps a forwarding runtime's core objects until deinit, and frees 
             rt.deinit();
         }
     }
+}
+
+test "an abandoned runtime keeps its forwarding slot and forwards nothing more through it" {
+    const Connection = @import("Connection.zig");
+    const Count = struct {
+        records: std.atomic.Value(u32) = .init(0),
+        fn func(ctx: *anyopaque, _: *const LogRecord) void {
+            const count: *@This() = @ptrCast(@alignCast(ctx));
+            _ = count.records.fetchAdd(1, .seq_cst);
+        }
+    };
+    var count: Count = .{};
+    const rt = try Runtime.init(testing.allocator, .{
+        .logging = .{ .filter = "hyper_util=TRACE", .forward = .{ .ctx = &count, .func = Count.func } },
+        .worker_heartbeat_interval_ms = 0,
+    }, null);
+    // No core task uses it here, so it can still be freed, with its slot, once the test is done.
+    defer rt.deinit();
+    const i = rt.forward_slot.?;
+
+    // hyper_util logs while it connects, before the core completes the connect. Nothing
+    // listens on port 1.
+    const connect_options: Connection.Options = .{ .target_url = "http://127.0.0.1:1", .identity = "abandon-test" };
+    try testing.expectError(error.ConnectFailed, Connection.connect(testing.allocator, testing.io, rt, connect_options, null));
+    try testing.expect(count.records.load(.seq_cst) > 0);
+
+    rt.abandon();
+    try testing.expect(forward_slots[i].claimed.load(.seq_cst));
+    const after_abandon = count.records.load(.seq_cst);
+    try testing.expectError(error.ConnectFailed, Connection.connect(testing.allocator, testing.io, rt, connect_options, null));
+    try testing.expectEqual(after_abandon, count.records.load(.seq_cst));
+
+    // The abandoned runtime's slot is never handed to another runtime: once the others are
+    // taken, a new forwarding runtime is refused. Earlier tests may have left slots claimed
+    // by runtimes they abandoned, so the free ones are counted rather than assumed.
+    var others: [max_forwarders]Runtime = undefined;
+    var n: usize = 0;
+    defer for (others[0..n]) |other| other.deinit();
+    const forward: Forward = .{ .ctx = @ptrCast(&ignore_log_ctx), .func = ignoreLog };
+    while (true) : (n += 1) {
+        others[n] = Runtime.init(testing.allocator, .{ .logging = .{ .forward = forward }, .worker_heartbeat_interval_ms = 0 }, null) catch |err| {
+            try testing.expectEqual(error.TooManyLogForwarders, err);
+            break;
+        };
+        try testing.expect(others[n].forward_slot.? != i);
+    }
+    try testing.expect(n < max_forwarders);
+    try testing.expect(forward_slots[i].claimed.load(.seq_cst));
+    try testing.expectEqual(after_abandon, count.records.load(.seq_cst));
 }
 
 /// The test thread's signal mask, read without changing it.
