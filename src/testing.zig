@@ -2827,6 +2827,47 @@ const Fixtures = struct {
         if (outcome) |_| return "locked" else |err| return @errorName(err);
     }
     const CancelMutexWaiterChanged = workflow.Def("CancelMutexWaiter", cancelMutexWaiterChanged);
+
+    /// A `std.Io.Condition` with the flag its waiters wait for, shared by
+    /// `cancelSignaledCondWaiter`'s coroutines.
+    const SignaledCond = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        signaled: bool = false,
+
+        fn wait(s: *SignaledCond, io: std.Io, timeout_s: ?i64) std.Io.Condition.WaitTimeoutError!void {
+            s.mutex.lockUncancelable(io);
+            defer s.mutex.unlock(io);
+            while (!s.signaled) {
+                if (timeout_s) |t| {
+                    try s.cond.waitTimeout(io, &s.mutex, .{ .duration = .{ .raw = .fromSeconds(t), .clock = .awake } });
+                } else try s.cond.wait(io, &s.mutex);
+            }
+            s.signaled = false;
+        }
+    };
+
+    /// Starts three coroutines waiting on a `std.Io.Condition`: B with no timeout, D with a
+    /// 1 s timeout and C with a 20 s timeout. After its own 1 s timer it signals the condition
+    /// and cancels B, which the signal woke. When both 1 s timers fire in one workflow task, D
+    /// resumes before B and takes the signal, and C times out on its first timer.
+    fn cancelSignaledCondWaiter(ctx: *workflow.Context) ![]const u8 {
+        const io = ctx.io();
+        var s: SignaledCond = .{};
+        var b = io.async(SignaledCond.wait, .{ &s, io, null });
+        var d = io.async(SignaledCond.wait, .{ &s, io, 1 });
+        var c = io.async(SignaledCond.wait, .{ &s, io, 20 });
+        io.sleep(.fromSeconds(1), .awake) catch {};
+        s.mutex.lockUncancelable(io);
+        s.signaled = true;
+        s.cond.signal(io);
+        s.mutex.unlock(io);
+        const outcomes = [_]std.Io.Condition.WaitTimeoutError!void{ b.cancel(io), d.await(io), c.await(io) };
+        var names: [3][]const u8 = undefined;
+        for (outcomes, &names) |o, *n| n.* = if (o) |_| "signaled" else |err| @errorName(err);
+        return std.fmt.allocPrint(ctx.allocator(), "b {s}, d {s}, c {s}", .{ names[0], names[1], names[2] });
+    }
+    const CancelSignaledCondWaiter = workflow.Def("CancelSignaledCondWaiter", cancelSignaledCondWaiter);
 };
 
 const SideEffectFixtures = struct {
@@ -9661,6 +9702,28 @@ test "WorkflowReplayer replays a workflow that cancels a coroutine blocked on a 
     defer changed.deinit();
     try changed.registerWorkflow(Fixtures.CancelMutexWaiterChanged);
     try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(mutex_cancel_history));
+}
+
+/// Dev-server runs of `Fixtures.CancelSignaledCondWaiter`, fetched with `Client.fetchHistory`
+/// and encoded as ProtoJSON. The worker was stopped once the three timers had started and a
+/// new one started after both 1 s timers fired, so one workflow task carries both
+/// `TimerFired` events. The first was recorded before a canceled waiter's covered wake was
+/// dropped: B's wake, passed on, woke C, which canceled its timer and started another (4
+/// timers started, 1 canceled), and no task records SDK flag 4. The second records SDK flag
+/// 4 on that task and starts 3 timers, canceling none.
+const cond_signal_taken_before_flag_history = @embedFile("testdata/cond_signal_taken_before_flag_history.json");
+const cond_signal_taken_flag_history = @embedFile("testdata/cond_signal_taken_flag_history.json");
+
+test "WorkflowReplayer replays a canceled Condition waiter's signal taken by a timed waiter, with the timers its history recorded" {
+    var after: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer after.deinit();
+    try after.registerWorkflow(Fixtures.CancelSignaledCondWaiter);
+    try after.replayHistoryJson(cond_signal_taken_flag_history);
+
+    var before: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer before.deinit();
+    try before.registerWorkflow(Fixtures.CancelSignaledCondWaiter);
+    try before.replayHistoryJson(cond_signal_taken_before_flag_history);
 }
 
 test "ctx.sleep summaries are recorded on the timer started events" {

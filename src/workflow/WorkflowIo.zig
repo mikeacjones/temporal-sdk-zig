@@ -83,13 +83,19 @@ rng: std.Random.DefaultPrng,
 /// Coroutines blocked in a futex wait, in the order they started waiting.
 futex_head: ?*Wait = null,
 futex_tail: ?*Wait = null,
+/// Futex waits `futexWake` chose whose coroutines have not resumed from them yet, in the order
+/// they were woken, linked through `Wait.next` and `prev` (free once a wait is off the futex
+/// list). A wait is on this list exactly while its `futex_woken` is set.
+futex_woken_head: ?*Wait = null,
+futex_woken_tail: ?*Wait = null,
 /// The address of a futex wake that the running coroutine was given and then gave up by
 /// returning error.Canceled. The rule: such a wake reaches some other waiter on the address
 /// before the coroutine gives up control, at most once, and never the coroutine itself. A
 /// `futexWake` on that address from the same coroutine pays it (std.Io.Condition hands a
 /// canceled waiter's signal on itself); otherwise `settleOwedWake` passes it on before the
 /// coroutine queues another futex wait, blocks, or ends. Non-null only while that coroutine
-/// runs, so it is never another coroutine's debt.
+/// runs, so it is never another coroutine's debt. A wake another waiter covered is not owed
+/// (see `Wait.futex_covered`) when the host allows it (`Host.VTable.dropCoveredWake`).
 owed_wake: ?*const u32 = null,
 /// Calls that would make replay depend on the outside world (secure randomness).
 determinism_violations: u32 = 0,
@@ -145,6 +151,11 @@ pub const Host = struct {
         startTimer: *const fn (ctx: *anyopaque, timer: *Timer, duration: Io.Duration) void,
         /// Cancel a started timer that has not fired.
         cancelTimer: *const fn (ctx: *anyopaque, timer: *Timer) void,
+        /// Whether a canceled futex waiter may drop the wake `futexWake` gave it when another
+        /// waiter covered that wake (`Wait.futex_covered`) instead of owing it to the next
+        /// waiter. Asked only when such a wake is about to be dropped, so a host can gate the
+        /// behaviour, which saves a timed waiter a restarted timer, on a flag in history.
+        dropCoveredWake: *const fn (ctx: *anyopaque) bool,
     };
 };
 
@@ -416,6 +427,15 @@ pub const Wait = struct {
     /// The address `futexWake` woke this wait for (`futex_ptr` is cleared by then), so a wait
     /// whose coroutine parks at eviction can pass the wake on.
     futex_woken_ptr: ?*const u32 = null,
+    /// Set on a `futex_woken` wait when, before its coroutine resumed, another wait on the same
+    /// address that no futex wake chose (its timer fired, or eviction released it) returned
+    /// normally. That waiter re-examined the primitive after the change the wake announced,
+    /// which is all a wake promises: every std.Io primitive checks its state on a normal
+    /// return before it waits again or times out (a Condition takes a pending signal first).
+    /// So when this wait is canceled, the wake is not needed again. Each such return covers
+    /// one wake, the earliest woken, since a waiter can act on only one change (take one
+    /// Condition signal); see `coverFutexWake`.
+    futex_covered: bool = false,
     // Futex wait list link and address.
     futex_ptr: ?*const u32 = null,
     /// The address this futex wait was started on, as an integer; 0 for every other wait.
@@ -719,6 +739,7 @@ fn releaseFutexWait(w: *WorkflowIo, wait: *Wait) void {
         wait.woken = true;
     }
     if (wait.futex_woken) if (wait.futex_woken_ptr) |ptr| {
+        w.futexWokenRemove(wait);
         wait.futex_woken = false;
         w.settleOwedWake();
         w.owed_wake = ptr;
@@ -779,6 +800,34 @@ fn futexRemove(w: *WorkflowIo, wait: *Wait) void {
     wait.futex_ptr = null;
     wait.next = null;
     wait.prev = null;
+}
+
+fn futexWokenAppend(w: *WorkflowIo, wait: *Wait) void {
+    wait.prev = w.futex_woken_tail;
+    wait.next = null;
+    if (w.futex_woken_tail) |t| t.next = wait else w.futex_woken_head = wait;
+    w.futex_woken_tail = wait;
+}
+
+fn futexWokenRemove(w: *WorkflowIo, wait: *Wait) void {
+    assert(wait.futex_woken);
+    if (wait.prev) |p| p.next = wait.next else w.futex_woken_head = wait.next;
+    if (wait.next) |n| n.prev = wait.prev else w.futex_woken_tail = wait.prev;
+    wait.next = null;
+    wait.prev = null;
+}
+
+/// Marks the earliest woken, not yet resumed and not yet covered wait on `ptr` as covered
+/// (see `Wait.futex_covered`): the running coroutine's futex wait on `ptr`, which no futex
+/// wake chose, has just returned normally.
+fn coverFutexWake(w: *WorkflowIo, ptr: *const u32) void {
+    var it = w.futex_woken_head;
+    while (it) |wait| : (it = wait.next) {
+        if (wait.futex_woken_ptr == ptr and !wait.futex_covered) {
+            wait.futex_covered = true;
+            return;
+        }
+    }
 }
 
 fn timeoutDuration(w: *WorkflowIo, timeout: Io.Timeout) ?Io.Duration {
@@ -1095,17 +1144,27 @@ fn futexWaitInner(w: *WorkflowIo, ptr: *const u32, expected: u32, timeout: Io.Ti
         w.host.vtable.startTimer(w.host.ctx, &timer, d);
     }
     defer if (duration != null and !timer.fired) w.host.vtable.cancelTimer(w.host.ctx, &timer);
-    w.block(&wait, cancelable) catch |err| {
+    const result = w.block(&wait, cancelable);
+    // Read after `block`: eviction's `releaseFutexWait` may have taken the wake meanwhile.
+    const futex_woken = wait.futex_woken;
+    if (futex_woken) {
+        w.futexWokenRemove(&wait);
+        wait.futex_woken = false;
+    }
+    result catch |err| {
         // A wake that `futexWake` gave this wait would be lost with it: a single-waiter wake
         // (Mutex.unlock) would leave the next waiter blocked on a free primitive. Owe it to
         // the next waiter rather than wake one now: the caller may hand it on itself, as
-        // Condition does, and a second wake would make a timed waiter restart its timer.
-        if (wait.futex_woken) {
+        // Condition does, and a second wake would make a timed waiter restart its timer. A
+        // wake another waiter covered is redundant, for the same reason, when the host lets
+        // it go (a history recorded before that keeps the wake).
+        if (futex_woken and !(wait.futex_covered and w.host.vtable.dropCoveredWake(w.host.ctx))) {
             assert(w.owed_wake == null);
             w.owed_wake = ptr;
         }
         return err;
     };
+    if (!futex_woken) w.coverFutexWake(ptr);
 }
 
 /// Passes an owed futex wake (see `owed_wake`) to the next waiter on its address. Called
@@ -1153,6 +1212,8 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
             w.futexRemove(wait);
             wait.futex_woken = true;
             wait.futex_woken_ptr = ptr;
+            wait.futex_covered = false;
+            w.futexWokenAppend(wait);
             w.wakeWait(wait);
             remaining -= 1;
         }
@@ -1216,11 +1277,20 @@ const FakeHost = struct {
     timers: std.ArrayList(Pending) = .empty,
     started: u32 = 0,
     canceled: u32 = 0,
+    /// `Host.VTable.dropCoveredWake`'s answer, and how many times it was asked.
+    drop_covered_wakes: bool = true,
+    drop_covered_asked: u32 = 0,
 
     const Pending = struct { timer: *Timer, deadline_ns: i96, seq: u32 };
 
     fn host(h: *FakeHost) Host {
-        return .{ .ctx = h, .vtable = &.{ .now = nowFn, .startTimer = startFn, .cancelTimer = cancelFn } };
+        return .{ .ctx = h, .vtable = &.{ .now = nowFn, .startTimer = startFn, .cancelTimer = cancelFn, .dropCoveredWake = dropCoveredWakeFn } };
+    }
+
+    fn dropCoveredWakeFn(ctx: *anyopaque) bool {
+        const h: *FakeHost = @ptrCast(@alignCast(ctx));
+        h.drop_covered_asked += 1;
+        return h.drop_covered_wakes;
     }
 
     fn nowFn(ctx: *anyopaque) Io.Timestamp {
@@ -2631,6 +2701,85 @@ const CondTimedThird = struct {
 test "a canceled std.Io.Condition waiter doesn't spuriously wake a timed waiter behind the one its signal goes to" {
     try CondTimedThird.expectOneTimerForD(false);
     try CondTimedThird.expectOneTimerForD(true);
+}
+
+/// The holder signals a Condition, which wakes untimed waiter B, and cancels B before it runs.
+/// In the same activation the timer of D (waiting with a 1 s timeout) has fired, so D resumes
+/// before B and takes the signal. B's wake is then covered (`Wait.futex_covered`): passing it
+/// on would wake C, waiting with a long timeout, which would find no signal, cancel its timer
+/// and start another for the same deadline.
+const CondSignalTakenByTimed = struct {
+    wio: *WorkflowIo,
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    signaled: bool = false,
+    /// B's, D's and C's outcomes: null when they got the condition.
+    results: [3]?anyerror = @splat(error.Unset),
+    b: *Task = undefined,
+
+    fn holder(s: *CondSignalTakenByTimed) void {
+        const i = s.wio.io();
+        i.sleep(.fromSeconds(1), .awake) catch unreachable;
+        s.mutex.lockUncancelable(i);
+        s.signaled = true;
+        s.cond.signal(i);
+        s.mutex.unlock(i);
+        s.wio.cancelTask(s.b);
+    }
+
+    fn waiter(s: *CondSignalTakenByTimed, index: usize, timeout_s: i64) void {
+        const i = s.wio.io();
+        s.mutex.lockUncancelable(i);
+        defer s.mutex.unlock(i);
+        s.results[index] = while (!s.signaled) {
+            if (timeout_s > 0) {
+                s.cond.waitTimeout(i, &s.mutex, .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } }) catch |err| break err;
+            } else s.cond.wait(i, &s.mutex) catch |err| break err;
+        } else blk: {
+            s.signaled = false;
+            break :blk null;
+        };
+    }
+
+    fn run(e: *Env, drop_covered_wakes: bool) !void {
+        e.fake.drop_covered_wakes = drop_covered_wakes;
+        var s: CondSignalTakenByTimed = .{ .wio = &e.wio };
+        _ = try e.wio.spawn("holder", holder, .{&s});
+        s.b = try e.wio.spawn("b", waiter, .{ &s, 0, 0 });
+        _ = try e.wio.spawn("d", waiter, .{ &s, 1, 1 });
+        _ = try e.wio.spawn("c", waiter, .{ &s, 2, 3600 });
+        e.wio.run();
+        // The holder's and D's 1 s timers fire in one activation, the holder's first.
+        try testing.expect(e.fake.fireNext(&e.wio));
+        try testing.expect(e.fake.fireNext(&e.wio));
+        e.fake.runAll(&e.wio);
+        try testing.expectEqualSlices(?anyerror, &.{ error.Canceled, null, error.Timeout }, &s.results);
+        try testing.expectEqual(@as(u32, 1), e.fake.drop_covered_asked);
+        try testing.expectEqual(@as(?*Wait, null), e.wio.futex_head);
+        try testing.expectEqual(@as(?*Wait, null), e.wio.futex_woken_head);
+        try testing.expectEqual(@as(usize, 0), e.sched.live);
+    }
+};
+
+test "a canceled Condition waiter's signal taken by a timed waiter doesn't restart a third waiter's timer" {
+    var e: Env = undefined;
+    e.init();
+    defer e.deinit();
+    try CondSignalTakenByTimed.run(&e, true);
+    // The holder's sleep, D's timer and C's one timer, which fires.
+    try testing.expectEqual(@as(u32, 3), e.fake.started);
+    try testing.expectEqual(@as(u32, 0), e.fake.canceled);
+}
+
+test "a canceled Condition waiter's signal taken by a timed waiter still wakes the third waiter when the host keeps covered wakes" {
+    // What a history recorded before covered wakes were dropped holds: C is woken, finds no
+    // signal, and restarts its timer.
+    var e: Env = undefined;
+    e.init();
+    defer e.deinit();
+    try CondSignalTakenByTimed.run(&e, false);
+    try testing.expectEqual(@as(u32, 4), e.fake.started);
+    try testing.expectEqual(@as(u32, 1), e.fake.canceled);
 }
 
 /// B, woken by an unlock and canceled before it runs, falls back to `lockUncancelable` on the
