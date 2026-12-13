@@ -626,10 +626,15 @@ pub const WorkflowEnvironment = struct {
         env.gpa.destroy(env);
     }
 
+    /// Registers a workflow defined with `temporal.workflow.Def` on the environment's worker.
+    /// See `Worker.registerWorkflow`: unlike `WorkflowReplayer.registerWorkflow`, a second
+    /// registration of the same type name returns `error.AlreadyRegistered`.
     pub fn registerWorkflow(env: *WorkflowEnvironment, comptime Workflow: type) error{ OutOfMemory, AlreadyRegistered }!void {
         return env.worker.registerWorkflow(Workflow);
     }
 
+    /// Registers an activity defined with `temporal.activity.Def` on the environment's worker.
+    /// See `Worker.registerActivity`. Naming rules: see `temporal.activity.Def`.
     pub fn registerActivity(env: *WorkflowEnvironment, comptime Activity: type) worker_mod.Worker.RegisterActivityError!void {
         return env.worker.registerActivity(Activity);
     }
