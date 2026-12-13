@@ -23,6 +23,8 @@ const RecordingTracer = struct {
     spans: std.ArrayList(Recorded) = .empty,
     /// `finishSpan` calls for a span already finished, or one never started.
     bad_finishes: u32 = 0,
+    /// The spans finished so far.
+    finishes: u32 = 0,
 
     const Recorded = struct {
         name: []const u8,
@@ -30,6 +32,8 @@ const RecordingTracer = struct {
         parent: ?[]const u8,
         tags: []const tracing.Field,
         finished: bool = false,
+        /// Its place in the order spans finished, from 1.
+        finished_at: u32 = 0,
         failure: ?[]const u8 = null,
     };
 
@@ -55,8 +59,10 @@ const RecordingTracer = struct {
             .tags = tags,
         });
         const id = r.spans.items.len;
+        // The value from the tracer's own memory: what a span takes from `arena`, which may
+        // be the run's, doesn't depend on the number of digits in its ID.
         const fields = try arena.alloc(tracing.Field, 1);
-        fields[0] = .{ .name = "span", .value = try std.fmt.allocPrint(arena, "{d}", .{id}) };
+        fields[0] = .{ .name = "span", .value = try std.fmt.allocPrint(own, "{d}", .{id}) };
         return .{ .handle = @ptrFromInt(id), .context = .{ .fields = fields } };
     }
 
@@ -70,6 +76,8 @@ const RecordingTracer = struct {
         }
         const s = &r.spans.items[id - 1];
         s.finished = true;
+        r.finishes += 1;
+        s.finished_at = r.finishes;
         if (options.failure) |f| s.failure = r.arena.allocator().dupe(u8, f) catch "?";
     }
 
@@ -559,7 +567,7 @@ const AppSpans = struct {
     fn probe(ctx: *workflow.Context) ![]const u8 {
         const span = tracing.startSpan(ctx, "probe", .{});
         defer span.end();
-        return if (span.record == null) "inert" else "live";
+        return if (span.run == null) "inert" else "live";
     }
     const Probe = workflow.Def("TracedProbe", probe);
 };
@@ -726,4 +734,188 @@ test "tracing: queries answered on a traced run leave no memory in the run's are
     try testing.expectEqualStrings("stopped", try s.env.getResult(QueryMemory.Def, &run, a, null));
     _ = try s.tracer.expectChild("HandleQuery:held", "QueryWorkflow:held");
     try testing.expectEqual(first, last);
+}
+
+/// Checks that there are `want` spans called `name`, each finished once without a failure,
+/// as a child of a span called `parent` that finished after it.
+fn expectEndedWithParent(t: *RecordingTracer, name: []const u8, parent: []const u8, want: usize) !void {
+    t.mutex.lockUncancelable(t.io);
+    defer t.mutex.unlock(t.io);
+    try testing.expectEqual(@as(u32, 0), t.bad_finishes);
+    var n: usize = 0;
+    for (t.spans.items) |span| {
+        if (!std.mem.eql(u8, span.name, name)) continue;
+        n += 1;
+        errdefer t.dumpLocked();
+        try testing.expect(span.finished);
+        try testing.expectEqual(@as(?[]const u8, null), span.failure);
+        const p = t.spans.items[try std.fmt.parseInt(usize, span.parent orelse return error.TestWrongParent, 10) - 1];
+        try testing.expectEqualStrings(parent, p.name);
+        try testing.expect(p.finished and span.finished_at < p.finished_at);
+    }
+    try testing.expectEqual(want, n);
+}
+
+/// A run whose `spanned` query opens and ends two spans and leaves a third open on every
+/// call, keeping a copy of the last one, and answers with the bytes the run holds in its
+/// arena. `stop` ends that copy from workflow code, after its query has returned.
+const QuerySpans = struct {
+    const Spanned = workflow.QueryDef("spanned", fn () u64);
+    const Stop = workflow.SignalDef("stop", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        left_open: tracing.WorkflowSpan = .{},
+        stopped: bool = false,
+        fn spanned(s: *State) u64 {
+            {
+                const outer = tracing.startSpan(s.ctx, "query-outer", .{ .attributes = &.{.{ .name = "step", .value = "outer" }} });
+                defer outer.end();
+                tracing.startSpan(s.ctx, "query-inner", .{}).end();
+            }
+            s.left_open = tracing.startSpan(s.ctx, "query-left-open", .{});
+            return s.ctx.instance.allocated;
+        }
+        fn stop(s: *State) void {
+            s.left_open.end();
+            s.left_open.endWithFailure("Late");
+            s.stopped = true;
+        }
+        fn done(s: *State) bool {
+            return s.stopped;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setQueryHandler(Spanned, s, State.spanned);
+        try ctx.setSignalHandler(Stop, s, State.stop);
+        try ctx.await(s, State.done);
+        return ctx.allocator().dupe(u8, "stopped");
+    }
+    const Def = workflow.Def("TracedQuerySpans", run);
+};
+
+test "tracing: spans opened in query handlers leave no memory in the run's arena, and one left open ends with its query" {
+    const s = try Setup.start();
+    defer s.deinit();
+    try s.env.registerWorkflow(QuerySpans.Def);
+    const a = s.arena.allocator();
+    var run = try s.env.startWorkflow(QuerySpans.Def, .{}, .{});
+    defer run.deinit();
+    _ = try s.env.queryWorkflow(QuerySpans.Spanned, a, run.id, .{});
+    const second = try s.env.queryWorkflow(QuerySpans.Spanned, a, run.id, .{});
+    var last = second;
+    const queries = 22;
+    for (2..queries) |_| last = try s.env.queryWorkflow(QuerySpans.Spanned, a, run.id, .{});
+    try testing.expectEqual(second, last);
+    // Ends the last query's left-open span again, after the query's memory is gone.
+    try s.env.signalWorkflow(QuerySpans.Stop, run.id, .{});
+    try testing.expectEqualStrings("stopped", try s.env.getResult(QuerySpans.Def, &run, a, null));
+
+    const t = &s.tracer;
+    _ = try t.expectChild("HandleQuery:spanned", "QueryWorkflow:spanned");
+    const outer = try t.expectChild("query-outer", "HandleQuery:spanned");
+    try testing.expectEqualStrings("outer", tagValue(t.get(outer).tags, "step").?);
+    _ = try t.expectChild("query-inner", "query-outer");
+    try expectEndedWithParent(t, "query-outer", "HandleQuery:spanned", queries);
+    try expectEndedWithParent(t, "query-left-open", "HandleQuery:spanned", queries);
+    try t.expectAllFinished();
+
+    const before = t.count();
+    try s.env.replayRun(run.id, run.run_id);
+    try testing.expectEqual(before, t.count());
+    try t.expectAllFinished();
+}
+
+/// A run whose `check` validator rejects every update with a message from
+/// `ctx.allocator()`, after opening and ending `n` spans and, when `n > 0`, leaving one
+/// more open, a copy of which it keeps. `held` answers with the bytes the run holds in its
+/// arena, and `stop` ends the kept copy from workflow code.
+const ValidatorSpans = struct {
+    const Check = workflow.UpdateDef("check", fn (u32) void);
+    const Held = workflow.QueryDef("held", fn () u64);
+    const Stop = workflow.SignalDef("stop", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        left_open: tracing.WorkflowSpan = .{},
+        stopped: bool = false,
+        fn check(_: *State, _: u32) void {}
+        fn validate(s: *State, n: u32) error{ApplicationFailure}!void {
+            if (n > 0) {
+                {
+                    const outer = tracing.startSpan(s.ctx, "validator-outer", .{});
+                    defer outer.end();
+                    for (1..n) |_| tracing.startSpan(s.ctx, "validator-inner", .{}).end();
+                }
+                s.left_open = tracing.startSpan(s.ctx, "validator-left-open", .{});
+            }
+            const message = std.fmt.allocPrint(s.ctx.allocator(), "rejected with {d} spans", .{n}) catch "out of memory";
+            return s.ctx.fail(.{ .message = message });
+        }
+        fn held(s: *State) u64 {
+            return s.ctx.instance.allocated;
+        }
+        fn stop(s: *State) void {
+            s.left_open.endWithFailure("Late");
+            s.left_open.end();
+            s.stopped = true;
+        }
+        fn done(s: *State) bool {
+            return s.stopped;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) ![]const u8 {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setUpdateHandlerWithValidator(Check, s, State.check, State.validate);
+        try ctx.setQueryHandler(Held, s, State.held);
+        try ctx.setSignalHandler(Stop, s, State.stop);
+        try ctx.await(s, State.done);
+        return ctx.allocator().dupe(u8, "stopped");
+    }
+    const Def = workflow.Def("TracedValidatorSpans", run);
+};
+
+test "tracing: spans opened in update validators leave no memory in the run's arena, and one left open ends with its validation" {
+    const s = try Setup.start();
+    defer s.deinit();
+    try s.env.registerWorkflow(ValidatorSpans.Def);
+    const a = s.arena.allocator();
+    var run = try s.env.startWorkflow(ValidatorSpans.Def, .{}, .{});
+    defer run.deinit();
+
+    // Rejects an update whose validator opens `n` spans, and returns how much the run's
+    // arena grew by.
+    const Reject = struct {
+        fn grew(env: *WorkflowEnvironment, arena: Allocator, id: []const u8, n: u32) !u64 {
+            const before = try env.queryWorkflow(ValidatorSpans.Held, arena, id, .{});
+            var failure: ?@import("failure.zig").Failure = null;
+            try testing.expectError(error.UpdateFailed, env.updateWorkflow(ValidatorSpans.Check, arena, id, .{n}, &failure));
+            try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "rejected with {d} spans", .{n}), failure.?.message);
+            return try env.queryWorkflow(ValidatorSpans.Held, arena, id, .{}) - before;
+        }
+    };
+    _ = try Reject.grew(s.env, a, run.id, 0);
+    _ = try Reject.grew(s.env, a, run.id, 4);
+    const without = try Reject.grew(s.env, a, run.id, 0);
+    try testing.expect(without > 0);
+    for ([_]u32{ 4, 9 }) |n| try testing.expectEqual(without, try Reject.grew(s.env, a, run.id, n));
+    try testing.expectEqual(without, try Reject.grew(s.env, a, run.id, 0));
+    try s.env.signalWorkflow(ValidatorSpans.Stop, run.id, .{});
+    try testing.expectEqualStrings("stopped", try s.env.getResult(ValidatorSpans.Def, &run, a, null));
+
+    const t = &s.tracer;
+    _ = try t.expectChild("validator-inner", "validator-outer");
+    try expectEndedWithParent(t, "validator-outer", "ValidateUpdate:check", 3);
+    try expectEndedWithParent(t, "validator-left-open", "ValidateUpdate:check", 3);
+    try t.expectAllFinished();
+
+    const before = t.count();
+    try s.env.replayRun(run.id, run.run_id);
+    try testing.expectEqual(before, t.count());
+    try t.expectAllFinished();
 }
