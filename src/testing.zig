@@ -175,7 +175,9 @@ pub const TestServer = struct {
         startup_timeout: Io.Duration = .fromMilliseconds(bridge.EphemeralServer.default_startup_timeout_ms),
     };
 
-    /// What `start` returns: the same failures as `DevServer.start`.
+    /// What `start` returns: the same failures as `DevServer.start`, where `StartFailed`
+    /// means the time-skipping test server couldn't be downloaded (from `version` when
+    /// `existing_path` is empty), started, or reached within `startup_timeout`.
     pub const StartError = DevServer.StartError;
 
     pub fn start(gpa: Allocator, io: Io, options: Options) StartError!TestServer {
