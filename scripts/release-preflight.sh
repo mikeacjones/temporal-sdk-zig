@@ -19,7 +19,7 @@ fi
 version="$1"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # The core bundles core-bundles.yml builds; README.md and docs/releasing.md list the same tier 1.
-tier1=(aarch64-macos x86_64-macos x86_64-linux-gnu aarch64-linux-gnu x86_64-linux-musl aarch64-linux-musl)
+tier1=(aarch64-macos x86_64-linux-gnu aarch64-linux-gnu x86_64-linux-musl aarch64-linux-musl)
 
 failed=0
 fail() {

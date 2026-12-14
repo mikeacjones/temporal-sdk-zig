@@ -2617,7 +2617,6 @@ fn pinnedProtoc(b: *std.Build) ?std.Build.LazyPath {
     const name: []const u8 = switch (builtin.os.tag) {
         .macos => switch (builtin.cpu.arch) {
             .aarch64 => "protoc-osx-aarch_64",
-            .x86_64 => "protoc-osx-x86_64",
             else => return null,
         },
         .linux => switch (builtin.cpu.arch) {
@@ -2636,7 +2635,6 @@ fn rustTriple(t: std.Target) ?[]const u8 {
     return switch (t.os.tag) {
         .macos => switch (t.cpu.arch) {
             .aarch64 => "aarch64-apple-darwin",
-            .x86_64 => "x86_64-apple-darwin",
             else => null,
         },
         .linux => switch (t.cpu.arch) {

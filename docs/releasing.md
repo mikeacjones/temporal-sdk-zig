@@ -21,7 +21,6 @@ Two workflows do the work, both started by hand (`workflow_dispatch`) and both d
   | Target | Core bundle | CI unit tests | Release smoke test |
   | --- | --- | --- | --- |
   | `aarch64-macos` | yes | yes | yes |
-  | `x86_64-macos` | yes | yes | |
   | `x86_64-linux-gnu` | yes | yes | yes |
   | `aarch64-linux-gnu` | yes | yes | |
   | `x86_64-linux-musl` | yes | yes | |

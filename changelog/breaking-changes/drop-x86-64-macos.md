@@ -1,0 +1,1 @@
+Prebuilt core bundles, `protoc` pins, and Tier 1 support for `x86_64-macos` have been removed; before, `x86_64-macos` was a Tier 1 target alongside Apple Silicon. On macOS, use `aarch64-macos` (Apple Silicon), or pass `-Dcore-lib=<path>` with a separately built `sdk-core` static library.

@@ -10,7 +10,7 @@
 # same build gives the same SHA-256 and zig hash.
 #
 # Usage: scripts/package-core-bundle.sh <zig target> <out dir>
-#   <zig target>: aarch64-macos, x86_64-macos, x86_64-linux-gnu, aarch64-linux-gnu,
+#   <zig target>: aarch64-macos, x86_64-linux-gnu, aarch64-linux-gnu,
 #                 x86_64-linux-musl or aarch64-linux-musl
 # A musl target needs a musl C compiler for cc-rs in CC_<rust target>, as in ci.yml.
 # Prints the archive path, its SHA-256 and its zig hash (key: value lines).
@@ -26,13 +26,12 @@ version="$(tr -d '[:space:]' < "$root/CORE_VERSION")"
 
 case "$target" in
   aarch64-macos) rust_target=aarch64-apple-darwin ;;
-  x86_64-macos) rust_target=x86_64-apple-darwin ;;
   x86_64-linux-gnu) rust_target=x86_64-unknown-linux-gnu ;;
   aarch64-linux-gnu) rust_target=aarch64-unknown-linux-gnu ;;
   x86_64-linux-musl) rust_target=x86_64-unknown-linux-musl ;;
   aarch64-linux-musl) rust_target=aarch64-unknown-linux-musl ;;
   *)
-    echo "no core bundle for target $target; use one of aarch64-macos, x86_64-macos, x86_64-linux-gnu, aarch64-linux-gnu, x86_64-linux-musl, aarch64-linux-musl" >&2
+    echo "no core bundle for target $target; use one of aarch64-macos, x86_64-linux-gnu, aarch64-linux-gnu, x86_64-linux-musl, aarch64-linux-musl" >&2
     exit 2
     ;;
 esac
