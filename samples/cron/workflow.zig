@@ -1,7 +1,6 @@
 //! Cron: a workflow started with a cron schedule. Each run hands its time to the next run as
 //! its result, and passes the previous run's time and its own to an activity.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;

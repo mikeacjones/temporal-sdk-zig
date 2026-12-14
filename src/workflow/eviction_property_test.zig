@@ -580,10 +580,6 @@ const Gen = struct {
         return .{ .shared, if (g.confined) .propagate else on_cancel };
     }
 
-    fn publishesSelect(g: *const Gen) bool {
-        return g.published.contains(.select_stack) or g.published.contains(.select_heap) or g.published.contains(.select_split);
-    }
-
     fn drawPublished(g: *Gen, scope: Scope) bool {
         return scope.owner == .root and g.handlers > 0 and g.rand.uintLessThan(u32, 4) != 0;
     }

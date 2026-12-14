@@ -3,7 +3,6 @@
 //! negative addends, so they never reach history. The "done" signal ends the workflow, which
 //! returns the final count.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 

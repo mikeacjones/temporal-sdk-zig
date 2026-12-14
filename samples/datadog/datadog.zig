@@ -17,7 +17,6 @@
 //! Unlike Datadog's Go interceptor, the Zig tracing interceptor does not add trace and span
 //! IDs to log records, so logs and traces are not correlated.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;

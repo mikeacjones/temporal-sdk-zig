@@ -3,7 +3,6 @@
 //! response back to it. Each side receives through a signal channel (`ctx.signalChannel`), so
 //! requests and responses that arrive before anyone waits for them are kept in order.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 
