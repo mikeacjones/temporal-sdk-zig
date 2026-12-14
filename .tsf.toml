@@ -8,6 +8,7 @@ caches = ["zig", "cargo"]
 [git]
 base_branch = "main"
 branch_prefix = "tsf/"
+merge_method = "rebase"
 
 [preflight]
 require_bins = ["zig", "cargo", "rustc"]
@@ -50,3 +51,9 @@ cmd = "zig build test -Doptimize=ReleaseSafe --test-timeout 10m --summary all"
 
 [triage]
 flaky_reruns = 1
+
+[adversarial]
+enabled = true
+test_globs = ["**/*_test.zig", "tests/**", "samples/**/*_test.zig", "conformance/**"]
+allow_untested_globs = ["README.md", "docs/**", "changelog/**", "AGENTS.md", "CHANGELOG.md", ".tsf.toml"]
+probe = "always"
