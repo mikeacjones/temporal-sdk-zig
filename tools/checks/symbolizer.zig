@@ -25,8 +25,6 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-const native_endian = builtin.cpu.arch.endian();
-
 pub fn main(init: std.process.Init) !void {
     var symbolizer: Symbolizer = .init(init.gpa, init.io);
     defer symbolizer.deinit();

@@ -752,11 +752,6 @@ const NexusReplay = struct {
     const Shout = nexus.OperationDef("shout", []const u8, []const u8);
     const Service = nexus.ServiceDef("zig-interceptor-replay-service", .{Shout});
 
-    fn shout(ctx: *nexus.Context, input: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}! x-tag={s}", .{ input, ctx.info().header("x-tag") orelse "none" });
-    }
-    const Handler = nexus.ServiceHandler(Service, .{nexus.OperationHandler(Shout, shout)});
-
     /// Calls `shout` through `endpoint`.
     fn call(ctx: *workflow.Context, endpoint: []const u8, input: []const u8) ![]const u8 {
         return ctx.executeNexusOperation(Service, Shout, .{ .endpoint = endpoint, .schedule_to_close_timeout = .fromSeconds(60) }, input).get();

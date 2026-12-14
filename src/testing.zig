@@ -3891,8 +3891,6 @@ const PatchFixtures = struct {
 
     const Removed = workflow.Def("Patched", bid);
 
-    const VersionedOriginal = workflow.Def("Versioned", greet);
-
     fn versionedOne(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         const v = try ctx.getVersion("farewell", workflow.default_version, 1);
         return if (v == workflow.default_version) greet(ctx, name) else bid(ctx, name);

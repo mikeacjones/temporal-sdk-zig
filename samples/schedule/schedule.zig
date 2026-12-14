@@ -2,7 +2,6 @@
 //! time the run was scheduled for, from the search attributes the server sets on every
 //! scheduled run, and hands both to an activity.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;

@@ -1343,6 +1343,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         linter.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
         linter.addRule(.{ .builtin = .no_todo }, .{ .severity = .@"error" });
+        linter.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
         linter.addRule(.{ .builtin = .switch_case_ordering }, .{ .else_is_last = .@"error" });
         const include_dirs = [_]std.Build.LazyPath{
             b.path("src"),
@@ -1364,7 +1365,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
 
         const fixture = b.addRunArtifact(scan.producer.?);
         fixture.setCwd(b.path("."));
-        fixture.setName("check zlinter rejects a literal-only condition");
+        fixture.setName("check zlinter rejects a literal-only condition and unused declaration");
         fixture.addArg("--zig_exe");
         fixture.addFileArg(.zig_exe);
         fixture.addArg("--zig_lib_directory");
@@ -1373,7 +1374,22 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         fixture.addFileArg(b.path("tools/checks/fixtures/lint/bad.zig"));
         fixture.expectExitCode(2);
         fixture.expectStdOutMatch("no_literal_only_bool_expression");
+        fixture.expectStdOutMatch("no_unused");
         lint.dependOn(&fixture.step);
+
+        const unused_fixture = b.addRunArtifact(scan.producer.?);
+        unused_fixture.setCwd(b.path("."));
+        unused_fixture.setName("check zlinter rejects an unused declaration");
+        unused_fixture.addArg("--zig_exe");
+        unused_fixture.addFileArg(.zig_exe);
+        unused_fixture.addArg("--zig_lib_directory");
+        unused_fixture.addDirectoryArg(.zig_lib);
+        unused_fixture.addArgs(&.{ "--rule", "no_unused" });
+        unused_fixture.addArg("--include");
+        unused_fixture.addFileArg(b.path("tools/checks/fixtures/lint/bad.zig"));
+        unused_fixture.expectExitCode(2);
+        unused_fixture.expectStdOutMatch("no_unused");
+        lint.dependOn(&unused_fixture.step);
     };
 
     // zig build test-allocators
