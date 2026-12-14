@@ -27,7 +27,7 @@ Two workflows do the work, both started by hand (`workflow_dispatch`) and both d
   | `aarch64-linux-musl` | yes | yes | |
 
 - Other targets that sdk-core and the workflow fibers support build from a checkout with the submodule, where cargo builds the core. They aren't tested. Windows doesn't build yet: workflow fibers don't support Windows x64.
-- The gnu bundles are built on Ubuntu 24.04 runners (GitHub's for x86_64, the project's own container for aarch64, [.github/runners/README.md](../.github/runners/README.md)) and need at least the glibc version that each core-bundles run prints in its summary. Cross-compiling to a gnu target needs a glibc at least that new in the target, as in `-Dtarget=x86_64-linux-gnu.2.39`. The musl builds are static and need no libc on the host.
+- The gnu bundles are built on Ubuntu 24.04 containers (the project's self-hosted Linux x86_64 and arm64 runners, [.github/runners/README.md](../.github/runners/README.md)) and need at least the glibc version that each core-bundles run prints in its summary. Cross-compiling to a gnu target needs a glibc at least that new in the target, as in `-Dtarget=x86_64-linux-gnu.2.39`. The musl builds are static and need no libc on the host.
 
 ## The workflows
 

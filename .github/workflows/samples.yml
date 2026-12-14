@@ -21,7 +21,7 @@ jobs:
         # The names are the hosted runners these rows began on: they are kept because the check
         # names are required by name where merges are gated.
         platform:
-          - { name: ubuntu-latest, os: ubuntu-latest }
+          - { name: ubuntu-latest, os: [self-hosted, Linux, X64] }
           - { name: macos-latest, os: [self-hosted, macOS, ARM64] }
     runs-on: ${{ matrix.platform.os }}
     # Compiling every sample's programs and tests takes most of the run, and grows with each
@@ -156,11 +156,11 @@ jobs:
             !.zig-cache/cargo-target
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
 
-  # Pairs the samples with their samples-go counterparts. Hosted only: the pairings share one
-  # dev server on 127.0.0.1:7233, and on the self-hosted Mac other work uses that port. The
-  # steps are samples-test's, plus Go.
+  # Pairs the samples with their samples-go counterparts. Runs inside an isolated ephemeral
+  # Linux x86_64 container so 127.0.0.1:7233 cannot collide with other work on the host Mac.
+  # The steps are samples-test's, plus Go.
   samples-cross:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     # The hang dump below fires before this limit.
     timeout-minutes: 50
     steps:

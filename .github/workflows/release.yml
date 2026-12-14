@@ -142,7 +142,7 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - { name: ubuntu-latest, os: ubuntu-latest }
+          - { name: ubuntu-latest, os: [self-hosted, Linux, X64] }
           - { name: macos-latest, os: [self-hosted, macOS, ARM64] }
     runs-on: ${{ matrix.platform.os }}
     env:

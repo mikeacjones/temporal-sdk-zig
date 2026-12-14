@@ -60,7 +60,7 @@ trap stop_runner INT TERM
 
 while [ "\$stopping" -eq 0 ]; do
   docker rm -f "\$name" >/dev/null 2>&1 || true
-  if ! docker info >/dev/null 2>&1; then
+  if ! docker version >/dev/null 2>&1; then
     echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) waiting for Docker/OrbStack daemon..."
     sleep 10 &
     wait \$!
