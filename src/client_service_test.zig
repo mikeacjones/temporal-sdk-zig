@@ -37,7 +37,12 @@ const Server = struct {
     const names = [_][]const u8{ "x-call", "x-shared", "trace-bin" };
 
     fn deinit(s: *Server) void {
-        for (s.values) |v| if (v) |b| testing.allocator.free(b);
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        for (&s.values) |*v| {
+            if (v.*) |b| testing.allocator.free(b);
+            v.* = null;
+        }
     }
 
     /// The answer to a call, copied under `mutex`.
@@ -77,11 +82,13 @@ const Server = struct {
         return s.calls;
     }
 
-    /// A header of the last call, valid until the next call.
-    fn value(s: *Server, comptime name: []const u8) ?[]const u8 {
+    /// A copy of a header of the last call, duplicated into `arena` under `mutex`.
+    fn value(s: *Server, arena: std.mem.Allocator, comptime name: []const u8) error{OutOfMemory}!?[]u8 {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
-        inline for (names, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) return s.values[i];
+        inline for (names, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) {
+            return if (s.values[i]) |v| try arena.dupe(u8, v) else null;
+        };
         @compileError("not recorded: " ++ name);
     }
 };
@@ -112,10 +119,10 @@ test "a service call does not pass through the client's interceptors; the client
     };
     var counter: Counter = .{};
     const interceptors = [_]interceptor.Client{.from(Counter, &counter)};
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .interceptors = &interceptors });
-    defer c.close();
     var server: Server = .{};
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .interceptors = &interceptors });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -130,10 +137,10 @@ test "a service call does not pass through the client's interceptors; the client
 }
 
 test "a service call makes one attempt unless a view sets retry" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{ .status_code = 14 };
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -160,28 +167,28 @@ test "a service call makes one attempt unless a view sets retry" {
 }
 
 test "a service call through a view sends the view's metadata with the client's headers" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{};
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     _ = c.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null) catch {};
-    try testing.expect(server.value("x-call") == null);
-    try testing.expectEqualStrings("client", server.value("x-shared").?);
+    try testing.expect((try server.value(arena, "x-call")) == null);
+    try testing.expectEqualStrings("client", (try server.value(arena, "x-shared")).?);
 
     var view = try c.withRpcOptions(.{
         .metadata = &.{ .{ .key = "x-call", .value = "one" }, .{ .key = "x-shared", .value = "call" } },
         .binary_metadata = &.{.{ .key = "trace-bin", .value = "\x00\xffz" }},
     });
     try testing.expectError(error.NotFound, view.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null));
-    try testing.expectEqualStrings("one", server.value("x-call").?);
-    try testing.expectEqualStrings("call", server.value("x-shared").?);
+    try testing.expectEqualStrings("one", (try server.value(arena, "x-call")).?);
+    try testing.expectEqualStrings("call", (try server.value(arena, "x-shared")).?);
     // The base64 that gRPC sends for "\x00\xffz".
-    try testing.expectEqualStrings("AP96", server.value("trace-bin").?);
+    try testing.expectEqualStrings("AP96", (try server.value(arena, "trace-bin")).?);
 }
 
 /// Decodes a binary header's value as gRPC sends it, base64 with or without padding.
@@ -194,10 +201,10 @@ fn decodeBinaryHeader(buf: []u8, sent: []const u8) ![]const u8 {
 }
 
 test "binary headers from updateHeaders and loadOptions reach the server, and each update replaces them" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{};
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -206,14 +213,14 @@ test "binary headers from updateHeaders and loadOptions reach the server, and ea
 
     try c.updateHeaders(&.{ .{ .key = "x-shared", .value = "client" }, .{ .key = "trace-bin", .value = "\x00\xff\n" } });
     try testing.expectError(error.NotFound, c.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null));
-    try testing.expectEqualStrings("\x00\xff\n", try decodeBinaryHeader(&buf, server.value("trace-bin").?));
-    try testing.expectEqualStrings("client", server.value("x-shared").?);
+    try testing.expectEqualStrings("\x00\xff\n", try decodeBinaryHeader(&buf, (try server.value(arena, "trace-bin")).?));
+    try testing.expectEqualStrings("client", (try server.value(arena, "x-shared")).?);
 
     // A non-ASCII value of an ASCII header is rejected, and the headers stay as they were.
     try testing.expectError(error.InvalidOptions, c.updateHeaders(&.{.{ .key = "x-shared", .value = "\xc3\xa9" }}));
     try testing.expectError(error.NotFound, c.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null));
-    try testing.expectEqualStrings("\x00\xff\n", try decodeBinaryHeader(&buf, server.value("trace-bin").?));
-    try testing.expectEqualStrings("client", server.value("x-shared").?);
+    try testing.expectEqualStrings("\x00\xff\n", try decodeBinaryHeader(&buf, (try server.value(arena, "trace-bin")).?));
+    try testing.expectEqualStrings("client", (try server.value(arena, "x-shared")).?);
 
     // Headers from the environment, through loadOptions: the binary one replaces the one
     // above, and the ASCII headers are replaced with none.
@@ -223,8 +230,8 @@ test "binary headers from updateHeaders and loadOptions reach the server, and ea
     const loaded = try client_mod.loadOptions(arena, .{ .env = &env, .disable_file = true });
     try c.updateHeaders(loaded.headers);
     try testing.expectError(error.NotFound, c.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null));
-    try testing.expectEqualStrings("caf\xc3\xa9", try decodeBinaryHeader(&buf, server.value("trace-bin").?));
-    try testing.expect(server.value("x-shared") == null);
+    try testing.expectEqualStrings("caf\xc3\xa9", try decodeBinaryHeader(&buf, (try server.value(arena, "trace-bin")).?));
+    try testing.expect((try server.value(arena, "x-shared")) == null);
 
     var bad_env: std.process.Environ.Map = .init(testing.allocator);
     defer bad_env.deinit();
@@ -235,15 +242,15 @@ test "binary headers from updateHeaders and loadOptions reach the server, and ea
     // An update without a binary header stops sending the old one.
     try c.updateHeaders(&.{.{ .key = "x-shared", .value = "again" }});
     try testing.expectError(error.NotFound, c.callService(.operator, "ListSearchAttributes", arena, .{ .namespace = "default" }, null));
-    try testing.expect(server.value("trace-bin") == null);
-    try testing.expectEqualStrings("again", server.value("x-shared").?);
+    try testing.expect((try server.value(arena, "trace-bin")) == null);
+    try testing.expectEqualStrings("again", (try server.value(arena, "x-shared")).?);
 }
 
 test "every gRPC status returns its error, and the failure carries the status" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{};
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -310,10 +317,10 @@ fn ServiceDecl(comptime service: client_mod.Service) type {
 }
 
 test "every method of the generated service declarations is one sdk-core dispatches" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{ .status_code = 0 };
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     const conn = c.shared.connection.?;
     var checked: usize = 0;
@@ -483,6 +490,8 @@ test "a test service call against the time-skipping server" {
 }
 
 test "a request string field that is not valid UTF-8 returns InvalidArgument, naming the field, without a call" {
+    var server: Server = .{};
+    defer server.deinit();
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
     defer c.close();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -495,8 +504,6 @@ test "a request string field that is not valid UTF-8 returns InvalidArgument, na
     try testing.expectError(error.InvalidArgument, c.callService(.workflow, "DescribeWorkflowExecution", arena, describe, &failure));
     try testing.expect(c.shared.connection == null);
 
-    var server: Server = .{};
-    defer server.deinit();
     try connectToServer(&c, &server);
 
     failure = null;
@@ -519,10 +526,10 @@ test "a request string field that is not valid UTF-8 returns InvalidArgument, na
 }
 
 test "the UTF-8 check names repeated elements, map keys and values, and oneof members" {
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer c.close();
     var server: Server = .{};
     defer server.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
+    defer c.close();
     try connectToServer(&c, &server);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

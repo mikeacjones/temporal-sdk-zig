@@ -12,6 +12,7 @@ const memory = @import("build/memory.zig");
 const core_header_name = "temporal-sdk-core-c-bridge.h";
 const core_header = "deps/sdk-core/crates/sdk-core-c-bridge/include/" ++ core_header_name;
 const core_lib_name = "libtemporalio_sdk_core_c_bridge.a";
+const core_shared_lib_name = "libtemporalio_sdk_core_c_bridge.so";
 /// The newest time-skipping test server release this repository's tests pass with, and the
 /// one `testing.TestServer` downloads unless `-Dtest-server-version` says otherwise. Move it
 /// forward when a newer release passes `zig build test` on Linux and macOS.
@@ -33,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const core_lib_opt = b.option(
         []const u8,
         "core-lib",
-        "Path to a prebuilt sdk-core C bridge static library (skips the cargo build; the header comes from deps/sdk-core)",
+        "Path to a prebuilt sdk-core C bridge library (.a, or .so for Linux tsan; skips the cargo build; the header comes from deps/sdk-core)",
     );
     const core_bundle_opt = b.option(
         []const u8,
@@ -274,6 +275,7 @@ pub fn build(b: *std.Build) void {
         .core_c = core_c,
         .build_options = build_options,
         .core = core,
+        .have_submodule = have_submodule,
         .docs = docs,
         .test_step = test_step,
         .test_filters = test_filters,
@@ -749,6 +751,7 @@ const CheckInputs = struct {
     core_c: *std.Build.Module,
     build_options: *std.Build.Step.Options,
     core: Core,
+    have_submodule: bool,
     /// What zig build docs installs: the docs object's getEmittedDocs().
     docs: std.Build.LazyPath,
     test_step: *std.Build.Step,
@@ -1596,15 +1599,27 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
 
     // zig build tsan
     {
-        // Renders a known-findings file and adds to `run` the arguments that run `artifact`
+        // Renders a known-findings file (plus an optional `called_from_lib` suppression for
+        // Linux's shared sdk-core library) and adds to `run` the arguments that run `artifact`
         // with it through `exec`, which also makes a report end the process with exit 66
         // (see tools/checks/tsan_suppressions.zig), and symbolize with `symbolizer` when
         // given. `run` runs the suppressions tool.
         const Known = struct {
-            fn addArgs(b2: *std.Build, tool: *std.Build.Step.Compile, zon: []const u8, run: *std.Build.Step.Run, artifact: *std.Build.Step.Compile, symbolizer: ?*std.Build.Step.Compile) void {
+            fn addArgs(
+                b2: *std.Build,
+                tool: *std.Build.Step.Compile,
+                zon: []const u8,
+                called_from_lib: ?[]const u8,
+                run: *std.Build.Step.Run,
+                artifact: *std.Build.Step.Compile,
+                symbolizer: ?*std.Build.Step.Compile,
+            ) void {
                 const render = b2.addRunArtifact(tool);
                 render.setName(b2.fmt("render {s}", .{zon}));
                 render.addArg("render");
+                if (called_from_lib) |lib| {
+                    render.addArgs(&.{ "--called-from-lib", lib });
+                }
                 render.addFileArg(b2.path(zon));
                 run.addArg("exec");
                 if (symbolizer) |s| {
@@ -1619,32 +1634,57 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         const suppressions_tests = b.addTest(.{ .name = "tsan-suppressions", .root_module = suppressions_tool.root_module, .filters = in.test_filters });
         in.test_step.dependOn(&b.addRunArtifact(suppressions_tests).step);
 
-        // Mirrors the unit test module of `build()`, with Thread Sanitizer. The core library
-        // is not instrumented.
-        const module = b.createModule(.{
-            .root_source_file = b.path("src/temporal.zig"),
-            .target = in.target,
-            .optimize = in.optimize,
-            .error_tracing = testErrorTracing(in.optimize),
-            .link_libc = true,
-            .sanitize_thread = true,
-            .imports = &.{
-                .{ .name = "protobuf", .module = in.protobuf },
-                .{ .name = "core_c", .module = in.core_c },
+        // On Linux, TSan's runtime is statically linked into the test binary and intercepts
+        // libc allocations and copies (`malloc`, `free`, `memcpy`). Linking sdk-core statically
+        // makes TSan see the core's libc calls without its Rust synchronization, producing tens
+        // of thousands of false races. Linking sdk-core as a shared library (`.so`) lets TSan
+        // suppress only calls originating from that library via `called_from_lib`, while
+        // keeping interceptor checks (`ignore_interceptors_accesses=false`) active for all Zig
+        // SDK code.
+        const tsan_step = b.step("tsan", "Run the unit tests under Thread Sanitizer");
+        const tsan_core = selectTsanCore(b, in.target, in.core, in.forwarded, in.have_submodule);
+        switch (tsan_core) {
+            .unsupported => |msg| tsan_step.dependOn(&b.addFail(msg).step),
+            .static, .shared => {
+                // Mirrors the unit test module of `build()`, with Thread Sanitizer. The core
+                // library is not instrumented.
+                const module = b.createModule(.{
+                    .root_source_file = b.path("src/temporal.zig"),
+                    .target = in.target,
+                    .optimize = in.optimize,
+                    .error_tracing = testErrorTracing(in.optimize),
+                    .link_libc = true,
+                    .sanitize_thread = true,
+                    .imports = &.{
+                        .{ .name = "protobuf", .module = in.protobuf },
+                        .{ .name = "core_c", .module = in.core_c },
+                    },
+                });
+                module.addOptions("build_options", in.build_options);
+                const called_from_lib: ?[]const u8 = switch (tsan_core) {
+                    .static => |lib| blk: {
+                        linkCoreLib(module, in.target, lib);
+                        break :blk null;
+                    },
+                    .shared => |shared| blk: {
+                        module.addObjectFile(shared.lib);
+                        module.addRPath(shared.dir);
+                        break :blk shared.name;
+                    },
+                    .unsupported => unreachable,
+                };
+                const tests = b.addTest(.{ .name = "tsan-unit-tests", .root_module = module, .filters = in.test_filters });
+                // When the sanitizer reported anything, the runtime exits 66 at exit (see the
+                // "tsan race" case), which fails the run even when every test passed. A report
+                // waits for the symbolizer, which only `--test-timeout` bounds here: the tests
+                // need their reports' function names, which the suppressions match.
+                const run = b.addRunArtifact(suppressions_tool);
+                Known.addArgs(b, suppressions_tool, "tools/checks/tsan.zon", called_from_lib, run, tests, null);
+                run.setName("run test tsan-unit-tests");
+                run.enableTestRunnerMode();
+                tsan_step.dependOn(&run.step);
             },
-        });
-        module.addOptions("build_options", in.build_options);
-        linkCoreLib(module, in.target, in.core.lib);
-        const tests = b.addTest(.{ .name = "tsan-unit-tests", .root_module = module, .filters = in.test_filters });
-        // When the sanitizer reported anything, the runtime exits 66 at exit (see the
-        // "tsan race" case), which fails the run even when every test passed. A report waits
-        // for the symbolizer, which only `--test-timeout` bounds here: the tests need their
-        // reports' function names, which the suppressions match.
-        const run = b.addRunArtifact(suppressions_tool);
-        Known.addArgs(b, suppressions_tool, "tools/checks/tsan.zon", run, tests, null);
-        run.setName("run test tsan-unit-tests");
-        run.enableTestRunnerMode();
-        b.step("tsan", "Run the unit tests under Thread Sanitizer").dependOn(&run.step);
+        }
 
         // To print a report, the runtime symbolizes its stacks, which on macOS starts
         // `atos -p <pid>` and waits for its answer with no limit, so a wedged atos (as on
@@ -1698,7 +1738,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
             else
                 Limited.case(b, in.test_step, limit_tool, known_name, 5, 124);
             known.addArtifactArg(suppressions_tool);
-            Known.addArgs(b, suppressions_tool, "tools/checks/fixtures/tsan/known.zon", known, race_tool, if (symbolizer == null) own_symbolizer else null);
+            Known.addArgs(b, suppressions_tool, "tools/checks/fixtures/tsan/known.zon", null, known, race_tool, if (symbolizer == null) own_symbolizer else null);
             known.setEnvironmentVariable("TSAN_OPTIONS", b.fmt("print_suppressions=1{s}", .{extra}));
             if (symbolizer == null)
                 known.expectStdErrMatch("ThreadSanitizer: Matched")
@@ -2461,6 +2501,61 @@ fn findSamples(b: *std.Build) []const Sample {
 
 const Core = struct { lib: std.Build.LazyPath, header: std.Build.LazyPath };
 
+const SharedCoreLib = struct {
+    lib: std.Build.LazyPath,
+    dir: std.Build.LazyPath,
+    name: []const u8,
+};
+
+const TsanCore = union(enum) {
+    static: std.Build.LazyPath,
+    shared: SharedCoreLib,
+    unsupported: []const u8,
+};
+
+fn isSharedLibPath(path: []const u8) bool {
+    const base = std.fs.path.basename(path);
+    return std.mem.endsWith(u8, base, ".so") or std.mem.indexOf(u8, base, ".so.") != null;
+}
+
+/// Picks the core library for `zig build tsan`. On Linux, sdk-core must be a shared library
+/// so TSan can suppress calls originating inside it via `called_from_lib`; a static core
+/// returns `.unsupported` so configuring other steps (`zig build test`, `zig build -l`)
+/// succeeds and only running `zig build tsan` reports the error.
+fn selectTsanCore(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    core: Core,
+    forwarded: ForwardedOptions,
+    have_submodule: bool,
+) TsanCore {
+    if (target.result.os.tag != .linux) return .{ .static = core.lib };
+    if (forwarded.core_lib) |path| {
+        if (isSharedLibPath(path)) {
+            const dir = std.fs.path.dirname(path) orelse ".";
+            return .{ .shared = .{
+                .lib = .{ .cwd_relative = path },
+                .dir = .{ .cwd_relative = dir },
+                .name = std.fs.path.basename(path),
+            } };
+        }
+        return .{ .unsupported = b.fmt(
+            "zig build tsan on Linux needs sdk-core as a shared library ({s}) so Thread Sanitizer can suppress sdk-core's uninstrumented synchronization via called_from_lib, but -Dcore-lib={s} is not a shared library (.so). Omit -Dcore-lib to build the shared library from deps/sdk-core, or pass -Dcore-lib=<path>/{s}",
+            .{ core_shared_lib_name, path, core_shared_lib_name },
+        ) };
+    }
+    if (forwarded.core_bundle) |dir| {
+        return .{ .unsupported = b.fmt(
+            "zig build tsan on Linux needs sdk-core as a shared library ({s}) so Thread Sanitizer can suppress sdk-core's uninstrumented synchronization via called_from_lib, but -Dcore-bundle={s} only supplies a static library ({s}). Omit -Dcore-bundle in a checkout with deps/sdk-core, or pass -Dcore-lib=<path>/{s}",
+            .{ core_shared_lib_name, dir, core_lib_name, core_shared_lib_name },
+        ) };
+    }
+    if (have_submodule) {
+        return .{ .shared = buildCoreSharedLib(b, target, forwarded.protoc) };
+    }
+    return .{ .unsupported = "zig build tsan on Linux needs sdk-core as a shared library (" ++ core_shared_lib_name ++ ") so Thread Sanitizer can suppress sdk-core's uninstrumented synchronization via called_from_lib, but prebuilt core bundles only supply a static library (" ++ core_lib_name ++ "). Build from a checkout with the deps/sdk-core submodule, or pass -Dcore-lib=<path>/" ++ core_shared_lib_name };
+}
+
 /// Picks the core library and the header that matches it: -Dcore-lib (header from the
 /// submodule) or -Dcore-bundle, then cargo in a checkout with the submodule, then the bundle
 /// that build.zig.zon pins for this target at CORE_VERSION. Returns null while that bundle
@@ -2585,6 +2680,44 @@ fn buildCoreLib(b: *std.Build, target: std.Build.ResolvedTarget, protoc_opt: ?[]
         .sub_path = b.fmt("cargo-target/{s}/release/{s}", .{ triple, core_lib_name }),
     } };
     return out.addCopyFile(built, core_lib_name);
+}
+
+/// Runs cargo to build the C bridge as a shared library (`.so`) for Linux `zig build tsan`
+/// and returns its path, containing directory (for RPATH), and filename (for `called_from_lib`).
+fn buildCoreSharedLib(b: *std.Build, target: std.Build.ResolvedTarget, protoc_opt: ?[]const u8) SharedCoreLib {
+    const triple = rustTriple(target.result) orelse std.debug.panic(
+        "no Rust target for {s}; build the shared core yourself and pass -Dcore-lib=<path>",
+        .{target.result.zigTriple(b.allocator) catch "this target"},
+    );
+
+    const cargo = b.addSystemCommand(&.{ findCargo(b), "rustc" });
+    // rustup picks the toolchain from deps/rust-toolchain.toml based on the working directory.
+    cargo.setCwd(b.path("deps"));
+    cargo.addArgs(&.{ "--package", "temporalio-sdk-core-c-bridge" });
+    cargo.addArgs(&.{ "--release", "--locked", "--crate-type", "cdylib" });
+    cargo.addArgs(&.{ "--target", triple });
+    cargo.addDirectoryArg2(.cache_root, .{ .prefix = "--target-dir=", .suffix = "/cargo-target", .make_absolute = true });
+
+    const protoc: ?std.Build.LazyPath = if (protoc_opt) |p| .{ .cwd_relative = p } else pinnedProtoc(b);
+    if (protoc) |p| {
+        cargo.addFileArg2(p, .{ .prefix = "--config=env.PROTOC='", .suffix = "'", .make_absolute = true });
+    }
+    // Pin SONAME to the plain filename so DT_NEEDED is `libtemporalio_sdk_core_c_bridge.so`,
+    // resolved via RPATH and matched by TSan's `called_from_lib`.
+    cargo.addArgs(&.{ "--", "-C", "link-arg=-Wl,-soname," ++ core_shared_lib_name });
+    cargo.has_side_effects = true;
+
+    const out = b.addWriteFiles();
+    out.step.dependOn(&cargo.step);
+    const built: std.Build.LazyPath = .{ .relative = .{
+        .base = .local_cache,
+        .sub_path = b.fmt("cargo-target/{s}/release/{s}", .{ triple, core_shared_lib_name }),
+    } };
+    return .{
+        .lib = out.addCopyFile(built, core_shared_lib_name),
+        .dir = out.getDirectory(),
+        .name = core_shared_lib_name,
+    };
 }
 
 /// Compiles the files listed in deps/protos.zig into Zig sources under src/proto.
