@@ -215,7 +215,6 @@ expect 2 "an argument after zig that is not an option" "usage: scripts/lazy-deps
 offline_zig="${ZIG:-zig}"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) host_protoc="$(hash protoc-osx-aarch_64)" ;;
-  Darwin-x86_64) host_protoc="$(hash protoc-osx-x86_64)" ;;
   Linux-x86_64) host_protoc="$(hash protoc-linux-x86_64)" ;;
   Linux-aarch64) host_protoc="$(hash protoc-linux-aarch_64)" ;;
   *) host_protoc="" ;;
