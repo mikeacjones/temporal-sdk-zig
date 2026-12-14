@@ -5738,12 +5738,16 @@ pub fn ActivityHandle(comptime T: type) type {
 
         /// Pauses the activity: no new attempt is scheduled until `unpause`, and a running
         /// attempt learns of the pause from its next heartbeat as `std.Io` cancellation, with
-        /// `ctx.cancelReason()` `.paused`; once it returns `error.Canceled`, the worker ends
-        /// the attempt as a retryable `ActivityPause` failure. `describe` reports the status
-        /// `.paused`. That failure counts against the retry policy: pausing a running attempt
-        /// that is the last `maximum_attempts` allows fails the activity instead. A cancel
-        /// requested before the paused attempt ends still ends the activity canceled.
-        /// `reason` is recorded with the request.
+        /// `ctx.cancelReason()` `.paused`; once it returns `error.Canceled`, the worker sends
+        /// one extra heartbeat to check whether cancellation was also requested, and otherwise
+        /// ends the attempt as a retryable `ActivityPause` failure. `describe` reports the
+        /// status `.paused`. That failure counts against the retry policy: pausing a running
+        /// attempt that is the last `maximum_attempts` allows fails the activity instead. A
+        /// cancel requested before that extra heartbeat ends the activity canceled; one
+        /// arriving after that heartbeat returns `cancel_requested = false` (or if it fails)
+        /// and before the `ActivityPause` failure reaches the server can still end the
+        /// activity failed (`get` returns `error.ActivityFailed` instead of
+        /// `error.ActivityCanceled`). `reason` is recorded with the request.
         /// Returns `error.NotFound` for no such activity, `error.ActivityClosed` if it has
         /// already closed, and `error.RpcFailed` (logging the server's reason) for anything
         /// else the server refuses, such as an activity that is already paused or pausing.
