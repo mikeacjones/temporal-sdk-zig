@@ -10438,9 +10438,18 @@ test "client: cancelling a standalone activity while its pause reaches the runni
     defer held.deinit();
     errdefer held.terminate("test failed") catch {};
     try StandaloneFixtures.waitUntilStarted(&held, a);
-    // An operator pauses the activity, then cancels it before the running attempt it
-    // paused has ended: the caller asked for a cancellation, so the activity must end
-    // canceled, not as a failure of the attempt the pause ended.
+    // An operator pauses the activity, then cancels it before the running attempt returns
+    // `error.Canceled`: the worker's extra heartbeat sees `cancel_requested = true` and
+    // ends the activity canceled rather than as an `ActivityPause` failure.
+    //
+    // A cancel arriving in the remaining window (after that extra heartbeat returns
+    // `cancel_requested = false`, or fails, and before the `ActivityPause` failure reaches
+    // the server) can still end the activity failed. That race cannot be made deterministic
+    // against a real worker and server: neither the worker nor the server exposes a
+    // synchronization point between the extra heartbeat's response and the server receiving
+    // `RespondActivityTaskFailed`, and the protocol has no fail-unless-canceled completion
+    // RPC. The fallback to `ActivityPause` when the extra heartbeat returns false or fails
+    // is covered deterministically in `src/worker/activity_runner_test.zig`.
     try held.pause("hold on");
     const learning: Wait = .begin(.fromMilliseconds(100));
     while (!PauseThenCancelFixtures.learned.isSet()) try learning.again("the running attempt to learn of the pause", .{});
