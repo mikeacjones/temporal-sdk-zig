@@ -229,11 +229,19 @@ pub const Options = struct {
     /// a call that blocks outside the workflow's `std.Io`) fails that workflow task with an
     /// application failure of type `deadlock_failure_type`, whose message names the workflow
     /// type and this limit. The watchdog checks every quarter of the limit and fails the task
-    /// once checks spanning a whole limit have all found the code not returned, which is
-    /// within about 1.25 times the limit on a host that runs the worker's threads on time. A
-    /// stretch in which the host did not run the worker's threads (a paused virtual machine,
-    /// a throttled container, heavy load) counts as one check however long it lasted, so
-    /// detection then takes longer, and such a stall alone never fails a task. The worker
+    /// once consecutive quiet checks (with no return to the scheduler and no SDK work) have
+    /// charged a whole limit. On Linux and macOS, each quiet check inspects the workflow
+    /// thread's OS scheduling state and cumulative CPU time: while the thread is runnable or
+    /// stopped, it charges only the CPU time the thread actually consumed since the previous
+    /// check, capped at one quarter of the limit; while the thread is voluntarily blocked in
+    /// the kernel (for example on a mutex, futex, socket, or sleep outside the workflow's
+    /// `std.Io`), or when OS thread inspection is unavailable, it charges a full quarter of
+    /// the limit. On a host that runs the worker's threads on time, detection takes up to
+    /// about 1.25 times the limit. A workflow thread starved of CPU or throttled to small
+    /// timeslices under heavy load is not abandoned before consuming a full limit of CPU
+    /// time, and a host stall that delays the watchdog (a paused virtual machine, a throttled
+    /// container, heavy load) counts as at most one quarter of the limit however long it
+    /// lasted, so neither kind of stall alone fails a task. The worker
     /// logs one error with the workflow and run IDs,
     /// and the run is evicted, so its next workflow task replays it from history. The
     /// workflow itself does not fail: the server retries the task. Only the first attempt's
@@ -1170,7 +1178,7 @@ pub const Worker = struct {
         start_settled = true;
         if (w.settleStart(start_failed == null)) {
             w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
-            if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
+            if (host) |*h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
         } else if (start_failed == null) {
             w.logger().info("Worker stopped during startup", .{ .TaskQueue = w.task_queue });
         }
@@ -2493,6 +2501,7 @@ pub const WorkflowRunner = struct {
             .sdk_work = &inst.sched.sdk_work,
             .sender = sender orelse return .{ .returned = inst.activate(act, a) },
             .query_only = onlyQueries(act),
+            .thread = .current(),
         };
         var watchdog = io_tasks.concurrent(io, Watch.run, .{&watch}) catch {
             r.logger.log(.warn, "no concurrent task available for the deadlock watchdog; this workflow activation runs unwatched", &.{.{ .key = "run_id", .value = act.run_id }});
@@ -2527,6 +2536,12 @@ pub const WorkflowRunner = struct {
         /// The activation only answers queries, so the watchdog's failed answer isn't the
         /// run's progress (`isProgress`).
         query_only: bool = false,
+        /// The activation's OS thread, captured on the thread that runs `inst.activate`.
+        /// Default `.{}` has no handle, so direct `Watch` tests fall back to charging a quarter
+        /// of `limit` per quiet sample.
+        thread: ThreadProbe = .{},
+        /// Test-only override for probing `thread`.
+        probe_hook: ?ProbeHook = null,
         /// Set by the activation thread once workflow code has returned.
         returned: Io.Event = .unset,
         /// Written by the watchdog, read by the activation thread after awaiting it: the
@@ -2535,23 +2550,176 @@ pub const WorkflowRunner = struct {
         abandoned: bool = false,
         orphan: ?std.StringHashMapUnmanaged(CachedRun).KV = null,
 
-        /// Samples `switches` every quarter of the limit. Gives up after consecutive samples,
-        /// a whole limit's worth, that each found the count unchanged and `sdk_work` clear.
-        /// A sample counts as one quarter however late it arrives: a host that kept the
-        /// watchdog from running kept workflow code from running too, so the time between
-        /// samples isn't read from a clock. A sample that finds `sdk_work` set or the count
-        /// changed starts the count again, so time in SDK work isn't counted; SDK work begun
-        /// and ended between two samples is counted.
+        const ProbeHook = struct {
+            ctx: *anyopaque,
+            probe: *const fn (*anyopaque) ?ThreadProbe.Sample,
+        };
+
+        /// Probes the workflow thread's OS scheduling state and cumulative CPU time so the
+        /// watchdog can tell a thread the OS has not scheduled (or stopped) from code that
+        /// actually burned CPU or voluntarily blocked in the kernel outside `ctx.io()`.
+        const ThreadProbe = struct {
+            const State = enum { runnable, blocked, stopped };
+            const Sample = struct {
+                state: State,
+                cpu_ns: u64,
+            };
+
+            const Handle = if (builtin.os.tag == .linux) struct {
+                pthread: std.c.pthread_t,
+                tid: std.os.linux.pid_t,
+            } else if (builtin.os.tag.isDarwin()) struct {
+                port: std.c.mach_port_t,
+            } else void;
+
+            handle: ?Handle = null,
+
+            fn current() ThreadProbe {
+                if (comptime builtin.os.tag == .linux) {
+                    return .{ .handle = .{
+                        .pthread = std.c.pthread_self(),
+                        .tid = std.os.linux.gettid(),
+                    } };
+                } else if (comptime builtin.os.tag.isDarwin()) {
+                    // pthread_mach_thread_np returns a borrowed port right; never call
+                    // mach_port_deallocate on it. The activation thread stays alive until
+                    // watchdog.await returns, keeping the port valid for every probe.
+                    const port = Darwin.pthread_mach_thread_np(std.c.pthread_self());
+                    return if (port == std.c.THREAD.NULL) .{} else .{ .handle = .{ .port = port } };
+                } else {
+                    return .{};
+                }
+            }
+
+            fn probe(p: ThreadProbe) ?Sample {
+                const h = p.handle orelse return null;
+                if (comptime builtin.os.tag == .linux) {
+                    return Linux.probe(h.pthread, h.tid);
+                } else if (comptime builtin.os.tag.isDarwin()) {
+                    return Darwin.probe(h.port);
+                } else {
+                    return null;
+                }
+            }
+
+            /// Parses the state byte from a Linux `/proc/self/task/<tid>/stat` record.
+            /// `(comm)` may contain spaces and parentheses, so locate the last `')'`.
+            fn parseLinuxStat(text: []const u8) ?State {
+                const close_paren = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+                if (close_paren + 2 >= text.len or text[close_paren + 1] != ' ') return null;
+                return switch (text[close_paren + 2]) {
+                    'R' => .runnable,
+                    'S', 'D' => .blocked,
+                    'T', 't' => .stopped,
+                    else => null,
+                };
+            }
+
+            /// Classifies a macOS `thread_basic_info` snapshot. `suspend_count > 0` must be
+            /// checked before `run_state`, because a suspended thread can keep its prior
+            /// `run_state` (such as `TH_STATE_WAITING`).
+            fn classifyDarwinState(suspend_count: c_int, run_state: c_int) ?State {
+                const th_state_running = 1;
+                const th_state_stopped = 2;
+                const th_state_waiting = 3;
+                const th_state_uninterruptible = 4;
+                const th_state_halted = 5;
+                if (suspend_count > 0) return .stopped;
+                return switch (run_state) {
+                    th_state_running => .runnable,
+                    th_state_waiting, th_state_uninterruptible => .blocked,
+                    th_state_stopped, th_state_halted => .stopped,
+                    else => null,
+                };
+            }
+
+            const Linux = struct {
+                extern "c" fn pthread_getcpuclockid(thread: std.c.pthread_t, clock_id: *std.c.clockid_t) c_int;
+
+                fn probe(pthread: std.c.pthread_t, tid: std.os.linux.pid_t) ?Sample {
+                    const state = readState(tid) orelse return null;
+                    const cpu_ns = readCpuNs(pthread) orelse return null;
+                    return .{ .state = state, .cpu_ns = cpu_ns };
+                }
+
+                fn readState(tid: std.os.linux.pid_t) ?State {
+                    var path_buf: [64]u8 = undefined;
+                    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/self/task/{d}/stat", .{tid}, 0) catch return null;
+                    const fd = open: while (true) {
+                        const rc = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                        if (rc >= 0) break :open rc;
+                        if (std.c.errno(rc) != .INTR) return null;
+                    };
+                    defer _ = std.c.close(fd);
+                    var buf: [512]u8 = undefined;
+                    var len: usize = 0;
+                    while (len < buf.len) {
+                        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+                        if (n < 0) {
+                            if (std.c.errno(n) == .INTR) continue;
+                            return null;
+                        }
+                        if (n == 0) break;
+                        len += @intCast(n);
+                    }
+                    return parseLinuxStat(buf[0..len]);
+                }
+
+                fn readCpuNs(pthread: std.c.pthread_t) ?u64 {
+                    var clock_id: std.c.clockid_t = undefined;
+                    if (pthread_getcpuclockid(pthread, &clock_id) != 0) return null;
+                    var ts: std.c.timespec = undefined;
+                    if (std.c.clock_gettime(clock_id, &ts) != 0) return null;
+                    if (ts.sec < 0 or ts.nsec < 0) return null;
+                    return (@as(u64, @intCast(ts.sec)) *| std.time.ns_per_s) +| @as(u64, @intCast(ts.nsec));
+                }
+            };
+
+            const Darwin = struct {
+                extern "c" fn pthread_mach_thread_np(std.c.pthread_t) std.c.mach_port_t;
+
+                fn probe(port: std.c.mach_port_t) ?Sample {
+                    var info: std.c.thread_basic_info = undefined;
+                    var count: std.c.mach_msg_type_number_t = std.c.THREAD.BASIC.INFO_COUNT;
+                    if (std.c.thread_info(port, std.c.THREAD.BASIC.INFO, @ptrCast(&info), &count) != 0) return null;
+                    if (count < std.c.THREAD.BASIC.INFO_COUNT) return null;
+                    const state = classifyDarwinState(info.suspend_count, info.run_state) orelse return null;
+                    if (info.user_time.seconds < 0 or info.user_time.microseconds < 0 or
+                        info.system_time.seconds < 0 or info.system_time.microseconds < 0) return null;
+                    const user_ns: u64 = (@as(u64, @intCast(info.user_time.seconds)) *| std.time.ns_per_s) +|
+                        (@as(u64, @intCast(info.user_time.microseconds)) *| std.time.ns_per_us);
+                    const sys_ns: u64 = (@as(u64, @intCast(info.system_time.seconds)) *| std.time.ns_per_s) +|
+                        (@as(u64, @intCast(info.system_time.microseconds)) *| std.time.ns_per_us);
+                    return .{ .state = state, .cpu_ns = user_ns +| sys_ns };
+                }
+            };
+        };
+
+        fn probeThread(w: *const Watch) ?ThreadProbe.Sample {
+            if (w.probe_hook) |h| return h.probe(h.ctx);
+            return w.thread.probe();
+        }
+
+        /// Samples `switches` every quarter of the limit. On a quiet sample (`switches`
+        /// unchanged and `sdk_work` clear), probes the workflow thread's scheduling state and
+        /// cumulative CPU time: while the thread is runnable or stopped, charges
+        /// `min(delta_cpu_ns, tick_ns)`, so a thread starved of CPU (or throttled to small
+        /// slices while the watchdog runs on time) is not abandoned before consuming `limit` of
+        /// CPU time; while the thread is voluntarily blocked in the kernel (mutex, futex,
+        /// socket, sleep) or OS probing is unavailable, charges `tick_ns` (`limit / 4`). Every
+        /// quiet sample charges at most `tick_ns` with saturating arithmetic, so a host stall
+        /// delaying the watchdog counts as at most one quarter of the limit however long it
+        /// lasted. A sample that finds `switches` changed or `sdk_work` set resets `charged_ns`
+        /// and refreshes the CPU baseline so prior-stretch or SDK-work CPU time is not charged
+        /// to the next stretch.
         fn run(w: *Watch) void {
+            if (w.returned.isSet()) return;
             const io = w.io;
             const tick_ns: i96 = @max(@divTrunc(w.limit.nanoseconds, 4), 1);
             const tick: Io.Clock.Duration = .{ .raw = .fromNanoseconds(tick_ns), .clock = .awake };
-            // Samples spanning a whole limit (4 for most limits). Compared as a count rather
-            // than as `quiet * tick_ns`, which could overflow near the largest `Io.Duration`.
-            const needed = @divCeil(w.limit.nanoseconds, tick_ns);
             var seen = w.switches.load(.acquire);
-            // Consecutive samples that found `seen` unchanged and `sdk_work` clear.
-            var quiet: i96 = 0;
+            var charged_ns: i96 = 0;
+            var cpu_seen: ?u64 = if (w.probeThread()) |s| s.cpu_ns else null;
             while (true) {
                 if (w.returned.waitTimeout(io, .{ .duration = tick })) |_| {
                     return;
@@ -2562,11 +2730,26 @@ pub const WorkflowRunner = struct {
                 const switches = w.switches.load(.acquire);
                 if (switches != seen or w.sdk_work.load(.acquire)) {
                     seen = switches;
-                    quiet = 0;
+                    charged_ns = 0;
+                    cpu_seen = if (w.probeThread()) |s| s.cpu_ns else null;
                     continue;
                 }
-                quiet += 1;
-                if (quiet < needed) continue;
+                const charge: i96 = if (w.probeThread()) |sample| blk: {
+                    const prev = cpu_seen;
+                    cpu_seen = sample.cpu_ns;
+                    break :blk switch (sample.state) {
+                        .blocked => tick_ns,
+                        .runnable, .stopped => if (prev) |p|
+                            @min(@as(i96, sample.cpu_ns -| p), tick_ns)
+                        else
+                            0,
+                    };
+                } else blk: {
+                    cpu_seen = null;
+                    break :blk tick_ns;
+                };
+                charged_ns = charged_ns +| charge;
+                if (charged_ns < w.limit.nanoseconds) continue;
                 // Returned between the timeout and now: it ran under the limit, or so close
                 // to it that answering normally is as right.
                 if (w.returned.isSet()) return;
@@ -9610,6 +9793,75 @@ const DeadlockTest = struct {
         }
     };
 
+    /// An Io whose timed futex waits expire at once, driving `Watch.run` deterministically
+    /// across arbitrary tick counts and durations (including `maxInt(i96)`) without sleeping.
+    const TickIo = struct {
+        var inner: Io = undefined;
+        var vtable: Io.VTable = undefined;
+        var ticks: u32 = 0;
+        var expired_ns: ?i96 = null;
+        var on_tick_ctx: ?*anyopaque = null;
+        var on_tick: ?*const fn (*anyopaque, u32) void = null;
+
+        fn io(base: Io, ctx: ?*anyopaque, cb: ?*const fn (*anyopaque, u32) void) Io {
+            inner = base;
+            ticks = 0;
+            expired_ns = null;
+            on_tick_ctx = ctx;
+            on_tick = cb;
+            vtable = base.vtable.*;
+            vtable.now = now;
+            vtable.futexWait = futexWait;
+            return .{ .userdata = base.userdata, .vtable = &vtable };
+        }
+
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            if (expired_ns) |ns| {
+                expired_ns = null;
+                return .{ .nanoseconds = ns };
+            }
+            return .{ .nanoseconds = 0 };
+        }
+
+        fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
+            if (timeout != .none) {
+                const n = ticks;
+                ticks += 1;
+                if (on_tick) |cb| cb(on_tick_ctx.?, n);
+                expired_ns = switch (timeout) {
+                    .duration => |d| d.raw.nanoseconds,
+                    .deadline => |d| d.raw.nanoseconds,
+                    .none => 0,
+                };
+                return;
+            }
+            return inner.vtable.futexWait(userdata, ptr, expected, timeout);
+        }
+    };
+
+    /// Scriptable thread probe for deterministic `Watch.run` tests.
+    const ScriptedProbe = struct {
+        sample: ?WorkflowRunner.Watch.ThreadProbe.Sample = null,
+        probes: std.atomic.Value(u32) = .init(0),
+        /// Optional step callback run on each probe call (after the initial baseline probe).
+        on_probe: ?*const fn (*ScriptedProbe, u32) void = null,
+        switches: ?*std.atomic.Value(u64) = null,
+        sdk_work: ?*std.atomic.Value(bool) = null,
+        returned: ?*Io.Event = null,
+        io: Io = undefined,
+
+        fn hook(p: *ScriptedProbe) WorkflowRunner.Watch.ProbeHook {
+            return .{ .ctx = p, .probe = probe };
+        }
+
+        fn probe(ctx: *anyopaque) ?WorkflowRunner.Watch.ThreadProbe.Sample {
+            const p: *ScriptedProbe = @ptrCast(@alignCast(ctx));
+            const n = p.probes.fetchAdd(1, .acq_rel);
+            if (n > 0) if (p.on_probe) |cb| cb(p, n);
+            return p.sample;
+        }
+    };
+
     /// Each step runs in a coroutine of its own that the workflow awaits, so the workflow
     /// returns to the scheduler between steps.
     fn steps(ctx: *workflow.Context, n: u32, step_ms: u32) ![]const u8 {
@@ -9893,6 +10145,456 @@ test "a deadlock watchdog sample that arrives a whole limit late counts as one s
         try testing.expect(watch.abandoned);
         try testing.expectEqual(1, sent.count());
         try testing.expect(DeadlockTest.StalledHost.waits.load(.acquire) >= 4);
+    }
+}
+
+test "a starved or throttled workflow thread is not abandoned before consuming the deadlock limit of CPU time, while spinning and blocked threads are" {
+    var workflows = try ParallelTest.registry(testing.allocator);
+    defer workflows.deinit(testing.allocator);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    defer runner.deinit();
+    var switches: std.atomic.Value(u64) = .init(0);
+    var sdk_work: std.atomic.Value(bool) = .init(false);
+
+    // Real watchdog timer: only the workflow thread is starved (runnable, 0 ns CPU delta)
+    // across 8 watchdog ticks (twice the limit), then it yields and finishes.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{
+            .r = &runner,
+            .io = testing.io,
+            .limit = .fromMilliseconds(20),
+            .run_id = "run-starved",
+            .switches = &switches,
+            .sdk_work = &sdk_work,
+            .sender = sent.sender(),
+        };
+        var probe: DeadlockTest.ScriptedProbe = .{
+            .sample = .{ .state = .runnable, .cpu_ns = 1_000_000 },
+            .switches = &switches,
+            .returned = &watch.returned,
+            .io = testing.io,
+            .on_probe = struct {
+                fn step(p: *DeadlockTest.ScriptedProbe, n: u32) void {
+                    if (n == 8) {
+                        _ = p.switches.?.fetchAdd(1, .release);
+                        p.returned.?.set(p.io);
+                    }
+                }
+            }.step,
+        };
+        watch.probe_hook = probe.hook();
+        const thread = try std.Thread.spawn(.{}, WorkflowRunner.Watch.run, .{&watch});
+        thread.join();
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+        try testing.expect(probe.probes.load(.acquire) >= 9);
+    }
+
+    const limit: Io.Duration = .fromMilliseconds(200);
+
+    // Throttled runnable thread receiving small 3 ms EEVDF slices per 50 ms tick yields after
+    // 10 ticks (30 ms CPU < 200 ms limit): not abandoned.
+    {
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            switches: *std.atomic.Value(u64),
+            returned: *Io.Event,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (n < 10) {
+                    s.probe.sample.?.cpu_ns += 3 * std.time.ns_per_ms;
+                } else {
+                    _ = s.switches.fetchAdd(1, .release);
+                    s.returned.set(testing.io);
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-throttled-yield", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{
+            .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } },
+            .switches = &switches,
+            .returned = &watch.returned,
+        };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+        try testing.expectEqual(@as(u32, 11), DeadlockTest.TickIo.ticks);
+    }
+
+    // Throttled spinning thread (3 ms CPU per tick, never yields): abandoned once accumulated
+    // CPU reaches 200 ms (67 ticks = 201 ms), not on tick 4.
+    {
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            fn onTick(ctx: *anyopaque, _: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.probe.sample.?.cpu_ns += 3 * std.time.ns_per_ms;
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-throttled-spin", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } } };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expectEqual(@as(u32, 67), DeadlockTest.TickIo.ticks);
+    }
+
+    // Spinning thread consuming a full tick of CPU each sample: abandoned on tick 4.
+    {
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            fn onTick(ctx: *anyopaque, _: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.probe.sample.?.cpu_ns += 50 * std.time.ns_per_ms;
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-spin", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } } };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expectEqual(@as(u32, 4), DeadlockTest.TickIo.ticks);
+    }
+
+    // Stopped thread (SIGSTOP / debugger) with 0 CPU delta across 8 ticks: not abandoned.
+    {
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            switches: *std.atomic.Value(u64),
+            returned: *Io.Event,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (n == 8) {
+                    _ = s.switches.fetchAdd(1, .release);
+                    s.returned.set(testing.io);
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-stopped", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{
+            .probe = .{ .sample = .{ .state = .stopped, .cpu_ns = 5_000_000 } },
+            .switches = &switches,
+            .returned = &watch.returned,
+        };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+        try testing.expectEqual(@as(u32, 9), DeadlockTest.TickIo.ticks);
+    }
+
+    // Voluntarily blocked thread (off-Io mutex, futex, socket, sleep) with 0 CPU delta:
+    // charged a full tick per sample and abandoned on tick 4.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-blocked", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var probe: DeadlockTest.ScriptedProbe = .{ .sample = .{ .state = .blocked, .cpu_ns = 5_000_000 } };
+        watch.probe_hook = probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, null, null);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expectEqual(@as(u32, 4), DeadlockTest.TickIo.ticks);
+    }
+
+    // Unavailable OS probe (null): falls back to charging a full tick per sample.
+    {
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-unprobed", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var probe: DeadlockTest.ScriptedProbe = .{ .sample = null };
+        watch.probe_hook = probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, null, null);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expectEqual(@as(u32, 4), DeadlockTest.TickIo.ticks);
+    }
+}
+
+test "deadlock watchdog resets its CPU baseline on switch and sdk_work, caps stalled samples at one tick, and saturates near maxInt(i96)" {
+    var workflows = try ParallelTest.registry(testing.allocator);
+    defer workflows.deinit(testing.allocator);
+    var sink: RecordingSink = .{};
+    defer sink.deinit();
+    var runner = ParallelTest.runner(&workflows, sink.sink());
+    defer runner.deinit();
+    const limit: Io.Duration = .fromMilliseconds(200);
+
+    // Switch resets charged_ns and refreshes cpu_seen so prior-stretch CPU time is not carried
+    // into the next stretch.
+    {
+        var switches: std.atomic.Value(u64) = .init(0);
+        var sdk_work: std.atomic.Value(bool) = .init(false);
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            switches: *std.atomic.Value(u64),
+            returned: *Io.Event,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (n) {
+                    0, 1, 2 => s.probe.sample.?.cpu_ns += 50 * std.time.ns_per_ms,
+                    3 => {
+                        _ = s.switches.fetchAdd(1, .release);
+                        s.probe.sample.?.cpu_ns += 1000 * std.time.ns_per_ms;
+                    },
+                    4, 5, 6 => s.probe.sample.?.cpu_ns += 40 * std.time.ns_per_ms,
+                    else => s.returned.set(testing.io),
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-switch-reset", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } }, .switches = &switches, .returned = &watch.returned };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+    }
+
+    // sdk_work set resets charged_ns and refreshes cpu_seen so SDK-work CPU time is not
+    // charged to the next workflow stretch.
+    {
+        var switches: std.atomic.Value(u64) = .init(0);
+        var sdk_work: std.atomic.Value(bool) = .init(false);
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            sdk_work: *std.atomic.Value(bool),
+            returned: *Io.Event,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (n) {
+                    0, 1, 2 => s.probe.sample.?.cpu_ns += 50 * std.time.ns_per_ms,
+                    3 => {
+                        s.sdk_work.store(true, .release);
+                        s.probe.sample.?.cpu_ns += 1000 * std.time.ns_per_ms;
+                    },
+                    4 => s.sdk_work.store(false, .release),
+                    5, 6, 7 => s.probe.sample.?.cpu_ns += 40 * std.time.ns_per_ms,
+                    else => s.returned.set(testing.io),
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-sdk-work-reset", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } }, .sdk_work = &sdk_work, .returned = &watch.returned };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+    }
+
+    // Watchdog stall during which SDK work began and ended (consuming 5x the limit of CPU):
+    // the stalled sample is capped at tick_ns (limit / 4), so code that yields before 3 more
+    // ticks is not abandoned, while code that stays stuck is abandoned on tick 4.
+    for ([_]bool{ true, false }) |yields| {
+        var switches: std.atomic.Value(u64) = .init(0);
+        var sdk_work: std.atomic.Value(bool) = .init(false);
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            switches: *std.atomic.Value(u64),
+            returned: *Io.Event,
+            yields: bool,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (n) {
+                    0 => s.probe.sample.?.cpu_ns += 1000 * std.time.ns_per_ms,
+                    1, 2 => s.probe.sample.?.cpu_ns += 50 * std.time.ns_per_ms,
+                    3 => if (s.yields) {
+                        _ = s.switches.fetchAdd(1, .release);
+                        s.returned.set(testing.io);
+                    } else {
+                        s.probe.sample.?.cpu_ns += 50 * std.time.ns_per_ms;
+                    },
+                    else => {},
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = limit, .run_id = "run-stall-cap", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } }, .switches = &switches, .returned = &watch.returned, .yields = yields };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expectEqual(!yields, watch.abandoned);
+        try testing.expectEqual(@as(usize, if (yields) 0 else 1), sent.count());
+        try testing.expectEqual(@as(u32, 4), DeadlockTest.TickIo.ticks);
+    }
+
+    // Large Io.Duration at maxInt(i96): saturating arithmetic never overflows; a blocked
+    // thread saturates to maxInt(i96) on tick 5, while a runnable thread with small CPU
+    // deltas does not overflow or abandon.
+    const max_limit: Io.Duration = .fromNanoseconds(std.math.maxInt(i96));
+    {
+        var switches: std.atomic.Value(u64) = .init(0);
+        var sdk_work: std.atomic.Value(bool) = .init(false);
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = max_limit, .run_id = "run-max-blocked", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var probe: DeadlockTest.ScriptedProbe = .{ .sample = .{ .state = .blocked, .cpu_ns = 0 } };
+        watch.probe_hook = probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, null, null);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(watch.abandoned);
+        try testing.expectEqual(1, sent.count());
+        try testing.expectEqual(@as(u32, 5), DeadlockTest.TickIo.ticks);
+    }
+    {
+        var switches: std.atomic.Value(u64) = .init(0);
+        var sdk_work: std.atomic.Value(bool) = .init(false);
+        const State = struct {
+            probe: DeadlockTest.ScriptedProbe,
+            returned: *Io.Event,
+            fn onTick(ctx: *anyopaque, n: u32) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                if (n < 8) {
+                    s.probe.sample.?.cpu_ns += 1000;
+                } else {
+                    s.returned.set(testing.io);
+                }
+            }
+        };
+        var sent: DeadlockTest.Sent = .{};
+        defer sent.deinit();
+        var watch: WorkflowRunner.Watch = .{ .r = &runner, .io = undefined, .limit = max_limit, .run_id = "run-max-runnable", .switches = &switches, .sdk_work = &sdk_work, .sender = sent.sender() };
+        var state: State = .{ .probe = .{ .sample = .{ .state = .runnable, .cpu_ns = 0 } }, .returned = &watch.returned };
+        watch.probe_hook = state.probe.hook();
+        watch.io = DeadlockTest.TickIo.io(testing.io, &state, State.onTick);
+        WorkflowRunner.Watch.run(&watch);
+        try testing.expect(!watch.abandoned);
+        try testing.expectEqual(0, sent.count());
+    }
+}
+
+test "deadlock watchdog parses Linux proc stat records and Darwin thread basic info states" {
+    const TP = WorkflowRunner.Watch.ThreadProbe;
+    try testing.expectEqual(TP.State.runnable, TP.parseLinuxStat("1234 (worker) R 1 2 3\n").?);
+    try testing.expectEqual(TP.State.blocked, TP.parseLinuxStat("1234 (worker) S 1 2 3\n").?);
+    try testing.expectEqual(TP.State.blocked, TP.parseLinuxStat("1234 (worker) D 1 2 3\n").?);
+    try testing.expectEqual(TP.State.stopped, TP.parseLinuxStat("1234 (worker) T 1 2 3\n").?);
+    try testing.expectEqual(TP.State.stopped, TP.parseLinuxStat("1234 (worker) t 1 2 3\n").?);
+    // Thread comm containing spaces, parentheses, and a newline.
+    try testing.expectEqual(TP.State.runnable, TP.parseLinuxStat("42 (a (b) ) c\n) R 1 2 3\n").?);
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat("1234 (worker) Z 1 2 3\n"));
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat("1234 (worker) I 1 2 3\n"));
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat("1234 (worker)"));
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat("1234 (worker) "));
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat("1234 (worker)R 1"));
+    try testing.expectEqual(@as(?TP.State, null), TP.parseLinuxStat(""));
+
+    // suspend_count > 0 must take precedence over run_state.
+    try testing.expectEqual(TP.State.stopped, TP.classifyDarwinState(1, 3).?);
+    try testing.expectEqual(TP.State.stopped, TP.classifyDarwinState(2, 1).?);
+    try testing.expectEqual(TP.State.stopped, TP.classifyDarwinState(1, 4).?);
+    try testing.expectEqual(TP.State.runnable, TP.classifyDarwinState(0, 1).?);
+    try testing.expectEqual(TP.State.stopped, TP.classifyDarwinState(0, 2).?);
+    try testing.expectEqual(TP.State.blocked, TP.classifyDarwinState(0, 3).?);
+    try testing.expectEqual(TP.State.blocked, TP.classifyDarwinState(0, 4).?);
+    try testing.expectEqual(TP.State.stopped, TP.classifyDarwinState(0, 5).?);
+    try testing.expectEqual(@as(?TP.State, null), TP.classifyDarwinState(0, 0));
+    try testing.expectEqual(@as(?TP.State, null), TP.classifyDarwinState(0, 6));
+}
+
+test "deadlock watchdog OS thread probe observes live spinning and blocked threads" {
+    if (comptime builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const TP = WorkflowRunner.Watch.ThreadProbe;
+
+    // Live spinning OS thread: probe observes runnable state and advancing cumulative CPU time.
+    {
+        const Spinner = struct {
+            probe: TP = .{},
+            ready: Io.Event = .unset,
+            stop: std.atomic.Value(bool) = .init(false),
+            fn run(s: *@This()) void {
+                s.probe = TP.current();
+                s.ready.set(testing.io);
+                var acc: u64 = 0;
+                while (!s.stop.load(.acquire)) {
+                    acc +%= 1;
+                    std.mem.doNotOptimizeAway(&acc);
+                }
+            }
+        };
+        var spinner: Spinner = .{};
+        const thread = try std.Thread.spawn(.{}, Spinner.run, .{&spinner});
+        defer {
+            spinner.stop.store(true, .release);
+            thread.join();
+        }
+        try spinner.ready.wait(testing.io);
+
+        const first = spinner.probe.probe() orelse return error.TestUnexpectedResult;
+        var saw_runnable = first.state == .runnable;
+        var saw_cpu_advance = false;
+        const guard = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+        while (!saw_runnable or !saw_cpu_advance) {
+            if (guard.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.TestUnexpectedResult;
+            const s = spinner.probe.probe() orelse return error.TestUnexpectedResult;
+            if (s.state == .runnable) saw_runnable = true;
+            if (s.cpu_ns > first.cpu_ns) saw_cpu_advance = true;
+            std.Thread.yield() catch {};
+        }
+        try testing.expect(saw_runnable);
+        try testing.expect(saw_cpu_advance);
+    }
+
+    // Live blocked OS thread waiting on Io.Event: probe observes blocked state.
+    {
+        const Blocker = struct {
+            probe: TP = .{},
+            ready: Io.Event = .unset,
+            release: Io.Event = .unset,
+            fn run(b: *@This()) void {
+                b.probe = TP.current();
+                b.ready.set(testing.io);
+                b.release.waitUncancelable(testing.io);
+            }
+        };
+        var blocker: Blocker = .{};
+        const thread = try std.Thread.spawn(.{}, Blocker.run, .{&blocker});
+        defer {
+            blocker.release.set(testing.io);
+            thread.join();
+        }
+        try blocker.ready.wait(testing.io);
+
+        var saw_blocked = false;
+        const guard = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .fromSeconds(10), .clock = .awake });
+        while (!saw_blocked) {
+            if (guard.durationFromNow(testing.io).raw.nanoseconds <= 0) return error.TestUnexpectedResult;
+            const s = blocker.probe.probe() orelse return error.TestUnexpectedResult;
+            if (s.state == .blocked) {
+                saw_blocked = true;
+                break;
+            }
+            std.Thread.yield() catch {};
+        }
+        try testing.expect(saw_blocked);
     }
 }
 

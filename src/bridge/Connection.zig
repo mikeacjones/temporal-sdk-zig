@@ -1415,7 +1415,7 @@ test "Retry defaults are the core's default policy" {
 
 /// Answers GetSystemInfo, and the calls after it with `statuses` in turn (0 is success, with
 /// `success` as the response; past the end, success), each failure's message naming the
-/// attempt. Sets `answered` after each.
+/// attempt. Sets `answered` before responding to each.
 const ScriptedService = struct {
     /// A ResetWorkflowExecutionResponse.
     const success = "\x0a\x05run-2";
@@ -1428,12 +1428,13 @@ const ScriptedService = struct {
     fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
         const s: *ScriptedService = @ptrCast(@alignCast(ctx.?));
         if (std.mem.eql(u8, req.rpc(), "GetSystemInfo")) return req.respond(testing.allocator, .{});
-        const i = s.calls.fetchAdd(1, .monotonic);
+        const i = s.calls.fetchAdd(1, .acq_rel);
         const status = if (i < s.statuses.len) s.statuses[i] else 0;
         var buf: [32]u8 = undefined;
         const message = std.fmt.bufPrint(&buf, "attempt {d}", .{i + 1}) catch unreachable;
-        req.respond(testing.allocator, .{ .status_code = status, .message = message, .proto = success });
+        // Set before responding so `handle` does not touch `s` after the caller can tear it down.
         s.answered.set(testing.io);
+        req.respond(testing.allocator, .{ .status_code = status, .message = message, .proto = success });
     }
 
     fn connect(s: *ScriptedService, rt: Runtime, retry: Options.Retry) !Connection {
@@ -1468,7 +1469,7 @@ test "a call with a retry predicate is retried from Zig on retryable statuses th
     const resp = try conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null);
     defer testing.allocator.free(resp);
     try testing.expectEqualStrings(ScriptedService.success, resp);
-    try testing.expectEqual(@as(u32, 3), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 3), s.calls.load(.acquire));
 }
 
 test "a call with a retry predicate returns at once the failure the predicate stops on, and is not retried by the core" {
@@ -1480,7 +1481,7 @@ test "a call with a retry predicate returns at once the failure the predicate st
     var failure: ?RpcFailure = null;
     defer if (failure) |f| f.deinit(testing.allocator);
     try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = stopOnUnavailable }, &failure));
-    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
     try testing.expectEqual(@as(u32, 14), failure.?.status_code);
     try testing.expectEqualStrings("attempt 1", failure.?.message);
 }
@@ -1489,12 +1490,15 @@ test "a call with a retry predicate is not retried after a status the core does 
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     // DEADLINE_EXCEEDED and CANCELLED; a RESOURCE_EXHAUSTED of a response too large.
-    for ([_]u32{ 4, 1 }) |status| {
-        var s: ScriptedService = .{ .statuses = &.{ status, status } };
+    // Separate slots so a second iteration cannot overwrite `s` while the runtime is still live.
+    const cases = [_][2]u32{ .{ 4, 4 }, .{ 1, 1 } };
+    var services: [cases.len]ScriptedService = undefined;
+    for (&cases, &services) |*statuses, *s| {
+        s.* = .{ .statuses = statuses };
         const conn = try s.connect(rt, fast_retry);
         defer conn.deinit();
         try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null));
-        try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+        try testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
     }
     try testing.expect(!retryable(8, "grpc: received message larger than max (5000 vs. 4000)"));
     try testing.expect(retryable(8, "namespace rate limit exceeded"));
@@ -1510,7 +1514,7 @@ test "a call with a retry predicate stops at the policy's attempt limit and retu
     var failure: ?RpcFailure = null;
     defer if (failure) |f| f.deinit(testing.allocator);
     try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, &failure));
-    try testing.expectEqual(@as(u32, 3), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 3), s.calls.load(.acquire));
     try testing.expectEqualStrings("attempt 3", failure.?.message);
 }
 
@@ -1521,26 +1525,26 @@ test "a call with a retry predicate stops when the next wait would pass the poli
     const conn = try s.connect(rt, .{ .initial_interval_ms = 60_000, .randomization_factor = 0, .max_interval_ms = 60_000, .max_elapsed_time_ms = 1_000, .max_retries = 0 });
     defer conn.deinit();
     try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true, .no_retry_on = neverStop }, null));
-    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
 }
 
 test "a retry predicate is ignored without retry, and without one the core retries as before" {
     const rt = try Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
+    var s_no_retry: ScriptedService = .{ .statuses = &.{14} };
     {
-        var s: ScriptedService = .{ .statuses = &.{14} };
-        const conn = try s.connect(rt, fast_retry);
+        const conn = try s_no_retry.connect(rt, fast_retry);
         defer conn.deinit();
         try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .no_retry_on = neverStop }, null));
-        try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+        try testing.expectEqual(@as(u32, 1), s_no_retry.calls.load(.acquire));
     }
+    var s_core_retry: ScriptedService = .{ .statuses = &.{14} };
     {
-        var s: ScriptedService = .{ .statuses = &.{14} };
-        const conn = try s.connect(rt, fast_retry);
+        const conn = try s_core_retry.connect(rt, fast_retry);
         defer conn.deinit();
         const resp = try conn.call(testing.allocator, testing.io, .workflow, "ResetWorkflowExecution", "", .{ .retry = true }, null);
         testing.allocator.free(resp);
-        try testing.expectEqual(@as(u32, 2), s.calls.load(.monotonic));
+        try testing.expectEqual(@as(u32, 2), s_core_retry.calls.load(.acquire));
     }
 }
 
@@ -1558,7 +1562,7 @@ test "canceling the calling task stops a call with a retry predicate while it wa
     var task = try testing.io.concurrent(retriedCall, .{conn});
     try s.answered.wait(testing.io);
     try testing.expectError(error.Canceled, task.cancel(testing.io));
-    try testing.expectEqual(@as(u32, 1), s.calls.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
 }
 
 test "the wait before a retry grows by the multiplier up to the maximum, is jittered, and throttles RESOURCE_EXHAUSTED" {
