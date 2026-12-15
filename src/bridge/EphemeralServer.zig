@@ -1090,7 +1090,7 @@ fn probePorts() PortProbe {
         .failed => |probe| return probe,
     };
     defer _ = std.c.close(v6.fd);
-    var probe: PortProbe = undefined;
+    var probe: PortProbe = .{ .taken = 0 };
     for (0..max_port_picks) |i| {
         const first: u16 = if (builtin.is_test and i == 0) test_first_probe_port.swap(0, .monotonic) else 0;
         probe = probePort(&v4, &v6, first);

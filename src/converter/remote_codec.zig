@@ -559,7 +559,7 @@ fn send(request: *http.Client.Request, arena: Allocator, body: []const u8, out: 
         .compress => return .{ .status = status, .body_error = error.UnsupportedCompressionMethod },
     };
     var transfer_buffer: [64]u8 = undefined;
-    var decompress: http.Decompress = undefined;
+    var decompress: http.Decompress = .{ .none = request.reader.in };
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
     _ = reader.streamRemaining(out) catch |err| switch (err) {
         error.ReadFailed => {

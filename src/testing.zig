@@ -4095,8 +4095,7 @@ test "WorkflowEnvironment.fromClient runs a workflow on the test's own server an
     defer arena.deinit();
     const a = arena.allocator();
 
-    var first_id: []const u8 = undefined;
-    {
+    const first_id = first: {
         const env = try WorkflowEnvironment.fromClient(testing.allocator, testing.io, &client);
         defer env.deinit();
         try testing.expect(env.server == .existing);
@@ -4105,7 +4104,7 @@ test "WorkflowEnvironment.fromClient runs a workflow on the test's own server an
         try env.registerActivityAs(Fixtures.Greet, Fixtures.greetDouble);
         var run = try env.startWorkflow(Fixtures.Hello, .{}, .{"Temporal"});
         defer run.deinit();
-        first_id = try a.dupe(u8, run.id);
+        const id = try a.dupe(u8, run.id);
         try testing.expectEqualStrings("Hello from the test double!", try env.getResult(Fixtures.Hello, &run, a, null));
 
         // No time skipping: `now` is the wall clock and `sleep` a real sleep.
@@ -4114,7 +4113,8 @@ test "WorkflowEnvironment.fromClient runs a workflow on the test's own server an
         const after = try env.now();
         try testing.expect(before.durationTo(after).nanoseconds >= 20 * std.time.ns_per_ms);
         try testing.expect(before.durationTo(after).nanoseconds < std.time.ns_per_s * 60);
-    }
+        break :first id;
+    };
 
     // The environment is gone; the client and the server still answer, with its run on record.
     const description = try client.describeWorkflow(a, first_id, "");

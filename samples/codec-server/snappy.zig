@@ -100,8 +100,8 @@ pub fn decompress(arena: Allocator, src: []const u8, max_len: usize) DecompressE
     while (pos < src.len) {
         const tag = src[pos];
         pos += 1;
-        var len: usize = undefined;
-        var offset: usize = undefined;
+        var len: usize = 0;
+        var offset: usize = 0;
         switch (@as(u2, @truncate(tag))) {
             0 => {
                 len = tag >> 2;

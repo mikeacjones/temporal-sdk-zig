@@ -6298,7 +6298,7 @@ test "core log records still reach the client's logger after a worker on a missi
 /// An Io whose `concurrent` refuses every call, first making `failing` refuse every later
 /// allocation: a worker that runs out of threads and memory once its core workers exist.
 const NoThreadsNorMemory = struct {
-    var failing: *std.testing.FailingAllocator = undefined;
+    var failing: ?*std.testing.FailingAllocator = null;
     var vtable: Io.VTable = undefined;
 
     fn io(base: Io, f: *std.testing.FailingAllocator) Io {
@@ -6317,7 +6317,8 @@ const NoThreadsNorMemory = struct {
         start: *const fn (context: *const anyopaque, result: *anyopaque) void,
     ) Io.ConcurrentError!*Io.AnyFuture {
         _ = .{ userdata, result_len, result_alignment, context, context_alignment, start };
-        failing.fail_index = failing.alloc_index;
+        const f = failing.?;
+        f.fail_index = f.alloc_index;
         return error.ConcurrencyUnavailable;
     }
 };
@@ -6408,6 +6409,7 @@ test "pollCore leaves each failed poll's own message in the slot, or none, and l
     var w: Worker = undefined;
     w.gpa = testing.allocator;
     w.io = testing.io;
+    // zlinter-disable-next-line no_unsafe_undefined - Fake poll callbacks ignore the bridge handle.
     const core: bridge.Worker = undefined;
     var message: ?[]u8 = null;
     defer if (message) |m| testing.allocator.free(m);
@@ -6468,7 +6470,7 @@ const RefuseOnce = struct {
     /// An Io whose `concurrent` refuses every call, first arming `r`: a worker that can't
     /// start its poll loops, and whose next allocation after that is refused.
     const NoThreads = struct {
-        var refuse: *RefuseOnce = undefined;
+        var refuse: ?*RefuseOnce = null;
         var vtable: Io.VTable = undefined;
 
         fn io(base: Io, r: *RefuseOnce) Io {
@@ -6487,7 +6489,7 @@ const RefuseOnce = struct {
             start: *const fn (context: *const anyopaque, result: *anyopaque) void,
         ) Io.ConcurrentError!*Io.AnyFuture {
             _ = .{ userdata, result_len, result_alignment, context, context_alignment, start };
-            refuse.armed.store(true, .release);
+            refuse.?.armed.store(true, .release);
             return error.ConcurrencyUnavailable;
         }
     };
@@ -9765,8 +9767,8 @@ const DeadlockTest = struct {
         var vtable: Io.VTable = undefined;
         var waits: std.atomic.Value(u32) = .init(0);
         var stall: Io.Duration = .zero;
-        var switches: *std.atomic.Value(u64) = undefined;
-        var returned: *Io.Event = undefined;
+        var switches: ?*std.atomic.Value(u64) = null;
+        var returned: ?*Io.Event = null;
         var yields: bool = false;
 
         fn io(base: Io, options: struct { stall: Io.Duration, switches: *std.atomic.Value(u64), returned: *Io.Event, yields: bool }) Io {
@@ -9785,9 +9787,9 @@ const DeadlockTest = struct {
             if (timeout != .none) switch (waits.fetchAdd(1, .acq_rel)) {
                 0 => try inner.sleep(stall, .awake),
                 1 => if (yields) {
-                    _ = switches.fetchAdd(1, .release);
+                    _ = switches.?.fetchAdd(1, .release);
                 },
-                2 => if (yields) returned.set(inner),
+                2 => if (yields) returned.?.set(inner),
                 else => {},
             };
             return inner.vtable.futexWait(userdata, ptr, expected, timeout);

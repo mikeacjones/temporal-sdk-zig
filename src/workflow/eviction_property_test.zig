@@ -818,7 +818,7 @@ fn dumpOps(w: *std.Io.Writer, ops: []const Op, indent: usize) std.Io.Writer.Erro
 // ---------------------------------------------------------------- interpreter
 
 /// The program the next run interprets, set by `runCase` before `Instance.create`.
-var current: *const Program = undefined;
+var current: ?*const Program = null;
 /// An error the interpreter could not pass on as a workflow result (from a helper or handler,
 /// a start the run refused, or a handler registration); `runCase` fails the case with it.
 var fault: ?anyerror = null;
@@ -910,18 +910,19 @@ const Interp = struct {
     const select_capacity = 5 + max_added;
 
     fn run(ctx: *workflow.Context) ![]const u8 {
+        const program = current.?;
         const a = ctx.allocator();
         const env = try a.create(Env);
         env.* = .{ .ctx = ctx, .io = ctx.io(), .own = undefined, .shared = undefined };
-        env.own.init(current.queue_capacity);
+        env.own.init(program.queue_capacity);
         var stack_prims: Prims = undefined;
-        switch (current.shared) {
+        switch (program.shared) {
             .arena => {
                 env.shared = try a.create(Prims);
-                env.shared.init(current.queue_capacity);
+                env.shared.init(program.queue_capacity);
             },
             .root_stack => {
-                stack_prims.init(current.queue_capacity);
+                stack_prims.init(program.queue_capacity);
                 env.shared = &stack_prims;
             },
         }
@@ -929,25 +930,25 @@ const Interp = struct {
         // on; overwriting them makes an SDK that runs a waiter on from this frame fail the
         // same way on every platform. Declared before any handler is registered, so it runs on
         // every return path.
-        defer if (current.shared == .root_stack and !current.join) stack_prims.spoil(current.queue_capacity);
+        defer if (program.shared == .root_stack and !program.join) stack_prims.spoil(program.queue_capacity);
         // With the join, the root never returns while a handler can still touch the shared
         // set on its stack: on every path, error.Canceled included, it waits here for the
         // handlers to end. Declared before any handler is registered. Without it, a handler
         // may stay blocked on a primitive in this returned frame (bead temporal-sdk-zig-r2m,
         // closed as fixed by #589): eviction must park such a waiter, and the coroutines
         // waiting for it (bead temporal-sdk-zig-cfy's shapes), rather than resume them.
-        defer if (current.shared == .root_stack and current.join) env.joinHandlers();
+        defer if (program.shared == .root_stack and program.join) env.joinHandlers();
         inline for (signals, 0..) |Signal, i| {
-            if (i < current.handlers.len) {
+            if (i < program.handlers.len) {
                 const state = try a.create(HandlerState);
-                state.* = .{ .env = env, .body = current.handlers[i] };
+                state.* = .{ .env = env, .body = program.handlers[i] };
                 ctx.setSignalHandler(Signal, state, handle) catch |err| {
                     fault = err;
                     return err;
                 };
             }
         }
-        _ = runOps(env, current.root.ops) catch |err| {
+        _ = runOps(env, program.root.ops) catch |err| {
             if (err != error.Canceled) fault = err;
             return err;
         };
