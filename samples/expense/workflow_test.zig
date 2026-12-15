@@ -72,9 +72,7 @@ test "the expense system completes the waiting activity with the decision" {
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
-    defer serving.cancel(io) catch {
-        // best-effort server shutdown
-    };
+    defer serving.cancel(io) catch {};
 
     var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
     try env.registerWorkflow(expense.SampleExpenseWorkflow);
@@ -178,9 +176,7 @@ test "creating an expense again from the same workflow succeeds, as a retry afte
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
-    defer serving.cancel(io) catch {
-        // best-effort server shutdown
-    };
+    defer serving.cancel(io) catch {};
     var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
 
     var activity_env: temporal.testing.ActivityEnvironment = .init(io);
@@ -213,9 +209,7 @@ test "the activities percent-encode the expense ID in their requests" {
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
-    defer serving.cancel(io) catch {
-        // best-effort server shutdown
-    };
+    defer serving.cancel(io) catch {};
     var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
 
     const id = "a<b\"c&d e#f+g";
