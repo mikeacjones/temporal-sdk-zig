@@ -349,7 +349,7 @@ fn bridgeConnectionOptions(url: []const u8, identity: []const u8, options: Conne
     inline for (.{ "client_name", "client_version" }) |field| {
         const v = @field(options, field);
         if (v.len == 0) return rejection.reject("Options." ++ field ++ " is empty", .{});
-        for (v) |ch| if (ch != '\t' and (ch < ' ' or ch > '~'))
+        if (invalidAsciiHeaderByte(v)) |ch|
             return rejection.reject("Options." ++ field ++ " \"{s}\" has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ v, ch });
     }
     return .{
@@ -4474,6 +4474,7 @@ pub const CloudOperationsClient = struct {
         /// host:port of the Temporal Cloud Operations API endpoint.
         host_port: []const u8 = default_host_port,
         /// Temporal Cloud API key, sent as `authorization: Bearer <api_key>`.
+        /// Must contain only visible ASCII, space, or tab.
         api_key: []const u8 = "",
         /// Value of the `temporal-cloud-api-version` gRPC header sent with every call. Empty
         /// omits the header. Overridden when `headers` already specifies
@@ -4532,6 +4533,19 @@ pub const CloudOperationsClient = struct {
     }
 
     fn create(gpa: Allocator, io: Io, options: CloudOperationsClient.Options, comptime attempt: Attempt) InitError!CloudOperationsClient {
+        const what = switch (attempt) {
+            .connect => "connecting to",
+            else => "creating a client for",
+        };
+        const sdk_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
+        if (invalidAsciiHeaderByte(options.version)) |ch| {
+            sdk_log.print(.err, what ++ " {f} failed: Options.version has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ log_mod.escaped(options.host_port), ch });
+            return error.InvalidOptions;
+        }
+        if (invalidAsciiHeaderByte(options.api_key)) |ch| {
+            sdk_log.print(.err, what ++ " {f} failed: Options.api_key has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ log_mod.escaped(options.host_port), ch });
+            return error.InvalidOptions;
+        }
         const header_version = lastVersionHeader(options.headers);
         const merged = if (header_version == null and options.version.len > 0)
             try prependVersionHeader(gpa, options.version, options.headers)
@@ -4598,9 +4612,13 @@ pub const CloudOperationsClient = struct {
     }
 
     /// Replaces the API key sent with every call from now on, connected or not; empty sends
-    /// none. Returns `error.InvalidOptions` (logged) for a key that is not valid UTF-8,
-    /// leaving the key unchanged. Thread-safe.
+    /// none. Returns `error.InvalidOptions` (logged) for a key containing bytes other than
+    /// visible ASCII, space, or tab, leaving the key unchanged. Thread-safe.
     pub fn updateApiKey(c: *CloudOperationsClient, api_key: []const u8) error{ OutOfMemory, InvalidOptions }!void {
+        if (invalidAsciiHeaderByte(api_key)) |ch| {
+            c.client.sdkLog().print(.warn, "updating the client's API key failed: the key has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ch});
+            return error.InvalidOptions;
+        }
         return c.client.updateApiKey(api_key);
     }
 
@@ -9318,12 +9336,19 @@ fn headerRejection(h: bridge.bytes.MetadataEntry, rejection: *Rejection) error{I
     return asciiHeaderRejection(h, rejection);
 }
 
+/// Returns the first byte of `value` that tonic's ASCII metadata value parser rejects
+/// (anything other than visible ASCII, space, or tab), or null when every byte is valid.
+fn invalidAsciiHeaderByte(value: []const u8) ?u8 {
+    for (value) |ch| if (ch != '\t' and (ch < ' ' or ch > '~')) return ch;
+    return null;
+}
+
 /// Rejects what isn't a gRPC ASCII header (`RpcOptions.metadata`): a name ending in "-bin"
 /// included. Fills `rejection`.
 fn asciiHeaderRejection(h: bridge.bytes.MetadataEntry, rejection: *Rejection) error{InvalidOptions}!void {
     if (isBinaryHeader(h.key) or !isHeaderName(h.key))
         return rejection.reject("\"{s}\" is not a valid header name (letters, digits and {s}, not ending in -bin)", .{ h.key, header_name_symbols });
-    for (h.value) |ch| if (ch != '\t' and (ch < ' ' or ch > '~'))
+    if (invalidAsciiHeaderByte(h.value)) |ch|
         return rejection.reject("the value of header {s} has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ h.key, ch });
 }
 
