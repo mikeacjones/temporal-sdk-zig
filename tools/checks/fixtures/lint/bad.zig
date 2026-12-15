@@ -10,3 +10,5 @@ pub fn hasValue() bool {
 pub fn fail() void {
     @panic("bad");
 }
+
+pub fn inferredError() !void {}

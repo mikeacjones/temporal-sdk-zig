@@ -21,7 +21,7 @@ const Candidate = struct {
     }
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     run(init) catch |err| {
         std.debug.print("dupes: report failed: {t}\n", .{err});
         std.process.exit(1);

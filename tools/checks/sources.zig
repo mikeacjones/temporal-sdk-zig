@@ -6,10 +6,12 @@ pub const default_roots = [_][]const u8{ "src", "tools", "examples", "samples", 
 /// Left out of every scan. An entry ending in '/' is a directory, any other a file.
 pub const excluded = [_][]const u8{ "src/proto/", "src/proto.zig", "samples/dispatch.zig", "tools/checks/fixtures/", "tools/test_runner/main.zig" };
 
+pub const CollectError = std.mem.Allocator.Error || Dir.OpenError || Dir.StatFileError || Dir.Iterator.Error || error{ InvalidRelativePath, NotFileOrDirectory };
+
 /// Returns the Zig files under paths (relative to root), or default_roots if empty.
 /// The result uses '/' separators, is sorted by byte value, and contains no duplicates.
 /// On error, failed.* names the path that could not be read.
-pub fn collect(io: std.Io, arena: std.mem.Allocator, root: Dir, paths: []const []const u8, failed: *[]const u8) ![]const []const u8 {
+pub fn collect(io: std.Io, arena: std.mem.Allocator, root: Dir, paths: []const []const u8, failed: *[]const u8) CollectError![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     for (if (paths.len == 0) &default_roots else paths) |path| {
         failed.* = path;
@@ -55,7 +57,7 @@ fn isExcluded(path: []const u8) bool {
     return false;
 }
 
-fn collectDir(io: std.Io, arena: std.mem.Allocator, root: Dir, path: []const u8, failed: *[]const u8, files: *std.ArrayList([]const u8)) !void {
+fn collectDir(io: std.Io, arena: std.mem.Allocator, root: Dir, path: []const u8, failed: *[]const u8, files: *std.ArrayList([]const u8)) CollectError!void {
     failed.* = path;
     const dir = try root.openDir(io, path, .{ .iterate = true });
     defer dir.close(io);

@@ -172,7 +172,7 @@ const Armed = struct {
 /// The only state shared with the watchdog thread; null while no case runs.
 var armed: std.atomic.Value(?*const Armed) = .init(null);
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init: std.process.Init) anyerror!u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

@@ -43,7 +43,7 @@ const TestBody = struct {
     }
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const arena = init.arena.allocator();
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.skip();

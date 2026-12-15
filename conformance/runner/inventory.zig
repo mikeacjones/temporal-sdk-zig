@@ -9,7 +9,9 @@ pub const Inventory = struct {
     readme_only_directories: usize,
 };
 
-pub fn scan(arena: Allocator, io: Io, features_dir: Io.Dir) !Inventory {
+pub const ScanError = Allocator.Error || Io.Dir.OpenError || Io.Dir.Iterator.Error;
+
+pub fn scan(arena: Allocator, io: Io, features_dir: Io.Dir) ScanError!Inventory {
     var features: std.ArrayList([]const u8) = .empty;
     var readme_only: usize = 0;
     try scanDirectory(arena, io, features_dir, "", &features, &readme_only);
@@ -28,7 +30,7 @@ fn scanDirectory(
     path: []const u8,
     features: *std.ArrayList([]const u8),
     readme_only: *usize,
-) !void {
+) ScanError!void {
     var entries: usize = 0;
     var has_readme = false;
     var has_feature = false;

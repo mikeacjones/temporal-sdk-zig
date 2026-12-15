@@ -901,6 +901,7 @@ const Cart = struct {
         };
     };
 
+    // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
     pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
         return protobuf.json.decode(@This(), input, options, allocator);
     }
@@ -908,6 +909,7 @@ const Cart = struct {
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return protobuf.json.parse(@This(), allocator, source, options);
     }
+    // zlinter-enable no_inferred_error_unions
 };
 
 test "a message with fields named items and capacity decodes" {
@@ -943,6 +945,7 @@ const Envelope = struct {
             .value = protobuf.fd(2, .{ .scalar = .bytes }),
         };
 
+        // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
         pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
             return protobuf.json.decode(@This(), input, options, allocator);
         }
@@ -950,8 +953,10 @@ const Envelope = struct {
         pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
             return protobuf.json.parse(@This(), allocator, source, options);
         }
+        // zlinter-enable no_inferred_error_unions
     };
 
+    // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
     pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
         return protobuf.json.decode(@This(), input, options, allocator);
     }
@@ -959,6 +964,7 @@ const Envelope = struct {
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return protobuf.json.parse(@This(), allocator, source, options);
     }
+    // zlinter-enable no_inferred_error_unions
 };
 
 test "a message with fields named key and value decodes its bytes once" {
@@ -1002,6 +1008,7 @@ const Vault = struct {
         };
     };
 
+    // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
     pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
         return protobuf.json.decode(@This(), input, options, allocator);
     }
@@ -1009,6 +1016,7 @@ const Vault = struct {
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return protobuf.json.parse(@This(), allocator, source, options);
     }
+    // zlinter-enable no_inferred_error_unions
 };
 
 test "bytes are decoded once wherever a message with key and value fields sits" {
@@ -1231,6 +1239,7 @@ const Kinds = struct {
         };
     };
 
+    // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
     pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
         return protobuf.json.decode(@This(), input, options, allocator);
     }
@@ -1238,6 +1247,7 @@ const Kinds = struct {
     pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return protobuf.json.parse(@This(), allocator, source, options);
     }
+    // zlinter-enable no_inferred_error_unions
 };
 
 test "encode writes every kind of field exactly as zig-protobuf's encoder does" {

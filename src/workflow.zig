@@ -3596,6 +3596,7 @@ const StructDefTests = struct {
         pub const updates = .{ .reset = .{ Reset, .checkReset } };
         pub const not_a_handler = 42;
 
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(c: *Counter, ctx: *Context, start: i64, label: []const u8) !i64 {
             _ = ctx;
             _ = label;
@@ -3652,6 +3653,7 @@ test "a struct Def's compile errors name the workflow and what to write" {
         fn f(_: u8) !void {}
     }.f), &.{ "workflow \"W\"", "*temporal.workflow.Context as its first parameter" });
 
+    // zlinter-disable no_inferred_error_unions - test workflow structs exercising inferred user signatures
     // Fields need defaults.
     const NoDefault = struct {
         value: i64,
@@ -3730,6 +3732,7 @@ test "a struct Def's compile errors name the workflow and what to write" {
         pub const init: @This() = .{};
         pub fn run(_: *@This(), _: *Context) !void {}
     }), &.{".init must be"});
+    // zlinter-enable no_inferred_error_unions
 }
 
 test "a struct Def's handler declaration errors name the workflow, the entry, and the signature" {
@@ -3740,6 +3743,7 @@ test "a struct Def's handler declaration errors name the workflow, the entry, an
                 pub const signals = if (@hasDecl(decls, "signals")) decls.signals else .{};
                 pub const queries = if (@hasDecl(decls, "queries")) decls.queries else .{};
                 pub const updates = if (@hasDecl(decls, "updates")) decls.updates else .{};
+                // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
                 pub fn run(_: *@This(), _: *Context) !void {}
                 pub fn add(_: *@This(), _: i64) void {}
                 pub fn wrongAdd(_: *@This(), _: []const u8) void {}
@@ -3857,6 +3861,7 @@ test "a query handler for __enhanced_stack_trace or __temporal_workflow_metadata
     try std.testing.expect(comptime reservedQueryError("__temporal_workflow_stream_offset") == null);
 
     // A struct workflow's `queries` entry, plain or with options.
+    // zlinter-disable no_inferred_error_unions - test workflow structs exercising inferred user signatures
     const W = struct {
         pub const queries = .{ .meta = .{ WorkflowMetadataQuery, .{ .description = "mine" } } };
         pub fn run(_: *@This(), _: *Context) !void {}
@@ -3872,6 +3877,7 @@ test "a query handler for __enhanced_stack_trace or __temporal_workflow_metadata
             return .{};
         }
     };
+    // zlinter-enable no_inferred_error_unions
     try T.expectMessage(comptime defError("W", Trace), &.{"queries.trace: query type \"__enhanced_stack_trace\" is reserved"});
 }
 

@@ -827,7 +827,7 @@ pub const Options = struct {
 
 /// Creates the instance for a run. `entry` is the registered workflow named by the run's
 /// InitializeWorkflow job.
-pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) !*Instance {
+pub fn create(gpa: Allocator, entry: workflow.Registered, options: Options) error{OutOfMemory}!*Instance {
     const inst = try gpa.create(Instance);
     errdefer gpa.destroy(inst);
     inst.* = .{
@@ -1110,7 +1110,7 @@ fn markEmitted(inst: *Instance, tag: CommandTag, seq: u32, names: []const []cons
 /// The core sends queries in an activation of their own, after any jobs that change state. A
 /// query-only activation just answers: coroutines don't run, so it emits no other command and
 /// leaves workflow time and state as they were.
-pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: Allocator) !done_pb.WorkflowActivationCompletion {
+pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: Allocator) anyerror!done_pb.WorkflowActivationCompletion {
     inst.activations += 1;
     const query_only = act.jobs.items.len > 0 and for (act.jobs.items) |job| {
         const v = job.variant orelse break false;

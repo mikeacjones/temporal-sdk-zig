@@ -1244,7 +1244,7 @@ pub const Time = struct {
     }
 
     /// Writes `t` as a JSON string, clamped to the years 0000 to 9999 as `format` does.
-    pub fn jsonStringify(t: Time, jws: anytype) !void {
+    pub fn jsonStringify(t: Time, jws: anytype) @TypeOf(jws.*).Error!void {
         var buf: [max_len]u8 = undefined;
         try jws.write(t.format(&buf));
     }
@@ -2475,6 +2475,7 @@ test "a json/protobuf message whose submessage has only key and value fields rou
                 return protobuf.deinit(allocator, self);
             }
 
+            // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
             pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
                 return protobuf.json.decode(@This(), input, options, allocator);
             }
@@ -2486,6 +2487,7 @@ test "a json/protobuf message whose submessage has only key and value fields rou
             pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
                 return protobuf.json.parse(@This(), allocator, source, options);
             }
+            // zlinter-enable no_inferred_error_unions
         };
 
         pub fn encode(self: @This(), writer: *std.Io.Writer, allocator: Allocator) (std.Io.Writer.Error || Allocator.Error)!void {
@@ -2500,6 +2502,7 @@ test "a json/protobuf message whose submessage has only key and value fields rou
             return protobuf.deinit(allocator, self);
         }
 
+        // zlinter-disable no_inferred_error_unions - test protobuf message stub mirroring protoc-gen-zig
         pub fn jsonDecode(input: []const u8, options: std.json.ParseOptions, allocator: Allocator) !std.json.Parsed(@This()) {
             return protobuf.json.decode(@This(), input, options, allocator);
         }
@@ -2511,6 +2514,7 @@ test "a json/protobuf message whose submessage has only key and value fields rou
         pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
             return protobuf.json.parse(@This(), allocator, source, options);
         }
+        // zlinter-enable no_inferred_error_unions
     };
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

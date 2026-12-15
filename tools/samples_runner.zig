@@ -227,7 +227,7 @@ const Outcome = union(Status) {
 
 const stop_grace_seconds = 20;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();

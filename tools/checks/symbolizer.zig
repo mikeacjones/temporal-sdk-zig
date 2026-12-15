@@ -25,7 +25,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     var symbolizer: Symbolizer = .init(init.gpa, init.io);
     defer symbolizer.deinit();
     // A request carries a path of up to PATH_MAX (4096) bytes.
@@ -136,7 +136,7 @@ pub const Symbolizer = struct {
     }
 
     /// Writes the answer to one request line.
-    pub fn answer(s: *Symbolizer, line: []const u8, w: *Io.Writer) !void {
+    pub fn answer(s: *Symbolizer, line: []const u8, w: *Io.Writer) (error{OutOfMemory} || Io.Writer.Error)!void {
         _ = s.scratch.reset(.retain_capacity);
         const request = Request.parse(line) orelse return w.writeAll("??\n??:0:0\n\n");
         const found = try s.lookup(request.module, request.arch, request.offset);

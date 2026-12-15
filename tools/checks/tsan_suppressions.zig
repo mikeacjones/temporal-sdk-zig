@@ -22,7 +22,7 @@ const Allocator = std.mem.Allocator;
 
 const usage_text = "usage: tsan-suppressions render [--called-from-lib <lib>] <file.zon> | exec [--symbolizer <path>] <suppressions file> <program> [args...]\n";
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) usage();

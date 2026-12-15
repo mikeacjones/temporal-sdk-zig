@@ -701,6 +701,47 @@ pub const WorkflowEnvironment = struct {
         return env.worker.registerNexusServiceWith(Handler, receiver);
     }
 
+    /// What `executeWorkflow`, `executeWorkflowWithOptions` and `executeWorkflowByName`
+    /// return: `StartWorkflowError` from starting the worker or workflow, or `GetResultError`
+    /// from waiting for and replaying the run.
+    pub const ExecuteWorkflowError = StartWorkflowError || GetResultError;
+
+    /// What `startWorkflow`, `startWorkflowByName` and `signalWithStartWorkflow` return:
+    /// `StartWorkerError` from starting the environment's worker, `client.StartError` from
+    /// starting the workflow, or `error.TimeLockLost`.
+    pub const StartWorkflowError = StartWorkerError || client_mod.StartError || error{TimeLockLost};
+
+    /// What `signalWorkflow` returns: `client.SignalError` or `error.TimeLockLost`.
+    pub const SignalWorkflowError = client_mod.SignalError || error{TimeLockLost};
+
+    /// What `queryWorkflow` returns: `StartWorkerError`, `client.QueryError`, or
+    /// `error.TimeLockLost`.
+    pub const QueryWorkflowError = StartWorkerError || client_mod.QueryError || error{TimeLockLost};
+
+    /// What `updateWorkflow` returns: `StartWorkerError`, `client.UpdateError`,
+    /// `client.UpdateResultError`, or `error.TimeLockLost`.
+    pub const UpdateWorkflowError = StartWorkerError || client_mod.UpdateError || client_mod.UpdateResultError || error{TimeLockLost};
+
+    /// What `updateWithStartWorkflow` returns: `StartWorkerError`,
+    /// `client.UpdateWithStartError`, or `error.TimeLockLost`.
+    pub const UpdateWithStartWorkflowError = StartWorkerError || client_mod.UpdateWithStartError || error{TimeLockLost};
+
+    /// What `startWorker` returns: `Worker.RunError` when the worker fails to start, or
+    /// `error.Canceled` / `error.WorkerFailedToStart` while waiting for it to poll.
+    pub const StartWorkerError = worker_mod.Worker.RunError || error{ Canceled, WorkerFailedToStart };
+
+    /// What `getResult`, `getResultWithOptions`, `getResultByName` and
+    /// `getResultByNameWithOptions` return: `client.ResultError`, `client.DescribeError`,
+    /// `client.HistoryError`, `WorkflowReplayer.ReplayError`, or `error.TimeLockLost`.
+    pub const GetResultError = client_mod.ResultError || client_mod.DescribeError || client_mod.HistoryError || WorkflowReplayer.ReplayError || error{TimeLockLost};
+
+    /// What `sleep` and `now` return.
+    pub const TimeError = error{ OutOfMemory, Canceled, RpcFailed, InvalidResponse, TimeLockLost };
+
+    /// What `replayRun` returns: `client.HistoryError` from fetching the history, or
+    /// `WorkflowReplayer.ReplayError` from replaying it.
+    pub const ReplayRunError = client_mod.HistoryError || WorkflowReplayer.ReplayError;
+
     /// Runs a workflow to completion on the environment's worker and returns its result,
     /// allocated from `arena`. On `error.WorkflowFailed`, `failure` (if given) receives the
     /// workflow's failure.
@@ -714,7 +755,7 @@ pub const WorkflowEnvironment = struct {
         args: Workflow.Args,
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Workflow.Result {
+    ) ExecuteWorkflowError!Workflow.Result {
         return env.executeWorkflowWithOptions(Workflow, .{}, args, arena, failure);
     }
 
@@ -727,7 +768,7 @@ pub const WorkflowEnvironment = struct {
         args: Workflow.Args,
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Workflow.Result {
+    ) ExecuteWorkflowError!Workflow.Result {
         var run = try env.startWorkflow(Workflow, options, args);
         defer run.deinit();
         return env.getResult(Workflow, &run, arena, failure);
@@ -742,7 +783,7 @@ pub const WorkflowEnvironment = struct {
         comptime Workflow: type,
         options: client_mod.StartWorkflowOptions,
         args: Workflow.Args,
-    ) !client_mod.WorkflowRun(Workflow.Result) {
+    ) StartWorkflowError!client_mod.WorkflowRun(Workflow.Result) {
         try env.checkTimeLock();
         try env.startWorker();
         var generated_id: ?[]u8 = null;
@@ -761,7 +802,7 @@ pub const WorkflowEnvironment = struct {
         args: anytype,
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Result {
+    ) ExecuteWorkflowError!Result {
         var run = try env.startWorkflowByName(Result, workflow_type, options, args);
         defer run.deinit();
         return env.getResultByName(Result, &run, arena, failure);
@@ -775,7 +816,7 @@ pub const WorkflowEnvironment = struct {
         workflow_type: []const u8,
         options: client_mod.StartWorkflowOptions,
         args: anytype,
-    ) !client_mod.WorkflowRun(Result) {
+    ) StartWorkflowError!client_mod.WorkflowRun(Result) {
         try env.checkTimeLock();
         try env.startWorker();
         var generated_id: ?[]u8 = null;
@@ -785,7 +826,7 @@ pub const WorkflowEnvironment = struct {
 
     /// Sends `Signal` with `args` to the latest run of `workflow_id`. Returns once the server
     /// has recorded the signal; time stays locked on the time-skipping server.
-    pub fn signalWorkflow(env: *WorkflowEnvironment, comptime Signal: type, workflow_id: []const u8, args: Signal.Args) !void {
+    pub fn signalWorkflow(env: *WorkflowEnvironment, comptime Signal: type, workflow_id: []const u8, args: Signal.Args) SignalWorkflowError!void {
         try env.checkTimeLock();
         return env.client.signalWorkflow(Signal, workflow_id, "", args);
     }
@@ -794,7 +835,7 @@ pub const WorkflowEnvironment = struct {
     /// needed, so it can answer) and returns the result, allocated from `arena`. Time stays
     /// locked on the time-skipping server, so a workflow in the middle of a timer answers
     /// without the timer firing.
-    pub fn queryWorkflow(env: *WorkflowEnvironment, comptime Query: type, arena: Allocator, workflow_id: []const u8, args: Query.Args) !Query.Result {
+    pub fn queryWorkflow(env: *WorkflowEnvironment, comptime Query: type, arena: Allocator, workflow_id: []const u8, args: Query.Args) QueryWorkflowError!Query.Result {
         try env.checkTimeLock();
         try env.startWorker();
         return env.client.queryWorkflow(Query, arena, workflow_id, "", args);
@@ -818,7 +859,7 @@ pub const WorkflowEnvironment = struct {
         workflow_id: []const u8,
         args: Update.Args,
         failure: ?*?failure_mod.Failure,
-    ) !Update.Result {
+    ) UpdateWorkflowError!Update.Result {
         try env.checkTimeLock();
         try env.startWorker();
         var handle = try env.client.updateWorkflow(Update, workflow_id, "", args, .{});
@@ -842,7 +883,7 @@ pub const WorkflowEnvironment = struct {
         args: Workflow.Args,
         comptime Signal: type,
         signal_args: Signal.Args,
-    ) !client_mod.WorkflowRun(Workflow.Result) {
+    ) StartWorkflowError!client_mod.WorkflowRun(Workflow.Result) {
         try env.checkTimeLock();
         try env.startWorker();
         var generated_id: ?[]u8 = null;
@@ -865,7 +906,7 @@ pub const WorkflowEnvironment = struct {
         comptime Update: type,
         update_args: Update.Args,
         update_options: client_mod.UpdateOptions,
-    ) !client_mod.WorkflowUpdateHandle(Update.Result) {
+    ) UpdateWithStartWorkflowError!client_mod.WorkflowUpdateHandle(Update.Result) {
         try env.checkTimeLock();
         try env.startWorker();
         var generated_id: ?[]u8 = null;
@@ -887,7 +928,7 @@ pub const WorkflowEnvironment = struct {
     /// then register and call it again. A worker that fails to start returns its error here.
     /// It does not touch the time-skipping server's time lock. Not thread-safe, like the rest
     /// of the environment; the worker is owned by the environment and stopped in `deinit`.
-    pub fn startWorker(env: *WorkflowEnvironment) !void {
+    pub fn startWorker(env: *WorkflowEnvironment) StartWorkerError!void {
         if (env.running != null) return;
         env.running = try env.worker.runInBackground();
         env.worker.waitUntilRunning() catch |err| switch (err) {
@@ -969,7 +1010,7 @@ pub const WorkflowEnvironment = struct {
         run: *client_mod.WorkflowRun(Workflow.Result),
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Workflow.Result {
+    ) GetResultError!Workflow.Result {
         return env.getResultByNameWithOptions(Workflow.Result, run, .{}, arena, failure);
     }
 
@@ -991,7 +1032,7 @@ pub const WorkflowEnvironment = struct {
         options: client_mod.WorkflowRun(Workflow.Result).GetOptions,
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Workflow.Result {
+    ) GetResultError!Workflow.Result {
         return env.getResultByNameWithOptions(Workflow.Result, run, options, arena, failure);
     }
 
@@ -1003,7 +1044,7 @@ pub const WorkflowEnvironment = struct {
         run: *client_mod.WorkflowRun(Result),
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Result {
+    ) GetResultError!Result {
         return env.getResultByNameWithOptions(Result, run, .{}, arena, failure);
     }
 
@@ -1016,7 +1057,7 @@ pub const WorkflowEnvironment = struct {
         options: client_mod.WorkflowRun(Result).GetOptions,
         arena: Allocator,
         failure: ?*?failure_mod.Failure,
-    ) !Result {
+    ) GetResultError!Result {
         try env.checkTimeLock();
         // The wait, the outcome and the replay must all be of one run. An empty run ID names
         // whichever run is latest at each call, which a continue-as-new, retry or cron run
@@ -1287,7 +1328,7 @@ pub const WorkflowEnvironment = struct {
     /// once its clock passes 9999-12-31T23:59:59.999999999Z, the last time protobuf can
     /// carry, and its clock goes on at wall-clock speed after a skip, so the environment
     /// stays usable for a day of real time after such a skip.
-    pub fn sleep(env: *WorkflowEnvironment, duration: Io.Duration) !void {
+    pub fn sleep(env: *WorkflowEnvironment, duration: Io.Duration) TimeError!void {
         try env.checkTimeLock();
         switch (env.server) {
             .dev, .existing => try env.io.sleep(duration, .awake),
@@ -1321,7 +1362,7 @@ pub const WorkflowEnvironment = struct {
     /// run's close time plus the real time the read took when the environment's worker closed
     /// the run; in the cases `getResult` lists it is only no earlier than the close, since
     /// time may skip on to a pending timer first, even a canceled one of the closed run itself.
-    pub fn now(env: *WorkflowEnvironment) !Io.Timestamp {
+    pub fn now(env: *WorkflowEnvironment) TimeError!Io.Timestamp {
         try env.checkTimeLock();
         switch (env.server) {
             .dev, .existing => return Io.Timestamp.now(env.io, .real),
@@ -1371,7 +1412,7 @@ pub const WorkflowEnvironment = struct {
     }
 
     /// Replays a run's history (fetched from the server) against the registered workflows.
-    pub fn replayRun(env: *WorkflowEnvironment, workflow_id: []const u8, run_id: []const u8) !void {
+    pub fn replayRun(env: *WorkflowEnvironment, workflow_id: []const u8, run_id: []const u8) ReplayRunError!void {
         var scratch: std.heap.ArenaAllocator = .init(env.gpa);
         defer scratch.deinit();
         return env.replayHistoryOf(workflow_id, try env.client.fetchHistory(scratch.allocator(), workflow_id, run_id), null);
@@ -1466,8 +1507,26 @@ pub const ActivityEnvironment = struct {
         return env;
     }
 
+    /// The error set of `executeActivity` and `executeActivityWith` for `Activity`:
+    /// `error.OutOfMemory` from environment setup merged with the activity's own error set.
+    pub fn ExecuteActivityError(comptime Activity: type) type {
+        const Ret = @typeInfo(@TypeOf(Activity.call)).@"fn".return_type.?;
+        const CallError = switch (@typeInfo(Ret)) {
+            .error_union => |eu| eu.error_set,
+            else => error{},
+        };
+        return error{OutOfMemory} || CallError;
+    }
+
+    /// The error set of `executeDynamicActivity` and `executeDynamicActivityWith` for
+    /// `Dynamic`: `error.OutOfMemory` from environment setup and argument encoding merged
+    /// with the activity's own error set.
+    pub fn ExecuteDynamicActivityError(comptime Dynamic: type) type {
+        return ExecuteActivityError(Dynamic);
+    }
+
     /// Calls the activity's function with `args`. The result is allocated from `arena`.
-    pub fn executeActivity(env: *ActivityEnvironment, comptime Activity: type, args: Activity.Args, arena: Allocator) !Activity.Result {
+    pub fn executeActivity(env: *ActivityEnvironment, comptime Activity: type, args: Activity.Args, arena: Allocator) ExecuteActivityError(Activity)!Activity.Result {
         return env.executeActivityWith(Activity, null, args, arena);
     }
 
@@ -1479,7 +1538,7 @@ pub const ActivityEnvironment = struct {
     /// (extracting the propagated values from `header`, the `ctx.propagated()` map, encoding a
     /// dynamic activity's arguments) and every allocation through `ctx.allocator()` reach
     /// `arena` with cancels blocked, as under a worker.
-    pub fn executeActivityWith(env: *ActivityEnvironment, comptime Activity: type, receiver: ?*Activity.Receiver, args: Activity.Args, arena: Allocator) !Activity.Result {
+    pub fn executeActivityWith(env: *ActivityEnvironment, comptime Activity: type, receiver: ?*Activity.Receiver, args: Activity.Args, arena: Allocator) ExecuteActivityError(Activity)!Activity.Result {
         const Typed = struct {
             const Args = Activity.Args;
             const call = Activity.call;
@@ -1496,13 +1555,13 @@ pub const ActivityEnvironment = struct {
     /// context `ctx.converterContext()` returns. The result is allocated from `arena`. Running
     /// out of memory while encoding returns `error.OutOfMemory` before the activity runs;
     /// otherwise it runs as `executeActivityWith` runs an activity.
-    pub fn executeDynamicActivity(env: *ActivityEnvironment, comptime Dynamic: type, activity_type: []const u8, args: anytype, arena: Allocator) !Dynamic.Result {
+    pub fn executeDynamicActivity(env: *ActivityEnvironment, comptime Dynamic: type, activity_type: []const u8, args: anytype, arena: Allocator) ExecuteDynamicActivityError(Dynamic)!Dynamic.Result {
         return env.executeDynamicActivityWith(Dynamic, null, activity_type, args, arena);
     }
 
     /// `executeDynamicActivity` for a method dynamic activity bound to `receiver` (null for a
     /// plain function). `activity_type` and `receiver` are borrowed for the call.
-    pub fn executeDynamicActivityWith(env: *ActivityEnvironment, comptime Dynamic: type, receiver: ?*Dynamic.Receiver, activity_type: []const u8, args: anytype, arena: Allocator) !Dynamic.Result {
+    pub fn executeDynamicActivityWith(env: *ActivityEnvironment, comptime Dynamic: type, receiver: ?*Dynamic.Receiver, activity_type: []const u8, args: anytype, arena: Allocator) ExecuteDynamicActivityError(Dynamic)!Dynamic.Result {
         const Encoded = struct {
             const Args = converter.EncodedValues;
             const call = Dynamic.call;
@@ -2033,8 +2092,12 @@ pub const WorkflowReplayer = struct {
         message: []const u8 = "",
     };
 
+    /// What `replayHistoryFromJsonFile` returns: reading the file (`Io.Dir.ReadFileAllocError`)
+    /// or replaying the history (`ReplayError`).
+    pub const ReplayFileError = Io.Dir.ReadFileAllocError || ReplayError;
+
     /// Replays the history in a JSON file (a Temporal CLI or UI export).
-    pub fn replayHistoryFromJsonFile(r: *WorkflowReplayer, path: []const u8) !void {
+    pub fn replayHistoryFromJsonFile(r: *WorkflowReplayer, path: []const u8) ReplayFileError!void {
         const json = Io.Dir.cwd().readFileAlloc(r.io, path, r.gpa, .limited(256 * 1024 * 1024)) catch |err| {
             r.sdkLog().print(.err, "reading history file {s} failed: {t}", .{ path, err });
             return err;
@@ -2081,12 +2144,35 @@ pub const WorkflowReplayer = struct {
         }
     }
 
+    /// The error set of `replayHistories` for `Histories`: `error{ OutOfMemory, ReplayFailed }`
+    /// for a slice, merged with the error set of `next` when `Histories` is an iterator pointer
+    /// (narrowed when an `inline` `next` resolves at comptime).
+    pub fn ReplayHistoriesError(comptime Histories: type) type {
+        // Inspect the private implementation through runtime-typed placeholders so every
+        // `Histories` shape — slices, method/generic/function-pointer iterators, and `inline`
+        // iterators whose comptime-known result prunes the loop — gets its exact error set.
+        const Placeholder = struct {
+            fn val(comptime T: type) T {
+                unreachable;
+            }
+        };
+        return @typeInfo(@TypeOf(replayHistoriesImpl(
+            Placeholder.val(*WorkflowReplayer),
+            Placeholder.val(Allocator),
+            Placeholder.val(Histories),
+        ))).error_union.error_set;
+    }
+
     /// Replays several histories through one replay worker, one after another, and returns
     /// a result for each in order: a history that fails to replay doesn't stop the rest.
     /// `histories` is a slice of `history.WorkflowHistory`, or a pointer to an iterator whose
     /// `next(arena)` returns `!?history.WorkflowHistory`; an error from the iterator ends the
     /// batch and is returned. Results are allocated from `arena`.
-    pub fn replayHistories(r: *WorkflowReplayer, arena: Allocator, histories: anytype) ![]ReplayResult {
+    pub fn replayHistories(r: *WorkflowReplayer, arena: Allocator, histories: anytype) ReplayHistoriesError(@TypeOf(histories))![]ReplayResult {
+        return r.replayHistoriesImpl(arena, histories);
+    }
+
+    fn replayHistoriesImpl(r: *WorkflowReplayer, arena: Allocator, histories: anytype) ![]ReplayResult {
         var results: std.ArrayList(ReplayResult) = .empty;
         // Created on the first history, so an empty batch starts no worker.
         var session: Session = undefined;
@@ -3036,6 +3122,7 @@ const SignalFixtures = struct {
         pub fn init(s: *StructApprovals, ctx: *workflow.Context) void {
             s.ctx = ctx;
         }
+        // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
         pub fn run(s: *StructApprovals, ctx: *workflow.Context) ![]const u8 {
             const greeting = try ctx.executeActivity(Fixtures.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"zed"}).get();
             try ctx.await(ctx, workflow.Context.allHandlersFinished);
@@ -3046,6 +3133,7 @@ const SignalFixtures = struct {
             try s.ctx.io().sleep(.fromSeconds(1), .awake);
             try s.names.append(s.ctx.allocator(), approver);
         }
+        // zlinter-enable no_inferred_error_unions
     };
     const StructBufferedApproval = workflow.Def("StructBufferedApproval", StructApprovals);
 };
@@ -3337,6 +3425,7 @@ const StructFixtures = struct {
         pub const updates = .{ .set = .{ UpdateFixtures.Set, .positive }, .greet = UpdateFixtures.Greet };
         pub const signals = .{ .finish = UpdateFixtures.Done };
 
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(h: *HandleUpdates, ctx: *workflow.Context) ![]const u8 {
             h.ctx = ctx;
             try ctx.await(h, finished);
@@ -3351,6 +3440,7 @@ const StructFixtures = struct {
         pub fn positive(_: *HandleUpdates, value: i64) error{NotPositive}!void {
             if (value <= 0) return error.NotPositive;
         }
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn greet(h: *HandleUpdates, name: []const u8) ![]const u8 {
             const greeting = try h.ctx.executeActivity(Fixtures.Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
             try h.greetings.append(h.ctx.allocator(), greeting);
@@ -3385,6 +3475,7 @@ const StructFixtures = struct {
             pub const signals = .{ .record = Record, .close = Close };
             pub const updates = .{ .setLimit = .{ SetLimit, .checkLimit } };
 
+            // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
             pub fn run(l: *State, ctx: *workflow.Context, owner: []const u8) ![]const u8 {
                 l.ctx = ctx;
                 try ctx.await(l, isClosed);
@@ -3399,6 +3490,7 @@ const StructFixtures = struct {
                     name;
                 try l.entries.append(l.ctx.allocator(), entry);
             }
+            // zlinter-enable no_inferred_error_unions
             pub fn count(l: *State) usize {
                 return l.entries.items.len;
             }
@@ -3478,6 +3570,7 @@ const RawFixtures = struct {
         pub const queries = .{ .latest = Latest };
         pub const updates = .{ .store = Store };
 
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(h: *Holder, ctx: *workflow.Context, arg: RawValue) !RawValue {
             const echoed = try ctx.executeActivity(Echo, .{
                 .start_to_close_timeout = .fromSeconds(10),
@@ -4134,6 +4227,7 @@ const StructActivities = struct {
     const Shop = struct {
         fee: u32,
 
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn charge(s: *Shop, ctx: *activity.Context, amount: u32) !u32 {
             _ = ctx;
             return amount + s.fee;
@@ -4143,6 +4237,7 @@ const StructActivities = struct {
             _ = s;
             return ctx.info().is_local;
         }
+        // zlinter-enable no_inferred_error_unions
     };
     const acts = activity.defs(Shop, .{ .prefix = "Shop." });
 
@@ -4577,6 +4672,7 @@ const EnvironmentLogFixtures = struct {
     const Shop = struct {
         name: []const u8,
 
+        // zlinter-disable-next-line no_inferred_error_unions - test activity struct exercising inferred user signature
         pub fn open(s: *Shop, ctx: *activity.Context) !void {
             ctx.logger().err("shop closed", .{ .shop = s.name });
         }
@@ -14079,4 +14175,164 @@ test "ActivityEnvironment skips a propagator whose field doesn't decode and runs
     env.header = w.header();
     env.propagators = &.{propagation.HeaderPropagator(S.tenant).propagator};
     try testing.expectEqual(null, try env.executeActivity(S.ReadTenant, .{}, a));
+}
+
+test "ActivityEnvironment and WorkflowReplayer error set helpers match their inputs" {
+    const H = struct {
+        fn hasName(comptime set: []const [:0]const u8, comptime name: []const u8) bool {
+            for (set) |e| if (std.mem.eql(u8, e, name)) return true;
+            return false;
+        }
+        fn expectSameErrorSet(comptime Actual: type, comptime Expected: type) void {
+            @setEvalBranchQuota(100_000);
+            const a = @typeInfo(Actual).error_set.error_names;
+            const b = @typeInfo(Expected).error_set.error_names;
+            if (a == null and b == null) return;
+            if (a == null or b == null) @compileError("anyerror mismatch");
+            for (a.?) |e| if (!hasName(b.?, e)) @compileError("missing: " ++ e);
+            for (b.?) |e| if (!hasName(a.?, e)) @compileError("extra: " ++ e);
+        }
+        fn actErr(_: *activity.Context) error{Boom}!u32 {
+            return 1;
+        }
+        fn actInferred(_: *activity.Context) !u32 {
+            return error.InferredErr;
+        }
+        fn actAny(_: *activity.Context) anyerror!u32 {
+            return 1;
+        }
+        fn actPlain(_: *activity.Context) u32 {
+            return 1;
+        }
+        fn dynFn(_: *activity.Context, _: converter.EncodedValues) error{DynErr}!u32 {
+            return 1;
+        }
+        const ActErr = activity.Def("ProbeActErr", actErr);
+        const ActInferred = activity.Def("ProbeActInferred", actInferred);
+        const ActAny = activity.Def("ProbeActAny", actAny);
+        const ActPlain = activity.Def("ProbeActPlain", actPlain);
+        const DynPlain = activity.DynamicDef(dynFn);
+        const IterErr = struct {
+            pub fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterEmpty = struct {
+            pub fn next(_: *@This(), _: Allocator) error{}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterAny = struct {
+            pub fn next(_: *@This(), _: Allocator) anyerror!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterFieldFn = struct {
+            next: *const fn (Allocator) error{FieldFailed}!?history_mod.WorkflowHistory,
+        };
+        const IterGenericSelf = struct {
+            pub fn next(_: anytype, _: Allocator) error{GenericSelfFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterByValGeneric = struct {
+            x: u32 = 0,
+            pub fn next(_: @This(), _: anytype) error{ByValGenericFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterInlineNull = struct {
+            pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterInlineErr = struct {
+            pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                return error.FeedFailed;
+            }
+        };
+        const IterInlineRuntime = struct {
+            fail: bool = false,
+            pub inline fn next(self: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                if (self.fail) return error.FeedFailed;
+                return null;
+            }
+        };
+    };
+
+    comptime {
+        H.expectSameErrorSet(ActivityEnvironment.ExecuteActivityError(H.ActErr), error{ OutOfMemory, Boom });
+        H.expectSameErrorSet(ActivityEnvironment.ExecuteActivityError(H.ActInferred), error{ OutOfMemory, InferredErr });
+        H.expectSameErrorSet(ActivityEnvironment.ExecuteActivityError(H.ActAny), anyerror);
+        H.expectSameErrorSet(ActivityEnvironment.ExecuteActivityError(H.ActPlain), error{OutOfMemory});
+        H.expectSameErrorSet(ActivityEnvironment.ExecuteDynamicActivityError(H.DynPlain), error{ OutOfMemory, DynErr });
+
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError([]const history_mod.WorkflowHistory), error{ OutOfMemory, ReplayFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*const [2]history_mod.WorkflowHistory), error{ OutOfMemory, ReplayFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterErr), error{ OutOfMemory, ReplayFailed, FeedFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterEmpty), error{ OutOfMemory, ReplayFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterAny), anyerror);
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterFieldFn), error{ OutOfMemory, ReplayFailed, FieldFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*const H.IterFieldFn), error{ OutOfMemory, ReplayFailed, FieldFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterGenericSelf), error{ OutOfMemory, ReplayFailed, GenericSelfFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterByValGeneric), error{ OutOfMemory, ReplayFailed, ByValGenericFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineNull), error{OutOfMemory});
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineErr), error{FeedFailed});
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineRuntime), error{ OutOfMemory, ReplayFailed, FeedFailed });
+    }
+}
+
+test "WorkflowReplayer.replayHistories accepts an iterator whose next is a function-pointer field" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+
+    const Feed = struct {
+        next: *const fn (Allocator) error{FeedFailed}!?history_mod.WorkflowHistory,
+        fn none(_: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return null;
+        }
+        fn broken(_: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return error.FeedFailed;
+        }
+    };
+    var empty: Feed = .{ .next = Feed.none };
+    const results = try r.replayHistories(arena.allocator(), &empty);
+    try testing.expectEqual(@as(usize, 0), results.len);
+
+    var failing: Feed = .{ .next = Feed.broken };
+    try testing.expectError(error.FeedFailed, r.replayHistories(arena.allocator(), &failing));
+}
+
+test "WorkflowReplayer.replayHistories keeps the narrow error set of an inline iterator" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+
+    const Empty = struct {
+        pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return null;
+        }
+    };
+    var empty: Empty = .{};
+    const results = r.replayHistories(arena.allocator(), &empty) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+    };
+    try testing.expectEqual(@as(usize, 0), results.len);
+
+    const Failing = struct {
+        pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return error.FeedFailed;
+        }
+    };
+    var failing: Failing = .{};
+    const err_res = r.replayHistories(arena.allocator(), &failing);
+    try testing.expectError(error.FeedFailed, err_res);
+    if (err_res) |_| unreachable else |err| switch (err) {
+        error.FeedFailed => {},
+    }
 }
