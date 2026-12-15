@@ -1,8 +1,10 @@
 //! Thread Sanitizer suppressions from a known-findings file such as tools/checks/tsan.zon,
 //! for `zig build tsan`.
 //!
-//!   tsan-suppressions render <file.zon>
+//!   tsan-suppressions render [--called-from-lib <lib>] <file.zon>
 //!     Prints one `<kind>:<site>` line per entry. A malformed file fails, naming the entry.
+//!     Each `--called-from-lib` appends a `called_from_lib:<lib>` line, used on Linux for
+//!     the uninstrumented shared sdk-core library rather than listing it as a bug in tsan.zon.
 //!   tsan-suppressions exec [--symbolizer <path>] <suppressions file> <program> [args...]
 //!     Runs the program in place of this process with `abort_on_error=0` and the file
 //!     added to `TSAN_OPTIONS`, so a report ends it with exit 66 and no crash report on
@@ -18,17 +20,25 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const usage_text = "usage: tsan-suppressions render <file.zon> | exec [--symbolizer <path>] <suppressions file> <program> [args...]\n";
+const usage_text = "usage: tsan-suppressions render [--called-from-lib <lib>] <file.zon> | exec [--symbolizer <path>] <suppressions file> <program> [args...]\n";
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) usage();
     if (std.mem.eql(u8, args[1], "render")) {
-        if (args.len != 3) usage();
-        const source = std.Io.Dir.cwd().readFileAllocOptions(init.io, args[2], arena, .limited(1024 * 1024), .of(u8), 0) catch |err|
-            fatal("cannot read {s}: {t}", .{ args[2], err });
-        switch (try render(init.gpa, arena, source, args[2])) {
+        var rest = args[2..];
+        var libs: std.ArrayList([]const u8) = .empty;
+        while (rest.len > 0 and std.mem.eql(u8, rest[0], "--called-from-lib")) {
+            if (rest.len < 2) usage();
+            try libs.append(arena, rest[1]);
+            rest = rest[2..];
+        }
+        if (rest.len != 1) usage();
+        const zon_path = rest[0];
+        const source = std.Io.Dir.cwd().readFileAllocOptions(init.io, zon_path, arena, .limited(1024 * 1024), .of(u8), 0) catch |err|
+            fatal("cannot read {s}: {t}", .{ zon_path, err });
+        switch (try render(init.gpa, arena, source, zon_path, libs.items)) {
             .text => |text| std.Io.File.stdout().writeStreamingAll(init.io, text) catch |err| fatal("cannot write the suppressions: {t}", .{err}),
             .invalid => |msg| fatal("{s}", .{msg}),
         }
@@ -90,9 +100,16 @@ pub const Rendered = union(enum) {
     invalid: []const u8,
 };
 
-/// Parses `source`, a ZON list of `Entry`, and renders it as suppressions. Results and
-/// messages are allocated with `arena`; `gpa` is scratch.
-pub fn render(gpa: Allocator, arena: Allocator, source: [:0]const u8, path: []const u8) Allocator.Error!Rendered {
+/// Parses `source`, a ZON list of `Entry`, and renders it as suppressions, followed by a
+/// `called_from_lib:<lib>` line for each name in `called_from_libs`. Results and messages
+/// are allocated with `arena`; `gpa` is scratch.
+pub fn render(
+    gpa: Allocator,
+    arena: Allocator,
+    source: [:0]const u8,
+    path: []const u8,
+    called_from_libs: []const []const u8,
+) Allocator.Error!Rendered {
     var diag: std.zon.parse.Diagnostics = undefined;
     const entries = std.zon.parse.fromSlice([]const Entry, .{
         .gpa = gpa,
@@ -119,13 +136,23 @@ pub fn render(gpa: Allocator, arena: Allocator, source: [:0]const u8, path: []co
         if (problem) |what| return .{ .invalid = try std.fmt.allocPrint(arena, "{s}: entry {d} (site \"{s}\") has {s}", .{ path, i, entry.site, what }) };
         text.writer.print("{t}:{s}\n", .{ entry.kind, entry.site }) catch return error.OutOfMemory;
     }
+    for (called_from_libs) |lib| {
+        const problem: ?[]const u8 = if (std.mem.trim(u8, lib, " \t\r\n").len == 0)
+            "an empty library name"
+        else if (std.mem.indexOfAny(u8, lib, "\r\n#") != null)
+            "a library name containing a line break or '#'"
+        else
+            null;
+        if (problem) |what| return .{ .invalid = try std.fmt.allocPrint(arena, "--called-from-lib \"{s}\" has {s}", .{ lib, what }) };
+        text.writer.print("called_from_lib:{s}\n", .{lib}) catch return error.OutOfMemory;
+    }
     return .{ .text = text.written() };
 }
 
 const testing = std.testing;
 
 fn renderForTest(arena: *std.heap.ArenaAllocator, source: [:0]const u8) !Rendered {
-    return render(testing.allocator, arena.allocator(), source, "known.zon");
+    return render(testing.allocator, arena.allocator(), source, "known.zon", &.{});
 }
 
 test "an empty list renders no suppressions" {
@@ -188,4 +215,35 @@ test "exec --symbolizer adds the quoted symbolizer path last, so it wins over th
         try tsanOptions(a, "external_symbolizer_path=\"/x/atos\"", "s", "/c/d e/llvm-symbolizer"),
     );
     try testing.expectError(error.QuoteInPath, tsanOptions(a, "", "s", "a\"b"));
+}
+
+test "called-from-lib appends called_from_lib lines after the ZON entries and rejects malformed names" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const only_lib = try render(testing.allocator, a, ".{}", "known.zon", &.{"libtemporalio_sdk_core_c_bridge.so"});
+    try testing.expectEqualStrings("called_from_lib:libtemporalio_sdk_core_c_bridge.so\n", only_lib.text);
+    const with_entry = try render(
+        testing.allocator,
+        a,
+        ".{ .{ .site = \"worker.Poller.run\", .bead = \"temporal-sdk-zig-a\", .reason = \"r\" } }",
+        "known.zon",
+        &.{"libtemporalio_sdk_core_c_bridge.so"},
+    );
+    try testing.expectEqualStrings(
+        "race:worker.Poller.run\ncalled_from_lib:libtemporalio_sdk_core_c_bridge.so\n",
+        with_entry.text,
+    );
+    try testing.expectEqualStrings(
+        "--called-from-lib \"\" has an empty library name",
+        (try render(testing.allocator, a, ".{}", "known.zon", &.{""})).invalid,
+    );
+    try testing.expectEqualStrings(
+        "--called-from-lib \"a#b\" has a library name containing a line break or '#'",
+        (try render(testing.allocator, a, ".{}", "known.zon", &.{"a#b"})).invalid,
+    );
+    try testing.expectEqualStrings(
+        "--called-from-lib \"a\nrace:all\" has a library name containing a line break or '#'",
+        (try render(testing.allocator, a, ".{}", "known.zon", &.{"a\nrace:all"})).invalid,
+    );
 }
