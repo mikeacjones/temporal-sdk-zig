@@ -49,7 +49,6 @@
 
 const std = @import("std");
 const bridge = @import("bridge.zig");
-const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
 
 pub const Kind = bridge.metric.Kind;

@@ -1346,6 +1346,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         linter.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
         linter.addRule(.{ .builtin = .no_todo }, .{ .severity = .@"error" });
+        linter.addRule(.{ .builtin = .no_unused }, .{ .container_declaration = .@"error" });
         linter.addRule(.{ .builtin = .switch_case_ordering }, .{ .else_is_last = .@"error" });
         const include_dirs = [_]std.Build.LazyPath{
             b.path("src"),
@@ -1365,18 +1366,24 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         const lint = b.step("lint", "Lint hand-written Zig with zlinter");
         lint.dependOn(&scan.step);
 
-        const fixture = b.addRunArtifact(scan.producer.?);
-        fixture.setCwd(b.path("."));
-        fixture.setName("check zlinter rejects a literal-only condition");
-        fixture.addArg("--zig_exe");
-        fixture.addFileArg(.zig_exe);
-        fixture.addArg("--zig_lib_directory");
-        fixture.addDirectoryArg(.zig_lib);
-        fixture.addArg("--include");
-        fixture.addFileArg(b.path("tools/checks/fixtures/lint/bad.zig"));
-        fixture.expectExitCode(2);
-        fixture.expectStdOutMatch("no_literal_only_bool_expression");
-        lint.dependOn(&fixture.step);
+        for ([_]struct { name: []const u8, rule: []const u8 }{
+            .{ .name = "check zlinter rejects a literal-only condition", .rule = "no_literal_only_bool_expression" },
+            .{ .name = "check zlinter rejects an unused declaration", .rule = "no_unused" },
+        }) |case| {
+            const fixture = b.addRunArtifact(scan.producer.?);
+            fixture.setCwd(b.path("."));
+            fixture.setName(case.name);
+            fixture.addArg("--zig_exe");
+            fixture.addFileArg(.zig_exe);
+            fixture.addArg("--zig_lib_directory");
+            fixture.addDirectoryArg(.zig_lib);
+            fixture.addArgs(&.{ "--rule", case.rule });
+            fixture.addArg("--include");
+            fixture.addFileArg(b.path("tools/checks/fixtures/lint/bad.zig"));
+            fixture.expectExitCode(2);
+            fixture.expectStdOutMatch(case.rule);
+            lint.dependOn(&fixture.step);
+        }
     };
 
     // zig build test-allocators

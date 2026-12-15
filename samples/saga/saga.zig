@@ -3,7 +3,6 @@
 //! compensations run in reverse order. A failed step records its failure with
 //! `ctx.failWith`, so the workflow fails with it even when a compensation fails too.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;

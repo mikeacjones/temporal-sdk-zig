@@ -1,7 +1,6 @@
 //! Retry activity: a workflow runs an unreliable activity with a retry policy. The activity heartbeats its progress, so a retry resumes from the last reported
 //! progress instead of starting over.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;

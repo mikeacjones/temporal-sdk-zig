@@ -4,7 +4,6 @@
 //! that took it. When an attempt fails, perhaps because its host went away, the whole
 //! sequence is tried again in a new session, on whichever host takes that one.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activities = @import("activities.zig");
