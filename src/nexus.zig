@@ -2394,22 +2394,22 @@ test "compile errors name the operation, the service, and what to fix" {
         }
         fn ping(_: *Context) !void {}
         fn wrongInput(_: *Context, _: []const u8) !EchoOutput {
-            return undefined;
+            return error.Unused;
         }
         fn wrongOutput(_: *Context, _: EchoInput) ![]const u8 {
             return "";
         }
         fn noInput(_: *Context) !EchoOutput {
-            return undefined;
+            return error.Unused;
         }
         fn noContext(_: EchoInput) !EchoOutput {
-            return undefined;
+            return error.Unused;
         }
         fn wrongWorkflow(_: *Context, _: EchoInput) !WorkflowStart(WaitingWorkflow.Def) {
-            return undefined;
+            return error.Unused;
         }
         fn wrongActivity(_: *Context, _: EchoInput) !ActivityStart(ShoutActivity.Def) {
-            return undefined;
+            return error.Unused;
         }
         const A = struct {
             fn echo(_: *@This(), _: *Context, i: EchoInput) !EchoOutput {

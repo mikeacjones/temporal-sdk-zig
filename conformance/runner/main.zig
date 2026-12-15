@@ -336,7 +336,7 @@ fn runSelected(
 ) !void {
     const exe = try std.process.executablePathAlloc(io, arena);
     // The build's cache directory can be shared by simultaneous invocations.
-    var random: u64 = undefined;
+    var random: u64 = 0;
     io.random(std.mem.asBytes(&random));
     const run_path = try std.fmt.allocPrint(arena, "{s}/{x}", .{ work_path, random });
     const cwd = Io.Dir.cwd();

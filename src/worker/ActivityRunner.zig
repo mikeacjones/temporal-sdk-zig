@@ -767,7 +767,7 @@ const Heartbeats = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         var heartbeat: proto.coresdk.self.ActivityHeartbeat = .{ .task_token = h.task_token };
-        var version: u64 = undefined;
+        var version: u64 = 0;
         heartbeat.details = .fromOwnedSlice(h.latest(a, .{ .sent = &version }) catch return);
         var sent = false;
         defer if (!sent) h.unsent(version);
