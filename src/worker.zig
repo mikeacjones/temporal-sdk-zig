@@ -8006,8 +8006,10 @@ const RecordingCompletionHook = struct {
     fn before(ctx: *anyopaque, run_id: []const u8, closing: ?WorkflowCompletionHook.Closing) void {
         const h: *RecordingCompletionHook = @ptrCast(@alignCast(ctx));
         var copy = closing;
+        // zlinter-disable no_panic - non-error test hook
         if (copy) |*c| c.workflow_id = h.arena.dupe(u8, c.workflow_id) catch @panic("OOM");
         h.calls.append(h.arena, .{ .run_id = h.arena.dupe(u8, run_id) catch @panic("OOM"), .closing = copy }) catch @panic("OOM");
+        // zlinter-enable no_panic
     }
 };
 

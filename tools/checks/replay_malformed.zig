@@ -228,7 +228,7 @@ pub fn main(init: std.process.Init) !u8 {
             while (k <= last) : (k += 1) {
                 if (kind == .task_started_past_end and events[k - 1].event_type != .EVENT_TYPE_WORKFLOW_TASK_STARTED) continue;
                 try cases.append(arena, .{
-                    .name = try std.fmt.allocPrint(arena, "{s} {s} {d}", .{ file, kindName(arena, kind), k }),
+                    .name = try std.fmt.allocPrint(arena, "{s} {s} {d}", .{ file, try kindName(arena, kind), k }),
                     .json = json,
                     .kind = kind,
                     .k = k,
@@ -277,8 +277,8 @@ fn usage() u8 {
     return 2;
 }
 
-fn kindName(arena: std.mem.Allocator, kind: Kind) []const u8 {
-    const name = arena.dupe(u8, @tagName(kind)) catch @panic("out of memory");
+fn kindName(arena: std.mem.Allocator, kind: Kind) error{OutOfMemory}![]const u8 {
+    const name = try arena.dupe(u8, @tagName(kind));
     std.mem.replaceScalar(u8, name, '_', '-');
     return name;
 }
