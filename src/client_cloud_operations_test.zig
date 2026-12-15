@@ -217,8 +217,14 @@ test "CloudOperationsClient.Options defaults and overrides" {
     defer recorder.deinit();
     const invalid_cases = [_]CloudOperationsClient.Options{
         .{ .version = "v0.17.0\nbad" },
+        .{ .version = "v0.17.0\nbad", .headers = &.{.{ .key = "temporal-cloud-api-version", .value = "v0.18.0" }} },
         .{ .version = "v0.17.\xff" },
         .{ .api_key = "bad\xffkey" },
+        .{ .api_key = "cloud-secret\n" },
+        .{ .api_key = "cloud-secret\r" },
+        .{ .api_key = "cloud\x00secret" },
+        .{ .api_key = "cloud\x7fsecret" },
+        .{ .api_key = "cl\xc3\xa9" },
         .{ .headers = &.{.{ .key = "bad header", .value = "v" }} },
         .{ .headers = &.{
             .{ .key = "temporal-cloud-api-version", .value = "v0.17.0" },
@@ -233,6 +239,14 @@ test "CloudOperationsClient.Options defaults and overrides" {
         opts.logger = recorder.sink();
         opts.core_log_level = null;
         try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, opts));
+        try testing.expectError(error.InvalidOptions, CloudOperationsClient.connect(testing.allocator, testing.io, opts));
+    }
+    var log_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer log_arena.deinit();
+    const records = try recorder.records(log_arena.allocator());
+    try testing.expectEqual(invalid_cases.len * 2, records.len);
+    for (records) |rec| {
+        try testing.expect(std.mem.indexOf(u8, rec.message, "cloud-secret") == null);
     }
 }
 
@@ -508,8 +522,10 @@ test "CloudOperationsClient.updateApiKey and updateHeaders work connected and un
 
     try cloud.updateApiKey("key-2");
     try testing.expectEqualStrings("key-2", cloud.client.shared.pending_connection.?.options.api_key);
-    try testing.expectError(error.InvalidOptions, cloud.updateApiKey("bad\xff"));
-    try testing.expectEqualStrings("key-2", cloud.client.shared.pending_connection.?.options.api_key);
+    for ([_][]const u8{ "bad\xff", "key-unconnected\n", "key\x00", "key\x7f", "cl\xc3\xa9" }) |bad_key| {
+        try testing.expectError(error.InvalidOptions, cloud.updateApiKey(bad_key));
+        try testing.expectEqualStrings("key-2", cloud.client.shared.pending_connection.?.options.api_key);
+    }
 
     try cloud.updateHeaders(&.{.{ .key = "x-tenant", .value = "blue" }});
     {
@@ -534,11 +550,26 @@ test "CloudOperationsClient.updateApiKey and updateHeaders work connected and un
     try testing.expectEqualStrings("v0.17.0", (try server.value(arena, "temporal-cloud-api-version")).?);
     try testing.expectEqualStrings("blue", (try server.value(arena, "x-tenant")).?);
 
-    // Live updateApiKey and invalid updateApiKey preserving previous key.
+    // Live updateApiKey and invalid updateApiKey preserving previous key (parent and borrowed view).
     try cloud.updateApiKey("key-3");
-    try testing.expectError(error.InvalidOptions, cloud.updateApiKey("\xc0"));
+    var view = try cloud.withRpcOptions(.{});
+    defer view.close();
+    for ([_][]const u8{ "\xc0", "secret-newline\n", "key\r\n", "key\x00", "key\x7f", "cl\xc3\xa9" }) |bad_key| {
+        try testing.expectError(error.InvalidOptions, cloud.updateApiKey(bad_key));
+        try testing.expectError(error.InvalidOptions, view.updateApiKey(bad_key));
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("Bearer key-3", (try server.value(arena, "authorization")).?);
+    }
+    try cloud.updateApiKey("key with space\tand~visible!");
     _ = try cloud.call("GetNamespaces", arena, .{}, null);
-    try testing.expectEqualStrings("Bearer key-3", (try server.value(arena, "authorization")).?);
+    try testing.expectEqualStrings("Bearer key with space\tand~visible!", (try server.value(arena, "authorization")).?);
+    try cloud.updateApiKey("");
+    _ = try cloud.call("GetNamespaces", arena, .{}, null);
+    try testing.expect((try server.value(arena, "authorization")) == null);
+    const update_records = try recorder.records(arena);
+    for (update_records) |rec| {
+        try testing.expect(std.mem.indexOf(u8, rec.message, "secret-newline") == null);
+    }
 
     // Live updateHeaders preserves version header, adds binary header; invalid update leaves state untouched.
     try cloud.updateHeaders(&.{
