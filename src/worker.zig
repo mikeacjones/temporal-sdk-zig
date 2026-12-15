@@ -3873,10 +3873,9 @@ const SessionHost = struct {
             if (!reservation.complete(permit)) h.creation_permits -= 1;
             return;
         }
-        // Beyond the preallocated room: a failed allocation drops the reservation, so that
-        // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
         h.pending.append(h.gpa, reservation) catch {
-            // OOM drops the reservation; poller waits for core cancellation
+            // Beyond the preallocated room: a failed allocation drops the reservation, so that
+            // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
         };
     }
 

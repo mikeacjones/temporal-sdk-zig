@@ -6451,7 +6451,6 @@ const ReadOnlyWf = struct {
         done: bool = false,
         pending: ?workflow.ActivityFuture([]const u8) = null,
 
-        // Each of these swallows the refused call's error: the query fails anyway.
         fn startActivity(s: *State) []const u8 {
             _ = s.ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"query"}).get() catch {
                 // intentionally swallowed; the query must fail anyway

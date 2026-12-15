@@ -181,13 +181,13 @@ pub fn beginAwait(tl: *TimeLock, host: Host, a: *Await, handle_run_id: []const u
         // The worker sent the run's closing completion while time was locked, which the
         // server may still turn down: the await starts settled on that run, so a later
         // completion of the run that leaves it open reopens it and unlocks time, as for
-        // an await the hook settled. Out of memory unlocks time for the wait instead.
+        // an await the hook settled.
         if (tl.sawClose(a, handle_run_id)) if (host.gpa.dupe(u8, handle_run_id)) |settled| {
             a.settled_run = settled;
             tl.awaits.append(&a.node);
             return;
         } else |_| {
-            // OOM falls through to unlock time for the wait
+            // Out of memory unlocks time for the wait instead.
         };
         // The server reports it closed, which is final: nothing of the run can reopen it.
         if (awaitedClosed(host, a, handle_run_id)) {

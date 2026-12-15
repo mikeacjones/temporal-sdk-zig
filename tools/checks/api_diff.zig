@@ -67,7 +67,7 @@ const Export = struct {
                 // best-effort cleanup
             };
             cwd.createDirPath(io, out) catch {
-                // best-effort cleanup
+                // best-effort: leave an empty export directory on failure
             };
         }
 
