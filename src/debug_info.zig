@@ -148,5 +148,7 @@ noinline fn warm() void {
     // module, each unit's line table is parsed on its first lookup. `addressesText` looks up
     // the byte before each address.
     const addresses = [_]usize{ @intFromPtr(&warm) + 1, @intFromPtr(std.heap.page_allocator.vtable.alloc) + 1 };
-    _ = failure.addressesText(scratch.allocator(), &addresses) catch {};
+    _ = failure.addressesText(scratch.allocator(), &addresses) catch {
+        // best-effort warm-up; callers fall back if loading fails
+    };
 }

@@ -262,7 +262,9 @@ fn runBuild(io: Io, arena: Allocator, run: Run, target: []const u8, args: []cons
     // its corpus lock in <cache>/f, so the next run on this cache would see the corpus in
     // use and abort. Each run waits for every process to exit before it goes on.
     var exits = Exits.init() catch |err| {
-        _ = stopWatchdog(io, target, &watchdog) catch {};
+        _ = stopWatchdog(io, target, &watchdog) catch {
+            // best-effort cleanup on startup failure
+        };
         std.debug.print("fuzz: {s}: cannot create a pipe: {t}\n", .{ target, err });
         return err;
     };
@@ -277,7 +279,9 @@ fn runBuild(io: Io, arena: Allocator, run: Run, target: []const u8, args: []cons
         .stderr = .pipe,
         .inherit_files = &.{exits.write.?},
     }) catch |err| {
-        _ = stopWatchdog(io, target, &watchdog) catch {};
+        _ = stopWatchdog(io, target, &watchdog) catch {
+            // best-effort cleanup on startup failure
+        };
         std.debug.print("fuzz: {s}: cannot start {s}: {t}\n", .{ target, run.zig, err });
         return err;
     };
@@ -312,7 +316,9 @@ fn runBuild(io: Io, arena: Allocator, run: Run, target: []const u8, args: []cons
     const stopped = if (watched) |outcome| outcome != .ended else |_| false;
     if (stopped) {
         // A crash line could already be in the pipes when the build was stopped.
-        reader.fillRemaining(.none) catch {};
+        reader.fillRemaining(.none) catch {
+            // best-effort drain after stopping the child
+        };
     }
     const problem: ?[]const u8 = problem: {
         stop_result catch |err| switch (err) {
@@ -369,13 +375,17 @@ fn watchBuild(io: Io, reader: *Io.File.MultiReader, progress: *Progress, deadlin
         const now: Io.Clock.Timestamp = .now(io, .awake);
         if (now.compare(.gte, next_sample)) {
             // A failed sample counts as no change.
-            progress.sample(io) catch {};
+            progress.sample(io) catch {
+                // a failed sample counts as no change
+            };
             next_sample = now.addDuration(.{ .raw = poll, .clock = .awake });
             if (progress.stalledFor(io)) |stall| if (stall.nanoseconds >= hang.nanoseconds) return .hung;
         }
         if (deadline == .deadline and deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) {
             // Samples are a poll apart, so look once more for an input file that just appeared.
-            if (progress.stalledFor(io) == null) progress.sample(io) catch {};
+            if (progress.stalledFor(io) == null) progress.sample(io) catch {
+                // a failed sample counts as no change
+            };
             if (atDeadline(progress.stalledFor(io), poll)) |outcome| return outcome;
         }
         // The deadline is checked after every fill, so a pipe that is always readable
@@ -741,7 +751,9 @@ fn findTestTimeout(output: []const u8) bool {
 
 fn showOutput(io: Io, target: []const u8, output: [2][]const u8) void {
     std.debug.print("fuzz: {s}: output of the nested build follows\n", .{target});
-    for (output) |stream| Io.File.stderr().writeStreamingAll(io, stream) catch {};
+    for (output) |stream| Io.File.stderr().writeStreamingAll(io, stream) catch {
+        // best-effort diagnostic output
+    };
 }
 
 fn fail(message: []const u8, err: anyerror) noreturn {

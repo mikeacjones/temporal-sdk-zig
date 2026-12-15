@@ -36,7 +36,9 @@ fn multiChoice(ctx: *workflow.Context) !void {
     }
 
     // Wait for every order; a failed order doesn't fail the workflow.
-    for (futures.items) |future| future.get() catch {};
+    for (futures.items) |future| future.get() catch {
+        // a failed order does not fail the workflow
+    };
 
     logger.info("Workflow completed.", .{});
 }

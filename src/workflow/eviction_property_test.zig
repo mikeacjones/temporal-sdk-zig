@@ -1077,11 +1077,17 @@ const Interp = struct {
             .async => env.io.async(runHelper, .{ env, f.child }),
             .concurrent => try env.io.concurrent(runHelper, .{ env, f.child }),
         };
-        defer if (f.cleanup == .deferred) fut.cancel(env.io) catch {};
+        defer if (f.cleanup == .deferred) fut.cancel(env.io) catch {
+            // child errors are not part of the parent flow
+        };
         const flow = try runOps(env, rest);
         switch (f.end) {
-            .await => fut.await(env.io) catch {},
-            .cancel => fut.cancel(env.io) catch {},
+            .await => fut.await(env.io) catch {
+                // child errors are not part of the parent flow
+            },
+            .cancel => fut.cancel(env.io) catch {
+                // child errors are not part of the parent flow
+            },
         }
         return flow;
     }
@@ -1217,7 +1223,9 @@ const Interp = struct {
                 defer {
                     const old = env.io.swapCancelProtection(.blocked);
                     defer _ = env.io.swapCancelProtection(old);
-                    env.prims(r.target).events[r.index].wait(env.io) catch {};
+                    env.prims(r.target).events[r.index].wait(env.io) catch {
+                        // cancel protection is blocked; wait completes when set
+                    };
                 }
                 return runOps(env, rest);
             },
@@ -1230,7 +1238,9 @@ const Interp = struct {
             .spawn_on_cancel => |child| return runOps(env, rest) catch |err| {
                 if (err == error.Canceled) {
                     var cleaner = env.io.async(runHelper, .{ env, child });
-                    cleaner.await(env.io) catch {};
+                    cleaner.await(env.io) catch {
+                        // best-effort cleanup helper
+                    };
                 }
                 return err;
             },
@@ -1443,7 +1453,9 @@ fn runCase(program: *const Program, k: ?u32) !u32 {
 fn failCase(program: *const Program, err: anyerror) anyerror {
     var buffer: [32 * 1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    dump(&w, program) catch {};
+    dump(&w, program) catch {
+        // fixed buffer full; print the prefix captured so far
+    };
     std.debug.print("{s}failed with error.{t}\n{s}", .{ case_line[0..case_len], err, w.buffered() });
     return err;
 }

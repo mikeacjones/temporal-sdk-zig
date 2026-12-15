@@ -48,7 +48,9 @@ fn execute(ctx: *harness.Context) !void {
     // Runs before run.deinit. The run has normally completed by now and the terminate fails
     // harmlessly; after a failed expectation the worker is stopped, so only a terminate
     // closes the run.
-    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     // The worker must have run the first workflow task, or the server would hold the query
     // for that task instead of sending it to a worker.
     try ctx.waitForEvent(run.id, run.run_id, .EVENT_TYPE_WORKFLOW_TASK_COMPLETED, .fromSeconds(10));

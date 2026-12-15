@@ -36,7 +36,9 @@ pub fn processBatch(ctx: *activity.Context, first_task_id: i64, batch_size: i64,
         if (ctx.heartbeatDetails(i64)) |completed_idx| {
             i = completed_idx + 1;
             logger.info("Resuming from failed attempt", .{ .reported_progress = completed_idx });
-        } else |_| {}
+        } else |_| {
+            // undecodable heartbeat details fall back to first_task_id
+        }
     }
 
     var task_processed_in_this_attempt: i64 = 0; // used to determine when to fail (simulate failure)

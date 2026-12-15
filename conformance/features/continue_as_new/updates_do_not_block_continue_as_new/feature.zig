@@ -155,7 +155,9 @@ fn execute(ctx: *harness.Context) !void {
     // or the one after continue-as-new, unless it completed. A run already closed answers
     // NotFound, which is ignored like every other cleanup error.
     var completed = false;
-    defer if (!completed) ctx.client.terminateWorkflow(run.id, "", "feature cleanup") catch {};
+    defer if (!completed) ctx.client.terminateWorkflow(run.id, "", "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     const first_run_id = try ctx.arena.dupe(u8, run.run_id);
 
     first_task_in_progress.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }) catch |err| switch (err) {

@@ -10844,7 +10844,9 @@ test "the first call of a client from init gives up within rpc_timeout when the 
 
 const SilentServerTest = struct {
     fn firstCall(c: *Client, done: *std.atomic.Value(bool)) void {
-        _ = c.checkHealth() catch {};
+        _ = c.checkHealth() catch {
+            // expected to fail when the silent server closes or times out
+        };
         done.store(true, .release);
     }
 };
@@ -10922,7 +10924,9 @@ test "canceling a call while a client from init makes its first connection retur
 const QueuedFirstCallTest = struct {
     fn health(c: *Client, waited: *Io.Duration) void {
         const start = Io.Clock.awake.now(testing.io);
-        _ = c.checkHealth() catch {};
+        _ = c.checkHealth() catch {
+            // only the elapsed duration matters
+        };
         waited.* = start.durationTo(Io.Clock.awake.now(testing.io));
     }
 };
@@ -11211,7 +11215,9 @@ test "a reconnect at the in-flight limit reports a connection string that is not
 /// connection closes or is shut down.
 const H2AnswerTest = struct {
     fn serve(stream: Io.net.Stream) void {
-        serveOrFail(stream) catch {};
+        serveOrFail(stream) catch {
+            // disconnect or protocol error ends the test server task
+        };
     }
 
     fn serveOrFail(stream: Io.net.Stream) !void {

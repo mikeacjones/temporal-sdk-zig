@@ -872,7 +872,9 @@ fn takeStack(s: *Scheduler) !Stack {
 
 fn releaseStack(s: *Scheduler, stack: Stack) void {
     if (s.free_stacks.items.len < s.options.max_pooled_stacks) {
-        if (s.free_stacks.append(s.gpa, stack)) |_| return else |_| {}
+        if (s.free_stacks.append(s.gpa, stack)) |_| return else |_| {
+            // OOM falls through to unmap instead of pooling
+        }
     }
     stack.unmap();
 }

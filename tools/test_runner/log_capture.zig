@@ -150,7 +150,9 @@ fn tryLock() bool {
 }
 
 fn lock() void {
-    while (!tryLock()) std.Thread.yield() catch {};
+    while (!tryLock()) std.Thread.yield() catch {
+        // yield is only a scheduling hint
+    };
 }
 
 /// Takes the ring's lock within `lock_wait`, or returns false.
@@ -158,7 +160,9 @@ fn lockWithin() bool {
     const deadline = Io.Clock.awake.now(io()).addDuration(lock_wait);
     while (!tryLock()) {
         if (Io.Clock.awake.now(io()).compare(.gte, deadline)) return false;
-        std.Thread.yield() catch {};
+        std.Thread.yield() catch {
+            // yield is only a scheduling hint
+        };
     }
     return true;
 }
@@ -213,7 +217,9 @@ pub fn record(comptime format: []const u8, args: anytype) void {
             const outer = active;
             if (outer) |o| appendBuffered(o);
             active = &w;
-            w.print(format, args) catch {};
+            w.print(format, args) catch {
+                // fixed stack buffer full; appendBuffered flushes the prefix
+            };
             // The record's end, still under the lock.
             appendBuffered(&w);
             active = outer;
@@ -273,7 +279,9 @@ pub fn flush() void {
 var locked_stderr: Io.LockedStderr = undefined;
 
 fn writeLockedStderr(bytes: []const u8) void {
-    locked_stderr.file_writer.interface.writeAll(bytes) catch {};
+    locked_stderr.file_writer.interface.writeAll(bytes) catch {
+        // best-effort log flush to stderr
+    };
 }
 
 /// Hang watchdog: the same drain through `write`, waiting at most 1 s for the buffer's lock
@@ -318,14 +326,18 @@ fn stderrWithin(debug_io: Io) bool {
         const got = debug_io.tryLockStderr(&.{}, null) catch null;
         if (got != null) return true;
         if (Io.Clock.awake.now(io()).compare(.gte, deadline)) return false;
-        std.Thread.yield() catch {};
+        std.Thread.yield() catch {
+            // yield is only a scheduling hint
+        };
     }
 }
 
 /// Writes to fd 2 without std's stderr lock or its writer.
 fn writeUnlocked(bytes: []const u8) void {
     if (!have_signals) {
-        Io.File.stderr().writeStreamingAll(io(), bytes) catch {};
+        Io.File.stderr().writeStreamingAll(io(), bytes) catch {
+            // best-effort crash log output to stderr
+        };
         return;
     }
     var rest = bytes;
@@ -362,7 +374,9 @@ pub fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuCon
 /// returns (or at once, where the handler does not block it).
 fn onAbort(sig: posix.SIG) callconv(.c) void {
     flushOnCrash();
-    posix.raise(sig) catch {};
+    posix.raise(sig) catch {
+        // signal handler cannot propagate errors
+    };
 }
 
 const testing = std.testing;

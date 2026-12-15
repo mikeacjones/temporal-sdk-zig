@@ -32,7 +32,9 @@ pub const JsonSink = struct {
         if (@backingInt(level) > @backingInt(j.min_level)) return;
         j.mutex.lockUncancelable(j.io);
         defer j.mutex.unlock(j.io);
-        writeRecord(j.out, level, message, fields) catch {};
+        writeRecord(j.out, level, message, fields) catch {
+            // log sink cannot propagate write failures
+        };
     }
 
     fn writeRecord(out: *std.Io.Writer, level: log.Level, message: []const u8, fields: []const log.Field) std.Io.Writer.Error!void {

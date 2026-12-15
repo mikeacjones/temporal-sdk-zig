@@ -79,7 +79,9 @@ fn execute(ctx: *harness.Context) !void {
     var run = try ctx.client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Ends the latest run on a failed check; harmless after the workflow ended.
-    defer ctx.client.terminateWorkflow(run.id, "", "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(run.id, "", "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     // As the suite does, give the first workflow task time to be queued on 1.0.
     try ctx.io.sleep(.fromSeconds(1), .boot);
     try harness.build_ids.addNewDefault(ctx, "2.0");

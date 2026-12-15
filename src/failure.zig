@@ -349,7 +349,9 @@ fn validUtf8(arena: Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
             try out.appendSlice(arena, s[i..][0..len]);
             i += len;
             continue;
-        } else |_| {};
+        } else |_| {
+            // invalid UTF-8 falls through to replacement
+        };
         try out.appendSlice(arena, "\u{fffd}");
         i += 1;
     }
@@ -1230,7 +1232,9 @@ const StoppedWhileReading = struct {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         held.set(io);
-        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {};
+        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            // bound the hold if the test ends early
+        };
     }
 };
 
@@ -1290,7 +1294,9 @@ const WaitingForRead = struct {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         held.set(io);
-        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {};
+        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            // bound the hold if the test ends early
+        };
     }
 };
 
@@ -1367,7 +1373,9 @@ const StoppedActivityWorker = struct {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         held.set(io);
-        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {};
+        returned.waitTimeout(io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            // bound the hold if the test ends early
+        };
     }
 
     fn run(w: *worker_mod.Worker) worker_mod.Worker.RunError!void {

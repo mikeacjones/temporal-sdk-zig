@@ -863,7 +863,9 @@ const TestEnv = struct {
         e.rt = try Runtime.init(testing.allocator, .{}, null);
         errdefer e.rt.deinit();
         e.server = try EphemeralServer.startDevServer(testing.allocator, testing.io, e.rt, .{}, null);
-        errdefer e.server.shutdown(testing.io, null) catch {};
+        errdefer e.server.shutdown(testing.io, null) catch {
+            // best-effort shutdown
+        };
         e.url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{e.server.target});
         errdefer testing.allocator.free(e.url);
         e.conn = try connect(testing.allocator, testing.io, e.rt, .{ .target_url = e.url, .identity = "test@zig" }, null);
@@ -872,7 +874,9 @@ const TestEnv = struct {
     fn deinit(e: *TestEnv) void {
         e.conn.deinit();
         testing.allocator.free(e.url);
-        e.server.shutdown(testing.io, null) catch {};
+        e.server.shutdown(testing.io, null) catch {
+            // best-effort shutdown
+        };
         e.rt.deinit();
     }
 };

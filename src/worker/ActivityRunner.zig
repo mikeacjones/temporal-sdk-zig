@@ -221,7 +221,9 @@ pub const Queue = struct {
 
     /// Returns once every task received on this queue has been completed and released.
     pub fn drain(q: *Queue) void {
-        q.group.await(q.runner.options.io) catch {};
+        q.group.await(q.runner.options.io) catch {
+            // Group.await still joins every member on cancel
+        };
     }
 };
 

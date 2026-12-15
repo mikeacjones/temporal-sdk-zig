@@ -33,7 +33,9 @@ pub fn main(init: std.process.Init) !void {
     var running = try w.runInBackground();
     defer {
         w.stop();
-        running.await(io) catch {};
+        running.await(io) catch {
+            // best-effort worker shutdown
+        };
     }
     w.waitUntilRunning() catch |start_err| {
         if (start_err == error.Canceled) return start_err;

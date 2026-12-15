@@ -93,7 +93,9 @@ const FileWorker = struct {
     fn deinit(fw: *FileWorker) void {
         if (fw.running) |*r| {
             fw.worker.stop();
-            r.await(testing.io) catch {};
+            r.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
         }
         fw.worker.deinit();
     }

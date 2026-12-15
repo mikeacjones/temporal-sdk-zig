@@ -113,7 +113,9 @@ pub const Tracing = struct {
         });
         // Runs before the provider's: the provider shuts down only the processors it has.
         errdefer {
-            t.processor.asSpanProcessor().shutdown() catch {};
+            t.processor.asSpanProcessor().shutdown() catch {
+                // best-effort telemetry shutdown
+            };
             t.processor.deinit();
         }
         try t.provider.addSpanProcessor(t.processor.asSpanProcessor());

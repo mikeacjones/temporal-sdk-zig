@@ -44,7 +44,9 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to start refreshing the JWT: {t}", .{err});
         std.process.exit(1);
     };
-    defer refreshing.cancel(io) catch {};
+    defer refreshing.cancel(io) catch {
+        // best-effort token refresher shutdown
+    };
 
     w.runUntilSignal() catch |err| {
         std.log.err("Unable to start worker: {t}", .{err});

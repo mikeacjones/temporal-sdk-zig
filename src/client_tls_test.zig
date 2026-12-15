@@ -82,7 +82,9 @@ const DockerServer = struct {
         s.jwks_path = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}-jwks.json", .{ root, s.name });
         try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(s.jwks_path).?);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = s.jwks_path, .data = try std.fmt.allocPrint(a, "{{\"keys\":[{s}]}}", .{try publicJwk(a, key)}) });
-        errdefer Io.Dir.cwd().deleteFile(io, s.jwks_path) catch {};
+        errdefer Io.Dir.cwd().deleteFile(io, s.jwks_path) catch {
+            // best-effort cleanup
+        };
         s.token = try mintJwt(a, key, "default:admin");
         s.other_token = try mintJwt(a, key, "another-namespace:admin");
         const admin_token = try mintJwt(a, key, "temporal-system:admin");
@@ -117,7 +119,9 @@ const DockerServer = struct {
     fn removeContainer(s: *DockerServer) void {
         _ = run(s.arena_state.allocator(), &.{ "docker", "rm", "--force", s.name }, 60) catch |err|
             std.log.warn("could not remove the server container {s}: {t}", .{ s.name, err });
-        Io.Dir.cwd().deleteFile(testing.io, s.jwks_path) catch {};
+        Io.Dir.cwd().deleteFile(testing.io, s.jwks_path) catch {
+            // best-effort cleanup
+        };
     }
 
     /// Registers "default", which also tells the frontend is up: retried until it answers.

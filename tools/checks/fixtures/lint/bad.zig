@@ -12,3 +12,11 @@ pub fn fail() void {
 }
 
 pub fn inferredError() !void {}
+
+fn mayFail() error{Fail}!void {
+    return error.Fail;
+}
+
+pub fn swallowError() void {
+    mayFail() catch {};
+}

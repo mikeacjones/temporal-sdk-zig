@@ -206,7 +206,9 @@ fn runParent(gpa: Allocator, arena: Allocator, io: Io, args: []const [:0]const u
                 return error.StdoutRedirectFailed;
             }
         }
-    } else |_| {}
+    } else |_| {
+        // parse error is returned after clearing the previous report below
+    }
 
     // Clear the previous report even when option parsing fails.
     var i: usize = 0;
@@ -287,7 +289,9 @@ fn runParent(gpa: Allocator, arena: Allocator, io: Io, args: []const [:0]const u
         std.log.err("cannot write report {s}: {t}", .{ report_path, err });
         return err;
     };
-    showReport(io, result, report_path) catch {};
+    showReport(io, result, report_path) catch {
+        // report file was already written; ignore stdout display failure
+    };
 }
 
 fn selectConfigs(
@@ -676,7 +680,9 @@ fn childOutcome(arena: Allocator, io: Io, term: ?std.process.Child.Term, result_
 fn waitExit(io: Io, child: *std.process.Child, timeout: Io.Duration) !?std.process.Child.Term {
     const pid = child.id.?;
     defer if (child.id != null) {
-        std.posix.kill(pid, .KILL) catch {};
+        std.posix.kill(pid, .KILL) catch {
+            // child may have already exited
+        };
         // Reaping after a kill must also work when the caller's Io task was canceled.
         while (std.posix.errno(std.c.waitpid(pid, null, 0)) == .INTR) {}
         child.id = null;
