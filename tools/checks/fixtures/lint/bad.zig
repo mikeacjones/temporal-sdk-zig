@@ -20,3 +20,7 @@ fn mayFail() error{Fail}!void {
 pub fn swallowError() void {
     mayFail() catch {};
 }
+
+pub fn swallowElseError() void {
+    if (mayFail()) |_| {} else |_| {}
+}
