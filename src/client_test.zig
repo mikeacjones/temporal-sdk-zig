@@ -1303,6 +1303,17 @@ const RoutingServer = struct {
     token_len: usize = 0,
     override: bridge.Connection.GrpcOverride = .{ .handle = handle },
 
+    const Counts = struct {
+        describes: usize,
+        attempts: [2]usize,
+        token_buf: [32]u8,
+        token_len: usize,
+
+        fn token(c: *const Counts) []const u8 {
+            return c.token_buf[0..c.token_len];
+        }
+    };
+
     fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
         const s: *RoutingServer = @ptrCast(@alignCast(ctx.?));
         const rpc = req.rpc();
@@ -1310,21 +1321,26 @@ const RoutingServer = struct {
         if (std.mem.eql(u8, rpc, "DescribeWorkerDeployment")) {
             s.mutex.lockUncancelable(testing.io);
             s.describes += 1;
+            const d = s.describe;
             s.mutex.unlock(testing.io);
-            const d = s.describe orelse return req.respond(testing.allocator, .{ .status_code = 5, .message = "no such deployment" });
-            return req.respond(testing.allocator, .{ .proto = d });
+            const proto_bytes = d orelse return req.respond(testing.allocator, .{ .status_code = 5, .message = "no such deployment" });
+            return req.respond(testing.allocator, .{ .proto = proto_bytes });
         }
-        for (s.changes, 0..) |answer, i| {
-            if (!std.mem.eql(u8, rpc, answer.rpc)) continue;
+        const matched: ?struct { drop: bool, proto: []const u8 } = blk: {
             s.mutex.lockUncancelable(testing.io);
-            s.attempts[i] += 1;
-            const attempt = s.attempts[i];
-            s.token_len = s.recordToken(rpc, req.proto());
-            s.mutex.unlock(testing.io);
-            if (s.drop_first and attempt == 1) return req.respond(testing.allocator, .{ .status_code = 14, .message = "the test drops the first attempt's response" });
-            return req.respond(testing.allocator, .{ .proto = answer.proto });
-        }
-        req.respond(testing.allocator, .{ .status_code = 9, .message = "the test expected another method" });
+            defer s.mutex.unlock(testing.io);
+            for (s.changes, 0..) |answer, i| {
+                if (!std.mem.eql(u8, rpc, answer.rpc)) continue;
+                s.attempts[i] += 1;
+                const attempt = s.attempts[i];
+                s.token_len = s.recordToken(rpc, req.proto());
+                break :blk .{ .drop = s.drop_first and attempt == 1, .proto = answer.proto };
+            }
+            break :blk null;
+        };
+        const m = matched orelse return req.respond(testing.allocator, .{ .status_code = 9, .message = "the test expected another method" });
+        if (m.drop) return req.respond(testing.allocator, .{ .status_code = 14, .message = "the test drops the first attempt's response" });
+        req.respond(testing.allocator, .{ .proto = m.proto });
     }
 
     /// Copies the conflict token of a routing change into `token_buf`; returns its length.
@@ -1341,10 +1357,23 @@ const RoutingServer = struct {
         return n;
     }
 
-    fn counts(s: *RoutingServer) struct { describes: usize, attempts: [2]usize, token: []const u8 } {
+    fn setDescribe(s: *RoutingServer, describe: ?[]const u8) void {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
-        return .{ .describes = s.describes, .attempts = s.attempts, .token = s.token_buf[0..s.token_len] };
+        s.describe = describe;
+    }
+
+    fn resetChanges(s: *RoutingServer, changes: []const Answer) void {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        s.changes = changes;
+        s.attempts = .{ 0, 0 };
+    }
+
+    fn counts(s: *RoutingServer) Counts {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        return .{ .describes = s.describes, .attempts = s.attempts, .token_buf = s.token_buf, .token_len = s.token_len };
     }
 };
 
@@ -1387,11 +1416,10 @@ test "setCurrentVersion reports the version current before the call when the cal
     try testing.expectEqualStrings("shop", change.previous.?.deployment_name);
     try testing.expectEqualStrings("t2", change.conflict_token);
     // The caller's token is sent, not the described one.
-    try testing.expectEqualStrings("t1", counts.token);
+    try testing.expectEqualStrings("t1", counts.token());
 
     // Setting unversioned workers current again reports what was current before.
-    server.changes = &.{.{ .rpc = set_current_rpc, .proto = try encodeMessage(arena, wfs.SetWorkerDeploymentCurrentVersionResponse{ .conflict_token = "t3" }) }};
-    server.attempts = .{ 0, 0 };
+    server.resetChanges(&.{.{ .rpc = set_current_rpc, .proto = try encodeMessage(arena, wfs.SetWorkerDeploymentCurrentVersionResponse{ .conflict_token = "t3" }) }});
     const unversioned = try shop.setCurrentVersion(arena, null, .{});
     try testing.expectEqual(2, server.counts().attempts[0]);
     try testing.expectEqualStrings("v1", unversioned.previous.?.build_id);
@@ -1418,15 +1446,15 @@ test "setRampingVersion and unsetRampingVersion report the ramp from before the 
     defer shop.deinit();
 
     const ramped = try shop.setRampingVersion(arena, "v3", 40, .{ .conflict_token = "t1" });
-    try testing.expectEqual(2, server.counts().attempts[0]);
+    const first_counts = server.counts();
+    try testing.expectEqual(2, first_counts.attempts[0]);
     try testing.expectEqualStrings("v1", ramped.previous.?.build_id);
     try testing.expectEqual(@as(f32, 25), ramped.previous_percentage);
     try testing.expectEqualStrings("t2", ramped.conflict_token);
-    try testing.expectEqualStrings("t1", server.counts().token);
+    try testing.expectEqualStrings("t1", first_counts.token());
 
     // An unset that is sent twice is answered with nothing ramping before it.
-    server.changes = &.{.{ .rpc = set_ramping_rpc, .proto = try encodeMessage(arena, wfs.SetWorkerDeploymentRampingVersionResponse{ .conflict_token = "t3" }) }};
-    server.attempts = .{ 0, 0 };
+    server.resetChanges(&.{.{ .rpc = set_ramping_rpc, .proto = try encodeMessage(arena, wfs.SetWorkerDeploymentRampingVersionResponse{ .conflict_token = "t3" }) }});
     const unramped = try shop.unsetRampingVersion(arena, .{});
     try testing.expectEqual(2, server.counts().attempts[0]);
     try testing.expectEqualStrings("v1", unramped.previous.?.build_id);
@@ -1462,7 +1490,7 @@ test "a routing change whose answer names another version reports the answer, an
     try testing.expectEqualStrings("v3", ramped.previous.?.build_id);
     try testing.expectEqual(@as(f32, 10), ramped.previous_percentage);
 
-    server.describe = null;
+    server.setDescribe(null);
     const first = try shop.setCurrentVersion(arena, "v2", .{});
     try testing.expectEqualStrings("v0", first.previous.?.build_id);
     const counts = server.counts();

@@ -1179,7 +1179,7 @@ pub const Worker = struct {
         start_settled = true;
         if (w.settleStart(start_failed == null)) {
             w.logger().info("Started Worker", .{ .Namespace = w.client.namespace, .TaskQueue = w.task_queue });
-            if (host) |h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
+            if (host) |*h| w.logger().info("Worker hosts sessions", .{ .TaskQueue = w.task_queue, .SessionTaskQueue = h.creation_queue, .HostTaskQueue = h.host_queue });
         } else if (start_failed == null) {
             w.logger().info("Worker stopped during startup", .{ .TaskQueue = w.task_queue });
         }

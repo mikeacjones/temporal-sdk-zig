@@ -1,0 +1,1 @@
+`Worker.run` with `worker.Options.sessions` enabled no longer copies the live session host state by value while logging worker startup, avoiding a data race with concurrent slot-supplier and activity threads.
