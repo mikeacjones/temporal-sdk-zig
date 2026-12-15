@@ -818,7 +818,7 @@ Notes:
 
 #### Cloud Operations API
 
-`client.CloudOperationsClient` is a dedicated client for Temporal Cloud's Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`). It defaults to `saas-api.tmprl.cloud:443` with TLS enabled and sends the `temporal-cloud-api-version` header (`v0.17.0` by default) on every call.
+Experimental: `client.CloudOperationsClient` is a dedicated client for Temporal Cloud's Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`). It defaults to `saas-api.tmprl.cloud:443` with TLS enabled and sends the `temporal-cloud-api-version` header (`v0.17.0` by default) on every call.
 
 <!-- example: client-cloud-operations -->
 ```zig
@@ -852,7 +852,7 @@ Notes:
 - `CloudOperationsClient.init` creates a lazy client that connects on first use (`ensureConnected` connects explicitly). Both `connect` and `init` validate `version`, `api_key`, `headers`, and transport options and return `error.InvalidOptions`, logged, on bad values.
 - `CloudOperationsClient.call` accepts only methods of `temporal.api.cloud.cloudservice.v1.CloudService` with their generated request and response types (`client.ServiceRequest(.cloud, method)` and `client.ServiceResponse(.cloud, method)`). It shares `Client.callService(.cloud, ...)` semantics: UTF-8 validation on request string fields before connecting or sending (`error.InvalidArgument` with the proto field path in `RpcFailure`), gRPC status mapping to `client.CallServiceError`, and `client.RpcFailure` reporting.
 - `CloudOperationsClient.withRpcOptions` returns a borrowed view (`close` is a no-op) that overrides per-call `timeout`, `retry`, `metadata`, and `binary_metadata` while preserving `temporal-cloud-api-version` unless `RpcOptions.metadata` overrides it.
-- `CloudOperationsClient.updateApiKey` and `CloudOperationsClient.updateHeaders` update credentials and gRPC headers on connected and unconnected clients alike. `updateHeaders` preserves `temporal-cloud-api-version` from `Options.version` unless `headers` specifies it explicitly; invalid arguments return `error.InvalidOptions` without changing existing state.
+- `CloudOperationsClient.updateApiKey` and `CloudOperationsClient.updateHeaders` update credentials and gRPC headers on connected and unconnected clients alike. `updateHeaders` preserves the client's initial `temporal-cloud-api-version` (from `Options.headers` if set there, otherwise `Options.version`) unless `headers` specifies it explicitly or that effective initial version is empty; invalid arguments return `error.InvalidOptions` without changing existing state.
 
 ### Workflows
 #### Definition

@@ -56,6 +56,7 @@ const MockCloudServer = struct {
         "temporal-cloud-api-version",
         "authorization",
         "x-tenant",
+        "x-caller",
         "x-call",
         "x-shared",
         "trace-bin",
@@ -645,6 +646,68 @@ test "CloudOperationsClient.updateApiKey and updateHeaders work connected and un
     _ = try no_ver.call("GetNamespaces", arena, .{}, null);
     try testing.expect((try server.value(arena, "temporal-cloud-api-version")) == null);
     try testing.expectEqualStrings("only", (try server.value(arena, "x-tenant")).?);
+}
+
+test "CloudOperationsClient.updateHeaders preserves initial version from Options.headers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Mixed-case version header in Options.headers overrides default Options.version and is
+    // preserved across updateHeaders calls, including clearing headers.
+    {
+        var server: MockCloudServer = .{};
+        defer server.deinit();
+        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
+            .host_port = closed_port,
+            .tls = null,
+            .headers = &.{.{ .key = "Temporal-Cloud-Api-Version", .value = "v0.18.0" }},
+            .core_log_level = null,
+        });
+        defer cloud.close();
+        try connectToMock(&cloud, &server);
+
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+
+        try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops" }});
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expectEqualStrings("ops", (try server.value(arena, "x-caller")).?);
+
+        try cloud.updateHeaders(&.{});
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expect((try server.value(arena, "x-caller")) == null);
+    }
+
+    // Repeated exact-case version headers in Options.headers keep the last value (matching
+    // sdk-core's last-wins semantics) across updateHeaders calls.
+    {
+        var server: MockCloudServer = .{};
+        defer server.deinit();
+        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
+            .host_port = closed_port,
+            .tls = null,
+            .headers = &.{
+                .{ .key = "temporal-cloud-api-version", .value = "v0.17.0" },
+                .{ .key = "temporal-cloud-api-version", .value = "v0.20.0" },
+            },
+            .core_log_level = null,
+        });
+        defer cloud.close();
+        try connectToMock(&cloud, &server);
+
+        try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops" }});
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("v0.20.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expectEqualStrings("ops", (try server.value(arena, "x-caller")).?);
+
+        try cloud.updateHeaders(&.{});
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings("v0.20.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expect((try server.value(arena, "x-caller")) == null);
+    }
 }
 
 fn startDevServer() !testing_mod.DevServer {
