@@ -59,6 +59,7 @@ const Io = std.Io;
 const act_pb = proto.coresdk.workflow_activation;
 const done_pb = proto.coresdk.workflow_completion;
 const task_pb = proto.coresdk.activity_task;
+const builtin = @import("builtin");
 
 /// The smallest `Options.workflow_stack_size`: 64 KiB. `Worker.run` returns
 /// `error.InvalidOptions` (logged) for less.
