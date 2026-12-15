@@ -7097,8 +7097,8 @@ const ReadOnlyStateWf = struct {
                 return "slept";
             }
             if (std.mem.eql(u8, what, "random")) {
-                var x: u64 = undefined;
-                var y: u64 = undefined;
+                var x: u64 = 0;
+                var y: u64 = 0;
                 ctx.io().random(std.mem.asBytes(&x));
                 ctx.io().random(std.mem.asBytes(&y));
                 return std.fmt.allocPrint(a, "{d},{d}", .{ x, y });
@@ -7136,7 +7136,7 @@ const ReadOnlyStateWf = struct {
         try ctx.setSignalHandler(Release, s, State.release);
         _ = try ctx.getVersion("change", workflow.default_version, 2);
         try s.ev.wait(ctx.io());
-        var x: u64 = undefined;
+        var x: u64 = 0;
         ctx.io().random(std.mem.asBytes(&x));
         return x;
     }
@@ -7205,7 +7205,7 @@ test "query: read-only code keeps the run's state as replay sees it" {
     const done = commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "release", .{})), a));
     try testing.expectEqual(@as(usize, 1), done.len);
     var expected_rng = rng_before;
-    var expected: u64 = undefined;
+    var expected: u64 = 0;
     expected_rng.fill(std.mem.asBytes(&expected));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{expected}), done[0].variant.?.complete_workflow_execution.result.?.data);
 }

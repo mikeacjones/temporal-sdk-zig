@@ -676,7 +676,7 @@ fn fiberMain(f: *Fiber) callconv(.c) noreturn {
     if (f.live_prev) |p| p.live_next = f.live_next else s.live_head = f.live_next;
     if (f.live_next) |n| n.live_prev = f.live_prev else s.live_tail = f.live_prev;
     // `run` releases the stack once it is no longer executing on it.
-    var dead_sp: usize = undefined;
+    var dead_sp: usize = 0;
     tsan.switchTo(s.tsan_thread);
     switchStack(&dead_sp, s.main_sp);
     unreachable; // a finished fiber is never resumed
@@ -1452,7 +1452,7 @@ test "releaseKept keeps a finished fiber whose child is still unfinished" {
     defer s.deinit();
     var log: Log = .{};
     var gate: Gate = .{ .log = &log };
-    var slot: *u64 = undefined;
+    var slot: ?*u64 = null;
     var parent_fiber: ?*Fiber = null;
     s.keep_finished = true;
     _ = try s.spawn("parent", leaveWriter, .{ &s, &gate, &slot, &parent_fiber });
@@ -1477,7 +1477,7 @@ fn writeParentLocal(s: *Scheduler, gate: *Gate, slot: *u64) void {
 
 /// Spawns a child that will write one of this fiber's locals, publishes that local and
 /// itself, and returns while the child is still blocked.
-fn leaveWriter(s: *Scheduler, gate: *Gate, slot: **u64, self: *?*Fiber) void {
+fn leaveWriter(s: *Scheduler, gate: *Gate, slot: *?*u64, self: *?*Fiber) void {
     var local: u64 = 41;
     slot.* = &local;
     self.* = s.currentFiber();
@@ -1489,7 +1489,7 @@ test "a finished fiber's stack is kept, not pooled or reused, while a fiber it s
     defer s.deinit();
     var log: Log = .{};
     var gate: Gate = .{ .log = &log };
-    var slot: *u64 = undefined;
+    var slot: ?*u64 = null;
     var parent_fiber: ?*Fiber = null;
     _ = try s.spawn("parent", leaveWriter, .{ &s, &gate, &slot, &parent_fiber });
     s.run();
@@ -1511,16 +1511,16 @@ test "a finished fiber's stack is kept, not pooled or reused, while a fiber it s
 
     // The parent's frame is gone, and what ran after it on its stack may have overwritten
     // the local, but nothing else uses that memory: the child's write lands there alone.
-    const before = slot.*;
+    const before = slot.?.*;
     s.wake(gate.waiter.?);
     s.run();
-    try testing.expectEqual(before +% 1, slot.*); // the pooled stack is still mapped
+    try testing.expectEqual(before +% 1, slot.?.*); // the pooled stack is still mapped
     try testing.expectEqual(@as(usize, 0), s.live);
     try testing.expectEqual(@as(usize, 0), s.retained);
     try testing.expectEqual(@as(usize, 3), s.free_stacks.items.len);
 }
 
-fn leaveLeaver(s: *Scheduler, gate: *Gate, slot: **u64, inner: *?*Fiber) void {
+fn leaveLeaver(s: *Scheduler, gate: *Gate, slot: *?*u64, inner: *?*Fiber) void {
     _ = s.spawn("parent", leaveWriter, .{ s, gate, slot, inner }) catch unreachable;
 }
 
@@ -1529,7 +1529,7 @@ test "a finished fiber's stack is kept while a fiber spawned by its finished chi
     defer s.deinit();
     var log: Log = .{};
     var gate: Gate = .{ .log = &log };
-    var slot: *u64 = undefined;
+    var slot: ?*u64 = null;
     var parent_fiber: ?*Fiber = null;
     const grandparent = try s.spawn("grandparent", leaveLeaver, .{ &s, &gate, &slot, &parent_fiber });
     s.run();
@@ -1540,10 +1540,10 @@ test "a finished fiber's stack is kept while a fiber spawned by its finished chi
     try testing.expectEqual(@as(usize, 0), s.free_stacks.items.len);
     try testing.expectEqual(@as(usize, 3), s.stackCount());
 
-    const before = slot.*;
+    const before = slot.?.*;
     s.wake(gate.waiter.?);
     s.run();
-    try testing.expectEqual(before +% 1, slot.*);
+    try testing.expectEqual(before +% 1, slot.?.*);
     try testing.expectEqual(@as(usize, 0), s.retained);
     try testing.expectEqual(@as(usize, 3), s.free_stacks.items.len);
 }
@@ -1714,7 +1714,7 @@ test "deinitLeakingLive unmaps retained stacks and leaves the blocked child's ma
     var s: Scheduler = .init(testing.allocator, .{ .stack_size = 64 * 1024 });
     var log: Log = .{};
     var gate: Gate = .{ .log = &log };
-    var slot: *u64 = undefined;
+    var slot: ?*u64 = null;
     var parent_fiber: ?*Fiber = null;
     _ = try s.spawn("parent", leaveWriter, .{ &s, &gate, &slot, &parent_fiber });
     s.run();

@@ -223,13 +223,11 @@ pub const ExpenseSystem = struct {
     fn action(s: *ExpenseSystem, arena: Allocator, query: []const u8) !Response {
         const id = try formValue(arena, query, "id") orelse "";
         const action_type = try formValue(arena, query, "type") orelse "";
-        var old_state: State = undefined;
-        var new_state: State = undefined;
-        {
+        const old_state, const new_state = states: {
             try s.mutex.lock(s.io);
             defer s.mutex.unlock(s.io);
             const state = &(s.expenses.getPtr(id) orelse return .{ .body = "ERROR:INVALID_ID" }).state;
-            old_state = state.*;
+            const old = state.*;
             if (std.mem.eql(u8, action_type, "approve")) {
                 state.* = .approved;
             } else if (std.mem.eql(u8, action_type, "reject")) {
@@ -237,8 +235,8 @@ pub const ExpenseSystem = struct {
             } else if (std.mem.eql(u8, action_type, "payment")) {
                 state.* = .completed;
             }
-            new_state = state.*;
-        }
+            break :states .{ old, state.* };
+        };
         if (old_state == .created and (new_state == .approved or new_state == .rejected)) {
             try s.notifyExpenseStateChange(arena, id, new_state);
         }
