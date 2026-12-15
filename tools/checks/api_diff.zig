@@ -63,8 +63,12 @@ const Export = struct {
             return self.report("cannot lock export directory: {t}", .{err});
         defer lock.close(io);
         errdefer {
-            cwd.deleteTree(io, out) catch {};
-            cwd.createDirPath(io, out) catch {};
+            cwd.deleteTree(io, out) catch {
+                // best-effort cleanup
+            };
+            cwd.createDirPath(io, out) catch {
+                // best-effort cleanup
+            };
         }
 
         const probe = try self.git(&.{ "rev-parse", "--git-dir" });
@@ -81,7 +85,9 @@ const Export = struct {
             defer dir.close(io);
             const previous = dir.readFileAlloc(io, ".commit", self.arena, .limited(128)) catch "";
             if (std.mem.eql(u8, previous, sha)) return;
-        } else |_| {}
+        } else |_| {
+            // export directory does not exist yet; recreated below
+        }
 
         cwd.deleteTree(io, out) catch |err| return self.report("cannot empty export directory: {t}", .{err});
         const dir = cwd.createDirPathOpen(io, out, .{}) catch |err|

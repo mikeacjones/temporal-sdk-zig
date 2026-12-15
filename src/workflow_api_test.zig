@@ -633,7 +633,9 @@ const BlockedWorkflow = workflow.Def("stack_trace_blocked", struct {
         return released.*;
     }
     fn nap(ctx: *workflow.Context) void {
-        ctx.sleep(.fromSeconds(3600), .{}) catch {};
+        ctx.sleep(.fromSeconds(3600), .{}) catch {
+            // woken by cancellation
+        };
     }
     fn run(ctx: *workflow.Context) ![]const u8 {
         const released = try ctx.allocator().create(bool);
@@ -696,7 +698,9 @@ const DescribedBlocked = workflow.Def("metadata_blocked", struct {
     }
     fn nap(ctx: *workflow.Context) void {
         described_lines.timer = @src().line + 1;
-        ctx.sleep(.fromSeconds(3600), .{}) catch {};
+        ctx.sleep(.fromSeconds(3600), .{}) catch {
+            // woken by cancellation
+        };
     }
     fn run(ctx: *workflow.Context) ![]const u8 {
         const released = try ctx.allocator().create(bool);
@@ -1689,7 +1693,9 @@ const LocalVars = struct {
             }
 
             pub fn sideEffect(r: *Run, input: interceptor.SideEffectInput, next: interceptor.WorkflowOutbound.Next) workflow.ActivityFuture(converter.Payload) {
-                outbound_calls.set(r.ctx, outbound_calls.get(r.ctx) + 1) catch {};
+                outbound_calls.set(r.ctx, outbound_calls.get(r.ctx) + 1) catch {
+                    // void interceptor hook; missing count fails test assertions
+                };
                 return next.sideEffect(input);
             }
         };

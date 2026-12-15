@@ -145,7 +145,9 @@ const Handlers = struct {
         const m = lateMode(mode);
         const attempt = h.late_calls[m].fetchAdd(1, .monotonic) + 1;
         if (attempt > 1) return std.fmt.allocPrint(ctx.allocator(), "on time {s} on attempt {d}", .{ mode, attempt });
-        ctx.io().sleep(.fromSeconds(3600), .awake) catch {};
+        ctx.io().sleep(.fromSeconds(3600), .awake) catch {
+            // woken by cancellation
+        };
         defer if (ctx.cancelReason() != null) h.late_returned[m].set(h.io);
         if (m == 1) return ctx.fail(.{ .message = "late failure", .type = "Late", .non_retryable = true });
         return "late result";
@@ -776,7 +778,9 @@ const Seen = struct {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         const event = std.fmt.allocPrint(s.arena.allocator(), fmt, args) catch return;
-        s.events.append(s.arena.allocator(), event) catch {};
+        s.events.append(s.arena.allocator(), event) catch {
+            // void recorder; missing entries fail test assertions
+        };
     }
 
     fn expect(s: *Seen, event: []const u8) !void {
@@ -804,7 +808,9 @@ const TaggedRecords = struct {
         defer r.mutex.unlock(testing.io);
         for (fields) |f| if (std.mem.eql(u8, f.key, "NexusTagged")) {
             const line = std.fmt.allocPrint(r.arena.allocator(), "{s} {s}", .{ message, f.value }) catch return;
-            r.lines.append(r.arena.allocator(), line) catch {};
+            r.lines.append(r.arena.allocator(), line) catch {
+                // void recorder; missing entries fail test assertions
+            };
         };
     }
 
@@ -999,7 +1005,9 @@ const DroppedLinks = struct {
         defer d.mutex.unlock(testing.io);
         for (fields) |f| if (std.mem.eql(u8, f.key, "Reason")) {
             const reason = d.arena.allocator().dupe(u8, f.value) catch return;
-            d.reasons.append(d.arena.allocator(), reason) catch {};
+            d.reasons.append(d.arena.allocator(), reason) catch {
+                // void recorder; missing entries fail test assertions
+            };
         };
     }
 

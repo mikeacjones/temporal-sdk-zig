@@ -82,7 +82,9 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to start the codec server: {t}", .{err});
         std.process.exit(1);
     };
-    defer serving.cancel(io) catch {};
+    defer serving.cancel(io) catch {
+        // best-effort server shutdown
+    };
 
     var http: std.http.Client = .{ .allocator = gpa, .io = io };
     defer http.deinit();

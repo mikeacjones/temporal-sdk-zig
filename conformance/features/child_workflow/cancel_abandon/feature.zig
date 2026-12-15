@@ -198,8 +198,12 @@ fn scenario(ctx: *harness.Context, comptime Parent: type, comptime name: []const
     defer parent.deinit();
     // Every run is closed before `execute` returns, also when a check fails.
     defer {
-        ctx.client.terminateWorkflow(parent.id, "", "feature cleanup") catch {};
-        ctx.client.terminateWorkflow(child_id, "", "feature cleanup") catch {};
+        ctx.client.terminateWorkflow(parent.id, "", "feature cleanup") catch {
+            // best-effort cleanup; run may already be closed
+        };
+        ctx.client.terminateWorkflow(child_id, "", "feature cleanup") catch {
+            // best-effort cleanup; run may already be closed
+        };
     }
 
     try ctx.waitForEvent(parent.id, parent.run_id, .EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED, .fromSeconds(10));

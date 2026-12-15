@@ -2067,7 +2067,9 @@ const HeldWaker = struct {
     fn holder(i: Io, st: *HeldWaker) void {
         st.m.lockUncancelable(i);
         defer st.m.unlock(i);
-        i.sleep(.fromSeconds(3600), .awake) catch {};
+        i.sleep(.fromSeconds(3600), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn child(i: Io, st: *HeldWaker) void {
@@ -2118,7 +2120,9 @@ const ParkedWaker = struct {
     fn holder(i: Io, st: *ParkedWaker) void {
         st.m.lockUncancelable(i);
         defer st.m.unlock(i);
-        i.sleep(.fromSeconds(3600), .awake) catch {};
+        i.sleep(.fromSeconds(3600), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn lockOnce(i: Io, st: *ParkedWaker) void {
@@ -2251,7 +2255,9 @@ const FrameMutex = struct {
     }
 
     fn waitEvent(i: Io, st: *FrameMutex) void {
-        st.event.?.wait(i) catch {};
+        st.event.?.wait(i) catch {
+            // woken by event or cancellation
+        };
     }
 
     /// Starts a future that waits on the owner's Event, and awaits it.

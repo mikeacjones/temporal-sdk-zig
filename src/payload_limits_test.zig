@@ -144,7 +144,9 @@ fn expectOversizedResult(c: *Client, records: *LimitRecords, arena: std.mem.Allo
     var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
     defer {
         w.stop();
-        running.await(testing.io) catch {};
+        running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
     }
     try w.waitUntilRunning();
 

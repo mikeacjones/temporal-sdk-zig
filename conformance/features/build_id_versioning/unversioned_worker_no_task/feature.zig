@@ -21,7 +21,9 @@ fn execute(ctx: *harness.Context) !void {
     var run = try ctx.client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Ends the run on a failed check, when no 2.1 worker may be left to complete it.
-    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
 
     // The suite's check: the built-in stack trace query must not be answered, as the
     // unversioned worker must not get the run's first task. Any error is the expected outcome.

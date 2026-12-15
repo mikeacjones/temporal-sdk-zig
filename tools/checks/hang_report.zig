@@ -73,7 +73,9 @@ fn check(io: Io, arena: std.mem.Allocator, args: Args) u8 {
     // SIGKILL first, to the child this handle owns (not yet reaped, so its pid cannot have been
     // reused): kill sends SIGTERM and then waits, and the wait must not depend on the program.
     defer {
-        if (child.id) |pid| std.posix.kill(pid, .KILL) catch {};
+        if (child.id) |pid| std.posix.kill(pid, .KILL) catch {
+            // child may have already exited
+        };
         child.kill(io);
     }
 
@@ -122,7 +124,9 @@ fn fillUntil(io: Io, reader: *Io.File.MultiReader, deadline: Io.Timeout) Fill {
 /// ended. A program that closed stderr and goes on running is killed, and shows as SIGKILL.
 fn stop(io: Io, child: *std.process.Child) std.process.Child.Term {
     const pid = child.id orelse return .{ .unknown = 0 };
-    std.posix.kill(pid, .KILL) catch {};
+    std.posix.kill(pid, .KILL) catch {
+        // child may have already exited
+    };
     return child.wait(io) catch .{ .unknown = 0 };
 }
 

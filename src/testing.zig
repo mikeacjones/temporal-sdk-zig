@@ -144,7 +144,9 @@ pub const DevServer = struct {
     }
 
     pub fn stop(s: *DevServer, io: Io) void {
-        s.server.shutdown(io, null) catch {};
+        s.server.shutdown(io, null) catch {
+            // best-effort shutdown
+        };
         s.runtime.deinit();
         s.* = undefined;
     }
@@ -205,7 +207,9 @@ pub const TestServer = struct {
     }
 
     pub fn stop(s: *TestServer, io: Io) void {
-        s.server.shutdown(io, null) catch {};
+        s.server.shutdown(io, null) catch {
+            // best-effort shutdown
+        };
         s.runtime.deinit();
         s.* = undefined;
     }
@@ -619,7 +623,9 @@ pub const WorkflowEnvironment = struct {
     pub fn deinit(env: *WorkflowEnvironment) void {
         if (env.running) |*r| {
             env.worker.stop();
-            r.await(env.io) catch {};
+            r.await(env.io) catch {
+                // best-effort worker shutdown
+            };
         }
         env.time_lock.deinit(env.gpa);
         env.worker.deinit();
@@ -2366,7 +2372,9 @@ pub const WorkflowReplayer = struct {
                 defer polled.deinit();
                 s.runner.process(s.replayer.worker, io, polled.bytes());
             }
-            s.replayer.worker.finalizeShutdown(gpa, io, null) catch {};
+            s.replayer.worker.finalizeShutdown(gpa, io, null) catch {
+                // best-effort shutdown
+            };
             // The core sends histories from a background task that uses the pusher, so the
             // pusher is freed only after the worker has shut down (as the .NET SDK does).
             s.replayer.finishPushing();
@@ -2943,7 +2951,9 @@ const Fixtures = struct {
         var b = io.async(SignaledCond.wait, .{ &s, io, null });
         var d = io.async(SignaledCond.wait, .{ &s, io, 1 });
         var c = io.async(SignaledCond.wait, .{ &s, io, 20 });
-        io.sleep(.fromSeconds(1), .awake) catch {};
+        io.sleep(.fromSeconds(1), .awake) catch {
+            // proceed to signal if canceled
+        };
         s.mutex.lockUncancelable(io);
         s.signaled = true;
         s.cond.signal(io);
@@ -3659,7 +3669,9 @@ const FailWithFixtures = struct {
     fn order(ctx: *workflow.Context) !void {
         const charged = ctx.executeActivity(Charge, opts, .{});
         charged.get() catch |err| {
-            ctx.executeActivity(Release, opts, .{}).get() catch {};
+            ctx.executeActivity(Release, opts, .{}).get() catch {
+                // best-effort compensation; the charge failure is returned below
+            };
             return switch (err) {
                 error.ActivityFailed => ctx.failWith(charged.failure().?),
                 else => err,
@@ -5425,7 +5437,9 @@ const VersionFixtures = struct {
 
         fn stop(vw: *VersionWorker) void {
             vw.w.stop();
-            vw.running.await(testing.io) catch {};
+            vw.running.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
             vw.w.deinit();
         }
     };
@@ -8598,14 +8612,18 @@ const ConnectProxy = struct {
         try writeAll(p.io, client, "HTTP/1.1 200 Connection established\r\n\r\n");
         try writeAll(p.io, upstream, head_buf[head_end..len]);
         var back = io_tasks.concurrent(p.io, copy, .{ p.io, upstream, client }) catch return;
-        defer back.cancel(p.io) catch {};
+        defer back.cancel(p.io) catch {
+            // best-effort tunnel teardown
+        };
         try copy(p.io, client, upstream);
     }
 
     /// Copies `from` to `to` until `from` ends or either fails, then shuts `to`'s sending
     /// side so its peer sees the end.
     fn copy(io: Io, from: Io.net.Stream, to: Io.net.Stream) Io.Cancelable!void {
-        defer to.shutdown(io, .send) catch {};
+        defer to.shutdown(io, .send) catch {
+            // best-effort half-close
+        };
         var buf: [16 * 1024]u8 = undefined;
         while (true) {
             var bufs = [_][]u8{&buf};
@@ -11939,7 +11957,9 @@ const CodecFixtures = struct {
         shouted: ?[]const u8 = null,
 
         fn note(s: *State, text: []const u8) void {
-            s.notes.append(s.ctx.allocator(), text) catch {};
+            s.notes.append(s.ctx.allocator(), text) catch {
+                // void helper; missing notes fail test assertions
+            };
         }
         fn list(s: *State) []const u8 {
             return std.mem.join(s.ctx.allocator(), ",", s.notes.items) catch "";
@@ -11977,7 +11997,9 @@ const CodecFixtures = struct {
         const greeting = try ctx.executeActivity(Fixtures.Greet, options, .{input}).get();
         const from_child = try ctx.executeChildWorkflow(Child, .{}, .{greeting}).get();
         const refused = ctx.executeActivity(Refuse, options, .{input});
-        _ = refused.get() catch {};
+        _ = refused.get() catch {
+            // expected to fail; inspected via refused.failure() below
+        };
         const info = (failure_mod.rootCause(refused.failure() orelse return error.ActivityDidNotFail).failure_info) orelse return error.NoFailureInfo;
         const details = info.application_failure_info.details orelse return error.NoFailureDetails;
         const detail = try converter.fromPayload([]const u8, ctx.allocator(), details.payloads.items[0]);
@@ -12329,7 +12351,9 @@ const CanceledRelockFixtures = struct {
     /// which keeps the server from skipping time to the run's timeout, so the run stays open.
     fn hold(ctx: *activity.Context) !void {
         started.set(ctx.io());
-        release.wait(ctx.io()) catch {};
+        release.wait(ctx.io()) catch {
+            // woken by release or cancellation
+        };
     }
     const Hold = activity.Def("Hold", hold);
 
@@ -12434,7 +12458,9 @@ const TimeLockFixtures = struct {
     /// runs, which keeps the server from skipping time, so the run stays open.
     fn hold(ctx: *activity.Context, i: u32) !void {
         started[i].set(ctx.io());
-        release[i].wait(ctx.io()) catch {};
+        release[i].wait(ctx.io()) catch {
+            // woken by release or cancellation
+        };
     }
     const Hold = activity.Def("TimeLockHold", hold);
 
@@ -13012,7 +13038,9 @@ const RejectedCloseGate = struct {
         const g: *RejectedCloseGate = @ptrCast(@alignCast(ptr));
         if (holds(payloads, "gate-result")) {
             g.result_encoding.set(io);
-            g.release_result.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+            g.release_result.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {
+                // bound the gate if the test ends early
+            };
         }
         return arena.dupe(converter.Payload, payloads);
     }
@@ -13021,7 +13049,9 @@ const RejectedCloseGate = struct {
         const g: *RejectedCloseGate = @ptrCast(@alignCast(ptr));
         if (holds(payloads, "gate-signal")) {
             g.signal_decoding.set(io);
-            g.release_signal.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+            g.release_signal.waitTimeout(io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {
+                // bound the gate if the test ends early
+            };
         }
         return arena.dupe(converter.Payload, payloads);
     }
@@ -13162,7 +13192,9 @@ const HeldCloseRead = struct {
         if (history.events.items.len == 0) return;
         if (h.held.swap(true, .monotonic)) return;
         h.read.set(h.io);
-        h.release.waitTimeout(h.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {};
+        h.release.waitTimeout(h.io, .{ .duration = .{ .raw = TimeLockFixtures.bound, .clock = .awake } }) catch {
+            // bound the gate if the test ends early
+        };
     }
 
     /// A query `ChildFixtures.CronParent` has no handler for: it fails, but the worker still

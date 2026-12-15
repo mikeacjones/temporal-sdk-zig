@@ -186,7 +186,9 @@ pub fn beginAwait(tl: *TimeLock, host: Host, a: *Await, handle_run_id: []const u
             a.settled_run = settled;
             tl.awaits.append(&a.node);
             return;
-        } else |_| {};
+        } else |_| {
+            // OOM falls through to unlock time for the wait
+        };
         // The server reports it closed, which is final: nothing of the run can reopen it.
         if (awaitedClosed(host, a, handle_run_id)) {
             a.locked_read = true;

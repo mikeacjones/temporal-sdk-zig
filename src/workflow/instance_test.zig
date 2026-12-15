@@ -164,12 +164,16 @@ const LongTimes = struct {
                 .start_to_close_timeout = .max,
                 .heartbeat_timeout = .max,
                 .retry_policy = max_retry,
-            }, .{}).get() catch {};
+            }, .{}).get() catch {
+                // test only inspects the emitted command
+            };
         } else if (std.mem.eql(u8, mode, "negative")) {
             _ = ctx.executeActivityByName(void, "Act", .{
                 .start_to_close_timeout = .fromSeconds(10),
                 .heartbeat_timeout = .fromMilliseconds(-1500),
-            }, .{}).get() catch {};
+            }, .{}).get() catch {
+                // test only inspects the emitted command
+            };
         } else if (std.mem.eql(u8, mode, "local")) {
             _ = ctx.executeLocalActivityByName(void, "Act", .{
                 .schedule_to_close_timeout = .max,
@@ -177,14 +181,18 @@ const LongTimes = struct {
                 .start_to_close_timeout = .max,
                 .local_retry_threshold = .max,
                 .retry_policy = max_retry,
-            }, .{}).get() catch {};
+            }, .{}).get() catch {
+                // test only inspects the emitted command
+            };
         } else if (std.mem.eql(u8, mode, "child")) {
             _ = ctx.executeChildWorkflowByName(void, "Kid", .{
                 .execution_timeout = .max,
                 .run_timeout = .max,
                 .task_timeout = .max,
                 .retry_policy = max_retry,
-            }, .{}).get() catch {};
+            }, .{}).get() catch {
+                // test only inspects the emitted command
+            };
         } else if (std.mem.eql(u8, mode, "session")) {
             _ = try ctx.createSession(.{ .creation_timeout = .max, .execution_timeout = .max, .heartbeat_timeout = .max });
         } else if (std.mem.eql(u8, mode, "continue")) {
@@ -1795,7 +1803,9 @@ const GroupReceivers = struct {
     const Ch = workflow.SignalChannel(Approve.Args);
 
     fn sleeper(io: std.Io) void {
-        io.sleep(.fromSeconds(1), .awake) catch {};
+        io.sleep(.fromSeconds(1), .awake) catch {
+            // woken by cancellation
+        };
     }
     fn receiver(ch: *Ch, out: *[]const u8) void {
         out.* = ch.receive() catch "canceled";
@@ -1835,7 +1845,9 @@ const GroupReceivers = struct {
     }
     fn receiveThenSleep(ch: *Ch, st: *St, io: std.Io) void {
         st.got = ch.receive() catch "canceled";
-        io.sleep(.fromSeconds(7), .awake) catch {};
+        io.sleep(.fromSeconds(7), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     /// A Group with a 1 s sleeper and a receiver; the owner waits with `ctx.await` for what
@@ -1867,7 +1879,9 @@ const GroupReceivers = struct {
     }
 
     fn setAfter(io: std.Io, ev: *std.Io.Event) void {
-        io.sleep(.fromSeconds(5), .awake) catch {};
+        io.sleep(.fromSeconds(5), .awake) catch {
+            // woken by cancellation
+        };
         ev.set(io);
     }
     /// Races a receive against a 1 s timer, but waits on an Event set after 5 s before it
@@ -1887,7 +1901,9 @@ const GroupReceivers = struct {
         var next: ?Race = try select.await();
         while (next) |r| : (next = select.cancel()) switch (r) {
             .approval => |v| try got.append(ctx.allocator(), v catch "canceled"),
-            .timeout => |v| if (v) try got.append(ctx.allocator(), "timeout") else |_| {},
+            .timeout => |v| if (v) try got.append(ctx.allocator(), "timeout") else |_| {
+                // canceled timeout branch is not recorded
+            },
         };
         return std.fmt.allocPrint(ctx.allocator(), "{s}|left={d}", .{ try std.mem.join(ctx.allocator(), ",", got.items), ch.len() });
     }
@@ -2992,7 +3008,9 @@ const Abandoned = struct {
         const io = ctx.io();
         while (true) {
             var child = io.async(std.Io.sleep, .{ io, .fromSeconds(60), .awake });
-            child.await(io) catch {};
+            child.await(io) catch {
+                // test coroutine deliberately loops through cancel
+            };
         }
     }
 };
@@ -3063,7 +3081,9 @@ const SelectCleanup = struct {
 
     fn case(io: std.Io) std.Io.Cancelable!void {
         io.sleep(.fromSeconds(60), .awake) catch |err| {
-            io.sleep(.fromSeconds(1), .awake) catch {};
+            io.sleep(.fromSeconds(1), .awake) catch {
+                // woken by cancellation
+            };
             return err;
         };
     }
@@ -3194,7 +3214,9 @@ test "eviction does not let a Select case write into the stack of a starter its 
 const StackWriter = struct {
     fn write(io: std.Io, slot: *u64) void {
         io.sleep(.fromSeconds(60), .awake) catch {
-            io.sleep(.fromSeconds(1), .awake) catch {};
+            io.sleep(.fromSeconds(1), .awake) catch {
+                // woken by cancellation
+            };
         };
         slot.* += 1;
     }
@@ -3238,7 +3260,9 @@ const StarterReleases = struct {
             count.* += 1;
             mutex.unlock(io);
         }
-        io.sleep(.fromSeconds(60), .awake) catch {};
+        io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn lockHeld(ctx: *workflow.Context) ![]const u8 {
@@ -3254,7 +3278,9 @@ const StarterReleases = struct {
     }
 
     fn waiter(io: std.Io, stop: *std.Io.Event) void {
-        io.sleep(.fromSeconds(60), .awake) catch {};
+        io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
         stop.waitUncancelable(io);
     }
 
@@ -3301,7 +3327,9 @@ test "eviction lets a coroutine whose cleanup waits on its starter's unwinding e
 const ProtectedChild = struct {
     fn sleepProtected(io: std.Io) void {
         _ = io.swapCancelProtection(.blocked);
-        io.sleep(.fromSeconds(60), .awake) catch {};
+        io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn run(ctx: *workflow.Context) ![]const u8 {
@@ -3341,7 +3369,9 @@ const SelectCaseNeedsStarterUnlock = struct {
             mutex.lockUncancelable(io);
             mutex.unlock(io);
         }
-        io.sleep(.fromSeconds(60), .awake) catch {};
+        io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
         return 7;
     }
 
@@ -4239,7 +4269,9 @@ const CancelCleanup = struct {
         const io = ctx.io();
         return ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10), .cancellation_type = .wait_cancellation_completed }, .{"x"}).get() catch |err| {
             var cleanup = io.async(std.Io.sleep, .{ io, .fromSeconds(1), .awake });
-            cleanup.await(io) catch {};
+            cleanup.await(io) catch {
+                // best-effort cleanup sleep
+            };
             return err;
         };
     }
@@ -4275,7 +4307,9 @@ const HandlerAddsMembers = struct {
     const SelectState = struct { select: *std.Io.Select(Done), io: std.Io };
 
     fn sleepLong(io: std.Io) void {
-        io.sleep(.fromSeconds(60), .awake) catch {};
+        io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn sleepThenOne(io: std.Io) u8 {
@@ -4359,7 +4393,9 @@ const HeldStarterMutexWake = struct {
         st.m.lockUncancelable(st.io);
         defer st.m.unlock(st.io);
         st.held.set(st.io);
-        st.io.sleep(.fromSeconds(60), .awake) catch {};
+        st.io.sleep(.fromSeconds(60), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     fn lockOnce(io: std.Io, st: *State) void {
@@ -5574,7 +5610,9 @@ const CurrentUpdateWf = struct {
             return std.fmt.allocPrint(s.ctx.allocator(), "{s}/{s}", .{ u.id, u.name });
         }
         fn probe(s: *State) void {
-            s.note() catch {};
+            s.note() catch {
+                // void signal handler; missing notes fail test assertions
+            };
         }
         fn finish(s: *State) void {
             s.done = true;
@@ -6415,15 +6453,21 @@ const ReadOnlyWf = struct {
 
         // Each of these swallows the refused call's error: the query fails anyway.
         fn startActivity(s: *State) []const u8 {
-            _ = s.ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"query"}).get() catch {};
+            _ = s.ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"query"}).get() catch {
+                // intentionally swallowed; the query must fail anyway
+            };
             return "ignored the error";
         }
         fn sleep(s: *State) []const u8 {
-            s.ctx.sleep(.fromSeconds(1), .{}) catch {};
+            s.ctx.sleep(.fromSeconds(1), .{}) catch {
+                // intentionally swallowed; the query must fail anyway
+            };
             return "slept";
         }
         fn startChild(s: *State) []const u8 {
-            _ = s.ctx.executeChildWorkflow(ChildWf.Kid, .{}, .{"query"}).get() catch {};
+            _ = s.ctx.executeChildWorkflow(ChildWf.Kid, .{}, .{"query"}).get() catch {
+                // intentionally swallowed; the query must fail anyway
+            };
             return "started";
         }
         fn awaitDone(s: *State) ![]const u8 {
@@ -6800,7 +6844,9 @@ const LazySignalWf = struct {
     const State = struct {
         ctx: *workflow.Context,
         fn register(s: *State) []const u8 {
-            s.ctx.setSignalHandler(Ping, s, State.onPing) catch {};
+            s.ctx.setSignalHandler(Ping, s, State.onPing) catch {
+                // intentionally swallowed; the query must fail anyway
+            };
             return "registered";
         }
         fn check(s: *State, v: i64) i64 {
@@ -9935,7 +9981,9 @@ const MemoryHog = struct {
     }
 
     fn napQuietly(io: std.Io) void {
-        io.sleep(.fromSeconds(10), .awake) catch {};
+        io.sleep(.fromSeconds(10), .awake) catch {
+            // woken by cancellation
+        };
     }
 
     /// Blocks cancellation, then sleeps: eviction can't end the sleep.

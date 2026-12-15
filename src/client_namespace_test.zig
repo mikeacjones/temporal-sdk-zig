@@ -257,7 +257,9 @@ test "clients for two namespaces of a dev server each start and list their own w
     var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
     defer {
         w.stop();
-        running.await(testing.io) catch {};
+        running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
     }
     try w.waitUntilRunning();
 
@@ -293,12 +295,16 @@ const TwoWorkers = struct {
         t.first_running = try testing.io.concurrent(Fixtures.runWorker, .{&t.first});
         errdefer {
             t.first.stop();
-            t.first_running.await(testing.io) catch {};
+            t.first_running.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
         }
         t.second_running = try testing.io.concurrent(Fixtures.runWorker, .{&t.second});
         errdefer {
             t.second.stop();
-            t.second_running.await(testing.io) catch {};
+            t.second_running.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
         }
         try t.first.waitUntilRunning();
         try t.second.waitUntilRunning();
@@ -307,8 +313,12 @@ const TwoWorkers = struct {
     fn stop(t: *TwoWorkers) void {
         t.first.stop();
         t.second.stop();
-        t.first_running.await(testing.io) catch {};
-        t.second_running.await(testing.io) catch {};
+        t.first_running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
+        t.second_running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
         t.first.deinit();
         t.second.deinit();
     }
@@ -409,7 +419,9 @@ fn runOnNewWorker(client: *Client, task_queue: []const u8, counter: ?*CoreLogCou
     var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
     defer {
         w.stop();
-        running.await(testing.io) catch {};
+        running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
     }
     try w.waitUntilRunning();
     var run = try client.executeWorkflow(Fixtures.NamespaceOf, .{ .id = task_queue, .task_queue = task_queue }, .{});

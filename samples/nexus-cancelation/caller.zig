@@ -88,7 +88,9 @@ fn sayHello(ctx: *workflow.Context, name: []const u8, language: service.Language
     _ = io.swapCancelProtection(protection);
     outcome.* = if (started) |_| operation.get() else |err| err;
     // The queue is never closed, and holds one entry per language.
-    finished.putOneUncancelable(io, language) catch {};
+    finished.putOneUncancelable(io, language) catch {
+        // queue is never closed and is sized for every language
+    };
 }
 
 pub fn register(w: *temporal.worker.Worker) !void {

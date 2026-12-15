@@ -134,7 +134,9 @@ const Text = struct {
 };
 
 fn completeLater(done: *Completion(Text), ms: i64, text: []const u8) void {
-    testing.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    testing.io.sleep(.fromMilliseconds(ms), .awake) catch {
+        // proceed to complete if canceled
+    };
     // zlinter-disable-next-line no_panic - void test callback has no error return
     done.complete(.{ .buf = testing.allocator.dupe(u8, text) catch @panic("OOM") });
 }

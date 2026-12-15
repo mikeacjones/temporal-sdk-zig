@@ -44,7 +44,9 @@ fn cancelIgnore(ctx: *activity.Context) !void {
     const io = ctx.io();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    io.sleep(.fromSeconds(15), .awake) catch {};
+    io.sleep(.fromSeconds(15), .awake) catch {
+        // cancel protection is blocked; activity sleeps past shutdown
+    };
 }
 
 fn runWorkflow(ctx: *workflow.Context) ![]const u8 {

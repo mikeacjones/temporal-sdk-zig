@@ -86,7 +86,9 @@ fn runSession(ctx: *workflow.Context) !void {
         },
         else => return err,
     };
-    defer ctx.completeSession(session) catch {};
+    defer ctx.completeSession(session) catch {
+        // best-effort session cleanup
+    };
 
     runActivities(ctx, session) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,

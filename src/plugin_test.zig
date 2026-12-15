@@ -104,7 +104,9 @@ const Watching = struct {
         wa.mutex.lockUncancelable(wa.io);
         defer wa.mutex.unlock(wa.io);
         const event = std.fmt.allocPrint(wa.arena.allocator(), "{s} {s}", .{ kind, name }) catch return;
-        wa.seen.append(wa.arena.allocator(), event) catch {};
+        wa.seen.append(wa.arena.allocator(), event) catch {
+            // void recorder; missing entries fail test assertions
+        };
     }
 
     fn has(wa: *Watching, event: []const u8) bool {

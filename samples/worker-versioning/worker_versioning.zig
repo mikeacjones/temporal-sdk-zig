@@ -226,7 +226,9 @@ pub const BuildWorker = struct {
     /// Stops the worker after its in-flight work, and frees it.
     pub fn stop(bw: *BuildWorker) void {
         bw.w.stop();
-        bw.running.await(bw.w.io) catch {};
+        bw.running.await(bw.w.io) catch {
+            // best-effort worker shutdown
+        };
         bw.w.deinit();
     }
 

@@ -63,7 +63,9 @@ fn sampleFileProcessingWorkflow(ctx: *workflow.Context, file_name: []const u8) !
 /// One attempt, in a session of its own. When a step fails, `failure` is set to why.
 fn processFile(ctx: *workflow.Context, file_name: []const u8, failure: *?*const Failure) !void {
     const session = try ctx.createSession(session_options);
-    defer ctx.completeSession(session) catch {};
+    defer ctx.completeSession(session) catch {
+        // best-effort session cleanup
+    };
 
     const downloaded = try executeInSession(ctx, session, activities.DownloadFileActivity, .{file_name}, failure);
     const processed = try executeInSession(ctx, session, activities.ProcessFileActivity, .{downloaded}, failure);

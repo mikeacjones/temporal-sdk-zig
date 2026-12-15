@@ -37,7 +37,9 @@ fn execute(ctx: *harness.Context) !void {
     var run_buffer: [workflow_count]Run = undefined;
     var runs: std.ArrayList(Run) = .initBuffer(&run_buffer);
     defer for (runs.items) |*run| {
-        ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {};
+        ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {
+            // best-effort cleanup; run may already be closed
+        };
         run.deinit();
     };
     for (0..workflow_count) |i| {

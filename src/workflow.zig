@@ -2262,7 +2262,9 @@ pub fn ActivityFuture(comptime T: type) type {
 
         /// Requests cancellation of the activity.
         pub fn cancel(f: Self) void {
-            if (f.state) |s| f.ctx.instance.cancelActivity(s) else |_| {}
+            if (f.state) |s| f.ctx.instance.cancelActivity(s) else |_| {
+                // start failed; nothing to cancel
+            }
         }
     };
 }
@@ -2372,7 +2374,9 @@ pub fn ChildWorkflowFuture(comptime T: type) type {
         /// the cancellation. Nothing else cancels a child no coroutine is waiting on (see
         /// `ChildWorkflowOptions`).
         pub fn cancel(f: Self) void {
-            if (f.state) |s| f.ctx.instance.cancelChild(s) else |_| {}
+            if (f.state) |s| f.ctx.instance.cancelChild(s) else |_| {
+                // start failed; nothing to cancel
+            }
         }
 
         /// Sends `Signal` (a `SignalDef`) with `args` to the child and returns a future for its
@@ -2488,7 +2492,9 @@ pub fn NexusOperationFuture(comptime T: type) type {
         /// the core resolves it (or the operation's own result, if it ended first). Does
         /// nothing once the operation has ended or a cancellation was requested.
         pub fn cancel(f: Self) void {
-            if (f.state) |s| f.ctx.instance.cancelNexusOperation(s) else |_| {}
+            if (f.state) |s| f.ctx.instance.cancelNexusOperation(s) else |_| {
+                // start failed; nothing to cancel
+            }
         }
     };
 }
@@ -2551,7 +2557,9 @@ const ExternalFuture = struct {
     /// was already canceled. Read-only code (a query handler or update validator) can't
     /// cancel a signal. No interceptor sees this call.
     pub fn cancel(f: Self) void {
-        if (f.state) |s| f.ctx.instance.cancelSignalExternal(s) else |_| {}
+        if (f.state) |s| f.ctx.instance.cancelSignalExternal(s) else |_| {
+            // start failed; nothing to cancel
+        }
     }
 
     /// Why the request failed, after `get` returned `error.ExternalWorkflowNotFound` or
