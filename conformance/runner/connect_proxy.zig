@@ -30,7 +30,7 @@ pub const Proxy = struct {
 };
 
 /// Listens on 127.0.0.1 on a free port and serves HTTP CONNECT until `stop`.
-pub fn start(gpa: Allocator, io: Io) !*Proxy {
+pub fn start(gpa: Allocator, io: Io) (Allocator.Error || net.IpAddress.ListenError || Io.ConcurrentError)!*Proxy {
     const proxy = try gpa.create(Proxy);
     errdefer gpa.destroy(proxy);
     const address: net.IpAddress = .{ .ip4 = .loopback(0) };

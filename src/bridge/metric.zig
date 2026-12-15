@@ -496,7 +496,7 @@ pub const TestRecorder = struct {
     }
 
     /// The records of the metric named `name`, copied into `out`'s memory.
-    pub fn recordsOf(r: *TestRecorder, a: Allocator, name: []const u8) ![]Record {
+    pub fn recordsOf(r: *TestRecorder, a: Allocator, name: []const u8) error{OutOfMemory}![]Record {
         r.lock();
         defer r.mutex.unlock();
         var out: std.ArrayList(Record) = .empty;

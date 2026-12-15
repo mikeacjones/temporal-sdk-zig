@@ -10450,6 +10450,7 @@ const RpcOptionsFixtures = struct {
     const Status = workflow.QueryDef("status", fn () []const u8);
     const Answers = struct {
         pub const queries = .{ .status = Status };
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(_: *Answers, _: *workflow.Context) !void {}
         pub fn status(_: *Answers) []const u8 {
             return "ready";

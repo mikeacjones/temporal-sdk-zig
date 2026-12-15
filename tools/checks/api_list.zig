@@ -36,7 +36,7 @@ const std = @import("std");
 const Root = @import("api_root");
 const options = @import("api_options");
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.arena.allocator()) catch |err| {
         std.debug.print("api: cannot read arguments: {t}\n", .{err});
         std.process.exit(1);

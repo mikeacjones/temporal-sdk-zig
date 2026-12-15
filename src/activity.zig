@@ -734,6 +734,7 @@ test "defs names each activity method with the prefix and skips other pub declar
             return .{ .fee = fee };
         }
 
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn charge(b: *@This(), ctx: *Context, amount: u32) !u32 {
             _ = ctx;
             return amount + b.fee;
@@ -743,6 +744,7 @@ test "defs names each activity method with the prefix and skips other pub declar
             _ = ctx;
             return amount - b.fee;
         }
+        // zlinter-enable no_inferred_error_unions
 
         pub fn total(b: *@This(), amount: u32) u32 {
             return amount + b.fee;
@@ -790,6 +792,7 @@ test "defs skips the dynamic activity shape and non-pub helpers that take the co
     const Reports = struct {
         title: []const u8,
 
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn render(r: *@This(), ctx: *Context, rows: []const u32) ![]const u8 {
             var out: std.Io.Writer.Allocating = .init(ctx.allocator());
             try r.writeHeader(ctx, &out.writer);
@@ -801,6 +804,7 @@ test "defs skips the dynamic activity shape and non-pub helpers that take the co
             _ = r;
             return std.fmt.allocPrint(ctx.allocator(), "{s} with {d} arguments", .{ ctx.info().activity_type, args.len() });
         }
+        // zlinter-enable no_inferred_error_unions
 
         fn writeHeader(r: *@This(), ctx: *Context, out: *std.Io.Writer) !void {
             _ = ctx;
@@ -863,6 +867,7 @@ test "defs checks methods sharing a large nested record without raising the bran
         history: []const struct { status: []const u8, at_unix_ms: i64 } = &.{},
     };
     const Shop = struct {
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn place(s: *@This(), ctx: *Context, o: Order) !Order {
             _ = s;
             _ = ctx;
@@ -897,6 +902,7 @@ test "defs checks methods sharing a large nested record without raising the bran
             _ = ctx;
             return if (orders.len > 0) orders[0].items else &.{};
         }
+        // zlinter-enable no_inferred_error_unions
     };
     const acts = defs(Shop, .{ .prefix = "Shop." });
     try std.testing.expectEqual(5, @typeInfo(@TypeOf(acts)).@"struct".field_names.len);
@@ -947,6 +953,7 @@ fn ManyMethods(comptime tag: u8) type {
         fn same(r: R) R {
             return r;
         }
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn m01(_: *@This(), _: *Context, r: R) !R {
             return same(r);
         }
@@ -1007,6 +1014,7 @@ fn ManyMethods(comptime tag: u8) type {
         pub fn m20(_: *@This(), _: *Context, r: R) !R {
             return same(r);
         }
+        // zlinter-enable no_inferred_error_unions
     };
 }
 

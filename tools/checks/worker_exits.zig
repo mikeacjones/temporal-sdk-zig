@@ -501,7 +501,7 @@ fn checkLeaks(locked: *LockedFailing, shape: Shape, sweep: Sweep, index: u64) vo
         problem(shape, sweep, index, "leaked {d} bytes in {d} allocations", .{ f.allocated_bytes -| f.freed_bytes, f.allocations -| f.deallocations });
 }
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init: std.process.Init) anyerror!u8 {
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());

@@ -200,19 +200,21 @@ pub fn stackCount(s: *const Scheduler) usize {
     return s.live + s.retained + s.free_stacks.items.len;
 }
 
+pub const SpawnError = std.posix.MMapError || error{ StackTooSmall, GuardPageFailed };
+
 /// Creates a fiber that will call `func` with `args` and puts it at the back of the ready
 /// queue. `func` must return `void`. Can be called from `run`'s caller or from a fiber; the
 /// fiber running then is the new fiber's parent, whose stack stays mapped until the new fiber
 /// has finished or parked. Returns `error.StackTooSmall`, before it takes a stack, when
 /// `options.stack_size` can't hold the arguments, the Fiber header and the first frame it
 /// writes at the stack's top.
-pub fn spawn(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Fiber {
+pub fn spawn(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) SpawnError!*Fiber {
     return s.spawnWithParent(name, func, args, s.current);
 }
 
 /// `spawn`, but the new fiber has no parent even when called from a fiber: the running fiber's
 /// stack is not kept for it and `joinChildren` does not wait for it.
-pub fn spawnDetached(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Fiber {
+pub fn spawnDetached(s: *Scheduler, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) SpawnError!*Fiber {
     return s.spawnWithParent(name, func, args, null);
 }
 
