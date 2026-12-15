@@ -54,6 +54,7 @@ test {
     _ = @import("client_namespace_test.zig");
     _ = @import("client_rpc_options_test.zig");
     _ = @import("client_service_test.zig");
+    _ = @import("client_cloud_operations_test.zig");
     _ = @import("client_test.zig");
     _ = @import("plugin_test.zig");
     _ = @import("nexus_test.zig");

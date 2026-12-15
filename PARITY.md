@@ -60,7 +60,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Reset a workflow | Go, Java | GA | supported | [Workflow reset and execution options](README.md#workflow-reset-and-execution-options) |
 | Namespace management | Go, Java, TypeScript | GA | supported | [Namespaces and raw service access](README.md#namespaces-and-raw-service-access) |
 | Raw gRPC service calls (workflow, operator, and test services) | all | GA | supported | [Namespaces and raw service access](README.md#namespaces-and-raw-service-access) |
-| Cloud Operations API client | Go, Java, Python, TypeScript, .NET | pre-release | partial | `unfiled`. Typed calls to every CloudService method go through `Client.callService(.cloud, ...)` on a client connected to the Cloud Operations API with an API key ([Namespaces and raw service access](README.md#namespaces-and-raw-service-access)). Missing: a run against Temporal Cloud. |
+| Cloud Operations API client | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Cloud Operations API](README.md#cloud-operations-api) |
 
 ### Workflows
 

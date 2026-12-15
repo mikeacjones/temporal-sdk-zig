@@ -4435,6 +4435,233 @@ pub const Client = struct {
     }
 };
 
+const ClientOptions = Options;
+
+/// A client for Temporal Cloud's Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`).
+///
+/// Connects to `Options.host_port` (default `"saas-api.tmprl.cloud:443"`) with TLS enabled by
+/// default (`Options.tls = .{}`), authenticates with `Options.api_key`, and sends the
+/// `temporal-cloud-api-version` header (`Options.version`, default `"v0.17.0"`) with every call
+/// unless `Options.version` is empty or overridden by `Options.headers` or `RpcOptions.metadata`.
+///
+/// Like `Client`, one `CloudOperationsClient` may be used from several threads at once:
+/// `call`, `ensureConnected`, `updateApiKey`, `updateHeaders`, `withRpcOptions`, and `metrics`
+/// are thread-safe. `close` is the exception: no call may be running on the client, or on a
+/// view of it, when it is closed.
+pub const CloudOperationsClient = struct {
+    /// Default Temporal Cloud Operations API endpoint.
+    pub const default_host_port: []const u8 = "saas-api.tmprl.cloud:443";
+    /// Default value of the `temporal-cloud-api-version` header sent with every call.
+    pub const default_version: []const u8 = "v0.17.0";
+    /// The gRPC header name that carries `Options.version`.
+    pub const version_header_name: []const u8 = "temporal-cloud-api-version";
+
+    /// The underlying client holding the connection, runtime, headers, and per-call options.
+    client: Client,
+    /// Copy of `Options.version` (empty when omitted). Borrowed by views from `withRpcOptions`.
+    version: []u8,
+
+    /// Options for `CloudOperationsClient.connect` and `CloudOperationsClient.init`.
+    pub const Options = struct {
+        pub const Tls = ClientOptions.Tls;
+        pub const KeepAlive = ClientOptions.KeepAlive;
+        pub const HttpConnectProxy = ClientOptions.HttpConnectProxy;
+        pub const Retry = ClientOptions.Retry;
+
+        /// host:port of the Temporal Cloud Operations API endpoint.
+        host_port: []const u8 = default_host_port,
+        /// Temporal Cloud API key, sent as `authorization: Bearer <api_key>`.
+        api_key: []const u8 = "",
+        /// Value of the `temporal-cloud-api-version` gRPC header sent with every call. Empty
+        /// omits the header. Overridden when `headers` already specifies
+        /// `temporal-cloud-api-version` (in any case) or by a view's `RpcOptions.metadata`.
+        /// Must contain only visible ASCII, space, or tab.
+        version: []const u8 = default_version,
+        /// TLS settings; defaults to system root certificates. Set to null for plaintext
+        /// connections (such as a local test server).
+        tls: ?Tls = .{},
+        /// Extra gRPC headers sent with every call, following the same rules as
+        /// `client.Options.headers`. An entry named `temporal-cloud-api-version` (any case)
+        /// overrides `version`.
+        headers: []const bridge.bytes.MetadataEntry = &.{},
+        /// Empty uses "<pid>@<hostname>".
+        identity: []const u8 = "",
+        /// Where the client's own lines and sdk-core's logs go. Null uses `log.Sink.std_log`.
+        /// Borrowed: must outlive the client.
+        logger: ?log_mod.Sink = null,
+        /// The least severe sdk-core log level forwarded to `logger`; null leaves sdk-core's
+        /// logs off.
+        core_log_level: ?log_mod.Level = .warn,
+        /// Where metrics go: sdk-core's and those recorded through `metrics()`. Null records none.
+        metrics: ?metrics_mod.Options = null,
+        /// Keep-alive pings on the connection. Null sends no pings.
+        keep_alive: ?KeepAlive = .{},
+        /// Connect through an HTTP CONNECT proxy. Null connects directly.
+        http_connect_proxy: ?HttpConnectProxy = null,
+        /// How sdk-core retries failed calls when enabled through `withRpcOptions(.{ .retry = true })`.
+        /// Null uses sdk-core's default retry policy.
+        retry: ?Retry = null,
+        /// Sent to the server with every call, as the `client-name` header.
+        client_name: []const u8 = bridge.Connection.default_client_name,
+        /// Sent to the server with every call, as the `client-version` header.
+        client_version: []const u8 = bridge.Connection.default_client_version,
+        /// The deadline of each call this client makes, and of `connect` / first connection.
+        /// Null keeps sdk-core's default of 30 s. Must be positive; under 1 ms counts as 1 ms.
+        rpc_timeout: ?Duration = null,
+    };
+
+    /// Connects to the Temporal Cloud Operations API endpoint and checks the server. Close
+    /// with `close`. Fails, with the reason logged, when an option is rejected or the server
+    /// can't be reached within `Options.rpc_timeout` (30 s without one).
+    pub fn connect(gpa: Allocator, io: Io, options: CloudOperationsClient.Options) ConnectError!CloudOperationsClient {
+        var c = try create(gpa, io, options, .connect);
+        errdefer c.close();
+        _ = try c.client.currentConnectionAs(.connect);
+        return c;
+    }
+
+    /// Creates a client that connects on first use: nothing goes over the network here.
+    /// Options are validated as `connect` validates them (`error.InvalidOptions`, logged),
+    /// except TLS files which are read when the client connects. Close with `close`, connected
+    /// or not, once no call is running.
+    pub fn init(gpa: Allocator, io: Io, options: CloudOperationsClient.Options) InitError!CloudOperationsClient {
+        return create(gpa, io, options, .first_use);
+    }
+
+    fn create(gpa: Allocator, io: Io, options: CloudOperationsClient.Options, comptime attempt: Attempt) InitError!CloudOperationsClient {
+        const sdk_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
+        const what = switch (attempt) {
+            .connect => "connecting to",
+            else => "creating a cloud operations client for",
+        };
+        var rejection: Rejection = .{};
+        versionRejection(options.version, &rejection) catch |err| {
+            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
+            return err;
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const headers = try mergeCloudHeaders(arena_state.allocator(), options.version, options.headers);
+        const version = try gpa.dupe(u8, options.version);
+        errdefer gpa.free(version);
+        const client = try Client.create(gpa, io, .{
+            .host_port = options.host_port,
+            .api_key = options.api_key,
+            .tls = options.tls,
+            .headers = headers,
+            .identity = options.identity,
+            .logger = options.logger,
+            .core_log_level = options.core_log_level,
+            .metrics = options.metrics,
+            .keep_alive = options.keep_alive,
+            .http_connect_proxy = options.http_connect_proxy,
+            .retry = options.retry,
+            .client_name = options.client_name,
+            .client_version = options.client_version,
+            .rpc_timeout = options.rpc_timeout,
+        }, attempt);
+        return .{ .client = client, .version = version };
+    }
+
+    /// Connects now if the client hasn't yet (see `init`); does nothing on a connected client.
+    /// Thread-safe.
+    pub fn ensureConnected(c: *CloudOperationsClient) ConnectError!void {
+        return c.client.ensureConnected();
+    }
+
+    /// Calls `method` on `temporal.api.cloud.cloudservice.v1.CloudService` with its generated
+    /// request and response types (`ServiceRequest(.cloud, method)` and
+    /// `ServiceResponse(.cloud, method)`), allocating the response and any `failure` slices
+    /// from `arena`.
+    ///
+    /// Reuses `Client.callService(.cloud, ...)`: validates UTF-8 on every protobuf `string`
+    /// field before connecting or sending (returning `error.InvalidArgument` with the field
+    /// path in `failure`), makes one attempt unless a view from `withRpcOptions` sets
+    /// `retry = true`, honors `Options.rpc_timeout` or `RpcOptions.timeout`, and maps gRPC
+    /// statuses to `CallServiceError` and `RpcFailure`. Thread-safe.
+    pub fn call(
+        c: *CloudOperationsClient,
+        comptime method: []const u8,
+        arena: Allocator,
+        request: ServiceRequest(.cloud, method),
+        failure: ?*?RpcFailure,
+    ) CallServiceError!ServiceResponse(.cloud, method) {
+        return c.client.callService(.cloud, method, arena, request, failure);
+    }
+
+    /// Returns a borrowed view of this client whose calls send `options` (`timeout`, `retry`,
+    /// `metadata`, and `binary_metadata`) while preserving `temporal-cloud-api-version` unless
+    /// explicitly overridden in `options.metadata`.
+    ///
+    /// The view owns nothing: `close` on it does nothing, and closing this client ends it.
+    /// Returns `error.InvalidOptions` (logged) for invalid `options`. Thread-safe.
+    pub fn withRpcOptions(c: *const CloudOperationsClient, options: RpcOptions) error{InvalidOptions}!CloudOperationsClient {
+        var view = c.*;
+        view.client = try c.client.withRpcOptions(options);
+        return view;
+    }
+
+    /// Replaces the API key sent with every call from now on, connected or not; empty sends
+    /// none. Returns `error.InvalidOptions` (logged) for a key that is not valid UTF-8,
+    /// leaving the key unchanged. Thread-safe.
+    pub fn updateApiKey(c: *CloudOperationsClient, api_key: []const u8) error{ OutOfMemory, InvalidOptions }!void {
+        return c.client.updateApiKey(api_key);
+    }
+
+    /// Replaces the gRPC headers sent with every call from now on, connected or not, while
+    /// preserving the `temporal-cloud-api-version` header from `Options.version` unless
+    /// `headers` explicitly specifies `temporal-cloud-api-version` (in any case) or
+    /// `Options.version` is empty. Returns `error.InvalidOptions` (logged) for invalid headers,
+    /// leaving existing headers unchanged. Thread-safe.
+    pub fn updateHeaders(c: *CloudOperationsClient, headers: []const bridge.bytes.MetadataEntry) error{ OutOfMemory, InvalidOptions }!void {
+        if (c.version.len == 0 or hasVersionHeader(headers)) {
+            return c.client.updateHeaders(headers);
+        }
+        try validateHeaders(headers, c.client.sdkLog());
+        var arena_state: std.heap.ArenaAllocator = .init(c.client.gpa);
+        defer arena_state.deinit();
+        const merged = try mergeCloudHeaders(arena_state.allocator(), c.version, headers);
+        return c.client.updateHeaders(merged);
+    }
+
+    /// Records through this client's metrics exporter (`Options.metrics`), or records nothing
+    /// without one. Thread-safe.
+    pub fn metrics(c: *const CloudOperationsClient) metrics_mod.Handler {
+        return c.client.metrics();
+    }
+
+    /// Frees the client, connected or not, once no call on it is running. On a view returned
+    /// by `withRpcOptions`, does nothing.
+    pub fn close(c: *CloudOperationsClient) void {
+        if (c.client.rpc_options != null) return;
+        const gpa = c.client.gpa;
+        const version = c.version;
+        c.client.close();
+        gpa.free(version);
+        c.* = undefined;
+    }
+
+    fn versionRejection(version: []const u8, rejection: *Rejection) error{InvalidOptions}!void {
+        for (version) |ch| if (ch != '\t' and (ch < ' ' or ch > '~'))
+            return rejection.reject("Options.version \"{s}\" has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ version, ch });
+    }
+
+    fn hasVersionHeader(headers: []const bridge.bytes.MetadataEntry) bool {
+        for (headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.key, version_header_name)) return true;
+        }
+        return false;
+    }
+
+    fn mergeCloudHeaders(arena: Allocator, version: []const u8, headers: []const bridge.bytes.MetadataEntry) error{OutOfMemory}![]const bridge.bytes.MetadataEntry {
+        if (version.len == 0 or hasVersionHeader(headers)) return headers;
+        const merged = try arena.alloc(bridge.bytes.MetadataEntry, headers.len + 1);
+        merged[0] = .{ .key = version_header_name, .value = version };
+        @memcpy(merged[1..], headers);
+        return merged;
+    }
+};
+
 /// How `Client.startWorkflow` and `executeWorkflow` start a workflow.
 /// A duration longer than protobuf can carry (about 10,000 years), such as `Duration.max`, is
 /// sent as the longest one it can; a negative one is sent as it is.
