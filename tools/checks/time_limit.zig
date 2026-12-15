@@ -39,7 +39,7 @@ var group: std.atomic.Value(posix.pid_t) = .init(0);
 /// waiting once the program dies, exits with it rather than with 128 + SIGKILL.
 var forced_status: std.atomic.Value(u8) = .init(0);
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     if (builtin.os.tag == .windows) @compileError("time-limit kills a process group, which needs POSIX");
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

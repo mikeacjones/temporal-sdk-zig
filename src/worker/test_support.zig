@@ -58,7 +58,7 @@ pub const RecordingSink = struct {
     }
 
     /// Waits up to `timeout` for a record that `count` would count.
-    pub fn waitFor(r: *RecordingSink, message: []const u8, want: []const log_mod.Field, timeout: Io.Duration) !void {
+    pub fn waitFor(r: *RecordingSink, message: []const u8, want: []const log_mod.Field, timeout: Io.Duration) Io.Condition.WaitTimeoutError!void {
         const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = timeout, .clock = .awake });
         r.mutex.lockUncancelable(testing.io);
         defer r.mutex.unlock(testing.io);
@@ -88,7 +88,7 @@ pub const RecordingSink = struct {
     }
 
     /// Waits up to `timeout` for more than `seen` core records.
-    pub fn waitForCoreRecordsPast(r: *RecordingSink, seen: usize, timeout: Io.Duration) !void {
+    pub fn waitForCoreRecordsPast(r: *RecordingSink, seen: usize, timeout: Io.Duration) Io.Condition.WaitTimeoutError!void {
         const deadline = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = timeout, .clock = .awake });
         r.mutex.lockUncancelable(testing.io);
         defer r.mutex.unlock(testing.io);

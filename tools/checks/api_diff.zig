@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const RefOption = enum { base, head };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const arena = init.arena.allocator();
     var args = std.process.Args.Iterator.initAllocator(init.minimal.args, arena) catch |err| {
         std.debug.print("api-diff: cannot read arguments: {t}\n", .{err});

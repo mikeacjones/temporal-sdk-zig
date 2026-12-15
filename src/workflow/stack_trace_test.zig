@@ -259,6 +259,7 @@ test "__stack_trace: a handler the workflow registers for it answers instead; a 
 }
 
 const Sleeper = struct {
+    // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
     pub fn run(_: *Sleeper, ctx: *workflow.Context) ![]const u8 {
         try ctx.io().sleep(.fromSeconds(5), .awake);
         return "rested";
@@ -933,6 +934,7 @@ const Described = struct {
         .lower = Lower,
     };
 
+    // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
     pub fn run(d: *Described, ctx: *workflow.Context) !void {
         try ctx.setQueryHandlerWithOptions(OwnStackTrace, &own_context, ownTrace, .{ .description = "The workflow's own trace" });
         _ = try ctx.signalChannel(Note);
