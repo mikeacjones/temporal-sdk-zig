@@ -2212,7 +2212,7 @@ test "dev server: standalone Nexus operations, a synchronous and a workflow-run 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var endpoint: []const u8 = undefined;
+    var endpoint: []const u8 = "";
     const env = try NexusFixtures.start(a, &endpoint);
     defer env.deinit();
     const c = &env.client;
@@ -2296,7 +2296,7 @@ test "dev server: standalone Nexus operations, a canceled workflow-run operation
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var endpoint: []const u8 = undefined;
+    var endpoint: []const u8 = "";
     const env = try NexusFixtures.start(a, &endpoint);
     defer env.deinit();
     const c = &env.client;
@@ -2322,7 +2322,7 @@ test "dev server: standalone Nexus operations, terminate, a closed operation, an
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var endpoint: []const u8 = undefined;
+    var endpoint: []const u8 = "";
     const env = try NexusFixtures.start(a, &endpoint);
     defer env.deinit();
     const c = &env.client;
@@ -2366,7 +2366,7 @@ test "dev server: standalone Nexus operations, a second cancel of a running oper
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var endpoint: []const u8 = undefined;
+    var endpoint: []const u8 = "";
     const env = try NexusFixtures.start(a, &endpoint);
     defer env.deinit();
     const c = &env.client;

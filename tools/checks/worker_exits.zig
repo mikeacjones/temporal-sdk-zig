@@ -189,7 +189,7 @@ const ScarceIo = struct {
 const StopAtIo = struct {
     var inner: Io = undefined;
     var vtable: Io.VTable = undefined;
-    var worker: *Worker = undefined;
+    var worker: ?*Worker = null;
     var run_thread: std.atomic.Value(std.Thread.Id) = .init(0);
     var recorded: std.atomic.Value(bool) = .init(false);
     var count: std.atomic.Value(u64) = .init(0);
@@ -204,6 +204,7 @@ const StopAtIo = struct {
     /// `worker` is set once the Worker exists, before its `run` starts.
     fn io(base: Io, at: u64) Io {
         inner = base;
+        worker = null;
         recorded.store(false, .release);
         count.store(0, .release);
         k = at;
@@ -227,7 +228,7 @@ const StopAtIo = struct {
     fn tick() bool {
         if (count.fetchAdd(1, .acq_rel) + 1 != k) return false;
         if (armed.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) return false;
-        worker.stop();
+        worker.?.stop();
         wake.set(inner);
         return true;
     }
