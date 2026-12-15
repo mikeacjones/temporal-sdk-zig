@@ -4437,7 +4437,8 @@ pub const Client = struct {
 
 const ClientOptions = Options;
 
-/// A client for Temporal Cloud's Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`).
+/// Experimental: may change or be removed without notice. A client for Temporal Cloud's
+/// Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`).
 ///
 /// Connects to `Options.host_port` (default `"saas-api.tmprl.cloud:443"`) with TLS enabled by
 /// default (`Options.tls = .{}`), authenticates with `Options.api_key`, and sends the
@@ -4458,7 +4459,9 @@ pub const CloudOperationsClient = struct {
 
     /// The underlying client holding the connection, runtime, headers, and per-call options.
     client: Client,
-    /// Copy of `Options.version` (empty when omitted). Borrowed by views from `withRpcOptions`.
+    /// Copy of the client's initial `temporal-cloud-api-version` (from `Options.headers` if set
+    /// there, otherwise `Options.version`; empty when omitted). Borrowed by views from
+    /// `withRpcOptions`.
     version: []u8,
 
     /// Options for `CloudOperationsClient.connect` and `CloudOperationsClient.init`.
@@ -4541,8 +4544,9 @@ pub const CloudOperationsClient = struct {
         };
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
+        const effective_version = lastVersionHeader(options.headers) orelse options.version;
         const headers = try mergeCloudHeaders(arena_state.allocator(), options.version, options.headers);
-        const version = try gpa.dupe(u8, options.version);
+        const version = try gpa.dupe(u8, effective_version);
         errdefer gpa.free(version);
         const client = try Client.create(gpa, io, .{
             .host_port = options.host_port,
@@ -4609,12 +4613,13 @@ pub const CloudOperationsClient = struct {
     }
 
     /// Replaces the gRPC headers sent with every call from now on, connected or not, while
-    /// preserving the `temporal-cloud-api-version` header from `Options.version` unless
-    /// `headers` explicitly specifies `temporal-cloud-api-version` (in any case) or
-    /// `Options.version` is empty. Returns `error.InvalidOptions` (logged) for invalid headers,
-    /// leaving existing headers unchanged. Thread-safe.
+    /// preserving the client's initial `temporal-cloud-api-version` (from `Options.headers` if
+    /// set there, otherwise `Options.version`) unless `headers` explicitly specifies
+    /// `temporal-cloud-api-version` (in any case) or that effective initial version is empty.
+    /// Returns `error.InvalidOptions` (logged) for invalid headers, leaving existing headers
+    /// unchanged. Thread-safe.
     pub fn updateHeaders(c: *CloudOperationsClient, headers: []const bridge.bytes.MetadataEntry) error{ OutOfMemory, InvalidOptions }!void {
-        if (c.version.len == 0 or hasVersionHeader(headers)) {
+        if (c.version.len == 0 or lastVersionHeader(headers) != null) {
             return c.client.updateHeaders(headers);
         }
         try validateHeaders(headers, c.client.sdkLog());
@@ -4646,15 +4651,16 @@ pub const CloudOperationsClient = struct {
             return rejection.reject("Options.version \"{s}\" has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ version, ch });
     }
 
-    fn hasVersionHeader(headers: []const bridge.bytes.MetadataEntry) bool {
+    fn lastVersionHeader(headers: []const bridge.bytes.MetadataEntry) ?[]const u8 {
+        var found: ?[]const u8 = null;
         for (headers) |h| {
-            if (std.ascii.eqlIgnoreCase(h.key, version_header_name)) return true;
+            if (std.ascii.eqlIgnoreCase(h.key, version_header_name)) found = h.value;
         }
-        return false;
+        return found;
     }
 
     fn mergeCloudHeaders(arena: Allocator, version: []const u8, headers: []const bridge.bytes.MetadataEntry) error{OutOfMemory}![]const bridge.bytes.MetadataEntry {
-        if (version.len == 0 or hasVersionHeader(headers)) return headers;
+        if (version.len == 0 or lastVersionHeader(headers) != null) return headers;
         const merged = try arena.alloc(bridge.bytes.MetadataEntry, headers.len + 1);
         merged[0] = .{ .key = version_header_name, .value = version };
         @memcpy(merged[1..], headers);
