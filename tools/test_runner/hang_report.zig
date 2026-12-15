@@ -800,9 +800,7 @@ fn writeRowBody(w: *Io.Writer, t: *const Thread, i: usize, total: usize, with_sy
         .captured => {
             try w.writeAll(":\n");
             if (with_symbols) {
-                std.debug.writeStackTrace(&traces[i], terminal) catch {
-                    // fixed buffer full or debug info unavailable
-                };
+                try std.debug.writeStackTrace(&traces[i], terminal);
             } else {
                 for (traces[i].return_addresses) |address| try w.print("0x{x}\n", .{address});
             }

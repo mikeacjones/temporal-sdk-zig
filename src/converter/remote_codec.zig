@@ -435,11 +435,7 @@ const State = struct {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {
                     // The exchange may have finished just as the wait timed out.
-                    if (job.result) |exchange| {
-                        if (exchange == .response) return;
-                    } else |_| {
-                        // Fall through to report the timeout; an exchange error is not a completed response.
-                    }
+                    if (job.result catch null) |exchange| if (exchange == .response) return;
                     log.warn("converter.RemoteCodec: {s} payloads with {s} failed: no answer within RemoteCodecOptions.timeout ({f})", .{ op.verb(), s.url(op), timeout });
                     return error.CodecFailed;
                 },
