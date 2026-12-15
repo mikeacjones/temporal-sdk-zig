@@ -2150,8 +2150,15 @@ pub const WorkflowReplayer = struct {
         const Base = error{ OutOfMemory, ReplayFailed };
         const iter_err = switch (@typeInfo(Histories)) {
             .pointer => |p| if (p.size == .one and @typeInfo(p.child) == .@"struct") blk: {
-                const Next = @typeInfo(@TypeOf(p.child.next)).@"fn".return_type orelse
-                    @TypeOf(@as(Histories, undefined).next(@as(Allocator, undefined)));
+                // Using a runtime-typed placeholder inside `@TypeOf` matches `histories.next(arena)`
+                // for methods (including generic or by-value receivers) and function-pointer fields
+                // without dereferencing a comptime `undefined` pointer.
+                const Placeholder = struct {
+                    fn val(comptime T: type) T {
+                        unreachable;
+                    }
+                };
+                const Next = @TypeOf(Placeholder.val(Histories).next(Placeholder.val(Allocator)));
                 break :blk switch (@typeInfo(Next)) {
                     .error_union => |eu| eu.error_set,
                     else => error{},
@@ -14222,6 +14229,20 @@ test "ActivityEnvironment and WorkflowReplayer error set helpers match their inp
                 return null;
             }
         };
+        const IterFieldFn = struct {
+            next: *const fn (Allocator) error{FieldFailed}!?history_mod.WorkflowHistory,
+        };
+        const IterGenericSelf = struct {
+            pub fn next(_: anytype, _: Allocator) error{GenericSelfFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterByValGeneric = struct {
+            x: u32 = 0,
+            pub fn next(_: @This(), _: anytype) error{ByValGenericFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
     };
 
     comptime {
@@ -14236,5 +14257,33 @@ test "ActivityEnvironment and WorkflowReplayer error set helpers match their inp
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterErr), error{ OutOfMemory, ReplayFailed, FeedFailed });
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterEmpty), error{ OutOfMemory, ReplayFailed });
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterAny), anyerror);
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterFieldFn), error{ OutOfMemory, ReplayFailed, FieldFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*const H.IterFieldFn), error{ OutOfMemory, ReplayFailed, FieldFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterGenericSelf), error{ OutOfMemory, ReplayFailed, GenericSelfFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterByValGeneric), error{ OutOfMemory, ReplayFailed, ByValGenericFailed });
     }
+}
+
+test "WorkflowReplayer.replayHistories accepts an iterator whose next is a function-pointer field" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+
+    const Feed = struct {
+        next: *const fn (Allocator) error{FeedFailed}!?history_mod.WorkflowHistory,
+        fn none(_: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return null;
+        }
+        fn broken(_: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return error.FeedFailed;
+        }
+    };
+    var empty: Feed = .{ .next = Feed.none };
+    const results = try r.replayHistories(arena.allocator(), &empty);
+    try testing.expectEqual(@as(usize, 0), results.len);
+
+    var failing: Feed = .{ .next = Feed.broken };
+    try testing.expectError(error.FeedFailed, r.replayHistories(arena.allocator(), &failing));
 }
