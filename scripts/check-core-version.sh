@@ -41,31 +41,15 @@ echo "deps/Cargo.toml and deps/rust-toolchain.toml match sdk-core"
 "$root/scripts/list-protos.sh" --check
 
 # CloudOperationsClient.default_version must match the bundled Cloud Operations API proto version.
-cloud_version_file="$root/deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION"
-if [ ! -f "$cloud_version_file" ]; then
-  echo "deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION is missing" >&2
-  exit 1
-fi
-want_cloud_version="$(tr -d '[:space:]' < "$cloud_version_file")"
-if [ -z "$want_cloud_version" ]; then
-  echo "deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION is empty" >&2
-  exit 1
-fi
-cloud_version_matches="$(awk '
+want_cloud_version="$(tr -d '[:space:]' < "$root/deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION")"
+have_cloud_version="$(awk '
   /^pub const CloudOperationsClient = struct [{]$/ { in_client = 1; next }
   in_client && /^[}];$/ { in_client = 0; next }
   in_client && /^    pub const default_version: \[\]const u8 = "[^"]*";$/ {
-    sub(/^[^"]*"/, "")
-    sub(/";$/, "")
-    print "v:" $0
+    sub(/^[^"]*"/, ""); sub(/";$/, ""); print
   }
 ' "$root/src/client.zig")"
-if [ -z "$cloud_version_matches" ] || [ "$(printf '%s\n' "$cloud_version_matches" | wc -l | tr -d ' ')" -ne 1 ]; then
-  echo "src/client.zig has no single 'pub const default_version: []const u8 = \"<version>\";' line in CloudOperationsClient" >&2
-  exit 1
-fi
-have_cloud_version="${cloud_version_matches#v:}"
-if [ "$have_cloud_version" != "$want_cloud_version" ]; then
+if [ -z "$want_cloud_version" ] || [ "$have_cloud_version" != "$want_cloud_version" ]; then
   echo "CloudOperationsClient.default_version in src/client.zig is '$have_cloud_version', but deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION is '$want_cloud_version'. Update default_version (and its docs/examples/tests) to match." >&2
   exit 1
 fi
