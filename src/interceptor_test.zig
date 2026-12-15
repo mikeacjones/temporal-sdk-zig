@@ -779,8 +779,9 @@ const NexusReplay = struct {
 };
 
 /// A dev-server run of `NexusReplay.Call` with `NexusReplay.Tag` installed, whose Nexus call
-/// carries the header the interceptor added; fetched with `Client.fetchHistory` and encoded
-/// as ProtoJSON (`History.jsonEncode`).
+/// carries the header the interceptor added and whose `Shout` handler answered
+/// `"<input>! x-tag=<header>"` (with `"none"` if absent); fetched with `Client.fetchHistory`
+/// and encoded as ProtoJSON (`History.jsonEncode`).
 const nexus_interceptor_history = @embedFile("testdata/nexus_interceptor_history.json");
 
 test "WorkflowReplayer replays a Nexus call shaped by a workflow outbound interceptor" {
