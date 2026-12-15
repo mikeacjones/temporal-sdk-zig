@@ -2145,28 +2145,22 @@ pub const WorkflowReplayer = struct {
     }
 
     /// The error set of `replayHistories` for `Histories`: `error{ OutOfMemory, ReplayFailed }`
-    /// for a slice, merged with the error set of `next` when `Histories` is an iterator pointer.
+    /// for a slice, merged with the error set of `next` when `Histories` is an iterator pointer
+    /// (narrowed when an `inline` `next` resolves at comptime).
     pub fn ReplayHistoriesError(comptime Histories: type) type {
-        const Base = error{ OutOfMemory, ReplayFailed };
-        const iter_err = switch (@typeInfo(Histories)) {
-            .pointer => |p| if (p.size == .one and @typeInfo(p.child) == .@"struct") blk: {
-                // Using a runtime-typed placeholder inside `@TypeOf` matches `histories.next(arena)`
-                // for methods (including generic or by-value receivers) and function-pointer fields
-                // without dereferencing a comptime `undefined` pointer.
-                const Placeholder = struct {
-                    fn val(comptime T: type) T {
-                        unreachable;
-                    }
-                };
-                const Next = @TypeOf(Placeholder.val(Histories).next(Placeholder.val(Allocator)));
-                break :blk switch (@typeInfo(Next)) {
-                    .error_union => |eu| eu.error_set,
-                    else => error{},
-                };
-            } else error{},
-            else => error{},
+        // Inspect the private implementation through runtime-typed placeholders so every
+        // `Histories` shape — slices, method/generic/function-pointer iterators, and `inline`
+        // iterators whose comptime-known result prunes the loop — gets its exact error set.
+        const Placeholder = struct {
+            fn val(comptime T: type) T {
+                unreachable;
+            }
         };
-        return Base || iter_err;
+        return @typeInfo(@TypeOf(replayHistoriesImpl(
+            Placeholder.val(*WorkflowReplayer),
+            Placeholder.val(Allocator),
+            Placeholder.val(Histories),
+        ))).error_union.error_set;
     }
 
     /// Replays several histories through one replay worker, one after another, and returns
@@ -2175,6 +2169,10 @@ pub const WorkflowReplayer = struct {
     /// `next(arena)` returns `!?history.WorkflowHistory`; an error from the iterator ends the
     /// batch and is returned. Results are allocated from `arena`.
     pub fn replayHistories(r: *WorkflowReplayer, arena: Allocator, histories: anytype) ReplayHistoriesError(@TypeOf(histories))![]ReplayResult {
+        return r.replayHistoriesImpl(arena, histories);
+    }
+
+    fn replayHistoriesImpl(r: *WorkflowReplayer, arena: Allocator, histories: anytype) ![]ReplayResult {
         var results: std.ArrayList(ReplayResult) = .empty;
         // Created on the first history, so an empty batch starts no worker.
         var session: Session = undefined;
@@ -14243,6 +14241,23 @@ test "ActivityEnvironment and WorkflowReplayer error set helpers match their inp
                 return null;
             }
         };
+        const IterInlineNull = struct {
+            pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                return null;
+            }
+        };
+        const IterInlineErr = struct {
+            pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                return error.FeedFailed;
+            }
+        };
+        const IterInlineRuntime = struct {
+            fail: bool = false,
+            pub inline fn next(self: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+                if (self.fail) return error.FeedFailed;
+                return null;
+            }
+        };
     };
 
     comptime {
@@ -14261,6 +14276,9 @@ test "ActivityEnvironment and WorkflowReplayer error set helpers match their inp
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*const H.IterFieldFn), error{ OutOfMemory, ReplayFailed, FieldFailed });
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterGenericSelf), error{ OutOfMemory, ReplayFailed, GenericSelfFailed });
         H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterByValGeneric), error{ OutOfMemory, ReplayFailed, ByValGenericFailed });
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineNull), error{OutOfMemory});
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineErr), error{FeedFailed});
+        H.expectSameErrorSet(WorkflowReplayer.ReplayHistoriesError(*H.IterInlineRuntime), error{ OutOfMemory, ReplayFailed, FeedFailed });
     }
 }
 
@@ -14286,4 +14304,35 @@ test "WorkflowReplayer.replayHistories accepts an iterator whose next is a funct
 
     var failing: Feed = .{ .next = Feed.broken };
     try testing.expectError(error.FeedFailed, r.replayHistories(arena.allocator(), &failing));
+}
+
+test "WorkflowReplayer.replayHistories keeps the narrow error set of an inline iterator" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var r: WorkflowReplayer = .init(testing.allocator, testing.io);
+    defer r.deinit();
+    try r.registerWorkflow(Fixtures.Hello);
+
+    const Empty = struct {
+        pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return null;
+        }
+    };
+    var empty: Empty = .{};
+    const results = r.replayHistories(arena.allocator(), &empty) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+    };
+    try testing.expectEqual(@as(usize, 0), results.len);
+
+    const Failing = struct {
+        pub inline fn next(_: *@This(), _: Allocator) error{FeedFailed}!?history_mod.WorkflowHistory {
+            return error.FeedFailed;
+        }
+    };
+    var failing: Failing = .{};
+    const err_res = r.replayHistories(arena.allocator(), &failing);
+    try testing.expectError(error.FeedFailed, err_res);
+    if (err_res) |_| unreachable else |err| switch (err) {
+        error.FeedFailed => {},
+    }
 }
