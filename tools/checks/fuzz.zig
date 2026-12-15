@@ -374,7 +374,6 @@ fn watchBuild(io: Io, reader: *Io.File.MultiReader, progress: *Progress, deadlin
     while (true) {
         const now: Io.Clock.Timestamp = .now(io, .awake);
         if (now.compare(.gte, next_sample)) {
-            // A failed sample counts as no change.
             progress.sample(io) catch {
                 // a failed sample counts as no change
             };
