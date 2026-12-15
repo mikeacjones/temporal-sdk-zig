@@ -3,7 +3,7 @@ const temporal = @import("temporal");
 
 /// Connects to a port nothing listens on. The connection fails, but only after the core has
 /// started its runtime and tried to connect, so the core library links and runs.
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const host_port = "127.0.0.1:1";
     var client = temporal.client.Client.connect(init.gpa, init.io, .{
         .host_port = host_port,

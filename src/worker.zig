@@ -4308,6 +4308,7 @@ const Counter = struct {
 
     pub const unit = "count";
 
+    // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
     pub fn next(c: *Counter, ctx: *activity.Context, n: u32) !u32 {
         _ = ctx;
         return n + c.step;
@@ -4317,6 +4318,7 @@ const Counter = struct {
         _ = ctx;
         return c.step;
     }
+    // zlinter-enable no_inferred_error_unions
 
     pub fn describe(c: *const Counter) u32 {
         return c.step;
@@ -4358,6 +4360,7 @@ test "registerActivities registers each activity method under the prefix, bound 
 
 test "registerActivities leaves a struct's dynamic method to registerDynamicActivityWith" {
     const Router = struct {
+        // zlinter-disable no_inferred_error_unions - test activity struct exercising inferred user signatures
         pub fn ping(r: *@This(), ctx: *activity.Context) ![]const u8 {
             _ = r;
             _ = ctx;
@@ -4368,6 +4371,7 @@ test "registerActivities leaves a struct's dynamic method to registerDynamicActi
             _ = r;
             return std.fmt.allocPrint(ctx.allocator(), "{d} arguments", .{args.len()});
         }
+        // zlinter-enable no_inferred_error_unions
     };
     var client = undefinedClient(); // registration reads only the client's logger
     var w = try Worker.init(testing.allocator, testing.io, &client, "struct", .{});

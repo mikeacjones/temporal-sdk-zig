@@ -76,7 +76,7 @@ fn readVarint(bytes: []const u8, i: *usize) ?u64 {
     return null;
 }
 
-pub fn registeredNames(a: Allocator, map: anytype) ![]const u8 {
+pub fn registeredNames(a: Allocator, map: anytype) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it = map.keyIterator();
     while (it.next()) |k| {

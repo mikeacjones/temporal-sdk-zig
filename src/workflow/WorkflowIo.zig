@@ -232,7 +232,7 @@ pub fn runThrough(w: *WorkflowIo, last: *Task) void {
 /// be canceled with `cancelTask`. `func` must return `void`. The task frees itself when
 /// `func` returns, so the caller must track completion itself and never use the returned
 /// pointer after that.
-pub fn spawn(w: *WorkflowIo, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) !*Task {
+pub fn spawn(w: *WorkflowIo, name: []const u8, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) error{ OutOfMemory, StackUnavailable }!*Task {
     const Args = @TypeOf(args);
     const Erased = struct {
         fn start(context: *const anyopaque, _: *anyopaque) void {

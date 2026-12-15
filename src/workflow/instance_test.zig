@@ -1028,6 +1028,7 @@ const BufferedStructSum = struct {
     pub const signals = .{ .add = BufferedSignals.Add };
 
     pub fn init(_: *BufferedStructSum, _: *workflow.Context, _: i64) void {}
+    // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
     pub fn run(s: *BufferedStructSum, ctx: *workflow.Context, start: i64) !i64 {
         s.value += start;
         try ctx.await(s, positive);
@@ -1056,6 +1057,7 @@ const BufferedStructSumNoInit = struct {
 
     pub const signals = .{ .add = BufferedSignals.Add };
 
+    // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
     pub fn run(s: *BufferedStructSumNoInit, ctx: *workflow.Context, start: i64) !i64 {
         s.value += start;
         try ctx.await(s, positive);
@@ -1094,12 +1096,14 @@ const StructNapper = struct {
     pub fn init(s: *StructNapper, ctx: *workflow.Context) void {
         s.ctx = ctx;
     }
+    // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
     pub fn run(_: *StructNapper, ctx: *workflow.Context) ![]const u8 {
         return ctx.executeActivity(Greet, Signals.opts, .{"x"}).get();
     }
     pub fn add(s: *StructNapper, _: i64) !void {
         try s.ctx.io().sleep(.fromSeconds(1), .awake);
     }
+    // zlinter-enable no_inferred_error_unions
 };
 const StructNapperWf = workflow.Def("StructNapper", StructNapper);
 
@@ -1174,6 +1178,7 @@ const StructInit = struct {
         s.ctx = ctx;
         try s.record("init {d} {s}", .{ start, label });
     }
+    // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
     pub fn run(s: *StructInit, _: *workflow.Context, start: i64, label: []const u8) ![]const u8 {
         s.ran = true;
         try s.record("run {d} {s} value {d}", .{ start, label, s.value });
@@ -1187,6 +1192,7 @@ const StructInit = struct {
         defer s.value = value;
         return s.value;
     }
+    // zlinter-enable no_inferred_error_unions
     fn record(s: *StructInit, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
         const a = s.ctx.allocator();
         if (s.events.items.len > 0) try s.events.append(a, ',');
@@ -1246,6 +1252,7 @@ const StructInitRegisters = struct {
 
     pub const signals = .{ .note = Note };
 
+    // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
     pub fn init(s: *StructInitRegisters, ctx: *workflow.Context) !void {
         s.ctx = ctx;
         try s.record("init", .{});
@@ -1258,6 +1265,7 @@ const StructInitRegisters = struct {
     pub fn note(s: *StructInitRegisters, text: []const u8) !void {
         try s.record("note {s}", .{text});
     }
+    // zlinter-enable no_inferred_error_unions
     fn other(s: *StructInitRegisters, text: []const u8) !void {
         try s.record("other {s}", .{text});
     }
@@ -6262,6 +6270,7 @@ const Unfinished = struct {
             .other = .{ Other, workflow.HandlerOptions{ .unfinished_policy = .abandon } },
         };
 
+        // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
         pub fn run(d: *Declared, ctx: *workflow.Context) ![]const u8 {
             d.ctx = ctx;
             try ctx.io().sleep(.fromSeconds(10), .awake);
@@ -6279,6 +6288,7 @@ const Unfinished = struct {
         pub fn other(d: *Declared) !void {
             try d.wait();
         }
+        // zlinter-enable no_inferred_error_unions
         pub fn check(_: *Declared) void {}
     };
 };
@@ -9675,6 +9685,7 @@ const StructWorkflows = struct {
         pub const signals = .{ .deposit = Deposit, .withdraw = Withdraw, .close = Close };
         pub const updates = .{ .setLimit = .{ SetLimit, .checkLimit } };
 
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(s: *Account, ctx: *workflow.Context, opening: i64) ![]const u8 {
             s.ctx = ctx;
             try s.note("run {d}", .{opening});
@@ -9691,6 +9702,7 @@ const StructWorkflows = struct {
         pub fn currentBalance(s: *Account) i64 {
             return s.balance;
         }
+        // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signatures
         pub fn deposit(s: *Account, amount: i64) !void {
             try s.note("deposit {d}", .{amount});
             s.balance += amount;
@@ -9699,15 +9711,18 @@ const StructWorkflows = struct {
             try s.note("withdraw {d}", .{amount});
             s.balance -= amount;
         }
+        // zlinter-enable no_inferred_error_unions
         pub fn close(s: *Account) void {
             s.closed = true;
         }
+        // zlinter-disable no_inferred_error_unions - test workflow struct exercising inferred user signature
         /// Returns the previous limit.
         pub fn setLimit(s: *Account, limit: i64) !i64 {
             try s.note("limit {d}", .{limit});
             defer s.limit = limit;
             return s.limit;
         }
+        // zlinter-enable no_inferred_error_unions
         /// Reads only `balance`, which is 0 in `Account{}` and set by `run`.
         pub fn checkLimit(s: *Account, limit: i64) error{LimitBelowBalance}!void {
             if (limit < s.balance) return error.LimitBelowBalance;
@@ -9727,6 +9742,7 @@ const StructWorkflows = struct {
 
         pub const signals = .{ .declaredPing = Ping };
 
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(s: *Rewired, ctx: *workflow.Context) ![]const u8 {
             try ctx.setSignalHandler(Ping, s, Rewired.runtimePing);
             try ctx.setSignalHandler(Extra, s, Rewired.extra);
@@ -10320,6 +10336,7 @@ const Policy = struct {
     }
     const Stateful = struct {
         calls: u32 = 0,
+        // zlinter-disable-next-line no_inferred_error_unions - test workflow struct exercising inferred user signature
         pub fn run(s: *Stateful, _: *workflow.Context) ![]const u8 {
             s.calls += 1;
             return error.ConfigMissing;

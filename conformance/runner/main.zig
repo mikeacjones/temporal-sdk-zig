@@ -35,7 +35,7 @@ const ChildResult = struct {
     message: ?[]const u8 = null,
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) return usage();

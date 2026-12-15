@@ -1344,6 +1344,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         linter.addRule(.{ .builtin = .file_naming }, .{});
         linter.addRule(.{ .builtin = .no_comment_out_code }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
+        linter.addRule(.{ .builtin = .no_inferred_error_unions }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
         linter.addRule(.{ .builtin = .no_panic }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_todo }, .{ .severity = .@"error" });
@@ -1377,6 +1378,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         lint.dependOn(&scan.step);
 
         for ([_]struct { name: []const u8, rule: []const u8 }{
+            .{ .name = "check zlinter rejects an inferred error union", .rule = "no_inferred_error_unions" },
             .{ .name = "check zlinter rejects a literal-only condition", .rule = "no_literal_only_bool_expression" },
             .{ .name = "check zlinter rejects a panic", .rule = "no_panic" },
             .{ .name = "check zlinter rejects an unsafe undefined initializer", .rule = "no_unsafe_undefined" },

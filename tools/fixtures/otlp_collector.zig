@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 /// The largest request body accepted.
 const max_body = 16 * 1024 * 1024;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) anyerror!void {
     const gpa = init.gpa;
     const io = init.io;
 
