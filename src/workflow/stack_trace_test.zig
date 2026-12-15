@@ -1253,6 +1253,7 @@ const LoadingQuery = struct {
 
     fn run() !void {
         var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+        // zlinter-disable-next-line no_panic - defer leak check cannot return an error
         defer if (gpa_state.deinit() == .leak) @panic("LoadingQuery leaked");
         const gpa = gpa_state.allocator();
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = testing.environ });

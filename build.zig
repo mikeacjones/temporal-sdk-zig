@@ -1345,6 +1345,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         linter.addRule(.{ .builtin = .no_comment_out_code }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
+        linter.addRule(.{ .builtin = .no_panic }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_todo }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_unsafe_undefined }, .{
             .return_value = .@"error",
@@ -1377,6 +1378,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
 
         for ([_]struct { name: []const u8, rule: []const u8 }{
             .{ .name = "check zlinter rejects a literal-only condition", .rule = "no_literal_only_bool_expression" },
+            .{ .name = "check zlinter rejects a panic", .rule = "no_panic" },
             .{ .name = "check zlinter rejects an unsafe undefined initializer", .rule = "no_unsafe_undefined" },
             .{ .name = "check zlinter rejects an unused declaration", .rule = "no_unused" },
         }) |case| {
