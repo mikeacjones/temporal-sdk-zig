@@ -3451,3 +3451,448 @@ test "callService sends a reset once after UNAVAILABLE through a view with retry
     try testing.expectEqual(@as(usize, 1), server.callCount());
     try testing.expect(std.meta.isError(result));
 }
+
+// ---------------------------------------------------------------- legacy build-ID versioning
+
+const legacy_versioning_args = [_][]const u8{
+    "--dynamic-config-value", "frontend.workerVersioningDataAPIs=true",
+    "--dynamic-config-value", "frontend.workerVersioningWorkflowAPIs=true",
+};
+
+const legacy_versioning_disabled_args = [_][]const u8{
+    "--dynamic-config-value", "frontend.workerVersioningDataAPIs=false",
+    "--dynamic-config-value", "frontend.workerVersioningWorkflowAPIs=false",
+};
+
+fn expectBuildIdStrings(expected: []const []const u8, actual: []const []const u8) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try testing.expectEqualStrings(e, a);
+}
+
+fn containsReachability(list: []const client_mod.TaskReachability, want: client_mod.TaskReachability) bool {
+    for (list) |r| if (r == want) return true;
+    return false;
+}
+
+test "build-ID compatibility and task reachability reject invalid options locally without sending an RPC" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .logger = recorder.sink(),
+    });
+    defer c.close();
+    var server: Server = .{ .answers = &.{} };
+    try connectToServer(&c, &server);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // UpdateWorkerBuildIdCompatibility: empty task queue or empty build ID in any operation.
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("", .{ .add_new_default_set = "1.0" }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .add_new_default_set = "" }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .add_new_compatible = .{ .new_build_id = "", .existing_compatible_build_id = "1.0" } }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .add_new_compatible = .{ .new_build_id = "1.1", .existing_compatible_build_id = "" } }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .promote_set_by_build_id = "" }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .promote_build_id_within_set = "" }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .merge_sets = .{ .primary_set_build_id = "", .secondary_set_build_id = "1.0" } }));
+    try testing.expectError(error.InvalidOptions, c.updateWorkerBuildIdCompatibility("tq", .{ .merge_sets = .{ .primary_set_build_id = "2.0", .secondary_set_build_id = "" } }));
+
+    // GetWorkerBuildIdCompatibility: empty task queue.
+    try testing.expectError(error.InvalidOptions, c.getWorkerBuildIdCompatibility(a, "", .{}));
+
+    // GetWorkerTaskReachability: empty build_ids, empty task queue entry, or "" build ID with empty task_queues.
+    try testing.expectError(error.InvalidOptions, c.getWorkerTaskReachability(a, .{ .build_ids = &.{} }));
+    try testing.expectError(error.InvalidOptions, c.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{ "tq", "" } }));
+    try testing.expectError(error.InvalidOptions, c.getWorkerTaskReachability(a, .{ .build_ids = &.{""} }));
+    try testing.expectError(error.InvalidOptions, c.getWorkerTaskReachability(a, .{ .build_ids = &.{ "1.0", "" }, .task_queues = &.{} }));
+
+    try testing.expectEqual(@as(usize, 0), server.callCount());
+    const records = try recorder.records(a);
+    try testing.expectEqual(@as(usize, 13), records.len);
+    for (records) |rec| try testing.expectEqual(std.log.Level.warn, rec.level);
+}
+
+test "build-ID compatibility and task reachability encode requests, lift responses, and go through interceptors, withRpcOptions, and forNamespace" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const tq_pb = proto.temporal.api.taskqueue.v1;
+
+    // Build preset GetWorkerBuildIdCompatibility response (two sets, oldest to newest) and
+    // an empty-default-set response.
+    var compat_resp: wfs.GetWorkerBuildIdCompatibilityResponse = .{};
+    var set0: tq_pb.CompatibleVersionSet = .{};
+    try set0.build_ids.appendSlice(a, &.{ "1.0", "1.1" });
+    var set1: tq_pb.CompatibleVersionSet = .{};
+    try set1.build_ids.appendSlice(a, &.{ "2.0", "2.1" });
+    try compat_resp.major_version_sets.appendSlice(a, &.{ set0, set1 });
+
+    // Build preset GetWorkerTaskReachability response covering:
+    // - reachable build ID with multiple entries
+    // - unreachable build ID with an empty reachability slice
+    // - scan-limited task queue with a single .unspecified entry
+    // - unversioned "" build ID
+    var reach_resp: wfs.GetWorkerTaskReachabilityResponse = .{};
+    {
+        var tq_ok: tq_pb.TaskQueueReachability = .{ .task_queue = "tq-a" };
+        try tq_ok.reachability.appendSlice(a, &.{ .TASK_REACHABILITY_NEW_WORKFLOWS, .TASK_REACHABILITY_OPEN_WORKFLOWS });
+        var tq_limited: tq_pb.TaskQueueReachability = .{ .task_queue = "tq-b" };
+        try tq_limited.reachability.append(a, .TASK_REACHABILITY_UNSPECIFIED);
+        var b_v2: tq_pb.BuildIdReachability = .{ .build_id = "2.1" };
+        try b_v2.task_queue_reachability.appendSlice(a, &.{ tq_ok, tq_limited });
+
+        const tq_empty: tq_pb.TaskQueueReachability = .{ .task_queue = "tq-a" };
+        var b_old: tq_pb.BuildIdReachability = .{ .build_id = "1.0" };
+        try b_old.task_queue_reachability.append(a, tq_empty);
+
+        var tq_unver: tq_pb.TaskQueueReachability = .{ .task_queue = "tq-a" };
+        try tq_unver.reachability.append(a, .TASK_REACHABILITY_CLOSED_WORKFLOWS);
+        var b_unver: tq_pb.BuildIdReachability = .{ .build_id = "" };
+        try b_unver.task_queue_reachability.append(a, tq_unver);
+
+        try reach_resp.build_id_reachability.appendSlice(a, &.{ b_v2, b_old, b_unver });
+    }
+
+    const answers = [_]Answer{
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "GetWorkerBuildIdCompatibility", .proto = try encodeMessage(a, compat_resp) },
+        .{ .rpc = "GetWorkerBuildIdCompatibility", .proto = "" },
+        .{ .rpc = "GetWorkerTaskReachability", .proto = try encodeMessage(a, reach_resp) },
+    };
+
+    const RecorderInterceptor = struct {
+        arena: Allocator,
+        methods: std.ArrayList([]const u8) = .empty,
+        refuse_next: bool = false,
+
+        fn asInterceptor(self: *@This()) @import("interceptor.zig").Client {
+            return .{ .ptr = self, .vtable = &.{ .call = call } };
+        }
+
+        fn call(ptr: *anyopaque, input: *@import("interceptor.zig").ClientCall, next: @import("interceptor.zig").Client.Next) @import("interceptor.zig").ClientError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.methods.append(self.arena, input.method);
+            if (self.refuse_next) {
+                self.refuse_next = false;
+                return input.refuse(error.BlockedByPolicy);
+            }
+            return next.call(input);
+        }
+    };
+
+    var spy: RecorderInterceptor = .{ .arena = a };
+    const interceptors = [_]@import("interceptor.zig").Client{spy.asInterceptor()};
+    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer record_arena.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .interceptors = &interceptors,
+    });
+    defer c.close();
+    var server: Server = .{ .answers = &answers, .record = record_arena.allocator() };
+    try connectToServer(&c, &server);
+
+    var ns_client = try c.forNamespace("custom-ns");
+    defer ns_client.close();
+    var refusal: ?anyerror = null;
+    var view = try ns_client.withRpcOptions(.{ .refusal = &refusal });
+    defer view.close();
+
+    // All 5 update operations.
+    try view.updateWorkerBuildIdCompatibility("tq-a", .{ .add_new_default_set = "1.0" });
+    try view.updateWorkerBuildIdCompatibility("tq-a", .{ .add_new_compatible = .{
+        .new_build_id = "1.1",
+        .existing_compatible_build_id = "1.0",
+        .make_set_default = true,
+    } });
+    try view.updateWorkerBuildIdCompatibility("tq-a", .{ .promote_set_by_build_id = "1.0" });
+    try view.updateWorkerBuildIdCompatibility("tq-a", .{ .promote_build_id_within_set = "1.0" });
+    try view.updateWorkerBuildIdCompatibility("tq-a", .{ .merge_sets = .{
+        .primary_set_build_id = "2.0",
+        .secondary_set_build_id = "1.0",
+    } });
+
+    // Verify encoded requests.
+    {
+        const r0 = try decodeRequest(wfs.UpdateWorkerBuildIdCompatibilityRequest, a, server.request(0).?);
+        try testing.expectEqualStrings("custom-ns", r0.namespace);
+        try testing.expectEqualStrings("tq-a", r0.task_queue);
+        try testing.expectEqualStrings("1.0", r0.operation.?.add_new_build_id_in_new_default_set);
+
+        const r1 = try decodeRequest(wfs.UpdateWorkerBuildIdCompatibilityRequest, a, server.request(1).?);
+        const compat_op = r1.operation.?.add_new_compatible_build_id;
+        try testing.expectEqualStrings("1.1", compat_op.new_build_id);
+        try testing.expectEqualStrings("1.0", compat_op.existing_compatible_build_id);
+        try testing.expect(compat_op.make_set_default);
+
+        const r2 = try decodeRequest(wfs.UpdateWorkerBuildIdCompatibilityRequest, a, server.request(2).?);
+        try testing.expectEqualStrings("1.0", r2.operation.?.promote_set_by_build_id);
+
+        const r3 = try decodeRequest(wfs.UpdateWorkerBuildIdCompatibilityRequest, a, server.request(3).?);
+        try testing.expectEqualStrings("1.0", r3.operation.?.promote_build_id_within_set);
+
+        const r4 = try decodeRequest(wfs.UpdateWorkerBuildIdCompatibilityRequest, a, server.request(4).?);
+        try testing.expectEqualStrings("2.0", r4.operation.?.merge_sets.primary_set_build_id);
+        try testing.expectEqualStrings("1.0", r4.operation.?.merge_sets.secondary_set_build_id);
+    }
+
+    // GetWorkerBuildIdCompatibility with max_sets and empty response helpers.
+    const sets = try view.getWorkerBuildIdCompatibility(a, "tq-a", .{ .max_sets = 2 });
+    const r5 = try decodeRequest(wfs.GetWorkerBuildIdCompatibilityRequest, a, server.request(5).?);
+    try testing.expectEqualStrings("custom-ns", r5.namespace);
+    try testing.expectEqualStrings("tq-a", r5.task_queue);
+    try testing.expectEqual(@as(i32, 2), r5.max_sets);
+    try testing.expectEqual(@as(usize, 2), sets.version_sets.len);
+    try expectBuildIdStrings(&.{ "1.0", "1.1" }, sets.version_sets[0].build_ids);
+    try expectBuildIdStrings(&.{ "2.0", "2.1" }, sets.version_sets[1].build_ids);
+    try testing.expectEqualStrings("1.1", sets.version_sets[0].defaultBuildId().?);
+    try testing.expectEqualStrings("2.1", sets.defaultBuildId().?);
+    try expectBuildIdStrings(&.{ "2.0", "2.1" }, sets.defaultSet().?.build_ids);
+
+    const empty_sets = try view.getWorkerBuildIdCompatibility(a, "tq-empty", .{});
+    try testing.expectEqual(@as(usize, 0), empty_sets.version_sets.len);
+    try testing.expect(empty_sets.defaultSet() == null);
+    try testing.expect(empty_sets.defaultBuildId() == null);
+
+    // GetWorkerTaskReachability including "" unversioned build ID, empty slice, and .unspecified scan limit.
+    const reach = try view.getWorkerTaskReachability(a, .{
+        .build_ids = &.{ "2.1", "1.0", "" },
+        .task_queues = &.{ "tq-a", "tq-b" },
+        .reachability = .open_workflows,
+    });
+    const r7 = try decodeRequest(wfs.GetWorkerTaskReachabilityRequest, a, server.request(7).?);
+    try testing.expectEqualStrings("custom-ns", r7.namespace);
+    try expectBuildIdStrings(&.{ "2.1", "1.0", "" }, r7.build_ids.items);
+    try expectBuildIdStrings(&.{ "tq-a", "tq-b" }, r7.task_queues.items);
+    try testing.expectEqual(enums.TaskReachability.TASK_REACHABILITY_OPEN_WORKFLOWS, r7.reachability);
+
+    try testing.expectEqual(@as(usize, 3), reach.build_ids.len);
+    const b21 = reach.buildId("2.1").?;
+    try testing.expectEqualSlices(client_mod.TaskReachability, &.{ .new_workflows, .open_workflows }, b21.taskQueue("tq-a").?.reachability);
+    try testing.expectEqualSlices(client_mod.TaskReachability, &.{.unspecified}, b21.taskQueue("tq-b").?.reachability);
+    try testing.expect(b21.taskQueue("missing") == null);
+    try testing.expectEqual(@as(usize, 0), reach.buildId("1.0").?.taskQueue("tq-a").?.reachability.len);
+    try testing.expectEqualSlices(client_mod.TaskReachability, &.{.closed_workflows}, reach.buildId("").?.taskQueue("tq-a").?.reachability);
+    try testing.expect(reach.buildId("unknown") == null);
+
+    // Interceptor refusal flows through withRpcOptions.refusal.
+    spy.refuse_next = true;
+    try testing.expectError(error.RpcFailed, view.getWorkerBuildIdCompatibility(a, "tq-a", .{}));
+    try testing.expectEqual(@as(?anyerror, error.BlockedByPolicy), refusal);
+    try testing.expectEqual(@as(usize, 9), spy.methods.items.len);
+    try testing.expectEqualStrings("UpdateWorkerBuildIdCompatibility", spy.methods.items[0]);
+    try testing.expectEqualStrings("GetWorkerBuildIdCompatibility", spy.methods.items[5]);
+    try testing.expectEqualStrings("GetWorkerTaskReachability", spy.methods.items[7]);
+}
+
+test "build-ID compatibility and task reachability map server refusals cleanly and log warnings" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .logger = recorder.sink(),
+    });
+    defer c.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const answers = [_]Answer{
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "", .status_code = 5, .message = "build id not found" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "", .status_code = 9, .message = "worker versioning APIs disabled" },
+        .{ .rpc = "UpdateWorkerBuildIdCompatibility", .proto = "", .status_code = 6, .message = "already exists" },
+        .{ .rpc = "GetWorkerBuildIdCompatibility", .proto = "", .status_code = 5, .message = "namespace not found" },
+        .{ .rpc = "GetWorkerBuildIdCompatibility", .proto = "", .status_code = 9, .message = "worker versioning APIs disabled" },
+        .{ .rpc = "GetWorkerBuildIdCompatibility", .proto = "", .status_code = 6, .message = "already exists" },
+        .{ .rpc = "GetWorkerTaskReachability", .proto = "", .status_code = 5, .message = "namespace not found" },
+        .{ .rpc = "GetWorkerTaskReachability", .proto = "", .status_code = 9, .message = "worker versioning APIs disabled" },
+        .{ .rpc = "GetWorkerTaskReachability", .proto = "", .status_code = 6, .message = "already exists" },
+    };
+    var server: Server = .{ .answers = &answers };
+    try connectToServer(&c, &server);
+
+    try testing.expectError(error.NotFound, c.updateWorkerBuildIdCompatibility("tq-refusal", .{ .promote_set_by_build_id = "missing" }));
+    try testing.expectError(error.RpcFailed, c.updateWorkerBuildIdCompatibility("tq-refusal", .{ .add_new_default_set = "1.0" }));
+    try testing.expectError(error.InvalidResponse, c.updateWorkerBuildIdCompatibility("tq-refusal", .{ .add_new_default_set = "1.0" }));
+
+    try testing.expectError(error.NotFound, c.getWorkerBuildIdCompatibility(a, "tq-refusal", .{}));
+    try testing.expectError(error.RpcFailed, c.getWorkerBuildIdCompatibility(a, "tq-refusal", .{}));
+    try testing.expectError(error.InvalidResponse, c.getWorkerBuildIdCompatibility(a, "tq-refusal", .{}));
+
+    try testing.expectError(error.NotFound, c.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{"tq-refusal"} }));
+    try testing.expectError(error.RpcFailed, c.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{"tq-refusal"} }));
+    try testing.expectError(error.InvalidResponse, c.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{"tq-refusal"} }));
+
+    // Only the three FAILED_PRECONDITION (status 9) refusals are logged as warnings;
+    // NOT_FOUND and ALREADY_EXISTS are not logged.
+    const records = try recorder.records(a);
+    try testing.expectEqual(@as(usize, 3), records.len);
+    for (records) |rec| {
+        try testing.expectEqual(std.log.Level.warn, rec.level);
+        try testing.expect(std.mem.indexOf(u8, rec.message, "tq-refusal") != null);
+        try testing.expect(std.mem.indexOf(u8, rec.message, "gRPC status 9") != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, records[0].message, "add_new_default_set") != null);
+}
+
+test "legacy build-ID compatibility sets and task reachability work against a dev server with legacy versioning enabled" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .dev_server = .{ .extra_args = &legacy_versioning_args },
+    });
+    defer env.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = &env.client;
+    const tq = "legacy-build-id-compat-tq";
+
+    // Unconfigured task queue returns empty version sets, not an error.
+    const initial = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+    try testing.expectEqual(@as(usize, 0), initial.version_sets.len);
+    try testing.expect(initial.defaultSet() == null);
+    try testing.expect(initial.defaultBuildId() == null);
+
+    // 1. Add new default set "1.0".
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .add_new_default_set = "1.0" });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 1), sets.version_sets.len);
+        try expectBuildIdStrings(&.{"1.0"}, sets.version_sets[0].build_ids);
+        try testing.expectEqualStrings("1.0", sets.defaultBuildId().?);
+    }
+
+    // 2. Add new compatible build ID "1.1" to set containing "1.0" (make_set_default = false).
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .add_new_compatible = .{
+        .new_build_id = "1.1",
+        .existing_compatible_build_id = "1.0",
+    } });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 1), sets.version_sets.len);
+        try expectBuildIdStrings(&.{ "1.0", "1.1" }, sets.version_sets[0].build_ids);
+        try testing.expectEqualStrings("1.1", sets.defaultBuildId().?);
+    }
+
+    // Add second default set "2.0" and verify max_sets = 1 vs 0.
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .add_new_default_set = "2.0" });
+    {
+        const all = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 2), all.version_sets.len);
+        try expectBuildIdStrings(&.{ "1.0", "1.1" }, all.version_sets[0].build_ids);
+        try expectBuildIdStrings(&.{"2.0"}, all.version_sets[1].build_ids);
+        try testing.expectEqualStrings("2.0", all.defaultBuildId().?);
+
+        const limited = try c.getWorkerBuildIdCompatibility(a, tq, .{ .max_sets = 1 });
+        try testing.expectEqual(@as(usize, 1), limited.version_sets.len);
+        try expectBuildIdStrings(&.{"2.0"}, limited.version_sets[0].build_ids);
+        try testing.expectEqualStrings("2.0", limited.defaultBuildId().?);
+    }
+
+    // 2b. Add new compatible build ID "1.2" to older set with make_set_default = true.
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .add_new_compatible = .{
+        .new_build_id = "1.2",
+        .existing_compatible_build_id = "1.0",
+        .make_set_default = true,
+    } });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 2), sets.version_sets.len);
+        try expectBuildIdStrings(&.{"2.0"}, sets.version_sets[0].build_ids);
+        try expectBuildIdStrings(&.{ "1.0", "1.1", "1.2" }, sets.version_sets[1].build_ids);
+        try testing.expectEqualStrings("1.2", sets.defaultBuildId().?);
+    }
+
+    // 3. Promote set by build ID ("2.0" becomes default set again).
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .promote_set_by_build_id = "2.0" });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 2), sets.version_sets.len);
+        try expectBuildIdStrings(&.{ "1.0", "1.1", "1.2" }, sets.version_sets[0].build_ids);
+        try expectBuildIdStrings(&.{"2.0"}, sets.version_sets[1].build_ids);
+        try testing.expectEqualStrings("2.0", sets.defaultBuildId().?);
+    }
+
+    // 4. Promote build ID within set ("1.1" becomes default of set 0).
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .promote_build_id_within_set = "1.1" });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 2), sets.version_sets.len);
+        try testing.expectEqualStrings("1.1", sets.version_sets[0].defaultBuildId().?);
+        try testing.expectEqualStrings("2.0", sets.defaultBuildId().?);
+    }
+
+    // 5. Merge sets (merge set holding "1.1" into primary set holding "2.0").
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .merge_sets = .{
+        .primary_set_build_id = "2.0",
+        .secondary_set_build_id = "1.1",
+    } });
+    {
+        const sets = try c.getWorkerBuildIdCompatibility(a, tq, .{});
+        try testing.expectEqual(@as(usize, 1), sets.version_sets.len);
+        try testing.expectEqualStrings("2.0", sets.defaultBuildId().?);
+        try testing.expectEqual(@as(usize, 4), sets.version_sets[0].build_ids.len);
+    }
+
+    // Unknown target build ID and missing namespace return error.NotFound.
+    try testing.expectError(error.NotFound, c.updateWorkerBuildIdCompatibility(tq, .{ .promote_set_by_build_id = "no-such-build" }));
+    var missing_ns = try c.forNamespace("no-such-namespace-build-id");
+    defer missing_ns.close();
+    try testing.expectError(error.NotFound, missing_ns.updateWorkerBuildIdCompatibility(tq, .{ .add_new_default_set = "1.0" }));
+    try testing.expectError(error.NotFound, missing_ns.getWorkerBuildIdCompatibility(a, tq, .{}));
+    try testing.expectError(error.NotFound, missing_ns.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{tq} }));
+
+    // GetWorkerTaskReachability: add a new default set "3.0" so "3.0" (overall default)
+    // is reachable for new workflows, while "1.0" (superseded within its compatible set
+    // by "2.0") is unreachable (empty reachability slice).
+    try c.updateWorkerBuildIdCompatibility(tq, .{ .add_new_default_set = "3.0" });
+    {
+        const reach = try c.getWorkerTaskReachability(a, .{
+            .build_ids = &.{ "3.0", "1.0", "" },
+            .task_queues = &.{tq},
+            .reachability = .open_workflows,
+        });
+        const b3 = reach.buildId("3.0") orelse return error.TestUnexpectedResult;
+        const b3_tq = b3.taskQueue(tq) orelse return error.TestUnexpectedResult;
+        try testing.expect(containsReachability(b3_tq.reachability, .new_workflows));
+
+        const b1 = reach.buildId("1.0") orelse return error.TestUnexpectedResult;
+        const b1_tq = b1.taskQueue(tq) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 0), b1_tq.reachability.len);
+
+        // Unversioned worker entry ("") is returned for the requested task queue.
+        const unversioned = reach.buildId("") orelse return error.TestUnexpectedResult;
+        const unversioned_tq = unversioned.taskQueue(tq) orelse return error.TestUnexpectedResult;
+        try testing.expect(containsReachability(unversioned_tq.reachability, .new_workflows));
+    }
+
+    // Omitting task_queues queries all task queues associated with the build IDs.
+    {
+        const all_tqs = try c.getWorkerTaskReachability(a, .{ .build_ids = &.{"3.0"} });
+        const b3 = all_tqs.buildId("3.0") orelse return error.TestUnexpectedResult;
+        const b3_tq = b3.taskQueue(tq) orelse return error.TestUnexpectedResult;
+        try testing.expect(containsReachability(b3_tq.reachability, .new_workflows));
+    }
+}
+
+test "legacy build-ID compatibility and task reachability return RpcFailed when legacy versioning is disabled on the server" {
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .dev_server = .{ .extra_args = &legacy_versioning_disabled_args },
+    });
+    defer env.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const c = &env.client;
+
+    try testing.expectError(error.RpcFailed, c.updateWorkerBuildIdCompatibility("tq-disabled", .{ .add_new_default_set = "1.0" }));
+    try testing.expectError(error.RpcFailed, c.getWorkerBuildIdCompatibility(a, "tq-disabled", .{}));
+    try testing.expectError(error.RpcFailed, c.getWorkerTaskReachability(a, .{ .build_ids = &.{"1.0"}, .task_queues = &.{"tq-disabled"} }));
+}

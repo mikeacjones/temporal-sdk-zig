@@ -3369,6 +3369,172 @@ pub const Client = struct {
         return .{ .types = types, .versioning_info = types[0].versioning_info };
     }
 
+    /// Deprecated: use Worker Deployments (`workerDeployment`).
+    /// Updates the legacy build-ID compatibility sets of `task_queue` in the client's
+    /// namespace. The server must have legacy build-ID versioning enabled
+    /// (`frontend.workerVersioningDataAPIs=true` and
+    /// `frontend.workerVersioningWorkflowAPIs=true`); otherwise the server refuses with
+    /// `error.RpcFailed`, logged. Returns `error.InvalidOptions`, logged, for an empty
+    /// `task_queue` or an empty build ID in `operation` without sending a call, and
+    /// `error.NotFound` when the namespace or a referenced build ID doesn't exist.
+    pub fn updateWorkerBuildIdCompatibility(c: *Client, task_queue: []const u8, operation: BuildIdCompatibilityOperation) WorkerBuildIdError!void {
+        if (task_queue.len == 0) {
+            c.sdkLog().print(.warn, "updateWorkerBuildIdCompatibility ({s}): the task queue name is empty; no call was made", .{@tagName(operation)});
+            return error.InvalidOptions;
+        }
+        const proto_op = try buildIdCompatibilityOp(c.sdkLog(), task_queue, operation);
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var status: ?RpcStatus = null;
+        _ = c.rpcWithStatus(wfs.UpdateWorkerBuildIdCompatibilityResponse, "UpdateWorkerBuildIdCompatibility", wfs.UpdateWorkerBuildIdCompatibilityRequest{
+            .namespace = c.namespace,
+            .task_queue = task_queue,
+            .operation = proto_op,
+        }, a, &status) catch |err| switch (err) {
+            error.AlreadyExists => return error.InvalidResponse,
+            error.RpcFailed => {
+                const s = status orelse return error.RpcFailed;
+                c.sdkLog().print(.warn, "UpdateWorkerBuildIdCompatibility ({s}) for task queue {f} failed: {f} (gRPC status {d})", .{ @tagName(operation), log_mod.escaped(task_queue), log_mod.escaped(s.message), s.code });
+                return error.RpcFailed;
+            },
+            else => |e| return e,
+        };
+    }
+
+    fn buildIdCompatibilityOp(logger: log_mod.Logger, task_queue: []const u8, operation: BuildIdCompatibilityOperation) error{InvalidOptions}!wfs.UpdateWorkerBuildIdCompatibilityRequest.operation_union {
+        return switch (operation) {
+            .add_new_default_set => |id| blk: {
+                if (id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (add_new_default_set) for task queue {f}: build ID is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .add_new_build_id_in_new_default_set = id };
+            },
+            .add_new_compatible => |op| blk: {
+                if (op.new_build_id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (add_new_compatible) for task queue {f}: new_build_id is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                if (op.existing_compatible_build_id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (add_new_compatible) for task queue {f}: existing_compatible_build_id is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .add_new_compatible_build_id = .{
+                    .new_build_id = op.new_build_id,
+                    .existing_compatible_build_id = op.existing_compatible_build_id,
+                    .make_set_default = op.make_set_default,
+                } };
+            },
+            .promote_set_by_build_id => |id| blk: {
+                if (id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (promote_set_by_build_id) for task queue {f}: build ID is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .promote_set_by_build_id = id };
+            },
+            .promote_build_id_within_set => |id| blk: {
+                if (id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (promote_build_id_within_set) for task queue {f}: build ID is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .promote_build_id_within_set = id };
+            },
+            .merge_sets => |op| blk: {
+                if (op.primary_set_build_id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (merge_sets) for task queue {f}: primary_set_build_id is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                if (op.secondary_set_build_id.len == 0) {
+                    logger.print(.warn, "updateWorkerBuildIdCompatibility (merge_sets) for task queue {f}: secondary_set_build_id is empty; no call was made", .{log_mod.escaped(task_queue)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .merge_sets = .{
+                    .primary_set_build_id = op.primary_set_build_id,
+                    .secondary_set_build_id = op.secondary_set_build_id,
+                } };
+            },
+        };
+    }
+
+    /// Deprecated: use Worker Deployments (`workerDeployment`) and `describeTaskQueue`.
+    /// Returns the legacy build-ID compatibility sets of `task_queue` in the client's
+    /// namespace, ordered oldest to newest (the last set is the current default). A task
+    /// queue with no compatibility sets configured returns an empty `version_sets` slice.
+    /// All memory comes from `arena`. Returns `error.InvalidOptions`, logged, for an empty
+    /// `task_queue` without sending a call, `error.NotFound` when the namespace doesn't
+    /// exist, and `error.RpcFailed`, logged, on server refusals (such as disabled legacy
+    /// build-ID versioning).
+    pub fn getWorkerBuildIdCompatibility(c: *Client, arena: Allocator, task_queue: []const u8, options: GetWorkerBuildIdCompatibilityOptions) WorkerBuildIdError!WorkerBuildIdVersionSets {
+        if (task_queue.len == 0) {
+            c.sdkLog().print(.warn, "getWorkerBuildIdCompatibility: the task queue name is empty; no call was made", .{});
+            return error.InvalidOptions;
+        }
+        var status: ?RpcStatus = null;
+        const response = c.rpcWithStatus(wfs.GetWorkerBuildIdCompatibilityResponse, "GetWorkerBuildIdCompatibility", wfs.GetWorkerBuildIdCompatibilityRequest{
+            .namespace = c.namespace,
+            .task_queue = task_queue,
+            .max_sets = options.max_sets,
+        }, arena, &status) catch |err| switch (err) {
+            error.AlreadyExists => return error.InvalidResponse,
+            error.RpcFailed => {
+                const s = status orelse return error.RpcFailed;
+                c.sdkLog().print(.warn, "GetWorkerBuildIdCompatibility for task queue {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(task_queue), log_mod.escaped(s.message), s.code });
+                return error.RpcFailed;
+            },
+            else => |e| return e,
+        };
+        return WorkerBuildIdVersionSets.fromProto(arena, response);
+    }
+
+    /// Deprecated: use `describeTaskQueue` with Worker Deployments.
+    /// Queries which categories of tasks may reach workers of `options.build_ids` on
+    /// `options.task_queues` (all task queues associated with those build IDs in the
+    /// client's namespace when `task_queues` is empty). An empty string (`""`) inside
+    /// `build_ids` queries unversioned workers, which requires at least one entry in
+    /// `task_queues`. All memory comes from `arena`. Returns `error.InvalidOptions`,
+    /// logged, for an empty `build_ids` slice, any empty string inside `task_queues`, or an
+    /// empty build ID with an empty `task_queues` slice without sending a call;
+    /// `error.NotFound` when the namespace doesn't exist; and `error.RpcFailed`, logged, on
+    /// server refusals (such as disabled legacy build-ID versioning).
+    pub fn getWorkerTaskReachability(c: *Client, arena: Allocator, options: GetWorkerTaskReachabilityOptions) WorkerBuildIdError!WorkerTaskReachability {
+        if (options.build_ids.len == 0) {
+            c.sdkLog().print(.warn, "getWorkerTaskReachability: GetWorkerTaskReachabilityOptions.build_ids is empty; specify at least one build ID; no call was made", .{});
+            return error.InvalidOptions;
+        }
+        for (options.task_queues, 0..) |tq, i| if (tq.len == 0) {
+            c.sdkLog().print(.warn, "getWorkerTaskReachability: GetWorkerTaskReachabilityOptions.task_queues[{d}] is empty; no call was made", .{i});
+            return error.InvalidOptions;
+        };
+        if (options.task_queues.len == 0) {
+            for (options.build_ids, 0..) |id, i| if (id.len == 0) {
+                c.sdkLog().print(.warn, "getWorkerTaskReachability: GetWorkerTaskReachabilityOptions.build_ids[{d}] is empty (unversioned workers), which requires at least one task queue in task_queues; no call was made", .{i});
+                return error.InvalidOptions;
+            };
+        }
+        var request: wfs.GetWorkerTaskReachabilityRequest = .{
+            .namespace = c.namespace,
+            .reachability = options.reachability.toProto(),
+        };
+        try request.build_ids.appendSlice(arena, options.build_ids);
+        try request.task_queues.appendSlice(arena, options.task_queues);
+        var status: ?RpcStatus = null;
+        const response = c.rpcWithStatus(wfs.GetWorkerTaskReachabilityResponse, "GetWorkerTaskReachability", request, arena, &status) catch |err| switch (err) {
+            error.AlreadyExists => return error.InvalidResponse,
+            error.RpcFailed => {
+                const s = status orelse return error.RpcFailed;
+                if (options.task_queues.len == 1) {
+                    c.sdkLog().print(.warn, "GetWorkerTaskReachability for task queue {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(options.task_queues[0]), log_mod.escaped(s.message), s.code });
+                } else {
+                    c.sdkLog().print(.warn, "GetWorkerTaskReachability ({d} build IDs, {d} task queues) failed: {f} (gRPC status {d})", .{ options.build_ids.len, options.task_queues.len, log_mod.escaped(s.message), s.code });
+                }
+                return error.RpcFailed;
+            },
+            else => |e| return e,
+        };
+        return WorkerTaskReachability.fromProto(arena, response);
+    }
+
     /// Sends `Query` (a `workflow.QueryDef`) with `args` to a workflow and returns the
     /// handler's result, decoded into `arena`. An empty `run_id` queries the latest run. A
     /// closed workflow still answers: the server has a worker replay its history. The server
@@ -6961,6 +7127,215 @@ pub const TaskQueueDescription = struct {
     pub fn typeInfo(d: *const TaskQueueDescription, t: deployment.TaskQueueType) ?TypeInfo {
         for (d.types) |info| if (info.type == t) return info;
         return null;
+    }
+};
+
+/// Deprecated: use Worker Deployments (`Client.workerDeployment`).
+/// Errors from `Client.updateWorkerBuildIdCompatibility`,
+/// `Client.getWorkerBuildIdCompatibility`, and `Client.getWorkerTaskReachability`.
+pub const WorkerBuildIdError = error{
+    /// A payload codec (`Options.codecs`) failed; logged.
+    CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
+    OutOfMemory,
+    Canceled,
+    /// The server refused (for example, legacy build-ID versioning is disabled); its
+    /// reason is logged.
+    RpcFailed,
+    /// No such namespace, or the referenced build ID does not exist in the task queue's
+    /// compatibility sets.
+    NotFound,
+    InvalidResponse,
+    /// Invalid arguments (such as an empty task queue or build ID); logged, and nothing
+    /// was sent.
+    InvalidOptions,
+};
+
+/// Deprecated: use Worker Deployments (`Client.workerDeployment`).
+/// One change `Client.updateWorkerBuildIdCompatibility` applies to a task queue's legacy
+/// build-ID compatibility sets.
+pub const BuildIdCompatibilityOperation = union(enum) {
+    /// Creates a new default version set holding this build ID alone, incompatible with
+    /// every earlier set.
+    add_new_default_set: []const u8,
+    /// Adds `new_build_id` to the existing set holding `existing_compatible_build_id`,
+    /// making it that set's default; when `make_set_default` is set, also promotes that
+    /// set to be the task queue's overall default.
+    add_new_compatible: AddNewCompatible,
+    /// Promotes the set holding this build ID to be the task queue's overall default set.
+    promote_set_by_build_id: []const u8,
+    /// Promotes this build ID to be the default within its own version set.
+    promote_build_id_within_set: []const u8,
+    /// Merges the set holding `secondary_set_build_id` into the set holding
+    /// `primary_set_build_id`, keeping the primary set's default.
+    merge_sets: MergeSets,
+
+    pub const AddNewCompatible = struct {
+        new_build_id: []const u8,
+        existing_compatible_build_id: []const u8,
+        make_set_default: bool = false,
+    };
+
+    pub const MergeSets = struct {
+        primary_set_build_id: []const u8,
+        secondary_set_build_id: []const u8,
+    };
+};
+
+/// Deprecated: use Worker Deployments (`Client.workerDeployment`).
+/// Options for `Client.getWorkerBuildIdCompatibility`.
+pub const GetWorkerBuildIdCompatibilityOptions = struct {
+    /// Limits how many compatible sets the server returns, counting from the newest
+    /// (current default) set. 1 returns only the current default set; 0 returns all sets.
+    max_sets: u31 = 0,
+};
+
+/// Deprecated: use Worker Deployments (`Client.workerDeployment`).
+/// A task queue's legacy build-ID compatibility sets, from
+/// `Client.getWorkerBuildIdCompatibility`. Memory from the call's arena.
+pub const WorkerBuildIdVersionSets = struct {
+    /// Compatible major version sets, ordered oldest to newest; the last set is the task
+    /// queue's current default set. Empty when no sets are configured on the task queue.
+    version_sets: []const CompatibleVersionSet,
+    /// The server's response.
+    raw: wfs.GetWorkerBuildIdCompatibilityResponse,
+
+    pub const CompatibleVersionSet = struct {
+        /// Build IDs in this compatible set, ordered oldest to newest; the last is the
+        /// set's default build ID.
+        build_ids: []const []const u8,
+
+        /// This set's default build ID (its last entry), or null if the set is empty.
+        pub fn defaultBuildId(s: CompatibleVersionSet) ?[]const u8 {
+            return if (s.build_ids.len > 0) s.build_ids[s.build_ids.len - 1] else null;
+        }
+    };
+
+    /// The task queue's current default version set (the last entry of `version_sets`),
+    /// or null when no sets are configured.
+    pub fn defaultSet(sets: WorkerBuildIdVersionSets) ?CompatibleVersionSet {
+        return if (sets.version_sets.len > 0) sets.version_sets[sets.version_sets.len - 1] else null;
+    }
+
+    /// The default build ID of the task queue's current default version set, or null
+    /// when no sets are configured or the default set is empty.
+    pub fn defaultBuildId(sets: WorkerBuildIdVersionSets) ?[]const u8 {
+        const set = sets.defaultSet() orelse return null;
+        return set.defaultBuildId();
+    }
+
+    fn fromProto(arena: Allocator, r: wfs.GetWorkerBuildIdCompatibilityResponse) error{OutOfMemory}!WorkerBuildIdVersionSets {
+        const sets = try arena.alloc(CompatibleVersionSet, r.major_version_sets.items.len);
+        for (r.major_version_sets.items, sets) |set, *out| {
+            out.* = .{ .build_ids = set.build_ids.items };
+        }
+        return .{ .version_sets = sets, .raw = r };
+    }
+};
+
+/// Deprecated: use `Client.describeTaskQueue` with Worker Deployments.
+/// Category of tasks that may reach a worker on a task queue, used as both the query
+/// filter in `GetWorkerTaskReachabilityOptions.reachability` and the entries of
+/// `WorkerTaskReachability.TaskQueueReachability.reachability`.
+pub const TaskReachability = enum {
+    /// In a request, lets the server apply its default (`existing_workflows`). In a
+    /// response, a single `.unspecified` entry means the server hit its task-queue scan
+    /// limit (`limit.reachabilityTaskQueueScan`) and did not compute reachability for
+    /// that task queue; query that task queue explicitly to retrieve it.
+    unspecified,
+    /// Tasks for new workflows may reach the worker.
+    new_workflows,
+    /// Tasks for existing workflows (open or closed) may reach the worker.
+    existing_workflows,
+    /// Tasks for open workflows may reach the worker.
+    open_workflows,
+    /// Tasks for closed workflows (for example queries) may reach the worker.
+    closed_workflows,
+
+    fn toProto(r: TaskReachability) enums.TaskReachability {
+        return switch (r) {
+            .unspecified => .TASK_REACHABILITY_UNSPECIFIED,
+            .new_workflows => .TASK_REACHABILITY_NEW_WORKFLOWS,
+            .existing_workflows => .TASK_REACHABILITY_EXISTING_WORKFLOWS,
+            .open_workflows => .TASK_REACHABILITY_OPEN_WORKFLOWS,
+            .closed_workflows => .TASK_REACHABILITY_CLOSED_WORKFLOWS,
+        };
+    }
+
+    fn fromProto(r: enums.TaskReachability) TaskReachability {
+        return switch (r) {
+            .TASK_REACHABILITY_NEW_WORKFLOWS => .new_workflows,
+            .TASK_REACHABILITY_EXISTING_WORKFLOWS => .existing_workflows,
+            .TASK_REACHABILITY_OPEN_WORKFLOWS => .open_workflows,
+            .TASK_REACHABILITY_CLOSED_WORKFLOWS => .closed_workflows,
+            else => .unspecified,
+        };
+    }
+};
+
+/// Deprecated: use `Client.describeTaskQueue` with Worker Deployments.
+/// Options for `Client.getWorkerTaskReachability`.
+pub const GetWorkerTaskReachabilityOptions = struct {
+    /// Build IDs to query reachability for. Must not be empty. An empty string (`""`)
+    /// queries unversioned workers, which requires at least one entry in `task_queues`.
+    build_ids: []const []const u8,
+    /// Task queues to check. Empty queries all task queues associated with `build_ids`
+    /// in the namespace; every entry must be non-empty.
+    task_queues: []const []const u8 = &.{},
+    /// Kind of reachability to query for. `.unspecified` uses the server default
+    /// (`.existing_workflows`).
+    reachability: TaskReachability = .unspecified,
+};
+
+/// Deprecated: use `Client.describeTaskQueue` with Worker Deployments.
+/// Task reachability by build ID and task queue, from `Client.getWorkerTaskReachability`.
+/// Memory from the call's arena.
+pub const WorkerTaskReachability = struct {
+    /// One entry per build ID reported by the server.
+    build_ids: []const BuildIdReachability,
+    /// The server's response.
+    raw: wfs.GetWorkerTaskReachabilityResponse,
+
+    pub const BuildIdReachability = struct {
+        /// Build ID, or `""` for unversioned workers.
+        build_id: []const u8,
+        /// Per-task-queue reachability for this build ID.
+        task_queues: []const TaskQueueReachability,
+
+        /// The entry for `task_queue`, or null if not listed.
+        pub fn taskQueue(b: BuildIdReachability, task_queue: []const u8) ?TaskQueueReachability {
+            for (b.task_queues) |tq| if (std.mem.eql(u8, tq.task_queue, task_queue)) return tq;
+            return null;
+        }
+    };
+
+    pub const TaskQueueReachability = struct {
+        task_queue: []const u8,
+        /// Categories of tasks that may reach this build ID on `task_queue`. Empty means
+        /// unreachable; a single `.unspecified` entry means the server hit its task-queue
+        /// scan limit and did not retrieve reachability for this task queue.
+        reachability: []const TaskReachability,
+    };
+
+    /// The entry for `build_id` (use `""` for unversioned workers), or null if not listed.
+    pub fn buildId(r: WorkerTaskReachability, build_id: []const u8) ?BuildIdReachability {
+        for (r.build_ids) |b| if (std.mem.eql(u8, b.build_id, build_id)) return b;
+        return null;
+    }
+
+    fn fromProto(arena: Allocator, r: wfs.GetWorkerTaskReachabilityResponse) error{OutOfMemory}!WorkerTaskReachability {
+        const build_ids = try arena.alloc(BuildIdReachability, r.build_id_reachability.items.len);
+        for (r.build_id_reachability.items, build_ids) |b, *out_b| {
+            const tqs = try arena.alloc(TaskQueueReachability, b.task_queue_reachability.items.len);
+            for (b.task_queue_reachability.items, tqs) |tq, *out_tq| {
+                const reach = try arena.alloc(TaskReachability, tq.reachability.items.len);
+                for (tq.reachability.items, reach) |item, *out_item| out_item.* = .fromProto(item);
+                out_tq.* = .{ .task_queue = tq.task_queue, .reachability = reach };
+            }
+            out_b.* = .{ .build_id = b.build_id, .task_queues = tqs };
+        }
+        return .{ .build_ids = build_ids, .raw = r };
     }
 };
 
