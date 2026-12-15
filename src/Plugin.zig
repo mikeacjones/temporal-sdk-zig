@@ -15,8 +15,6 @@ const client = @import("client.zig");
 const worker = @import("worker.zig");
 const Allocator = std.mem.Allocator;
 
-const Plugin = @This();
-
 /// Identifies the plugin to the server and in log records. A worker keeps one plugin per
 /// name: a later plugin with a name already in its list is skipped, hooks included.
 name: []const u8,

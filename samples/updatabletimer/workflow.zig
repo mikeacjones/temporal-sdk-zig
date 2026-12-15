@@ -10,7 +10,6 @@
 //! Wake-up times are `temporal.converter.Time`, which encodes as an RFC 3339 string, so
 //! clients in any language can send and read them as ordinary timestamps.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const Time = temporal.converter.Time;

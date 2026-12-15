@@ -39,7 +39,6 @@ const propagation = @import("../propagation.zig");
 const interceptor = @import("../interceptor.zig");
 const metrics_mod = @import("../metrics.zig");
 const deployment = @import("../deployment.zig");
-const builtin = @import("builtin");
 const Scheduler = @import("Scheduler.zig");
 const WorkflowIo = @import("WorkflowIo.zig");
 const call_sites = @import("call_sites.zig");

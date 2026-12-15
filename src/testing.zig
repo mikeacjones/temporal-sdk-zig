@@ -3891,8 +3891,6 @@ const PatchFixtures = struct {
 
     const Removed = workflow.Def("Patched", bid);
 
-    const VersionedOriginal = workflow.Def("Versioned", greet);
-
     fn versionedOne(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         const v = try ctx.getVersion("farewell", workflow.default_version, 1);
         return if (v == workflow.default_version) greet(ctx, name) else bid(ctx, name);
@@ -5169,8 +5167,8 @@ test "WorkflowReplayer replays a run that continued as new and catches one that 
 /// worker with only that stage registered, exported with `temporal workflow show`: before the
 /// change (`Original`), behind its patch (`Patched`, which recorded the "farewell" marker),
 /// and with the patch deprecated (`Deprecated`, a deprecated marker); and for the version
-/// numbers, before the change (`VersionedOriginal`) and at version 1 (`VersionedOne`, a
-/// "farewell@v1" marker).
+/// numbers, before the change (a "Versioned" workflow running `greet` with no `getVersion`
+/// call) and at version 1 (`VersionedOne`, a "farewell@v1" marker).
 const patch_before_history = @embedFile("testdata/patch_before_history.json");
 const patch_marker_history = @embedFile("testdata/patch_marker_history.json");
 const patch_deprecated_history = @embedFile("testdata/patch_deprecated_history.json");
