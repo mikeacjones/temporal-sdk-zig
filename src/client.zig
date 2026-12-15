@@ -4532,27 +4532,19 @@ pub const CloudOperationsClient = struct {
     }
 
     fn create(gpa: Allocator, io: Io, options: CloudOperationsClient.Options, comptime attempt: Attempt) InitError!CloudOperationsClient {
-        const sdk_log: log_mod.Logger = .{ .sink = options.logger orelse .std_log };
-        const what = switch (attempt) {
-            .connect => "connecting to",
-            else => "creating a cloud operations client for",
-        };
-        var rejection: Rejection = .{};
-        versionRejection(options.version, &rejection) catch |err| {
-            sdk_log.print(.err, what ++ " {f} failed: {f}", .{ log_mod.escaped(options.host_port), log_mod.escaped(rejection.message) });
-            return err;
-        };
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const effective_version = lastVersionHeader(options.headers) orelse options.version;
-        const headers = try mergeCloudHeaders(arena_state.allocator(), options.version, options.headers);
-        const version = try gpa.dupe(u8, effective_version);
+        const header_version = lastVersionHeader(options.headers);
+        const merged = if (header_version == null and options.version.len > 0)
+            try prependVersionHeader(gpa, options.version, options.headers)
+        else
+            null;
+        defer if (merged) |m| gpa.free(m);
+        const version = try gpa.dupe(u8, header_version orelse options.version);
         errdefer gpa.free(version);
         const client = try Client.create(gpa, io, .{
             .host_port = options.host_port,
             .api_key = options.api_key,
             .tls = options.tls,
-            .headers = headers,
+            .headers = merged orelse options.headers,
             .identity = options.identity,
             .logger = options.logger,
             .core_log_level = options.core_log_level,
@@ -4622,10 +4614,8 @@ pub const CloudOperationsClient = struct {
         if (c.version.len == 0 or lastVersionHeader(headers) != null) {
             return c.client.updateHeaders(headers);
         }
-        try validateHeaders(headers, c.client.sdkLog());
-        var arena_state: std.heap.ArenaAllocator = .init(c.client.gpa);
-        defer arena_state.deinit();
-        const merged = try mergeCloudHeaders(arena_state.allocator(), c.version, headers);
+        const merged = try prependVersionHeader(c.client.gpa, c.version, headers);
+        defer c.client.gpa.free(merged);
         return c.client.updateHeaders(merged);
     }
 
@@ -4640,15 +4630,9 @@ pub const CloudOperationsClient = struct {
     pub fn close(c: *CloudOperationsClient) void {
         if (c.client.rpc_options != null) return;
         const gpa = c.client.gpa;
-        const version = c.version;
         c.client.close();
-        gpa.free(version);
+        gpa.free(c.version);
         c.* = undefined;
-    }
-
-    fn versionRejection(version: []const u8, rejection: *Rejection) error{InvalidOptions}!void {
-        for (version) |ch| if (ch != '\t' and (ch < ' ' or ch > '~'))
-            return rejection.reject("Options.version \"{s}\" has a byte (0x{x:0>2}) other than visible ASCII, space or tab", .{ version, ch });
     }
 
     fn lastVersionHeader(headers: []const bridge.bytes.MetadataEntry) ?[]const u8 {
@@ -4659,9 +4643,8 @@ pub const CloudOperationsClient = struct {
         return found;
     }
 
-    fn mergeCloudHeaders(arena: Allocator, version: []const u8, headers: []const bridge.bytes.MetadataEntry) error{OutOfMemory}![]const bridge.bytes.MetadataEntry {
-        if (version.len == 0 or lastVersionHeader(headers) != null) return headers;
-        const merged = try arena.alloc(bridge.bytes.MetadataEntry, headers.len + 1);
+    fn prependVersionHeader(gpa: Allocator, version: []const u8, headers: []const bridge.bytes.MetadataEntry) error{OutOfMemory}![]bridge.bytes.MetadataEntry {
+        const merged = try gpa.alloc(bridge.bytes.MetadataEntry, headers.len + 1);
         merged[0] = .{ .key = version_header_name, .value = version };
         @memcpy(merged[1..], headers);
         return merged;

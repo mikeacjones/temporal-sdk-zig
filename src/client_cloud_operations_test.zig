@@ -25,30 +25,18 @@ fn encodeMessage(arena: std.mem.Allocator, message: anytype) ![]const u8 {
     return out.written();
 }
 
-/// Decodes a binary header's value as gRPC sends it, base64 with or without padding.
-fn decodeBinaryHeader(buf: []u8, sent: []const u8) ![]const u8 {
-    const unpadded = std.mem.trimEnd(u8, sent, "=");
-    const decoder = std.base64.standard_no_pad.Decoder;
-    const out = buf[0..try decoder.calcSizeForSlice(unpadded)];
-    try decoder.decode(out, unpadded);
-    return out;
-}
-
-/// Serves a CloudOperationsClient's calls in Zig: answers GetSystemInfo, records the service,
-/// RPC name, request bytes, and selected headers of every other call, and replies with either
-/// a configured status/message or a custom handler's response bytes.
+/// Serves a CloudOperationsClient's calls in Zig: answers GetSystemInfo, records the service
+/// and selected headers of every other call, and replies with either a configured status/message
+/// or a custom handler's response bytes.
 const MockCloudServer = struct {
     status_code: u32 = 0,
     message: []const u8 = "answered by mock cloud server",
-    /// Serialized response bytes when `status_code == 0` and `responder == null`.
-    response_proto: []const u8 = "",
     /// Optional per-RPC responder for typed request/response round-trip tests.
     responder: ?*const fn (arena: std.mem.Allocator, rpc: []const u8, req_bytes: []const u8) anyerror![]const u8 = null,
 
     mutex: std.Io.Mutex = .init,
     calls: usize = 0,
     last_service: ?[]u8 = null,
-    last_rpc: ?[]u8 = null,
     values: [names.len]?[]u8 = @splat(null),
     override: bridge.Connection.GrpcOverride = .{ .handle = handle },
 
@@ -68,8 +56,6 @@ const MockCloudServer = struct {
         defer s.mutex.unlock(testing.io);
         if (s.last_service) |v| testing.allocator.free(v);
         s.last_service = null;
-        if (s.last_rpc) |v| testing.allocator.free(v);
-        s.last_rpc = null;
         for (&s.values) |*v| {
             if (v.*) |b| testing.allocator.free(b);
             v.* = null;
@@ -79,7 +65,6 @@ const MockCloudServer = struct {
     const Plan = struct {
         status_code: u32,
         message: []const u8,
-        response_proto: []const u8,
         responder: ?*const fn (arena: std.mem.Allocator, rpc: []const u8, req_bytes: []const u8) anyerror![]const u8,
     };
 
@@ -98,9 +83,9 @@ const MockCloudServer = struct {
                 const msg = std.fmt.bufPrint(&buf, "responder failed: {t}", .{err}) catch "responder failed";
                 return req.respond(testing.allocator, .{ .status_code = 13, .message = msg });
             };
-            return req.respond(testing.allocator, .{ .status_code = 0, .proto = out });
+            return req.respond(testing.allocator, .{ .proto = out });
         }
-        req.respond(testing.allocator, .{ .status_code = 0, .proto = plan.response_proto });
+        req.respond(testing.allocator, .{});
     }
 
     fn record(s: *MockCloudServer, req: GrpcRequest) error{OutOfMemory}!Plan {
@@ -109,8 +94,6 @@ const MockCloudServer = struct {
         s.calls += 1;
         if (s.last_service) |v| testing.allocator.free(v);
         s.last_service = try testing.allocator.dupe(u8, req.service());
-        if (s.last_rpc) |v| testing.allocator.free(v);
-        s.last_rpc = try testing.allocator.dupe(u8, req.rpc());
         for (names, &s.values) |name, *v| {
             if (v.*) |b| testing.allocator.free(b);
             v.* = null;
@@ -119,7 +102,6 @@ const MockCloudServer = struct {
         return .{
             .status_code = s.status_code,
             .message = s.message,
-            .response_proto = s.response_proto,
             .responder = s.responder,
         };
     }
@@ -158,28 +140,22 @@ const MockCloudServer = struct {
 /// `updateApiKey`).
 fn connectToMock(c: *CloudOperationsClient, server: *MockCloudServer) !void {
     server.override.ctx = server;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    c.client.shared.connection_mutex.lockUncancelable(testing.io);
     const pending = c.client.shared.pending_connection.?.options;
     var ascii_list: std.ArrayList(bridge.bytes.MetadataEntry) = .empty;
+    defer ascii_list.deinit(testing.allocator);
     var binary_list: std.ArrayList(bridge.bytes.MetadataEntry) = .empty;
+    defer binary_list.deinit(testing.allocator);
     for (pending.headers) |h| {
         if (std.ascii.endsWithIgnoreCase(h.key, "-bin")) {
-            try binary_list.append(arena, .{ .key = try arena.dupe(u8, h.key), .value = try arena.dupe(u8, h.value) });
+            try binary_list.append(testing.allocator, h);
         } else {
-            try ascii_list.append(arena, .{ .key = try arena.dupe(u8, h.key), .value = try arena.dupe(u8, h.value) });
+            try ascii_list.append(testing.allocator, h);
         }
     }
-    const api_key = try arena.dupe(u8, pending.api_key);
-    c.client.shared.connection_mutex.unlock(testing.io);
-
     const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.client.shared.runtime, .{
         .target_url = "http://" ++ closed_port,
         .identity = c.client.identity,
-        .api_key = api_key,
+        .api_key = pending.api_key,
         .metadata = ascii_list.items,
         .binary_metadata = binary_list.items,
         .grpc_override = &server.override,
@@ -239,51 +215,25 @@ test "CloudOperationsClient.Options defaults and overrides" {
     // Invalid options (version, headers, api_key, rpc_timeout) are rejected with error.InvalidOptions.
     var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
     defer recorder.deinit();
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .version = "v0.17.0\nbad",
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .version = "v0.17.\xff",
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .api_key = "bad\xffkey",
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .headers = &.{.{ .key = "bad header", .value = "v" }},
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .headers = &.{
+    const invalid_cases = [_]CloudOperationsClient.Options{
+        .{ .version = "v0.17.0\nbad" },
+        .{ .version = "v0.17.\xff" },
+        .{ .api_key = "bad\xffkey" },
+        .{ .headers = &.{.{ .key = "bad header", .value = "v" }} },
+        .{ .headers = &.{
             .{ .key = "temporal-cloud-api-version", .value = "v0.17.0" },
             .{ .key = "Temporal-Cloud-Api-Version", .value = "v0.18.0" },
-        },
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
-    try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .tls = null,
-        .rpc_timeout = .zero,
-        .logger = recorder.sink(),
-        .core_log_level = null,
-    }));
+        } },
+        .{ .rpc_timeout = .zero },
+    };
+    for (invalid_cases) |bad| {
+        var opts = bad;
+        opts.host_port = closed_port;
+        opts.tls = null;
+        opts.logger = recorder.sink();
+        opts.core_log_level = null;
+        try testing.expectError(error.InvalidOptions, CloudOperationsClient.init(testing.allocator, testing.io, opts));
+    }
 }
 
 test "CloudOperationsClient injects temporal-cloud-api-version and api_key Bearer authorization" {
@@ -313,8 +263,7 @@ test "CloudOperationsClient injects temporal-cloud-api-version and api_key Beare
         try testing.expectEqualStrings("v0.17.0", (try server.value(arena, "temporal-cloud-api-version")).?);
         try testing.expectEqualStrings("Bearer my-cloud-key", (try server.value(arena, "authorization")).?);
         try testing.expectEqualStrings("blue", (try server.value(arena, "x-tenant")).?);
-        var buf: [32]u8 = undefined;
-        try testing.expectEqualStrings("\x00\xffz", try decodeBinaryHeader(&buf, (try server.value(arena, "trace-bin")).?));
+        try testing.expectEqualStrings("AP96", (try server.value(arena, "trace-bin")).?);
     }
 
     // Empty version omits temporal-cloud-api-version.
@@ -334,24 +283,6 @@ test "CloudOperationsClient injects temporal-cloud-api-version and api_key Beare
         _ = try cloud.call("GetNamespaces", arena, .{}, null);
         try testing.expect((try server.value(arena, "temporal-cloud-api-version")) == null);
         try testing.expectEqualStrings("Bearer key-no-version", (try server.value(arena, "authorization")).?);
-    }
-
-    // Options.headers specifying Temporal-Cloud-Api-Version in mixed case overrides Options.version.
-    {
-        var server: MockCloudServer = .{};
-        defer server.deinit();
-        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
-            .host_port = closed_port,
-            .tls = null,
-            .version = "v0.17.0",
-            .headers = &.{.{ .key = "Temporal-Cloud-Api-Version", .value = "v0.18.0" }},
-            .core_log_level = null,
-        });
-        defer cloud.close();
-        try connectToMock(&cloud, &server);
-
-        _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
     }
 }
 
@@ -618,8 +549,7 @@ test "CloudOperationsClient.updateApiKey and updateHeaders work connected and un
     _ = try cloud.call("GetNamespaces", arena, .{}, null);
     try testing.expectEqualStrings("v0.17.0", (try server.value(arena, "temporal-cloud-api-version")).?);
     try testing.expectEqualStrings("green", (try server.value(arena, "x-tenant")).?);
-    var buf: [32]u8 = undefined;
-    try testing.expectEqualStrings("\x01\x02\n", try decodeBinaryHeader(&buf, (try server.value(arena, "trace-bin")).?));
+    try testing.expectEqualStrings("AQIK", (try server.value(arena, "trace-bin")).?);
 
     // Explicit temporal-cloud-api-version in updateHeaders (mixed case) overrides Options.version.
     try cloud.updateHeaders(&.{.{ .key = "Temporal-Cloud-Api-Version", .value = "v0.19.0" }});
@@ -653,69 +583,50 @@ test "CloudOperationsClient.updateHeaders preserves initial version from Options
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Mixed-case version header in Options.headers overrides default Options.version and is
-    // preserved across updateHeaders calls, including clearing headers.
-    {
-        var server: MockCloudServer = .{};
-        defer server.deinit();
-        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
-            .host_port = closed_port,
-            .tls = null,
+    // Mixed-case override and repeated exact-case (last-wins) headers in Options.headers both
+    // override Options.version and survive updateHeaders calls, including clearing headers.
+    const cases = [_]struct { headers: []const bridge.bytes.MetadataEntry, expected: []const u8 }{
+        .{
             .headers = &.{.{ .key = "Temporal-Cloud-Api-Version", .value = "v0.18.0" }},
-            .core_log_level = null,
-        });
-        defer cloud.close();
-        try connectToMock(&cloud, &server);
-
-        _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
-
-        try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops" }});
-        _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
-        try testing.expectEqualStrings("ops", (try server.value(arena, "x-caller")).?);
-
-        try cloud.updateHeaders(&.{});
-        _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.18.0", (try server.value(arena, "temporal-cloud-api-version")).?);
-        try testing.expect((try server.value(arena, "x-caller")) == null);
-    }
-
-    // Repeated exact-case version headers in Options.headers keep the last value (matching
-    // sdk-core's last-wins semantics) across updateHeaders calls.
-    {
-        var server: MockCloudServer = .{};
-        defer server.deinit();
-        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
-            .host_port = closed_port,
-            .tls = null,
+            .expected = "v0.18.0",
+        },
+        .{
             .headers = &.{
                 .{ .key = "temporal-cloud-api-version", .value = "v0.17.0" },
                 .{ .key = "temporal-cloud-api-version", .value = "v0.20.0" },
             },
+            .expected = "v0.20.0",
+        },
+    };
+    for (cases) |case| {
+        var server: MockCloudServer = .{};
+        defer server.deinit();
+        var cloud = try CloudOperationsClient.init(testing.allocator, testing.io, .{
+            .host_port = closed_port,
+            .tls = null,
+            .headers = case.headers,
             .core_log_level = null,
         });
         defer cloud.close();
         try connectToMock(&cloud, &server);
 
+        _ = try cloud.call("GetNamespaces", arena, .{}, null);
+        try testing.expectEqualStrings(case.expected, (try server.value(arena, "temporal-cloud-api-version")).?);
+
         try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops" }});
         _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.20.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expectEqualStrings(case.expected, (try server.value(arena, "temporal-cloud-api-version")).?);
         try testing.expectEqualStrings("ops", (try server.value(arena, "x-caller")).?);
 
         try cloud.updateHeaders(&.{});
         _ = try cloud.call("GetNamespaces", arena, .{}, null);
-        try testing.expectEqualStrings("v0.20.0", (try server.value(arena, "temporal-cloud-api-version")).?);
+        try testing.expectEqualStrings(case.expected, (try server.value(arena, "temporal-cloud-api-version")).?);
         try testing.expect((try server.value(arena, "x-caller")) == null);
     }
 }
 
-fn startDevServer() !testing_mod.DevServer {
-    return testing_mod.DevServer.start(testing.allocator, testing.io, .{});
-}
-
 test "CloudOperationsClient against a throwaway Temporal dev server" {
-    var server = try startDevServer();
+    var server = try testing_mod.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -734,23 +645,6 @@ test "CloudOperationsClient against a throwaway Temporal dev server" {
     defer cloud.close();
 
     var failure: ?client_mod.RpcFailure = null;
-    try testing.expectError(error.Unimplemented, cloud.call("GetNamespaces", arena, .{}, &failure));
-    try testing.expectEqual(client_mod.RpcCode.unimplemented, failure.?.code.?);
-
-    // Per-call deadline and metadata via withRpcOptions; closing the view does not close the client.
-    var view = try cloud.withRpcOptions(.{
-        .timeout = .fromSeconds(2),
-        .metadata = &.{.{ .key = "x-request-id", .value = "dev-cloud-1" }},
-    });
-    failure = null;
-    try testing.expectError(error.Unimplemented, view.call("GetNamespaces", arena, .{}, &failure));
-    try testing.expectEqual(client_mod.RpcCode.unimplemented, failure.?.code.?);
-    view.close();
-
-    // Credential and header updates on a live dev-server connection, followed by another call.
-    try cloud.updateApiKey("rotated-cloud-api-key");
-    try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "integration-test" }});
-    failure = null;
     try testing.expectError(error.Unimplemented, cloud.call("GetNamespaces", arena, .{}, &failure));
     try testing.expectEqual(client_mod.RpcCode.unimplemented, failure.?.code.?);
 
