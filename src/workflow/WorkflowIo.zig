@@ -782,8 +782,9 @@ fn futexFrameGone(w: *const WorkflowIo, wait: *const Wait) bool {
 }
 
 fn newWait(w: *WorkflowIo, reason: Wait.Reason) Wait {
-    return .{ .reason = reason, .fiber = w.scheduler.currentFiber() orelse
-        @panic("a workflow Io operation that blocks was called outside a workflow coroutine") };
+    // zlinter-disable-next-line no_panic - blocking workflow Io vtable call outside any workflow fiber
+    const fiber = w.scheduler.currentFiber() orelse @panic("a workflow Io operation that blocks was called outside a workflow coroutine");
+    return .{ .reason = reason, .fiber = fiber };
 }
 
 fn futexEnqueue(w: *WorkflowIo, wait: *Wait) void {
@@ -1302,6 +1303,7 @@ const FakeHost = struct {
         const h: *FakeHost = @ptrCast(@alignCast(ctx));
         h.started += 1;
         timer.host_data = h.started;
+        // zlinter-disable-next-line no_panic - non-error test hook
         h.timers.append(testing.allocator, .{ .timer = timer, .deadline_ns = h.time_ns + d.nanoseconds, .seq = h.started }) catch @panic("OOM");
     }
 

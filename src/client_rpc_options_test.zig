@@ -55,10 +55,10 @@ const Recorder = struct {
     }
 
     /// The calls recorded since the last `take`, which the caller frees with `free`.
-    fn take(r: *Recorder) []Call {
+    fn take(r: *Recorder) error{OutOfMemory}![]Call {
         r.mutex.lockUncancelable(testing.io);
         defer r.mutex.unlock(testing.io);
-        return r.calls.toOwnedSlice(testing.allocator) catch @panic("out of memory");
+        return r.calls.toOwnedSlice(testing.allocator);
     }
 
     fn free(calls: []Call) void {
@@ -143,7 +143,7 @@ test "every typed call through a view sends the view's timeout and metadata, mer
     defer view.close();
     try callEverything(&view, arena);
 
-    const calls = recorder.take();
+    const calls = try recorder.take();
     defer Recorder.free(calls);
     const expected = [_][]const u8{
         "StartWorkflowExecution",           "SignalWorkflowExecution",     "QueryWorkflow",           "UpdateWorkflowExecution",
@@ -173,7 +173,7 @@ test "every typed call through a view sends the view's timeout and metadata, mer
 
     // The client's own calls keep its headers and rpc_timeout.
     try testing.expectError(error.NotFound, c.countWorkflows(""));
-    const own = recorder.take();
+    const own = try recorder.take();
     defer Recorder.free(own);
     try testing.expectEqual(@as(usize, 1), own.len);
     try testing.expectEqualStrings("client", Recorder.value(own[0], "x-shared").?);
@@ -185,7 +185,7 @@ test "every typed call through a view sends the view's timeout and metadata, mer
     // client's.
     var auth = try c.withRpcOptions(.{ .metadata = &.{.{ .key = "authorization", .value = "Bearer per-call" }} });
     try testing.expectError(error.NotFound, auth.countWorkflows(""));
-    const authorized = recorder.take();
+    const authorized = try recorder.take();
     defer Recorder.free(authorized);
     try testing.expectEqualStrings("Bearer per-call", Recorder.value(authorized[0], "authorization").?);
     try testing.expectEqualStrings("60000000u", Recorder.value(authorized[0], "grpc-timeout").?);
@@ -207,7 +207,7 @@ test "updateApiKey refuses a key that is not UTF-8, connected or not" {
     try connectToRecorder(&c, &recorder);
     try testing.expectError(error.InvalidOptions, c.updateApiKey("\xc0"));
     try testing.expectError(error.NotFound, c.countWorkflows(""));
-    const calls = recorder.take();
+    const calls = try recorder.take();
     defer Recorder.free(calls);
     try testing.expectEqualStrings("Bearer secret", Recorder.value(calls[0], "authorization").?);
     try c.updateApiKey("ключ-é");
@@ -228,7 +228,7 @@ test "a view of a client for another namespace sends its options in that namespa
     var from_view = try view.forNamespace("third");
     defer from_view.close();
     try testing.expectError(error.NotFound, from_view.countWorkflows(""));
-    const calls = recorder.take();
+    const calls = try recorder.take();
     defer Recorder.free(calls);
     try testing.expectEqual(@as(usize, 2), calls.len);
     try testing.expectEqualStrings("two", Recorder.value(calls[0], "x-call").?);

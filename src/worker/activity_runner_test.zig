@@ -49,6 +49,7 @@ const Recorder = struct {
         r.arena.deinit();
     }
 
+    // zlinter-disable no_panic - fake Link test callbacks cannot return harness errors
     /// Takes its cell from `gpa` and frees it before returning, as the bridge does, so a
     /// refusal hands nothing over.
     fn complete(ptr: *anyopaque, gpa: Allocator, encoded: []const u8, _: ?*?[]u8) ActivityRunner.Link.CompleteError!void {
@@ -86,6 +87,7 @@ const Recorder = struct {
         r.questions.append(r.arena.allocator(), r.arena.allocator().dupe(u8, task_token) catch @panic("out of memory")) catch @panic("out of memory");
         return r.cancel_requested;
     }
+    // zlinter-enable no_panic
 
     /// The `n`-th completion (1-based), waiting for it.
     fn completion(r: *Recorder, n: usize) !Completion {
@@ -1614,6 +1616,7 @@ const Bursts = struct {
 /// On a failed check, cancels the attempt `token` waiting for it, so the harness's drain
 /// returns.
 fn cancelOnFailure(h: *Harness, token: []const u8) void {
+    // zlinter-disable-next-line no_panic - errdefer cleanup cannot return an error
     const cancel = h.cancel(token, .CANCELLED) catch @panic("out of memory");
     h.queue.receive(cancel.task());
 }
