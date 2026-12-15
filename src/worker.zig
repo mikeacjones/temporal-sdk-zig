@@ -4100,9 +4100,7 @@ test "a worker runs a workflow and its activity started by a client" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
 
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
@@ -4134,9 +4132,7 @@ test "a worker with autoscaling workflow and activity pollers runs a workflow an
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
 
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
@@ -5393,9 +5389,7 @@ test "a worker whose custom activity supplier grants one slot runs two activitie
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5409,9 +5403,7 @@ test "a worker whose custom activity supplier grants one slot runs two activitie
         var stopped = false;
         defer if (!stopped) {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
         };
         try w.waitUntilRunning();
 
@@ -5499,9 +5491,7 @@ test "a worker with a resource-based activity supplier runs a workflow and its a
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5557,9 +5547,7 @@ test "a worker stopped while a resource-based supplier without minimum slots hol
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5597,9 +5585,7 @@ test "a worker with a custom slot supplier holds none of its allocator's memory 
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5617,9 +5603,7 @@ test "a worker with a custom slot supplier holds none of its allocator's memory 
         var stopped = false;
         defer if (!stopped) {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
         };
         try w.waitUntilRunning();
         w.stop();
@@ -5665,9 +5649,7 @@ test "max_activities_per_second also limits activities a workflow task asks to s
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5708,9 +5690,7 @@ test "a max_activities_per_second too small for the core's poll spacing is rejec
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5735,9 +5715,7 @@ test "a storage driver type that is not UTF-8 makes run return InvalidOptions, w
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var memory: @import("testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
     defer memory.deinit();
     var driver = memory.driver();
@@ -5776,9 +5754,7 @@ test "the smallest max_activities_per_second accepted still runs the first activ
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -5957,9 +5933,7 @@ test "an activity task that runs out of memory anywhere before its completion is
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{ .extra_args = &@import("testing.zig").DevServer.standalone_activity_args }, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
     var message: ?[]u8 = null;
@@ -6064,9 +6038,7 @@ test "stop called repeatedly from another thread while the worker finishes shutt
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -6163,9 +6135,7 @@ test "an activity the worker has no thread for fails its attempt as retryable, f
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -6229,9 +6199,7 @@ test "run shuts down the started workflow loop when the activity loop can't star
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -6252,9 +6220,7 @@ test "run returns when the Io of a worker with activities can't start its first 
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{
@@ -6299,9 +6265,7 @@ test "core log records still reach the client's logger after a worker on a missi
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{
@@ -6385,9 +6349,7 @@ test "a sessions worker that can't start logs its session queues while they're s
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -6411,9 +6373,7 @@ test "a poll the worker's allocator refuses is reported, and the polls after it 
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -6558,9 +6518,7 @@ test "run returns when the worker's allocator refuses one poll of a core worker 
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7133,9 +7091,7 @@ test "a worker whose Io has no concurrency to spare polls and runs its tasks whi
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7366,9 +7322,7 @@ test "waitUntilRunning returns once run polls, or fails if run returned first" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7448,9 +7402,7 @@ test "a worker runs again after a poll failure, and stays stopped after stop" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7498,9 +7450,7 @@ test "waitUntilRunning reports the current run, not a first run that failed to s
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7602,9 +7552,7 @@ test "background Worker readiness waits for a delayed second run after NothingRe
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7661,9 +7609,7 @@ test "one SIGTERM stops every worker running until a signal, then the previous h
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -7743,9 +7689,7 @@ test "a worker's Started Worker and Stopped Worker records reach its sink" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client_recorder: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
     defer client_recorder.deinit();
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target, .logger = client_recorder.sink() });
@@ -7762,9 +7706,7 @@ test "a worker's Started Worker and Stopped Worker records reach its sink" {
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         w.waitUntilRunning() catch |err| {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
             return err;
         };
         w.stop();
@@ -7785,9 +7727,7 @@ test "a stop signal is logged once to each distinct sink of the workers it stops
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var shared: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
     defer shared.deinit();
     var own: @import("testing.zig").LogRecorder = .init(testing.allocator, testing.io);
@@ -7837,9 +7777,7 @@ test "workflow and activity logs reach the worker's sink with their context fiel
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
 
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
@@ -7867,9 +7805,7 @@ test "workflow and activity logs reach the worker's sink with their context fiel
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         defer {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
         }
 
         const id = if (log_during_replay) "logs-replaying-wf" else "logs-wf";
@@ -7905,9 +7841,7 @@ test "a worker without its own sink uses its client's" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
 
     var sink: RecordingSink = .{};
     defer sink.deinit();
@@ -9590,9 +9524,7 @@ test "a full cache evicts a waiting run, which replays when signaled" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -9655,9 +9587,7 @@ test "purgeWorkflowCache evicts a waiting run, which replays from history when s
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -9709,9 +9639,7 @@ test "a run evicted for nondeterminism is logged with the core's message" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     // The core's own warnings about the failing task go here, not to std.log.
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
@@ -9770,9 +9698,7 @@ test "two workflows run their code at the same time on one worker" {
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -10782,9 +10708,7 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     // The core's warnings about the failed task go here, not to std.log.
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
@@ -10810,9 +10734,7 @@ test "a worker fails the workflow task of code that spins past the deadlock limi
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         defer {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
         }
 
         var run = try client.executeWorkflow(DeadlockTest.SpinOnce, .{ .id = queue, .task_queue = queue }, .{});
@@ -10885,9 +10807,7 @@ test "nondeterminism fails the workflow with the worker's or the definition's op
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     // The core's warnings about the failing task go here, not to std.log.
     var client_sink: RecordingSink = .{};
     defer client_sink.deinit();
@@ -11067,9 +10987,7 @@ test "a stop that came before the run's activity runner existed reaches the runn
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {
-        // best-effort shutdown
-    };
+    defer server.shutdown(testing.io, null) catch {};
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 

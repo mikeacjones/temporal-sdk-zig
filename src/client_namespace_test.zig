@@ -257,9 +257,7 @@ test "clients for two namespaces of a dev server each start and list their own w
     var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
     defer {
         w.stop();
-        running.await(testing.io) catch {
-            // best-effort worker shutdown
-        };
+        running.await(testing.io) catch {};
     }
     try w.waitUntilRunning();
 

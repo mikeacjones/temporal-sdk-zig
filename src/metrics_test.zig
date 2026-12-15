@@ -412,9 +412,7 @@ test "a standalone activity's metrics carry no workflow_type, a workflow's activ
         var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
         defer {
             w.stop();
-            running.await(testing.io) catch {
-                // best-effort worker shutdown
-            };
+            running.await(testing.io) catch {};
         }
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
