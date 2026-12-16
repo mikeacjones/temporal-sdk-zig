@@ -565,7 +565,7 @@ test "the UTF-8 check names repeated elements, map keys and values, and oneof me
     register.data.items[0] = .{ .key = key, .value = "\xff" };
     try testing.expectError(error.InvalidArgument, c.callService(.workflow, "RegisterNamespace", arena, register, &failure));
     const message = failure.?.message;
-    const path = message["the request's field ".len..std.mem.indexOf(u8, message, " is not valid").?];
+    const path = message["the request's field ".len..std.mem.find(u8, message, " is not valid").?];
     try testing.expect(path.len <= 200);
     try testing.expect(std.mem.startsWith(u8, path, "data[\"\xc3\xa9"));
     try testing.expect(std.mem.endsWith(u8, path, "\xc3\xa9..."));

@@ -57,7 +57,7 @@ const Traced = struct {
     const Wire = struct { text: []const u8, trail: []const []const u8 };
 
     fn stamp(arena: Allocator, what: []const u8, c: *const converter.Context) error{OutOfMemory}![]const u8 {
-        const line = try std.fmt.allocPrint(arena, "{s} {s}|{s}|{s}|{s}|{s}", .{ what, c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
+        const line = try arena.print("{s} {s}|{s}|{s}|{s}|{s}", .{ what, c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
         Recorder.record(line);
         return line;
     }
@@ -280,20 +280,20 @@ const RecordingCodec = struct {
 
     fn note(arena: Allocator, what: []const u8, c: *const converter.Context, payloads: []const converter.Payload) error{OutOfMemory}!void {
         for (payloads) |p| {
-            if (std.mem.indexOf(u8, p.data, "-arg") == null) continue;
-            Recorder.record(try std.fmt.allocPrint(arena, "codec {s} {s}|{s}|{s}|{s}|{s} {s}", .{ what, c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, p.data }));
+            if (std.mem.find(u8, p.data, "-arg") == null) continue;
+            Recorder.record(try arena.print("codec {s} {s}|{s}|{s}|{s}|{s} {s}", .{ what, c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, p.data }));
         }
     }
 };
 
 const CodecFixtures = struct {
     fn echo(ctx: *activity.Context, input: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}-done", .{input});
+        return ctx.allocator().print("{s}-done", .{input});
     }
     const Echo = activity.Def("CodecEcho", echo);
 
     fn child(ctx: *workflow.Context, input: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}-done", .{input});
+        return ctx.allocator().print("{s}-done", .{input});
     }
     const Child = workflow.Def("CodecChild", child);
 
@@ -429,7 +429,7 @@ const CanceledChildFixtures = struct {
         ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake) catch |err| switch (err) {
             error.Canceled => {
                 _ = try finish.receive();
-                return std.fmt.allocPrint(ctx.allocator(), "{s}-done", .{input});
+                return ctx.allocator().print("{s}-done", .{input});
             },
         };
         return "not canceled";
@@ -583,7 +583,7 @@ const SigningCodec = struct {
     /// The signature of `c`, or null for a context that names no activity.
     fn signature(arena: Allocator, c: *const converter.Context) error{OutOfMemory}!?[]const u8 {
         if (c.activity_type.len == 0 and c.activity_id.len == 0) return null;
-        return try std.fmt.allocPrint(arena, "{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
+        return try arena.print("{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
     }
 
     fn encode(ptr: *anyopaque, arena: Allocator, io: std.Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
@@ -703,7 +703,7 @@ const ByIdFixtures = struct {
 fn runById(env: *WorkflowEnvironment, a: Allocator, mode: []const u8, finish: *const fn (*client_mod.Client, client_mod.ActivityId) anyerror!void) ![]const u8 {
     SigningCodec.mismatch.reset();
     ByIdFixtures.published.reset();
-    const id = try std.fmt.allocPrint(a, "converter-by-id-{s}", .{mode});
+    const id = try a.print("converter-by-id-{s}", .{mode});
     var run = try env.startWorkflow(ByIdFixtures.Flow, .{ .id = id, .task_queue = "" }, .{mode});
     defer run.deinit();
     var watcher = try testing.io.concurrent(ByIdFixtures.watch, .{ &env.client, testing.io, run.id, run.run_id });
@@ -804,7 +804,7 @@ const ByTokenFixtures = struct {
 fn runByToken(env: *WorkflowEnvironment, a: Allocator, mode: []const u8, finish: *const fn (*client_mod.Client, []const u8) anyerror!void) ![]const u8 {
     SigningCodec.mismatch.reset();
     ByTokenFixtures.published.started.reset();
-    const id = try std.fmt.allocPrint(a, "converter-by-token-{s}", .{mode});
+    const id = try a.print("converter-by-token-{s}", .{mode});
     var run = try env.startWorkflow(ByTokenFixtures.Flow, .{ .id = id, .task_queue = "" }, .{mode});
     defer run.deinit();
     var watcher = try testing.io.concurrent(ByIdFixtures.watch, .{ &env.client, testing.io, run.id, run.run_id });

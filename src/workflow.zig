@@ -1418,7 +1418,7 @@ pub const Context = struct {
     ///     try ctx.executeActivity(Process, .{ .start_to_close_timeout = .fromSeconds(60), .session = session }, .{path}).get();
     pub fn createSession(ctx: *Context, options: SessionOptions) SessionError!*Session {
         const task_queue = if (options.task_queue.len > 0) options.task_queue else ctx.info().task_queue;
-        const queue = try std.fmt.allocPrint(ctx.allocator(), "{s}" ++ Instance.session_queue_suffix, .{task_queue});
+        const queue = try ctx.allocator().print("{s}" ++ Instance.session_queue_suffix, .{task_queue});
         return ctx.openSession(queue, options, "createSession");
     }
 
@@ -3623,7 +3623,7 @@ const StructDefTests = struct {
 
     fn expectMessage(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
         const m = message orelse return error.TestExpectedCompileError;
-        inline for (parts) |part| if (std.mem.indexOf(u8, m, part) == null) {
+        inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
             std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
             return error.TestUnexpectedMessage;
         };

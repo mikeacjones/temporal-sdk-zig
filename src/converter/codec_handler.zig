@@ -64,7 +64,7 @@ pub const CodecHandler = struct {
 
         if (request.head.method == .OPTIONS) return request.respond("", .{ .status = .ok, .extra_headers = headers.items });
         const target = request.head.target;
-        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+        const path = target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len];
         const encode = std.mem.endsWith(u8, path, "/encode");
         if (!encode and !std.mem.endsWith(u8, path, "/decode"))
             return respondText(request, .not_found, "not found: the codec server serves POST .../encode and POST .../decode", headers.items);
@@ -113,10 +113,10 @@ pub const CodecHandler = struct {
 
     /// Whether the query string of `target` holds `preserveStorageRefs=true`.
     fn preservesReferences(target: []const u8) bool {
-        const start = std.mem.indexOfScalar(u8, target, '?') orelse return false;
+        const start = std.mem.findScalar(u8, target, '?') orelse return false;
         var params = std.mem.splitScalar(u8, target[start + 1 ..], '&');
         while (params.next()) |param| {
-            const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+            const eq = std.mem.findScalar(u8, param, '=') orelse continue;
             if (std.mem.eql(u8, param[0..eq], "preserveStorageRefs") and std.ascii.eqlIgnoreCase(param[eq + 1 ..], "true")) return true;
         }
         return false;
@@ -153,11 +153,11 @@ fn exchange(h: CodecHandler, arena: Allocator, request: []const u8) ![]const u8 
 }
 
 fn post(arena: Allocator, path: []const u8, body: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "POST {s} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\nx-namespace: default\r\ncontent-length: {d}\r\n\r\n{s}", .{ path, body.len, body });
+    return arena.print("POST {s} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\nx-namespace: default\r\ncontent-length: {d}\r\n\r\n{s}", .{ path, body.len, body });
 }
 
 fn bodyOf(response: []const u8) []const u8 {
-    const end = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return "";
+    const end = std.mem.find(u8, response, "\r\n\r\n") orelse return "";
     return response[end + 4 ..];
 }
 
@@ -174,8 +174,8 @@ test "the codec handler encodes and decodes payload lists over HTTP" {
 
     const encoded = try exchange(h, a, try post(a, "/codec/encode", request_json));
     try testing.expect(std.mem.startsWith(u8, encoded, "HTTP/1.1 200 OK\r\n"));
-    try testing.expect(std.mem.indexOf(u8, encoded, "access-control-allow-origin: http://localhost:8233\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, encoded, "content-type: application/json\r\n") != null);
+    try testing.expect(std.mem.find(u8, encoded, "access-control-allow-origin: http://localhost:8233\r\n") != null);
+    try testing.expect(std.mem.find(u8, encoded, "content-type: application/json\r\n") != null);
     const encoded_list = (try protojson.decode(Payloads, a, bodyOf(encoded))).payloads.items;
     try testing.expectEqual(@as(usize, 2), encoded_list.len);
     try testing.expectEqualStrings("binary/zlib", converter.encodingOf(encoded_list[0]).?);
@@ -199,7 +199,7 @@ test "the codec handler answers preflight, unknown paths, and bad bodies" {
 
     const preflight = try exchange(h, a, "OPTIONS /encode HTTP/1.1\r\nhost: localhost\r\norigin: http://ui\r\n\r\n");
     try testing.expect(std.mem.startsWith(u8, preflight, "HTTP/1.1 200 OK\r\n"));
-    try testing.expect(std.mem.indexOf(u8, preflight, "access-control-allow-headers: content-type, x-namespace, authorization\r\n") != null);
+    try testing.expect(std.mem.find(u8, preflight, "access-control-allow-headers: content-type, x-namespace, authorization\r\n") != null);
 
     try testing.expect(std.mem.startsWith(u8, try exchange(h, a, try post(a, "/other", "{}")), "HTTP/1.1 404 "));
     try testing.expect(std.mem.startsWith(u8, try exchange(h, a, "GET /encode HTTP/1.1\r\nhost: localhost\r\n\r\n"), "HTTP/1.1 405 "));
@@ -209,7 +209,7 @@ test "the codec handler answers preflight, unknown paths, and bad bodies" {
 
     const no_cors = codecHandler(&.{}, .{});
     const plain = try exchange(no_cors, a, try post(a, "/encode", "{\"payloads\":[]}"));
-    try testing.expect(std.mem.indexOf(u8, plain, "access-control") == null);
+    try testing.expect(std.mem.find(u8, plain, "access-control") == null);
 }
 
 /// Encodes by tagging each payload with the context's workflow ID; sets only the context
@@ -223,7 +223,7 @@ const ContextOnlyCodec = struct {
         const out = try arena.dupe(converter.Payload, payloads);
         for (out) |*p| {
             var metadata = try p.metadata.clone(arena);
-            try metadata.append(arena, .{ .key = "test-workflow-id", .value = try std.fmt.allocPrint(arena, "<{s}>", .{context.workflow_id}) });
+            try metadata.append(arena, .{ .key = "test-workflow-id", .value = try arena.print("<{s}>", .{context.workflow_id}) });
             p.metadata = metadata;
         }
         return out;
@@ -236,7 +236,7 @@ const ContextOnlyCodec = struct {
             for (p.metadata.items) |m| {
                 if (!std.mem.eql(u8, m.key, "test-workflow-id")) {
                     try metadata.append(arena, m);
-                } else if (!std.mem.eql(u8, m.value, try std.fmt.allocPrint(arena, "<{s}>", .{context.workflow_id}))) return error.CodecFailed;
+                } else if (!std.mem.eql(u8, m.value, try arena.print("<{s}>", .{context.workflow_id}))) return error.CodecFailed;
             }
             p.metadata = metadata;
         }
@@ -283,7 +283,7 @@ const ListDriver = struct {
         const claims = try arena.alloc(storage.StorageClaim, payloads.len);
         for (payloads, claims) |p, *c| {
             const entry = try arena.create(storage.StorageClaim.Entry);
-            entry.* = .{ .key = "i", .value = try std.fmt.allocPrint(arena, "{d}", .{l.stored.items.len}) };
+            entry.* = .{ .key = "i", .value = try arena.print("{d}", .{l.stored.items.len}) };
             try l.stored.append(l.arena, p);
             c.* = .{ .data = entry[0..1] };
         }

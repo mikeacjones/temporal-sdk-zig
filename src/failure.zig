@@ -345,13 +345,20 @@ fn validUtf8(arena: Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     var i: usize = 0;
     while (i < s.len) {
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (len > 0 and i + len <= s.len) if (std.unicode.utf8Decode(s[i..][0..len])) |_| {
-            try out.appendSlice(arena, s[i..][0..len]);
-            i += len;
-            continue;
-        } else |_| {
-            // invalid UTF-8 falls through to replacement
-        };
+        if (len > 0 and i + len <= s.len) {
+            const valid = switch (len) {
+                1 => true,
+                2 => if (std.unicode.utf8Decode2(s[i..][0..2].*)) |_| true else |_| false,
+                3 => if (std.unicode.utf8Decode3(s[i..][0..3].*)) |_| true else |_| false,
+                4 => if (std.unicode.utf8Decode4(s[i..][0..4].*)) |_| true else |_| false,
+                else => unreachable,
+            };
+            if (valid) {
+                try out.appendSlice(arena, s[i..][0..len]);
+                i += len;
+                continue;
+            }
+        }
         try out.appendSlice(arena, "\u{fffd}");
         i += 1;
     }
@@ -943,8 +950,8 @@ test "addressesText symbolizes a trace on a thread with a cancel pending, and de
     // fails to load, and std keeps that failure: no trace in the process symbolizes again.
     const later = try addressesText(testing.allocator, addresses);
     defer testing.allocator.free(later);
-    try testing.expect(std.mem.indexOf(u8, later, "pendingCancelLeaf") != null);
-    try testing.expect(std.mem.indexOf(u8, canceled_text, "pendingCancelLeaf") != null);
+    try testing.expect(std.mem.find(u8, later, "pendingCancelLeaf") != null);
+    try testing.expect(std.mem.find(u8, canceled_text, "pendingCancelLeaf") != null);
 }
 
 const debug_info_lock = @import("debug_info_lock.zig");
@@ -1069,7 +1076,7 @@ test "an activity that fails while the executable's debug info is still loading 
     // Ends a read, as the worker's own read does once it finishes.
     _ = try addressesText(arena.allocator(), &.{@returnAddress()});
     const trace = try env.executeWorkflow(SlowFirstRead.Order, .{}, arena.allocator(), null);
-    if (std.mem.indexOf(u8, trace, "failure.zig:") == null or std.mem.indexOf(u8, trace, "declined") == null) {
+    if (std.mem.find(u8, trace, "failure.zig:") == null or std.mem.find(u8, trace, "declined") == null) {
         std.debug.print("the activity's failure arrived without its stack trace:\n{s}\n", .{trace});
         return error.TestUnexpectedResult;
     }
@@ -1177,7 +1184,7 @@ test "a workflow that fails while the executable's debug info is still loading c
     failure = null;
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(SlowFirstReadWorkflow.Refuse, .{}, a, &failure));
     const trace = failure.?.stack_trace;
-    if (std.mem.indexOf(u8, trace, "failure.zig:") == null or std.mem.indexOf(u8, trace, "empty") == null) {
+    if (std.mem.find(u8, trace, "failure.zig:") == null or std.mem.find(u8, trace, "empty") == null) {
         std.debug.print("the workflow's failure arrived without its stack trace:\n{s}\n", .{trace});
         return error.TestUnexpectedResult;
     }
@@ -1252,7 +1259,7 @@ test "a worker stopped before run returns from run at once while the executable'
     var silent = try any.listen(testing.io, .{});
     defer silent.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(20) });
     defer client.close();
     var w = try worker_mod.Worker.init(testing.allocator, testing.io, &client, "stopped-while-reading", .{});

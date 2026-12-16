@@ -921,7 +921,7 @@ const NexusRequest = struct {
 
     /// The failure text of a handler error: its type and message.
     fn handlerFailure(r: *NexusRequest, e: nexus.HandlerError) []const u8 {
-        return std.fmt.allocPrint(r.ctx.allocator(), "{t}: {s}", .{ e.type, e.message }) catch @tagName(e.type);
+        return r.ctx.allocator().print("{t}: {s}", .{ e.type, e.message }) catch @tagName(e.type);
     }
 
     pub fn startOperation(r: *NexusRequest, input: interceptor.StartNexusOperationInput, next: interceptor.NexusOperationInbound.Next) nexus.StartResult {
@@ -934,7 +934,7 @@ const NexusRequest = struct {
         r.t.tracer.finishSpan(span, .{ .failure = switch (result) {
             .succeeded, .started => null,
             .handler_error => |e| r.handlerFailure(e),
-            .operation_error => |e| std.fmt.allocPrint(a, "operation {t}: {s}", .{ e.state, e.failure.message }) catch @tagName(e.state),
+            .operation_error => |e| a.print("operation {t}: {s}", .{ e.state, e.failure.message }) catch @tagName(e.state),
         } });
         return result;
     }

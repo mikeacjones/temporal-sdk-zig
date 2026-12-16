@@ -33,7 +33,7 @@ const FailWithDetails = nexus.OperationDef("fail-with-details", []const u8, []co
 const Service = nexus.ServiceDef("zig-test-service", .{ Echo, Greet, Hold, Fail, Flaky, Refuse, LongId, Block, Late, FailWithDetails });
 
 fn greetWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}", .{name});
+    return ctx.allocator().print("Hello, {s}", .{name});
 }
 const GreetWorkflow = workflow.Def("NexusTestGreet", greetWorkflow);
 
@@ -62,7 +62,7 @@ fn holdWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         },
         else => return err,
     };
-    return std.fmt.allocPrint(ctx.allocator(), "released {s}", .{name});
+    return ctx.allocator().print("released {s}", .{name});
 }
 const HoldWorkflow = workflow.Def("NexusTestHold", holdWorkflow);
 
@@ -89,14 +89,14 @@ const Handlers = struct {
         ctx.logger().info("echo handled", .{});
         const i = ctx.info();
         const link_workflow = if (i.links.len > 0) i.links[0].variant.?.workflow_event.workflow_id else "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s} op={s}/{s} ns={s} endpoint={s} queue={s} trace={s} request_id={} link={s} deadline={}", .{
+        return ctx.allocator().print("{s} op={s}/{s} ns={s} endpoint={s} queue={s} trace={s} request_id={} link={s} deadline={}", .{
             input,                i.service,     i.operation,                i.namespace, i.endpoint, i.task_queue, i.header("Trace-Id") orelse "none",
             i.request_id.len > 0, link_workflow, i.request_deadline != null,
         });
     }
 
     fn greet(ctx: *nexus.Context, name: []const u8) !nexus.WorkflowStart(GreetWorkflow) {
-        return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "greet-{s}", .{name}) }, .args = .{name} };
+        return .{ .options = .{ .id = try ctx.allocator().print("greet-{s}", .{name}) }, .args = .{name} };
     }
 
     fn hold(_: *nexus.Context, id: []const u8) !nexus.WorkflowStart(HoldWorkflow) {
@@ -105,13 +105,13 @@ const Handlers = struct {
 
     fn fail(h: *Handlers, ctx: *nexus.Context, input: []const u8) ![]const u8 {
         _ = h.fail_calls.fetchAdd(1, .monotonic);
-        return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "out of stock: {s}", .{input}), .type = "OutOfStock" });
+        return ctx.fail(.{ .message = try ctx.allocator().print("out of stock: {s}", .{input}), .type = "OutOfStock" });
     }
 
     fn flaky(h: *Handlers, ctx: *nexus.Context, input: []const u8) ![]const u8 {
         const attempt = h.flaky_calls.fetchAdd(1, .monotonic) + 1;
         if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "not yet" });
-        return std.fmt.allocPrint(ctx.allocator(), "{s} on attempt {d}", .{ input, attempt });
+        return ctx.allocator().print("{s} on attempt {d}", .{ input, attempt });
     }
 
     fn refuse(h: *Handlers, ctx: *nexus.Context, _: []const u8) ![]const u8 {
@@ -144,7 +144,7 @@ const Handlers = struct {
     fn late(h: *Handlers, ctx: *nexus.Context, mode: []const u8) ![]const u8 {
         const m = lateMode(mode);
         const attempt = h.late_calls[m].fetchAdd(1, .monotonic) + 1;
-        if (attempt > 1) return std.fmt.allocPrint(ctx.allocator(), "on time {s} on attempt {d}", .{ mode, attempt });
+        if (attempt > 1) return ctx.allocator().print("on time {s} on attempt {d}", .{ mode, attempt });
         ctx.io().sleep(.fromSeconds(3600), .awake) catch {
             // woken by cancellation
         };
@@ -215,7 +215,7 @@ fn callByName(ctx: *workflow.Context, endpoint: []const u8, operation: []const u
     options.endpoint = endpoint;
     const f = ctx.executeNexusOperationByName([]const u8, Service.service_name, operation, options, input);
     return f.get() catch |err| switch (err) {
-        error.NexusOperationFailed => std.fmt.allocPrint(ctx.allocator(), "failed: {s}", .{try describe(ctx, f.failure())}),
+        error.NexusOperationFailed => ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
         else => err,
     };
 }
@@ -227,7 +227,7 @@ fn callService(ctx: *workflow.Context, endpoint: []const u8, service: []const u8
     options.endpoint = endpoint;
     const f = ctx.executeNexusOperationByName([]const u8, service, operation, options, input);
     return f.get() catch |err| switch (err) {
-        error.NexusOperationFailed => std.fmt.allocPrint(ctx.allocator(), "failed: {s}", .{try describe(ctx, f.failure())}),
+        error.NexusOperationFailed => ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
         else => err,
     };
 }
@@ -247,7 +247,7 @@ fn callGreet(ctx: *workflow.Context, endpoint: []const u8, name: []const u8) ![]
     options.endpoint = endpoint;
     const f = ctx.executeNexusOperation(Service, Greet, options, name);
     const token = (try f.started()) orelse return error.StartedWithoutToken;
-    return std.fmt.allocPrint(ctx.allocator(), "{s} (token of {d} bytes)", .{ try f.get(), token.len });
+    return ctx.allocator().print("{s} (token of {d} bytes)", .{ try f.get(), token.len });
 }
 const CallGreet = workflow.Def("NexusTestCallGreet", callGreet);
 
@@ -261,10 +261,10 @@ fn cancelHold(ctx: *workflow.Context, endpoint: []const u8, hold_id: []const u8,
     _ = try f.started();
     f.cancel();
     const result = f.get() catch |err| switch (err) {
-        error.NexusOperationFailed => return std.fmt.allocPrint(ctx.allocator(), "failed: {s}", .{try describe(ctx, f.failure())}),
+        error.NexusOperationFailed => return ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
         else => return err,
     };
-    return std.fmt.allocPrint(ctx.allocator(), "completed: {s}", .{result});
+    return ctx.allocator().print("completed: {s}", .{result});
 }
 const CancelHold = workflow.Def("NexusTestCancelHold", cancelHold);
 
@@ -281,7 +281,7 @@ fn abandonHold(ctx: *workflow.Context, endpoint: []const u8, hold_id: []const u8
         error.NexusOperationFailed => try describe(ctx, f.failure()),
         else => return err,
     };
-    return std.fmt.allocPrint(ctx.allocator(), "abandoned: {s}", .{outcome});
+    return ctx.allocator().print("abandoned: {s}", .{outcome});
 }
 const AbandonHold = workflow.Def("NexusTestAbandonHold", abandonHold);
 
@@ -322,7 +322,7 @@ const Setup = struct {
 fn uniqueName(a: std.mem.Allocator, prefix: []const u8) ![]const u8 {
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    return std.fmt.allocPrint(a, "{s}-{x}", .{ prefix, suffix });
+    return a.print("{s}-{x}", .{ prefix, suffix });
 }
 
 /// Follows the history of `workflow_id` until it records an event of type `event_type`.
@@ -346,7 +346,7 @@ fn waitFor(event: *Io.Event) !void {
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) == null) {
+    if (std.mem.find(u8, haystack, needle) == null) {
         std.debug.print("\"{s}\"\n  does not contain \"{s}\"\n", .{ haystack, needle });
         return error.TestExpectedSubstring;
     }
@@ -361,7 +361,7 @@ test "nexus: a synchronous operation returns its output to the calling workflow,
     var r = try s.env.startWorkflow(CallEcho, .{}, .{ s.endpoint, "hi" });
     defer r.deinit();
     const result = try s.env.getResult(CallEcho, &r, s.arena.allocator(), null);
-    const expected = try std.fmt.allocPrint(s.arena.allocator(), "hi op=zig-test-service/echo ns=default endpoint={s} queue={s} trace=abc request_id=true link={s} deadline=true", .{ s.endpoint, s.env.task_queue, r.id });
+    const expected = try s.arena.allocator().print("hi op=zig-test-service/echo ns=default endpoint={s} queue={s} trace=abc request_id=true link={s} deadline=true", .{ s.endpoint, s.env.task_queue, r.id });
     try testing.expectEqualStrings(expected, result);
 }
 
@@ -432,9 +432,9 @@ test "nexus: a worker with only a Nexus service, in another namespace than the c
     var r = try env.startWorkflow(CallEcho, .{}, .{ endpoint, "across" });
     defer r.deinit();
     const result = try env.getResult(CallEcho, &r, a, null);
-    try expectContains(result, try std.fmt.allocPrint(a, "across op=zig-test-service/echo ns={s} endpoint={s} queue={s} trace=abc", .{ handler_namespace, endpoint, queue }));
+    try expectContains(result, try a.print("across op=zig-test-service/echo ns={s} endpoint={s} queue={s} trace=abc", .{ handler_namespace, endpoint, queue }));
     // The caller's link names its own namespace's workflow.
-    try expectContains(result, try std.fmt.allocPrint(a, "link={s}", .{r.id}));
+    try expectContains(result, try a.print("link={s}", .{r.id}));
 }
 
 test "nexus: ctx.fail fails the operation once, with the handler's message and type in the cause chain" {
@@ -496,7 +496,7 @@ test "nexus: a handler that returns a result or a failure after the worker cance
     defer for (&runs) |*r| r.deinit();
     for (&runs, modes) |*r, mode| {
         const result = try s.env.getResult(CallByName, r, a, null);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "on time {s} on attempt 2", .{mode}), result);
+        try testing.expectEqualStrings(try a.print("on time {s} on attempt 2", .{mode}), result);
         try waitFor(&handlers.late_returned[Handlers.lateMode(mode)]);
         try testing.expectEqual(2, handlers.late_calls[Handlers.lateMode(mode)].load(.monotonic));
         // The operation completed once, with the second attempt's result.
@@ -572,7 +572,7 @@ test "nexus: a canceled workflow-run operation cancels its workflow, and the cal
         var held = try c.getWorkflow([]const u8, hold_id, "");
         defer held.deinit();
         if (held.get(a)) |released| {
-            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "released {s}", .{hold_id}), released);
+            try testing.expectEqualStrings(try a.print("released {s}", .{hold_id}), released);
         } else |err| try testing.expectEqual(error.WorkflowCanceled, err);
     }
 }
@@ -724,7 +724,7 @@ test "nexus: a worker with autoscaling Nexus pollers handles an operation" {
     var r = try env.startWorkflow(CallEcho, .{}, .{ endpoint, "scaled" });
     defer r.deinit();
     const result = try env.getResult(CallEcho, &r, a, null);
-    try expectContains(result, try std.fmt.allocPrint(a, "scaled op=zig-test-service/echo ns=default endpoint={s} queue={s}", .{ endpoint, queue }));
+    try expectContains(result, try a.print("scaled op=zig-test-service/echo ns=default endpoint={s} queue={s}", .{ endpoint, queue }));
 }
 
 test "nexus: a handler still running at its request's deadline is canceled with reason timed_out" {
@@ -762,7 +762,7 @@ test "nexus: a workflow that abandons a started operation resolves it as cancele
     try c.signalWorkflow(Release, hold_id, "", .{});
     var held = try c.getWorkflow([]const u8, hold_id, "");
     defer held.deinit();
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "released {s}", .{hold_id}), try held.get(a));
+    try testing.expectEqualStrings(try a.print("released {s}", .{hold_id}), try held.get(a));
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.completed, (try c.describeWorkflow(a, r.id, r.run_id)).status);
 }
 
@@ -777,7 +777,7 @@ const Seen = struct {
     fn add(s: *Seen, comptime fmt: []const u8, args: anytype) void {
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
-        const event = std.fmt.allocPrint(s.arena.allocator(), fmt, args) catch return;
+        const event = s.arena.allocator().print(fmt, args) catch return;
         s.events.append(s.arena.allocator(), event) catch {
             // void recorder; missing entries fail test assertions
         };
@@ -807,7 +807,7 @@ const TaggedRecords = struct {
         r.mutex.lockUncancelable(testing.io);
         defer r.mutex.unlock(testing.io);
         for (fields) |f| if (std.mem.eql(u8, f.key, "NexusTagged")) {
-            const line = std.fmt.allocPrint(r.arena.allocator(), "{s} {s}", .{ message, f.value }) catch return;
+            const line = r.arena.allocator().print("{s} {s}", .{ message, f.value }) catch return;
             r.lines.append(r.arena.allocator(), line) catch {
                 // void recorder; missing entries fail test assertions
             };
@@ -871,7 +871,7 @@ const NexusTagging = struct {
             const a = r.ctx.allocator();
             const headers = a.dupe(nexus.Header, input.headers) catch return .{ .handler_error = .{ .type = .internal, .message = "out of memory" } };
             for (headers) |*h| if (std.ascii.eqlIgnoreCase(h.name, "trace-id")) {
-                h.value = std.fmt.allocPrint(a, "{s}+{s}", .{ h.value, r.t.tag }) catch return .{ .handler_error = .{ .type = .internal, .message = "out of memory" } };
+                h.value = a.print("{s}+{s}", .{ h.value, r.t.tag }) catch return .{ .handler_error = .{ .type = .internal, .message = "out of memory" } };
             };
             var changed = input;
             changed.headers = headers;
@@ -1014,7 +1014,7 @@ const DroppedLinks = struct {
     fn expectReasonContaining(d: *DroppedLinks, needle: []const u8) !void {
         d.mutex.lockUncancelable(testing.io);
         defer d.mutex.unlock(testing.io);
-        for (d.reasons.items) |r| if (std.mem.indexOf(u8, r, needle) != null) return;
+        for (d.reasons.items) |r| if (std.mem.find(u8, r, needle) != null) return;
         std.debug.print("no dropped link's reason contains \"{s}\"; the reasons were {any}\n", .{ needle, d.reasons.items });
         return error.TestExpectedDroppedLink;
     }
@@ -1028,7 +1028,7 @@ test "nexus: a request whose link isn't UTF-8 once percent-decoded starts its wo
     defer reserved.release();
     const port = reserved.port;
     var port_text: [8]u8 = undefined;
-    const extra_args = [_][]const u8{ "--http-port", try std.fmt.bufPrint(&port_text, "{d}", .{port}) };
+    const extra_args = [_][]const u8{ "--http-port", try std.mem.print(&port_text, "{d}", .{port}) };
     var dropped: DroppedLinks = .{};
     defer dropped.arena.deinit();
     var handlers: Handlers = .{ .io = testing.io };
@@ -1040,7 +1040,7 @@ test "nexus: a request whose link isn't UTF-8 once percent-decoded starts its wo
     try expectContains(try s.run(CallEcho, .{ s.endpoint, "hi" }), "hi op=zig-test-service/echo");
 
     // The server passes the request's links on to the worker as the caller sent them.
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/namespaces/default/task-queues/{s}/nexus-services/zig-test-service/greet", .{ port, s.env.task_queue });
+    const url = try a.print("http://127.0.0.1:{d}/namespaces/default/task-queues/{s}/nexus-services/zig-test-service/greet", .{ port, s.env.task_queue });
     var http: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer http.deinit();
     var body: Io.Writer.Allocating = .init(a);
@@ -1091,12 +1091,12 @@ const ActivityFixtures = struct {
     }
 
     fn compose(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+        return ctx.allocator().print("Hello, {s}!", .{name});
     }
     const Compose = activity.Def("NexusTestCompose", compose);
 
     fn refuse(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "no greeting for {s}", .{name}), .type = "NoGreeting", .non_retryable = true });
+        return ctx.fail(.{ .message = try ctx.allocator().print("no greeting for {s}", .{name}), .type = "NoGreeting", .non_retryable = true });
     }
     const Refuse = activity.Def("NexusTestRefuse", refuse);
 
@@ -1124,10 +1124,10 @@ const ActivityFixtures = struct {
 
     /// Heartbeats "beat <name>", then returns the Nexus context it was started with.
     fn contextual(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        const beat_details = try std.fmt.allocPrint(ctx.allocator(), "beat {s}", .{name});
+        const beat_details = try ctx.allocator().print("beat {s}", .{name});
         ctx.heartbeat(beat_details);
         const n = ctx.info().nexus_context orelse return "no context";
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} {s}/{s}", .{ name, n.endpoint, n.service, n.operation });
+        return ctx.allocator().print("{s} {s} {s}/{s}", .{ name, n.endpoint, n.service, n.operation });
     }
     const Contextual = activity.Def("NexusTestContextual", contextual);
 };
@@ -1165,7 +1165,7 @@ fn pingTarget(ctx: *workflow.Context) ![]const u8 {
     try ctx.setSignalHandler(Ping, pings, Pings.ping);
     try ctx.setSignalHandler(Release, pings, Pings.release);
     try ctx.await(pings, Pings.isReleased);
-    return std.fmt.allocPrint(ctx.allocator(), "pings={d}", .{pings.count});
+    return ctx.allocator().print("pings={d}", .{pings.count});
 }
 const PingTarget = workflow.Def("NexusTestPingTarget", pingTarget);
 
@@ -1175,7 +1175,7 @@ const ActivityHandlers = struct {
     sws_calls: std.atomic.Value(u32) = .init(0),
 
     fn compose(_: *ActivityHandlers, ctx: *nexus.Context, name: []const u8) !nexus.ActivityStart(ActivityFixtures.Compose) {
-        return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "compose-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(30) }, .args = .{name} };
+        return .{ .options = .{ .id = try ctx.allocator().print("compose-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(30) }, .args = .{name} };
     }
 
     fn refuse(_: *ActivityHandlers, _: *nexus.Context, name: []const u8) !nexus.ActivityStart(ActivityFixtures.Refuse) {
@@ -1183,7 +1183,7 @@ const ActivityHandlers = struct {
     }
 
     fn contextual(_: *ActivityHandlers, ctx: *nexus.Context, name: []const u8) !nexus.ActivityStart(ActivityFixtures.Contextual) {
-        return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "contextual-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(30) }, .args = .{name} };
+        return .{ .options = .{ .id = try ctx.allocator().print("contextual-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(30) }, .args = .{name} };
     }
 
     /// Starts `Beat` with no heartbeat timeout: with one, the worker sends its heartbeats 0.8
@@ -1207,7 +1207,7 @@ const ActivityHandlers = struct {
         const attempt = h.flaky_calls.fetchAdd(1, .monotonic) + 1;
         try ctx.signalWorkflow(Ping, target, "", .{"flaky"});
         if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "not yet" });
-        return std.fmt.allocPrint(ctx.allocator(), "signaled on attempt {d}", .{attempt});
+        return ctx.allocator().print("signaled on attempt {d}", .{attempt});
     }
 
     /// Signal-with-starts `PingTarget` as workflow `id`, fails its first attempt with a
@@ -1216,7 +1216,7 @@ const ActivityHandlers = struct {
         const r = try ctx.signalWithStartWorkflow(PingTarget, .{ .id = id }, .{}, Ping, .{"started"});
         const attempt = h.sws_calls.fetchAdd(1, .monotonic) + 1;
         if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "not yet" });
-        return std.fmt.allocPrint(ctx.allocator(), "started={} on attempt {d}", .{ r.started, attempt });
+        return ctx.allocator().print("started={} on attempt {d}", .{ r.started, attempt });
     }
 };
 
@@ -1237,7 +1237,7 @@ fn callActivityService(ctx: *workflow.Context, endpoint: []const u8, operation: 
     options.endpoint = endpoint;
     const f = ctx.executeNexusOperationByName([]const u8, ActivityService.service_name, operation, options, input);
     return f.get() catch |err| switch (err) {
-        error.NexusOperationFailed => std.fmt.allocPrint(ctx.allocator(), "failed: {s}", .{try describe(ctx, f.failure())}),
+        error.NexusOperationFailed => ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
         else => err,
     };
 }
@@ -1257,10 +1257,10 @@ fn cancelBeat(ctx: *workflow.Context, endpoint: []const u8) ![]const u8 {
     try ctx.await(latch, Latch.isOpen);
     f.cancel();
     const result = f.get() catch |err| switch (err) {
-        error.NexusOperationFailed => return std.fmt.allocPrint(ctx.allocator(), "failed: {s}", .{try describe(ctx, f.failure())}),
+        error.NexusOperationFailed => return ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
         else => return err,
     };
-    return std.fmt.allocPrint(ctx.allocator(), "completed: {s}", .{result});
+    return ctx.allocator().print("completed: {s}", .{result});
 }
 const CancelBeat = workflow.Def("NexusTestCancelBeat", cancelBeat);
 
@@ -1305,9 +1305,9 @@ test "nexus: an activity-run operation completes with its activity's result, and
     const name = try uniqueName(a, "Zig");
     var r = try s.env.startWorkflow(CallActivityService, .{}, .{ s.endpoint, "compose", name });
     defer r.deinit();
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Hello, {s}!", .{name}), try s.env.getResult(CallActivityService, &r, a, null));
+    try testing.expectEqualStrings(try a.print("Hello, {s}!", .{name}), try s.env.getResult(CallActivityService, &r, a, null));
 
-    const activity_id = try std.fmt.allocPrint(a, "compose-{s}", .{name});
+    const activity_id = try a.print("compose-{s}", .{name});
     var handle = try s.env.client.getActivityHandle([]const u8, activity_id, "");
     defer handle.deinit();
     const described = try handle.describe(a);
@@ -1377,7 +1377,7 @@ test "nexus: canceling an activity-run operation cancels its heartbeating activi
     // 10 s heartbeat timeout `ActivityHandlers.beat` once had: a workflow nobody polls for,
     // with a 12 s execution timeout started after the first heartbeat, times out after any
     // such timer.
-    const nobody_polls = try std.fmt.allocPrint(a, "{s}-unpolled", .{s.env.task_queue});
+    const nobody_polls = try a.print("{s}-unpolled", .{s.env.task_queue});
     var outlast = try s.env.startWorkflow(PingTarget, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(12) }, .{});
     defer outlast.deinit();
     try testing.expectError(error.WorkflowTimedOut, s.env.getResult(PingTarget, &outlast, a, null));
@@ -1554,9 +1554,9 @@ test "nexus: the caller's input and the backing workflow's result are coded with
     const name = try uniqueName(a, "Zig");
     var r = try s.env.startWorkflow(CallGreet, .{}, .{ s.endpoint, name });
     defer r.deinit();
-    try expectContains(try s.env.getResult(CallGreet, &r, a, null), try std.fmt.allocPrint(a, "Hello, {s} (token of ", .{name}));
+    try expectContains(try s.env.getResult(CallGreet, &r, a, null), try a.print("Hello, {s} (token of ", .{name}));
 
-    const greet_id = try std.fmt.allocPrint(a, "greet-{s}", .{name});
+    const greet_id = try a.print("greet-{s}", .{name});
     // The caller's schedule command encodes the input, and the handler's worker decodes it,
     // with the operation's context. The handler's start encodes it again as the started
     // workflow's argument, with that workflow's own context; the client encoded it as the
@@ -1570,7 +1570,7 @@ test "nexus: the caller's input and the backing workflow's result are coded with
 
     // The workflow the handler started encodes its result with the caller's context, which
     // the server propagated to it, and the caller decodes it with the same.
-    const result = try std.fmt.allocPrint(a, "Hello, {s}", .{name});
+    const result = try a.print("Hello, {s}", .{name});
     const result_encoded = try recording.count(true, result, s.endpoint, Service.service_name, "greet", &.{});
     try testing.expect(result_encoded.nexus >= 1);
     try testing.expectEqual(0, result_encoded.other);
@@ -1592,13 +1592,13 @@ test "nexus: an activity a handler started sees the caller's context, and codes 
     var r = try s.env.startWorkflow(CallActivityService, .{}, .{ s.endpoint, "contextual", name });
     defer r.deinit();
     const result = try s.env.getResult(CallActivityService, &r, a, null);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s} {s}/contextual", .{ name, s.endpoint, ActivityService.service_name }), result);
+    try testing.expectEqualStrings(try a.print("{s} {s} {s}/contextual", .{ name, s.endpoint, ActivityService.service_name }), result);
 
     // The caller encodes the same value as its own result, with its own context.
     const result_encoded = try recording.count(true, result, s.endpoint, ActivityService.service_name, "contextual", &.{r.id});
     try testing.expect(result_encoded.nexus >= 1);
     try testing.expect(result_encoded.other >= 1);
-    const beat = try recording.count(true, try std.fmt.allocPrint(a, "beat {s}", .{name}), s.endpoint, ActivityService.service_name, "contextual", &.{});
+    const beat = try recording.count(true, try a.print("beat {s}", .{name}), s.endpoint, ActivityService.service_name, "contextual", &.{});
     try testing.expect(beat.nexus >= 1);
     try testing.expectEqual(0, beat.other);
 }
@@ -1687,16 +1687,16 @@ test "nexus: with a codec keyed by Nexus endpoint, the caller's and the backing 
     const name = try uniqueName(a, "Zig");
     var r = try s.env.startWorkflow(CallGreet, .{}, .{ s.endpoint, name });
     defer r.deinit();
-    try expectContains(try s.env.getResult(CallGreet, &r, a, null), try std.fmt.allocPrint(a, "Hello, {s} (token of ", .{name}));
+    try expectContains(try s.env.getResult(CallGreet, &r, a, null), try a.print("Hello, {s} (token of ", .{name}));
     try testing.expect(try readHistoryByEvent(&s.env.client, r.id, r.run_id) > 0);
 
     // The backing workflow encoded its result with the endpoint's key, as the server
     // propagated the caller's context to it.
-    const greet_id = try std.fmt.allocPrint(a, "greet-{s}", .{name});
+    const greet_id = try a.print("greet-{s}", .{name});
     try testing.expect(try readHistoryByEvent(&s.env.client, greet_id, "") > 0);
     var greeted = try s.env.client.getWorkflow([]const u8, greet_id, "");
     defer greeted.deinit();
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Hello, {s}", .{name}), try greeted.get(a));
+    try testing.expectEqualStrings(try a.print("Hello, {s}", .{name}), try greeted.get(a));
     try s.env.replayRun(greet_id, "");
     try s.env.replayRun(r.id, r.run_id);
 }
@@ -1717,7 +1717,7 @@ const OutcomeFixtures = struct {
 
         fn declineCard(s: *State, ctx: *activity.Context, item: []const u8) ![]const u8 {
             _ = s.activity_calls.fetchAdd(1, .monotonic);
-            return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "card declined for {s}", .{item}), .type = "CardDeclined", .non_retryable = true });
+            return ctx.fail(.{ .message = try ctx.allocator().print("card declined for {s}", .{item}), .type = "CardDeclined", .non_retryable = true });
         }
 
         /// Sends `Charge` to the workflow `workflow_id` and returns the update's outcome as it is.

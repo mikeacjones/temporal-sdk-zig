@@ -507,7 +507,7 @@ fn bucketOverrides(gpa: Allocator, arena: Allocator, overrides: []const Metrics.
 }
 
 fn rejectBuckets(gpa: Allocator, failure: ?*?[]u8, comptime fmt: []const u8, args: anytype) InitError {
-    if (failure) |f| f.* = std.fmt.allocPrint(gpa, fmt, args) catch null;
+    if (failure) |f| f.* = gpa.print(fmt, args) catch null;
     return error.InvalidOptions;
 }
 
@@ -573,8 +573,8 @@ fn expectBucketsRejected(exporter: Metrics.Exporter, buckets: []const f64) !void
         .metrics = .{ .exporter = with_buckets },
     }, &message));
     const m = message orelse return error.TestExpectedMessage;
-    try testing.expect(std.mem.indexOf(u8, m, "\"bad_metric\"") != null);
-    try testing.expect(std.mem.indexOf(u8, m, "finite and strictly increasing") != null);
+    try testing.expect(std.mem.find(u8, m, "\"bad_metric\"") != null);
+    try testing.expect(std.mem.find(u8, m, "finite and strictly increasing") != null);
 }
 
 var ignore_log_ctx: u8 = 0;

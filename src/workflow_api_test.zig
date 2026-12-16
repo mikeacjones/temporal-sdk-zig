@@ -35,7 +35,7 @@ const UuidWorkflow = workflow.Def("uuid_workflow", struct {
         if (std.mem.eql(u8, child_id, arg)) return error.SameUuidTwice;
         const child = try ctx.executeChildWorkflow(Child, .{ .id = child_id, .execution_timeout = .fromSeconds(60) }, .{}).get();
         const echoed = try ctx.executeActivity(Echo, .{ .start_to_close_timeout = .fromSeconds(10) }, .{arg}).get();
-        return std.fmt.allocPrint(a, "{s} {s} {s} {s}", .{ child_id, arg, child, echoed });
+        return a.print("{s} {s} {s} {s}", .{ child_id, arg, child, echoed });
     }
 }.run);
 
@@ -46,7 +46,7 @@ fn expectUuid4(text: []const u8) !void {
         else => try testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f')),
     };
     try testing.expectEqual(@as(u8, '4'), text[14]);
-    try testing.expect(std.mem.indexOfScalar(u8, "89ab", text[19]) != null);
+    try testing.expect(std.mem.findScalar(u8, "89ab", text[19]) != null);
 }
 
 test "workflow: randomUuid gives distinct v4 UUIDs that commands carry and a replay reproduces" {
@@ -196,7 +196,7 @@ const ContinueByName = struct {
             return ctx.continueAsNewByName(name, .{}, .{ count + 1, until });
         }
         const continued = if (ctx.info().continued_run_id.len > 0) "yes" else "no";
-        return std.fmt.allocPrint(a, "{s} count={d} mark={s} continued={s}", .{ ctx.info().workflow_type, count, try mark(ctx), continued });
+        return a.print("{s} count={d} mark={s} continued={s}", .{ ctx.info().workflow_type, count, try mark(ctx), continued });
     }
     const Chain = workflow.DynamicDef(chain);
 
@@ -204,14 +204,14 @@ const ContinueByName = struct {
     /// is gone once this returns, with a new task timeout and the rest of the options kept.
     fn handoff(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         var buf: [32]u8 = undefined;
-        const target = try std.fmt.bufPrint(&buf, "by_name_{s}", .{"finisher"});
+        const target = try std.mem.print(&buf, "by_name_{s}", .{"finisher"});
         return ctx.continueAsNewByName(target, .{ .task_timeout = .fromSeconds(7) }, .{ name, @as(u32, 2) });
     }
     const Handoff = workflow.Def("by_name_handoff", handoff);
 
     fn finish(ctx: *workflow.Context, name: []const u8, times: u32) ![]const u8 {
         const info = ctx.info();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} x{d} run_timeout={d} task_timeout={d} mark={s}", .{
+        return ctx.allocator().print("{s} {s} x{d} run_timeout={d} task_timeout={d} mark={s}", .{
             info.workflow_type, name, times, seconds(info.run_timeout), seconds(info.task_timeout), try mark(ctx),
         });
     }
@@ -342,7 +342,7 @@ const ChildCancel = struct {
     /// Reports the priority it runs with as "<key>|<fairness key>|<weight>".
     fn reportPriority(ctx: *workflow.Context) ![]const u8 {
         const p = ctx.info().priority;
-        return std.fmt.allocPrint(ctx.allocator(), "{d}|{s}|{d}", .{ p.priority_key, p.fairness_key, p.fairness_weight });
+        return ctx.allocator().print("{d}|{s}|{d}", .{ p.priority_key, p.fairness_key, p.fairness_weight });
     }
     const ReportPriority = workflow.Def("child_report_priority", reportPriority);
 
@@ -351,9 +351,9 @@ const ChildCancel = struct {
     fn prioritizedChildren(ctx: *workflow.Context) ![]const u8 {
         const a = ctx.allocator();
         const id = ctx.info().workflow_id;
-        const set = ctx.executeChildWorkflow(ReportPriority, .{ .id = try std.fmt.allocPrint(a, "{s}-set", .{id}), .priority = .{ .priority_key = 2 } }, .{});
-        const unset = ctx.executeChildWorkflow(ReportPriority, .{ .id = try std.fmt.allocPrint(a, "{s}-unset", .{id}) }, .{});
-        return std.fmt.allocPrint(a, "{s} {s}", .{ try set.get(), try unset.get() });
+        const set = ctx.executeChildWorkflow(ReportPriority, .{ .id = try a.print("{s}-set", .{id}), .priority = .{ .priority_key = 2 } }, .{});
+        const unset = ctx.executeChildWorkflow(ReportPriority, .{ .id = try a.print("{s}-unset", .{id}) }, .{});
+        return a.print("{s} {s}", .{ try set.get(), try unset.get() });
     }
     const PrioritizedChildren = workflow.Def("child_prioritized_children", prioritizedChildren);
 
@@ -453,7 +453,7 @@ const ChildCancel = struct {
     /// Starts `SleepLong` with the default parent close policy, waits for its start but not
     /// its result, then sleeps until canceled.
     fn leaveChild(ctx: *workflow.Context) !void {
-        const f = ctx.executeChildWorkflow(SleepLong, .{ .id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id}) }, .{});
+        const f = ctx.executeChildWorkflow(SleepLong, .{ .id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id}) }, .{});
         _ = try f.started();
         try ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake);
     }
@@ -501,7 +501,7 @@ test "workflow: wait_cancellation_requested lets the parent go on while the canc
     const a = arena.allocator();
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const child_id = try std.fmt.allocPrint(a, "cancel-requested-child-{x}", .{suffix});
+    const child_id = try a.print("cancel-requested-child-{x}", .{suffix});
     var run = try env.startWorkflow(ChildCancel.CancelChild, .{}, .{ .wait_cancellation_requested, child_id });
     defer run.deinit();
     // Replays the run too.
@@ -537,7 +537,7 @@ test "workflow: wait_cancellation_requested cancels the run a child continued as
     const a = arena.allocator();
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const child_id = try std.fmt.allocPrint(a, "cancel-continued-child-{x}", .{suffix});
+    const child_id = try a.print("cancel-continued-child-{x}", .{suffix});
     var run = try env.startWorkflow(ChildCancel.CancelContinuedChild, .{}, .{child_id});
     defer run.deinit();
     // Replays the run too, whose request names no run.
@@ -586,7 +586,7 @@ test "workflow: canceling a parent leaves the child nobody awaits to its parent 
 
     // Not canceled by the parent (it would have ended canceled): terminated by the default
     // parent close policy when the parent closed.
-    const child_id = try std.fmt.allocPrint(a, "{s}-child", .{run.id});
+    const child_id = try a.print("{s}-child", .{run.id});
     try ChildCancel.awaitEvent(&env.client, child_id, .workflow_execution_terminated_event_attributes);
     const child_history = try env.client.fetchHistory(a, child_id, "");
     for (child_history.events.items) |event| switch (event.attributes orelse continue) {
@@ -902,7 +902,7 @@ const SharedFuture = struct {
                 ready.waitUncancelable(io);
                 const mine = try ctx.executeActivity(RootNext, opts, .{try f.get()}).get();
                 const theirs = try other.await(io);
-                return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ theirs, mine });
+                return ctx.allocator().print("{s} {s}", .{ theirs, mine });
             }
         };
     }
@@ -940,7 +940,7 @@ const SignalWithStart = struct {
         const ch = try ctx.signalChannel(Add);
         const first = try ch.receive();
         const second = try ch.receive();
-        return std.fmt.allocPrint(ctx.allocator(), "started: {s}|signal: {s}|signal: {s}", .{ start, first, second });
+        return ctx.allocator().print("started: {s}|signal: {s}|signal: {s}", .{ start, first, second });
     }
     const Target = workflow.Def("sws_target", target);
 
@@ -956,7 +956,7 @@ const SignalWithStart = struct {
         const first = try ctx.signalWithStartWorkflow(Target, .{ .id = id, .execution_timeout = .fromSeconds(60) }, .{"go"}, Add, .{"one"}).get();
         const by_name = ctx.signalWithStartWorkflowByName("sws_target", .{ .id = id, .id_conflict_policy = .use_existing }, .{@as([]const u8, "ignored")}, "add", .{@as([]const u8, "two")});
         const second = try by_name.get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} {} {s} {}", .{ first.workflow_id, first.run_id, first.started, second.run_id, second.started });
+        return ctx.allocator().print("{s} {s} {} {s} {}", .{ first.workflow_id, first.run_id, first.started, second.run_id, second.started });
     }
     const Caller = workflow.Def("sws_caller", caller);
 
@@ -984,7 +984,7 @@ const SignalWithStart = struct {
             }
             return out.items;
         };
-        return std.fmt.allocPrint(ctx.allocator(), "sent: {s}", .{result.run_id});
+        return ctx.allocator().print("sent: {s}", .{result.run_id});
     }
     const Refused = workflow.Def("sws_refused", refused);
 
@@ -1020,7 +1020,7 @@ const SignalWithStart = struct {
         const f = ctx.signalWithStartWorkflow(Target, .{ .id = id }, .{"go"}, Add, .{"one"});
         var waiting = io.async(waitForResult, .{f});
         const outcome = waiting.cancel(io);
-        if (outcome) |_| return "sent" else |err| return std.fmt.allocPrint(ctx.allocator(), "{s} failure={}", .{ @errorName(err), f.failure() != null });
+        if (outcome) |_| return "sent" else |err| return ctx.allocator().print("{s} failure={}", .{ @errorName(err), f.failure() != null });
     }
     const Cancel = workflow.Def("sws_cancel", cancel);
 };
@@ -1037,7 +1037,7 @@ fn startSignalWithStartEnv(codecs: []const converter.PayloadCodec) !*testing_ns.
 
 /// Runs `SignalWithStart.Caller` and checks its answers and the target's result.
 fn expectStartThenSignal(env: *testing_ns.WorkflowEnvironment, a: std.mem.Allocator) !void {
-    const id = try std.fmt.allocPrint(a, "sws-target-{s}", .{env.task_queue});
+    const id = try a.print("sws-target-{s}", .{env.task_queue});
     const result = try env.executeWorkflow(SignalWithStart.Caller, .{id}, a, null);
     var parts = std.mem.splitScalar(u8, result, ' ');
     try testing.expectEqualStrings(id, parts.next().?);
@@ -1104,7 +1104,7 @@ test "workflow: signalWithStartWorkflow through a worker's encoding codec reache
     try expectStartThenSignal(env, a);
 
     // The target's start argument and signals reached the server wrapped.
-    const id = try std.fmt.allocPrint(a, "sws-target-{s}", .{env.task_queue});
+    const id = try a.print("sws-target-{s}", .{env.task_queue});
     var raw = try @import("client.zig").Client.connect(testing.allocator, testing.io, env.server.dev.clientOptions());
     defer raw.close();
     const history = try raw.fetchHistory(a, id, "");
@@ -1130,7 +1130,7 @@ test "workflow: signalWithStartWorkflow on a closed workflow under reject-duplic
     defer arena.deinit();
     const a = arena.allocator();
 
-    const id = try std.fmt.allocPrint(a, "sws-done-{s}", .{env.task_queue});
+    const id = try a.print("sws-done-{s}", .{env.task_queue});
     try testing.expectEqualStrings("first", try env.executeWorkflowWithOptions(SignalWithStart.Done, .{ .id = id }, .{"first"}, a, null));
     const result = try env.executeWorkflow(SignalWithStart.Refused, .{id}, a, null);
     try testing.expect(std.mem.startsWith(u8, result, "WorkflowExecutionAlreadyStarted <- nexus operation completed unsuccessfully [nexus_operation_execution_failure_info] <- WorkflowExecutionAlreadyStarted: Workflow execution already finished."));
@@ -1157,7 +1157,7 @@ test "workflow: canceling the coroutine waiting on signalWithStartWorkflow retur
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "sws-cancel-{s}", .{env.task_queue});
+    const id = try a.print("sws-cancel-{s}", .{env.task_queue});
     try testing.expectEqualStrings("Canceled failure=true", try env.executeWorkflow(SignalWithStart.Cancel, .{id}, a, null));
 }
 
@@ -1244,7 +1244,7 @@ const ArgumentsInMarker = struct {
     fn run(ctx: *workflow.Context) ![]const u8 {
         const recorded = try ctx.executeLocalActivity(MarkerEcho, .{ .start_to_close_timeout = .fromSeconds(10), .arguments_in_marker = true }, .{"recorded"}).get();
         const plain = try ctx.executeLocalActivity(MarkerEcho, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"plain"}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ recorded, plain });
+        return ctx.allocator().print("{s} {s}", .{ recorded, plain });
     }
 
     /// `run` with the second local activity left out.
@@ -1394,7 +1394,7 @@ const MutableSideEffect = struct {
         var second = io.async(readIn, .{ ctx, 2 });
         const a = try first.await(io);
         const b = try second.await(io);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {d}", .{ a, b });
+        return ctx.allocator().print("{d} {d}", .{ a, b });
     }
     const Concurrent = workflow.Def("mutable_side_effect_concurrent", concurrent);
 
@@ -1664,7 +1664,7 @@ const LocalVars = struct {
         try child.await(ctx.io());
         _ = try ctx.sideEffect(u32, {}, one);
         try ctx.await(s, State.isReleased);
-        const out = try std.fmt.allocPrint(ctx.allocator(), "{s} {s} {d} {s} {d}", .{ initial, tag.get(ctx), count.get(ctx), count_text.get(ctx), outbound_calls.get(ctx) });
+        const out = try ctx.allocator().print("{s} {s} {d} {s} {d}", .{ initial, tag.get(ctx), count.get(ctx), count_text.get(ctx), outbound_calls.get(ctx) });
         @memcpy(last_buf[0..out.len], out);
         last_len = out.len;
         return out;
@@ -1732,7 +1732,7 @@ const LocalVars = struct {
         defer eql_ctx = null;
         const second = try ctx.mutableSideEffect(u32, "cfg", ctx, setInFunc, eqlSet);
         try count.set(ctx, count.get(ctx) + 1);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {d} {d} {d}", .{ in_side_effect, first, second, count.get(ctx) });
+        return ctx.allocator().print("{d} {d} {d} {d}", .{ in_side_effect, first, second, count.get(ctx) });
     }
     const SideEffects = workflow.Def("local_vars_side_effects", sideEffects);
 
@@ -1880,7 +1880,7 @@ const LocalVarHandlers = struct {
         try ctx.setQueryHandler(Read, h, read);
         try ctx.setUpdateHandlerWithValidator(Bump, h, bump, validate);
         try ctx.setSignalHandler(Finish, h, finish);
-        try LocalVars.tag.set(ctx, try std.fmt.allocPrint(ctx.allocator(), "run {s}", .{ctx.info().workflow_id}));
+        try LocalVars.tag.set(ctx, try ctx.allocator().print("run {s}", .{ctx.info().workflow_id}));
         for (0..100) |i| try LocalVars.count.set(ctx, @intCast(i));
         try LocalVars.count.set(ctx, 5);
         try ctx.await(h, isFinished);
@@ -2036,7 +2036,7 @@ const ExternalCancel = struct {
         ann.cancel(); // a second cancel changes nothing
         const first: []const u8 = if (ann.get()) "delivered" else |err| @errorName(err);
         try ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"bob"}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} delivered", .{first});
+        return ctx.allocator().print("{s} delivered", .{first});
     }
     const Withdraw = workflow.Def("external_cancel_withdraw", withdraw);
 

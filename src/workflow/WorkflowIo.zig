@@ -1174,7 +1174,7 @@ fn futexWaitInner(w: *WorkflowIo, ptr: *const u32, expected: u32, timeout: Io.Ti
 fn settleOwedWake(w: *WorkflowIo) void {
     const ptr = w.owed_wake orelse return;
     w.owed_wake = null;
-    if (std.debug.runtime_safety) {
+    if (builtin.mode.runtimeSafety()) {
         const current = w.scheduler.currentFiber();
         var it = w.futex_head;
         while (it) |wait| : (it = wait.next) assert(wait.fiber != current);
@@ -3133,10 +3133,10 @@ test "StartFailure formats the operation and the cause" {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(
         "io.async could not start a workflow coroutine: out of memory allocating its task block",
-        try std.fmt.bufPrint(&buf, "{f}", .{StartFailure{ .operation = "io.async", .cause = .task_block }}),
+        try std.mem.print(&buf, "{f}", .{StartFailure{ .operation = "io.async", .cause = .task_block }}),
     );
     try testing.expectEqualStrings(
         "Group.async could not start a workflow coroutine: the operating system refused to map its stack (memory or the process's limit on memory mappings is exhausted; lower worker.Options.workflow_stack_size or max_cached_workflows)",
-        try std.fmt.bufPrint(&buf, "{f}", .{StartFailure{ .operation = "Group.async", .cause = .stack }}),
+        try std.mem.print(&buf, "{f}", .{StartFailure{ .operation = "Group.async", .cause = .stack }}),
     );
 }

@@ -1141,7 +1141,7 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
     // rebuilt from history and only grows.
     for (act.available_internal_flags.items) |id| {
         const flag = std.enums.fromInt(SdkFlag, id) orelse {
-            inst.task_failure = try std.fmt.allocPrint(out, "workflow activation uses SDK flag {d}, which this SDK version doesn't know: the run's history was written by a newer SDK version; upgrade the SDK", .{id});
+            inst.task_failure = try out.print("workflow activation uses SDK flag {d}, which this SDK version doesn't know: the run's history was written by a newer SDK version; upgrade the SDK", .{id});
             inst.task_failure_type = "UnknownSdkFlag";
             continue;
         };
@@ -1249,7 +1249,7 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
 /// went on with the function run inline, which no replay would do, so the activation's
 /// commands are dropped; the core evicts the run and a later task replays it from history.
 fn failCoroutineStart(inst: *Instance, out: Allocator, f: WorkflowIo.StartFailure) void {
-    inst.task_failure = std.fmt.allocPrint(out, "{f}; the workflow task fails, and the run is evicted and replayed from history on a later task", .{f}) catch
+    inst.task_failure = out.print("{f}; the workflow task fails, and the run is evicted and replayed from history on a later task", .{f}) catch
         "a workflow coroutine could not be started; the workflow task fails";
     inst.task_failure_type = "WorkflowCoroutineStartFailed";
     if (inst.logged_start_failure) return;
@@ -1270,7 +1270,7 @@ fn checkMemoryLimit(inst: *Instance, out: Allocator) error{OutOfMemory}!void {
     if (used <= limit) return;
     const stack_bytes = inst.sched.stackBytes();
     const stacks = inst.sched.stackCount();
-    const message = try std.fmt.allocPrint(out, "workflow run holds {d} bytes ({d} allocated from ctx.allocator() and the runtime, {d} in {d} coroutine stacks), over worker.Options.workflow_memory_limit = {d}; raise the limit, or keep less state in the run (continue-as-new sooner)", .{ used, inst.allocated, stack_bytes, stacks, limit });
+    const message = try out.print("workflow run holds {d} bytes ({d} allocated from ctx.allocator() and the runtime, {d} in {d} coroutine stacks), over worker.Options.workflow_memory_limit = {d}; raise the limit, or keep less state in the run (continue-as-new sooner)", .{ used, inst.allocated, stack_bytes, stacks, limit });
     inst.task_failure = message;
     inst.task_failure_type = "WorkflowMemoryLimitExceeded";
     inst.logger.log(.err, message, .{
@@ -1340,7 +1340,7 @@ fn answerQuery(inst: *Instance, q: *const act_pb.QueryWorkflow, out: Allocator) 
         if (err != error.QueryNotRegistered) return .{ .query_id = q.query_id, .variant = .{ .failed = try inst.sendFailure(out, &inst.converter_context, err, try section.failureOf(inst, out, err)) } };
         const names = try std.mem.join(out, ", ", inst.queries.keys());
         return .{ .query_id = q.query_id, .variant = .{ .failed = try failure_mod.application(out, .{
-            .message = try std.fmt.allocPrint(out, "query type \"{s}\" is not registered on workflow \"{s}\"; registered query types: [{s}]", .{ q.query_type, inst.info.workflow_type, names }),
+            .message = try out.print("query type \"{s}\" is not registered on workflow \"{s}\"; registered query types: [{s}]", .{ q.query_type, inst.info.workflow_type, names }),
             .type = "QueryNotRegistered",
         }) } };
     };
@@ -1412,7 +1412,7 @@ pub fn allocator(inst: *Instance) Allocator {
 /// call its `ReadOnlySection` refuses. `what` is "query handler" or "update validator".
 fn readOnlyFailure(a: Allocator, what: []const u8, name: []const u8, call: []const u8) error{OutOfMemory}!Failure {
     return failure_mod.application(a, .{
-        .message = try std.fmt.allocPrint(a, "{s} for \"{s}\" called {s}, which query handlers and update validators may not call: they only read workflow state, so they must not start activities, timers, child workflows or other commands, or block", .{ what, name, call }),
+        .message = try a.print("{s} for \"{s}\" called {s}, which query handlers and update validators may not call: they only read workflow state, so they must not start activities, timers, child workflows or other commands, or block", .{ what, name, call }),
         .type = "ReadOnlyViolation",
     });
 }
@@ -1929,7 +1929,7 @@ fn deliverUpdate(inst: *Instance, job: *const act_pb.DoUpdate) !void {
     const protocol_instance_id = try a.dupe(u8, job.protocol_instance_id);
     const result_context = if (job.propagated_nexus_serialization_context) |n| try inst.propagatedContext(n) else null;
     if (inst.finished) return inst.respondToUpdate(protocol_instance_id, result_context, .{ .rejected = try failure_mod.application(a, .{
-        .message = try std.fmt.allocPrint(a, "update \"{s}\" arrived after workflow \"{s}\" finished", .{ job.name, inst.info.workflow_type }),
+        .message = try a.print("update \"{s}\" arrived after workflow \"{s}\" finished", .{ job.name, inst.info.workflow_type }),
         .type = "WorkflowFinished",
     }) });
     const args = try a.alloc(converter.Payload, job.input.items.len);
@@ -2024,7 +2024,7 @@ fn rejectUnhandledUpdates(inst: *Instance) error{OutOfMemory}!void {
     const a = inst.arena();
     const names = try std.mem.join(a, ", ", inst.update_handlers.keys());
     for (inst.buffered_updates.items) |update| try inst.respondToUpdate(update.protocol_instance_id, update.result_context, .{ .rejected = try failure_mod.application(a, .{
-        .message = try std.fmt.allocPrint(a, "update \"{s}\" is not registered on workflow \"{s}\"; registered updates: [{s}]", .{ update.name, inst.info.workflow_type, names }),
+        .message = try a.print("update \"{s}\" is not registered on workflow \"{s}\"; registered updates: [{s}]", .{ update.name, inst.info.workflow_type, names }),
         .type = "UpdateNotRegistered",
     }) });
     inst.buffered_updates.clearRetainingCapacity();
@@ -2519,7 +2519,7 @@ fn failTaskWith(inst: *Instance, comptime what: []const u8, args: anytype, err: 
         inst.task_failure = "out of memory running the workflow";
         return;
     }
-    inst.task_failure = std.fmt.allocPrint(inst.arena(), what ++ " of workflow \"{s}\" returned error.{t}, which task_failure_errors lists (worker.Options.workflow_task_failure_errors or the workflow's DefOptions), so the workflow task fails and is retried; the workflow keeps running", args ++ .{ inst.info.workflow_type, err }) catch "workflow code returned an error that task_failure_errors lists; the workflow task fails and is retried";
+    inst.task_failure = inst.arena().print(what ++ " of workflow \"{s}\" returned error.{t}, which task_failure_errors lists (worker.Options.workflow_task_failure_errors or the workflow's DefOptions), so the workflow task fails and is retried; the workflow keeps running", args ++ .{ inst.info.workflow_type, err }) catch "workflow code returned an error that task_failure_errors lists; the workflow task fails and is retried";
 }
 
 fn finishIfDone(inst: *Instance, out: Allocator) !void {
@@ -2615,9 +2615,9 @@ fn builtWorkflowFailure(inst: *Instance, out: Allocator, err: anyerror) !Failure
         // Only the workflow function's return of ctx.continueAsNew's error continues as new.
         error.ContinueAsNew => return failure_mod.application(a, .{
             .message = if (inst.continue_as_new == null)
-                try std.fmt.allocPrint(a, "workflow \"{s}\" returned error.ContinueAsNew without calling ctx.continueAsNew; return ctx.continueAsNew(Workflow, options, args) to continue as new", .{inst.info.workflow_type})
+                try a.print("workflow \"{s}\" returned error.ContinueAsNew without calling ctx.continueAsNew; return ctx.continueAsNew(Workflow, options, args) to continue as new", .{inst.info.workflow_type})
             else
-                try std.fmt.allocPrint(a, "a signal handler of workflow \"{s}\" returned error.ContinueAsNew; only the workflow function can continue as new, by returning ctx.continueAsNew(...)", .{inst.info.workflow_type}),
+                try a.print("a signal handler of workflow \"{s}\" returned error.ContinueAsNew; only the workflow function can continue as new, by returning ctx.continueAsNew(...)", .{inst.info.workflow_type}),
             .type = "ContinueAsNew",
         }),
         else => {},
@@ -2782,7 +2782,7 @@ fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bo
 /// The patch ID that records version `version` of change `change_id`. A version is an
 /// integer, which never contains "@v", so the ID names one change and version only.
 fn versionPatchId(a: Allocator, change_id: []const u8, version: i32) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(a, "{s}@v{d}", .{ change_id, version });
+    return a.print("{s}@v{d}", .{ change_id, version });
 }
 
 /// The version of `change_id` that history recorded, from the patches the core reported.
@@ -2811,7 +2811,7 @@ pub fn getVersion(inst: *Instance, change_id: []const u8, min_supported: i32, ma
         // Failing the task, not the workflow, lets a worker whose code supports the
         // version run it. The message reaches the server's WorkflowTaskFailed event; the
         // workflow's logger is silent during the replay that usually finds this.
-        inst.task_failure = std.fmt.allocPrint(a, "getVersion(\"{s}\", {d}, {d}): the run uses version {d} of this change, which this code doesn't support", .{ change_id, min_supported, max_supported, version }) catch "getVersion: the run uses a version of a change this code doesn't support";
+        inst.task_failure = a.print("getVersion(\"{s}\", {d}, {d}): the run uses version {d} of this change, which this code doesn't support", .{ change_id, min_supported, max_supported, version }) catch "getVersion: the run uses a version of a change this code doesn't support";
         return error.UnsupportedVersion;
     }
     // Read-only code only reads the version: there is no marker to record.
@@ -2902,7 +2902,7 @@ pub fn signalExternalCodecContext(inst: *const Instance, seq: u32) ?*const conve
 /// or changes the ID, makes it differ from the scheduled one).
 fn activityArgsContext(inst: *Instance, activity_type: []const u8, activity_id: []const u8) error{OutOfMemory}!*converter.Context {
     const context = try inst.contextWith(.{ .activity_type = activity_type, .activity_id = activity_id });
-    if (activity_id.len == 0) context.activity_id = try std.fmt.allocPrint(inst.arena(), "{d}", .{inst.next_activity_seq});
+    if (activity_id.len == 0) context.activity_id = try inst.arena().print("{d}", .{inst.next_activity_seq});
     return context;
 }
 
@@ -3015,7 +3015,7 @@ pub fn mutableSideEffectValue(inst: *Instance, id: []const u8) ?converter.Payloa
 
 /// The patch ID that marks call `call` for `id` as a change. Arena memory; the caller frees it.
 fn mutableSideEffectPatchId(inst: *Instance, id: []const u8, call: u32) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(inst.arena(), mutable_side_effect_patch_prefix ++ "{s}:{d}", .{ id, call });
+    return inst.arena().print(mutable_side_effect_patch_prefix ++ "{s}:{d}", .{ id, call });
 }
 
 /// On replay, whether call `call` for `id` recorded a new value: history has its patch.
@@ -3060,7 +3060,7 @@ pub fn mutableSideEffectRecord(inst: *Instance, id: []const u8, call: u32, value
 pub fn mutableSideEffectNotRecorded(inst: *Instance, id: []const u8) void {
     inst.setLastFailure(null);
     inst.task_failure_type = "MutableSideEffectNotRecorded";
-    inst.task_failure = std.fmt.allocPrint(inst.arena(), "mutableSideEffect(\"{s}\"): history has no recorded value for this call; the workflow code changed since the run recorded it", .{id}) catch
+    inst.task_failure = inst.arena().print("mutableSideEffect(\"{s}\"): history has no recorded value for this call; the workflow code changed since the run recorded it", .{id}) catch
         "mutableSideEffect: history has no recorded value for this call; the workflow code changed since the run recorded it";
 }
 
@@ -3185,7 +3185,7 @@ pub fn rejectedActivity(inst: *Instance, activity_type: []const u8, f: failure_m
     cause.* = try failure_mod.application(a, f);
     const out = try a.create(Failure);
     out.* = .{
-        .message = try std.fmt.allocPrint(a, "activity \"{s}\" was refused by a workflow interceptor", .{activity_type}),
+        .message = try a.print("activity \"{s}\" was refused by a workflow interceptor", .{activity_type}),
         .source = failure_mod.source,
         .cause = cause,
         .failure_info = .{ .activity_failure_info = .{ .activity_type = .{ .name = try a.dupe(u8, activity_type) } } },
@@ -3202,7 +3202,7 @@ pub fn rejectedChild(inst: *Instance, workflow_type: []const u8, f: failure_mod.
     cause.* = try failure_mod.application(a, f);
     const out = try a.create(Failure);
     out.* = .{
-        .message = try std.fmt.allocPrint(a, "child workflow \"{s}\" was refused by a workflow interceptor", .{workflow_type}),
+        .message = try a.print("child workflow \"{s}\" was refused by a workflow interceptor", .{workflow_type}),
         .source = failure_mod.source,
         .cause = cause,
         .failure_info = .{ .child_workflow_execution_failure_info = .{
@@ -3226,7 +3226,7 @@ pub fn rejectedNexusOperation(inst: *Instance, endpoint: []const u8, service: []
     const operation_copy = try a.dupe(u8, operation);
     const out = try a.create(Failure);
     out.* = .{
-        .message = try std.fmt.allocPrint(a, "nexus operation \"{s}\" of service \"{s}\" was refused by a workflow interceptor", .{ operation, service }),
+        .message = try a.print("nexus operation \"{s}\" of service \"{s}\" was refused by a workflow interceptor", .{ operation, service }),
         .source = failure_mod.source,
         .cause = cause,
         .failure_info = .{ .nexus_operation_execution_failure_info = .{
@@ -3275,7 +3275,7 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
     const state = try inst.newActivity(activity_type, options.cancellation_type);
     const seq = state.seq;
 
-    const activity_id = if (options.activity_id.len > 0) try a.dupe(u8, options.activity_id) else try std.fmt.allocPrint(a, "{d}", .{seq});
+    const activity_id = if (options.activity_id.len > 0) try a.dupe(u8, options.activity_id) else try a.print("{d}", .{seq});
     state.context = inst.converter_context;
     state.context.activity_type = try inst.intern(activity_type);
     state.context.activity_id = activity_id;
@@ -3323,7 +3323,7 @@ fn scheduleLocalActivity(inst: *Instance, activity_type: []const u8, options: wo
     }
     const a = inst.arena();
     const state = try inst.newActivity(activity_type, options.cancellation_type);
-    const activity_id = if (options.activity_id.len > 0) try a.dupe(u8, options.activity_id) else try std.fmt.allocPrint(a, "{d}", .{state.seq});
+    const activity_id = if (options.activity_id.len > 0) try a.dupe(u8, options.activity_id) else try a.print("{d}", .{state.seq});
     state.context = inst.converter_context;
     state.context.activity_type = try inst.intern(activity_type);
     state.context.activity_id = activity_id;
@@ -3386,7 +3386,7 @@ fn retryLocalActivity(inst: *Instance, state: *ActivityState) !void {
     inst.next_activity_seq += 1;
     local.cmd.seq = state.seq;
     if (local.id_from_seq) {
-        local.cmd.activity_id = try std.fmt.allocPrint(a, "{d}", .{state.seq});
+        local.cmd.activity_id = try a.print("{d}", .{state.seq});
         state.context.activity_id = local.cmd.activity_id;
     }
     try inst.reserveCodecFields(local.codec_fields);
@@ -3781,7 +3781,7 @@ fn childCancelRecorded(inst: *Instance, state: *ChildState) !void {
 /// the seq lookup, since such a job is malformed whatever its seq.
 fn failStartWithoutStatus(inst: *Instance, comptime job: []const u8, comptime what: []const u8, seq: u32) void {
     const tail = " without a status; the workflow task fails and is retried";
-    inst.task_failure = std.fmt.allocPrint(inst.arena(), "the core sent " ++ job ++ " for " ++ what ++ " seq {d}" ++ tail, .{seq}) catch "the core sent " ++ job ++ " for a " ++ what ++ tail;
+    inst.task_failure = inst.arena().print("the core sent " ++ job ++ " for " ++ what ++ " seq {d}" ++ tail, .{seq}) catch "the core sent " ++ job ++ " for a " ++ what ++ tail;
     inst.task_failure_type = "MalformedActivationJob";
 }
 
@@ -3822,7 +3822,7 @@ fn startFailure(inst: *Instance, state: *const ChildState, cause: proto.coresdk.
     };
     const out = try a.create(Failure);
     out.* = .{
-        .message = try std.fmt.allocPrint(a, "starting child workflow \"{s}\" with ID \"{s}\" failed: {s}", .{ state.workflow_type, state.workflow_id, reason }),
+        .message = try a.print("starting child workflow \"{s}\" with ID \"{s}\" failed: {s}", .{ state.workflow_type, state.workflow_id, reason }),
         .source = failure_mod.source,
         .failure_info = .{ .child_workflow_execution_failure_info = .{
             .namespace = inst.namespace,
@@ -4309,7 +4309,7 @@ fn resolveExternal(inst: *Instance, seq: u32, failure: ?Failure, not_found: bool
     if (copy.failure_info != null and copy.failure_info.? == .canceled_failure_info) {
         state.outcome = .{ .canceled = copy };
     } else {
-        copy.message = try std.fmt.allocPrint(a, "{s} (workflow ID \"{s}\")", .{ copy.message, state.workflow_id });
+        copy.message = try a.print("{s} (workflow ID \"{s}\")", .{ copy.message, state.workflow_id });
         state.outcome = if (not_found) .{ .not_found = copy } else .{ .failed = copy };
     }
     state.waiters.wakeAll(&inst.wio);

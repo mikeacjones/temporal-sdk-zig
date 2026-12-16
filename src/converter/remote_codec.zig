@@ -143,10 +143,10 @@ const Redacted = struct {
 
     pub fn format(r: Redacted, w: *Io.Writer) Io.Writer.Error!void {
         const e = r.endpoint;
-        const start = if (std.mem.indexOf(u8, e, "://")) |i| i + 3 else 0;
+        const start = if (std.mem.find(u8, e, "://")) |i| i + 3 else 0;
         // Through the last '@' anywhere: a password may hold an unencoded '/', '?' or '#', and
         // hiding a path's '@' with it costs a log nothing.
-        const at = std.mem.lastIndexOfScalar(u8, e[start..], '@') orelse
+        const at = std.mem.findScalarLast(u8, e[start..], '@') orelse
             return w.print("{f}", .{std.zig.fmtString(e)});
         return w.print("{f}***{f}", .{ std.zig.fmtString(e[0..start]), std.zig.fmtString(e[start + at ..]) });
     }
@@ -231,9 +231,9 @@ const State = struct {
             s.timeout = .fromNanoseconds(@min(t.nanoseconds, max_timeout.nanoseconds));
         }
         for (options.headers) |h| {
-            if (h.name.len == 0 or std.mem.indexOfAny(u8, h.name, ":\r\n") != null)
+            if (h.name.len == 0 or std.mem.findAny(u8, h.name, ":\r\n") != null)
                 return reject("RemoteCodecOptions.headers has the header name \"{f}\"; a name must be non-empty and hold no ':', CR or LF", .{std.zig.fmtString(h.name)});
-            if (std.mem.indexOfAny(u8, h.value, "\r\n") != null)
+            if (std.mem.findAny(u8, h.value, "\r\n") != null)
                 return reject("RemoteCodecOptions.headers: the value of header \"{s}\" holds CR or LF", .{h.name});
             for (reserved_headers) |reserved| if (std.ascii.eqlIgnoreCase(h.name, reserved)) {
                 if (std.mem.eql(u8, reserved, "x-namespace"))
@@ -246,7 +246,7 @@ const State = struct {
             for (options.headers) |h| count += @intFromBool(std.ascii.eqlIgnoreCase(h.name, single));
             if (count > 1) return reject("RemoteCodecOptions.headers names \"{s}\" {d} times; give it once", .{ single, count });
         }
-        if (std.mem.indexOfAny(u8, options.namespace, "\r\n") != null)
+        if (std.mem.findAny(u8, options.namespace, "\r\n") != null)
             return reject("RemoteCodecOptions.namespace \"{f}\" holds CR or LF", .{std.zig.fmtString(options.namespace)});
 
         const base = if (std.mem.endsWith(u8, endpoint, "/")) endpoint[0 .. endpoint.len - 1] else endpoint;
@@ -271,8 +271,8 @@ const State = struct {
             u.password = null;
         }
         const log_flags: std.Uri.Format.Flags = .{ .scheme = true, .authority = true, .path = true };
-        s.encode_url = try std.fmt.allocPrint(arena, "{f}", .{s.encode_uri.fmt(log_flags)});
-        s.decode_url = try std.fmt.allocPrint(arena, "{f}", .{s.decode_uri.fmt(log_flags)});
+        s.encode_url = try arena.print("{f}", .{s.encode_uri.fmt(log_flags)});
+        s.decode_url = try arena.print("{f}", .{s.decode_uri.fmt(log_flags)});
 
         var headers: std.ArrayList(http.Header) = try .initCapacity(arena, options.headers.len + 1);
         for (options.headers) |h| {
@@ -741,7 +741,7 @@ const TestServer = struct {
     }
 
     fn endpoint(s: *TestServer, path: []const u8) []const u8 {
-        return std.fmt.bufPrint(&s.endpoint_buf, "http://127.0.0.1:{d}{s}", .{ s.listener.socket.address.getPort(), path }) catch unreachable;
+        return std.mem.print(&s.endpoint_buf, "http://127.0.0.1:{d}{s}", .{ s.listener.socket.address.getPort(), path }) catch unreachable;
     }
 
     fn snapshot(s: *TestServer) struct { requests: []const Seen, connections: usize } {
@@ -1143,7 +1143,7 @@ test "a remote codec fails when the connection is refused" {
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(testing.io, .{});
     var buf: [64]u8 = undefined;
-    const endpoint = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    const endpoint = try std.mem.print(&buf, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
     listener.deinit(testing.io);
 
     for ([_]?Io.Duration{ null, .fromSeconds(60) }) |timeout| {
@@ -1183,7 +1183,7 @@ test "a remote codec's authorization and user-agent headers replace std's, so ea
 
     var buf: [96]u8 = undefined;
     const port = server.listener.socket.address.getPort();
-    const with_user = try std.fmt.bufPrint(&buf, "http://user:s3cret@127.0.0.1:{d}/ns", .{port});
+    const with_user = try std.mem.print(&buf, "http://user:s3cret@127.0.0.1:{d}/ns", .{port});
     var remote = try RemoteCodec.init(testing.allocator, testing.io, .{
         .endpoint = with_user,
         .headers = &.{ .{ .name = "Authorization", .value = "Bearer codec-token" }, .{ .name = "User-Agent", .value = "orders-worker" } },
@@ -1296,7 +1296,7 @@ test "RemoteCodec.init rejects invalid options without leaking" {
             .{ "http://user:12/cd@127.0.0.1:1", "http://***@127.0.0.1:1" },
             .{ "http://codec.example.com/a@b", "http://***@b" },
             .{ "http://codec.example.com/ab", "http://codec.example.com/ab" },
-        }) |case| try testing.expectEqualStrings(case[1], try std.fmt.bufPrint(&buf, "{f}", .{redacted(case[0])}));
+        }) |case| try testing.expectEqualStrings(case[1], try std.mem.print(&buf, "{f}", .{redacted(case[0])}));
     }
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn initAndDeinit(gpa: Allocator) !void {
@@ -1314,7 +1314,7 @@ const activity = @import("../activity.zig");
 const workflow = @import("../workflow.zig");
 
 fn remoteGreet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 fn remoteGreeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
@@ -1380,7 +1380,7 @@ const OneShotServer = struct {
     }
 
     fn endpoint(s: *OneShotServer) []const u8 {
-        return std.fmt.bufPrint(&s.endpoint_buf, "http://127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(&s.endpoint_buf, "http://127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
     }
 
     fn serve(s: *OneShotServer) void {
@@ -1458,7 +1458,7 @@ test "a remote codec verifies the codec server certificate as of now, not as of 
     const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try address.listen(testing.io, .{});
     var buf: [64]u8 = undefined;
-    const endpoint = try std.fmt.bufPrint(&buf, "https://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    const endpoint = try std.mem.print(&buf, "https://127.0.0.1:{d}", .{listener.socket.address.getPort()});
     listener.deinit(testing.io);
 
     var remote = try RemoteCodec.init(testing.allocator, testing.io, .{ .endpoint = endpoint });
@@ -1493,7 +1493,7 @@ test "a remote codec whose endpoint holds a user and password over 511 bytes rej
     // 511-byte buffer with `catch unreachable`, so a longer pair, such as a token as the password,
     // panics on every call unless init refuses it or the codec writes the header itself.
     const token: [600]u8 = @splat('t');
-    const endpoint = try std.fmt.allocPrint(arena, "http://user:{s}@127.0.0.1:{d}", .{ &token, server.listener.socket.address.getPort() });
+    const endpoint = try arena.print("http://user:{s}@127.0.0.1:{d}", .{ &token, server.listener.socket.address.getPort() });
     var remote = RemoteCodec.init(testing.allocator, testing.io, .{ .endpoint = endpoint }) catch |err| {
         try testing.expectEqual(error.InvalidOptions, err);
         return;
@@ -1639,7 +1639,7 @@ test "a remote codec's timeout bounds its first https call, whose CA bundle load
     var stopped = false;
     defer if (!stopped) server.stop();
     var buf: [64]u8 = undefined;
-    const endpoint = try std.fmt.bufPrint(&buf, "https://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+    const endpoint = try std.mem.print(&buf, "https://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
     const payloads = try testPayloads(arena);
 
     for (0..6) |i| {

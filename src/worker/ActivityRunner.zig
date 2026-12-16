@@ -361,7 +361,7 @@ fn sendActivityCompletion(q: *Queue, completion: []const u8) void {
 /// `message_fmt` formatted on the stack (the plain text of `fallback` if it doesn't fit).
 fn failActivityOutOfMemory(q: *Queue, token: []const u8, comptime message_fmt: []const u8, args: anytype, fallback: []const u8) void {
     var buf: [512]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, message_fmt, args) catch fallback;
+    const message = std.mem.print(&buf, message_fmt, args) catch fallback;
     failActivityTask(q, token, .{ .message = message, .type = @errorName(error.OutOfMemory) });
 }
 
@@ -433,7 +433,7 @@ fn receiveActivityTask(q: *Queue, polled: Task) ?*RunningActivity {
         } else {
             r.logger().err("Decoding an activity task failed; failing it as non-retryable", .{ .TaskQueue = task_queue, .Error = @errorName(err) });
             var buf: [256]u8 = undefined;
-            const message = std.fmt.bufPrint(&buf, "the worker couldn't decode the activity task: {t}", .{err}) catch "the worker couldn't decode the activity task";
+            const message = std.mem.print(&buf, "the worker couldn't decode the activity task: {t}", .{err}) catch "the worker couldn't decode the activity task";
             failActivityTask(q, head.token, .{ .message = message, .type = "ActivityTaskDecodeFailed", .non_retryable = true });
         }
         return null;
@@ -547,7 +547,7 @@ fn noThreadForActivity(sdk_log: log_mod.Logger, run: *RunningActivity) error{Out
     sdk_log.print(.warn, "no thread available for activity {f}; failing the attempt so it is retried", .{log_mod.escaped(run.start.activity_id)});
     const a = run.arena.allocator();
     return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-        .message = try std.fmt.allocPrint(a, "the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
+        .message = try a.print("the worker's Io has no thread free to run activity {s}", .{run.start.activity_id}),
         .type = no_thread_failure_type,
     }) } } };
 }
@@ -575,9 +575,9 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
         const stored = err == error.StorageFailed;
         result = .{ .status = .{ .failed = .{ .failure = failure_mod.application(a, .{
             .message = (if (stored)
-                std.fmt.allocPrint(a, "storing the result of activity {s} in external storage failed: StorageFailed", .{run.start.activity_id})
+                a.print("storing the result of activity {s} in external storage failed: StorageFailed", .{run.start.activity_id})
             else
-                std.fmt.allocPrint(a, "encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err })) catch
+                a.print("encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err })) catch
                 return reportOutOfMemory(q, run),
             .type = if (stored) "PayloadStorageFailed" else "PayloadCodecFailed",
         }) catch return reportOutOfMemory(q, run) } } };
@@ -842,11 +842,11 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
     decodeActivityStart(r, run) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled, error.CodecFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
+            .message = try a.print("decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
             .type = "PayloadCodecFailed",
         }) } } },
         error.StorageFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "retrieving the input of activity {s} from external storage failed: StorageFailed", .{start.activity_id}),
+            .message = try a.print("retrieving the input of activity {s} from external storage failed: StorageFailed", .{start.activity_id}),
             .type = "PayloadStorageFailed",
         }) } } },
     };
@@ -859,7 +859,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
     const entry = if (side_effect) side_effect_activity else session_entry orelse r.options.activities.get(start.activity_type) orelse r.options.dynamic_activity orelse {
         const known = try registeredNames(a, r.options.activities.*);
         return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "activity type \"{s}\" is not registered on this worker; registered: {s}", .{ start.activity_type, known }),
+            .message = try a.print("activity type \"{s}\" is not registered on this worker; registered: {s}", .{ start.activity_type, known }),
             .type = "ActivityNotRegistered",
         }) } } };
     };
@@ -894,7 +894,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         // send; a custom handler may refuse others. The attempt fails rather than record
         // the activity's metrics without them.
         error.InvalidArgument => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try std.fmt.allocPrint(a, "activity {s}: the metrics handler refused its metric attributes (namespace, task_queue, activity_type, workflow_type) with error.InvalidArgument", .{start.activity_id}),
+            .message = try a.print("activity {s}: the metrics handler refused its metric attributes (namespace, task_queue, activity_type, workflow_type) with error.InvalidArgument", .{start.activity_id}),
             .type = "InvalidMetricAttributes",
         }) } } },
     };
@@ -931,7 +931,7 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         if (err == error.CompleteAsync) {
             if (!start.is_local) return .{ .status = .{ .will_complete_async = .{} } };
             return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-                .message = try std.fmt.allocPrint(a, "local activity \"{s}\" returned completeAsync, but only activities scheduled with executeActivity can complete asynchronously", .{start.activity_type}),
+                .message = try a.print("local activity \"{s}\" returned completeAsync, but only activities scheduled with executeActivity can complete asynchronously", .{start.activity_type}),
                 .type = "LocalActivityCompleteAsync",
                 .non_retryable = true,
             }) } } };
@@ -943,12 +943,12 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
         if (err == error.Canceled) if (ctx.cancelReason()) |reason| if ((reason == .paused or reason == .reset) and !run.heartbeats.cancelRequested()) {
             ctx.logger_.debug("Activity attempt ended", .{ .Reason = @tagName(reason) });
             return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-                .message = try std.fmt.allocPrint(a, "activity attempt ended because the activity was {s}", .{if (reason == .paused) "paused" else "reset"}),
+                .message = try a.print("activity attempt ended because the activity was {s}", .{if (reason == .paused) "paused" else "reset"}),
                 .type = if (reason == .paused) "ActivityPause" else "ActivityReset",
             }) } } };
         };
         if (err == error.Canceled) if (ctx.cancelReason()) |reason| return .{ .status = .{ .cancelled = .{ .failure = .{
-            .message = try std.fmt.allocPrint(a, "activity canceled: {t}", .{if (reason == .paused or reason == .reset) .canceled else reason}),
+            .message = try a.print("activity canceled: {t}", .{if (reason == .paused or reason == .reset) .canceled else reason}),
             .source = failure_mod.source,
             .failure_info = .{ .canceled_failure_info = .{} },
         } } } };

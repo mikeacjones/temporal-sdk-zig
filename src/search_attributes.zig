@@ -422,7 +422,7 @@ test "every type encodes as typed JSON and decodes back through its key" {
 
 fn expectFormatted(want: []const u8, v: Value) !void {
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings(want, try std.fmt.bufPrint(&buf, "{f}", .{v}));
+    try testing.expectEqualStrings(want, try std.mem.print(&buf, "{f}", .{v}));
 }
 
 test "every type reads back without its key by its type metadata, and formats for a log" {

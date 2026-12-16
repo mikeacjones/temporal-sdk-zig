@@ -51,7 +51,7 @@ pub const EncodeError = error{ OutOfMemory, NewlineInKey, NewlineInValue };
 pub fn metadata(arena: std.mem.Allocator, entries: []const MetadataEntry) EncodeError!MetadataRef {
     const refs = try arena.alloc(Ref, entries.len);
     for (entries, refs) |e, *r| {
-        if (std.mem.indexOfScalar(u8, e.key, '\n') != null) return error.NewlineInKey;
+        if (std.mem.findScalar(u8, e.key, '\n') != null) return error.NewlineInKey;
         const joined = try std.mem.concat(arena, u8, &.{ e.key, "\n", e.value });
         r.* = ref(joined);
     }
@@ -64,8 +64,8 @@ pub fn metadata(arena: std.mem.Allocator, entries: []const MetadataEntry) Encode
 pub fn newlineMap(arena: std.mem.Allocator, entries: []const MetadataEntry) EncodeError!Ref {
     var out: std.ArrayList(u8) = .empty;
     for (entries, 0..) |e, i| {
-        if (std.mem.indexOfScalar(u8, e.key, '\n') != null) return error.NewlineInKey;
-        if (std.mem.indexOfScalar(u8, e.value, '\n') != null) return error.NewlineInValue;
+        if (std.mem.findScalar(u8, e.key, '\n') != null) return error.NewlineInKey;
+        if (std.mem.findScalar(u8, e.value, '\n') != null) return error.NewlineInValue;
         if (i > 0) try out.append(arena, '\n');
         try out.appendSlice(arena, e.key);
         try out.append(arena, '\n');
@@ -146,7 +146,7 @@ pub fn checkUtf8(
 ) error{InvalidOptions}!void {
     var indices: [max_utf8_depth]usize = undefined;
     const pattern = findNotUtf8(@TypeOf(options), options, "", 0, not_text, &indices) orelse return;
-    if (failure) |f| f.* = std.fmt.allocPrint(gpa, what ++ " {f} is not valid UTF-8", .{Utf8Path{ .pattern = pattern, .indices = &indices }}) catch null;
+    if (failure) |f| f.* = gpa.print(what ++ " {f} is not valid UTF-8", .{Utf8Path{ .pattern = pattern, .indices = &indices }}) catch null;
     return error.InvalidOptions;
 }
 
@@ -220,7 +220,7 @@ const Utf8Path = struct {
     pub fn format(p: Utf8Path, w: *std.Io.Writer) std.Io.Writer.Error!void {
         var rest = p.pattern;
         var depth: usize = 0;
-        while (std.mem.indexOf(u8, rest, "[]")) |at| : (depth += 1) {
+        while (std.mem.find(u8, rest, "[]")) |at| : (depth += 1) {
             try w.print("{s}[{d}]", .{ rest[0..at], p.indices[depth] });
             rest = rest[at + 2 ..];
         }
@@ -283,7 +283,7 @@ test "byte arrays returned by the core are read and freed" {
     try testing.expect(good.fail == null);
     const json = Owned.take(null, good.success).?;
     defer json.deinit();
-    try testing.expect(std.mem.indexOf(u8, json.bytes(), "\"samples\"") != null);
+    try testing.expect(std.mem.find(u8, json.bytes(), "\"samples\"") != null);
 
     const bad = c.temporal_core_client_env_config_load(&.{
         .path = ref(""),
