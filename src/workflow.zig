@@ -904,7 +904,10 @@ pub const EventGroupScope = struct {
     /// Leaves this event-group scope on the coroutine that entered it. Safe to call more than
     /// once and safe if nested scopes on the same coroutine are exited out of LIFO order.
     /// Calling `exit` from another coroutine logs a warning and leaves both coroutines'
-    /// scopes unchanged.
+    /// scopes unchanged. Calling `exit` on an active scope in a query handler or update
+    /// validator leaves the scope active and fails the query or rejects the update
+    /// (`ReadOnlyViolation`), while calling `exit` on a default-initialized or already-exited
+    /// scope does nothing.
     pub fn exit(s: *EventGroupScope) void {
         if (s.exited) return;
         const inst = s.instance orelse {

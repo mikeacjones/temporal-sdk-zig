@@ -10,6 +10,7 @@ const workflow = @import("../workflow.zig");
 const sa = @import("../search_attributes.zig");
 const interceptor = @import("../interceptor.zig");
 const nexus = @import("../nexus.zig");
+const testing_mod = @import("../testing.zig");
 const Instance = @import("Instance.zig");
 const Allocator = std.mem.Allocator;
 
@@ -80,7 +81,20 @@ fn expectMarkers(a: Allocator, actual: []const sdk_pb.EventGroupMarker, expected
 }
 
 const WarnRecorder = struct {
+    const Entry = struct {
+        message: []const u8,
+        fields: []const log.Field,
+
+        fn field(e: Entry, key: []const u8) ?[]const u8 {
+            for (e.fields) |f| {
+                if (std.mem.eql(u8, f.key, key)) return f.value;
+            }
+            return null;
+        }
+    };
+
     arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
     count: usize = 0,
     last_message: []const u8 = "",
 
@@ -88,11 +102,21 @@ const WarnRecorder = struct {
         return .{ .ptr = r, .vtable = &.{ .log = record } };
     }
 
-    fn record(ptr: ?*anyopaque, level: log.Level, message: []const u8, _: []const log.Field) void {
+    fn record(ptr: ?*anyopaque, level: log.Level, message: []const u8, fields: []const log.Field) void {
         const r: *WarnRecorder = @ptrCast(@alignCast(ptr.?));
         if (@backingInt(level) > @backingInt(log.Level.warn)) return;
+        const a = r.arena.allocator();
+        const msg = a.dupe(u8, message) catch return;
+        const copied = a.alloc(log.Field, fields.len) catch return;
+        for (fields, copied) |f, *dst| {
+            dst.* = .{
+                .key = a.dupe(u8, f.key) catch return,
+                .value = a.dupe(u8, f.value) catch return,
+            };
+        }
+        r.entries.append(a, .{ .message = msg, .fields = copied }) catch return;
         r.count += 1;
-        r.last_message = r.arena.allocator().dupe(u8, message) catch "";
+        r.last_message = msg;
     }
 };
 
@@ -282,11 +306,14 @@ const ValidationWf = workflow.Def("ValidationWf", struct {
         var outer = try ctx.enterEventGroup(.{ .id = "注文-42", .label = arg.text });
         defer outer.exit();
 
-        // Empty id -> error.InvalidOptions, no scope mutation.
+        // Empty id at index 0 -> error.InvalidOptions, no scope mutation.
         try testing.expectError(error.InvalidOptions, ctx.enterEventGroup(.{ .id = "" }));
-        // Invalid UTF-8 id -> error.InvalidOptions, no scope mutation.
+        // Invalid UTF-8 id at index 1 -> error.InvalidOptions, first entry must NOT be pushed.
         const bad_utf8 = [_]u8{ 0xff, 0xfe };
-        try testing.expectError(error.InvalidOptions, ctx.enterEventGroup(.{ .id = &bad_utf8 }));
+        try testing.expectError(error.InvalidOptions, ctx.enterEventGroups(&.{
+            .{ .id = "ok-before-bad-id" },
+            .{ .id = &bad_utf8 },
+        }));
         // Invalid UTF-8 label in second entry -> error.InvalidOptions, first entry must NOT be pushed.
         try testing.expectError(error.InvalidOptions, ctx.enterEventGroups(&.{
             .{ .id = "should-not-stick", .label = "ok" },
@@ -325,6 +352,14 @@ test "event group scope: validation errors and verbatim UTF-8 id with json/plain
         .{ .label = .{ .id = "注文-42", .label = "ラベル" } },
     });
     try testing.expectEqual(@as(usize, 3), recorder.count);
+    try testing.expectEqual(@as(usize, 3), recorder.entries.items.len);
+    try testing.expectEqualStrings("enterEventGroup: EventGroup.id is empty", recorder.entries.items[0].message);
+    try testing.expectEqualStrings("0", recorder.entries.items[0].field("index").?);
+    try testing.expectEqualStrings("enterEventGroup: EventGroup.id is not valid UTF-8", recorder.entries.items[1].message);
+    try testing.expectEqualStrings("1", recorder.entries.items[1].field("index").?);
+    try testing.expectEqualStrings("enterEventGroup: EventGroup.label is not valid UTF-8", recorder.entries.items[2].message);
+    try testing.expectEqualStrings("1", recorder.entries.items[2].field("index").?);
+    try testing.expectEqualStrings("bad-label", recorder.entries.items[2].field("EventGroupID").?);
 }
 
 // ---------------------------------------------------------------- read-only & sideEffect refusal
@@ -1210,5 +1245,326 @@ test "event group scope: invariant 5 - terminal commands carry empty markers" {
             }
         }
         try testing.expect(saw_cancel);
+    }
+}
+
+// ---------------------------------------------------------------- exit in read-only contexts
+
+const ExitReadOnlyChecks = struct {
+    const QExitActive = workflow.QueryDef("exit_active", fn () []const u8);
+    const QExitInert = workflow.QueryDef("exit_inert", fn () []const u8);
+    const QExitAlready = workflow.QueryDef("exit_already", fn () []const u8);
+    const UBuffered = workflow.UpdateDef("buf_upd", fn () []const u8);
+    const SigEmit = workflow.SignalDef("emit", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        active_scope: workflow.EventGroupScope = .{},
+        inert_scope: workflow.EventGroupScope = .{},
+        exited_scope: workflow.EventGroupScope = .{},
+        emit_now: bool = false,
+
+        fn queryExitActive(s: *State) []const u8 {
+            s.active_scope.exit();
+            return "unexpected";
+        }
+
+        fn queryExitInert(s: *State) []const u8 {
+            s.inert_scope.exit();
+            return "inert-ok";
+        }
+
+        fn queryExitAlready(s: *State) []const u8 {
+            s.exited_scope.exit();
+            return "already-ok";
+        }
+
+        fn validateBuffered(s: *State) void {
+            // Runs inline on the registering workflow fiber where cur == active_scope.fiber.
+            s.active_scope.exit();
+        }
+
+        fn updateBuffered(_: *State) []const u8 {
+            return "unexpected";
+        }
+
+        fn onEmit(s: *State) void {
+            s.emit_now = true;
+        }
+
+        fn shouldEmit(s: *State) bool {
+            return s.emit_now;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) anyerror!void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+
+        s.exited_scope = try ctx.enterEventGroup(.{ .id = "already-gone", .label = "Gone" });
+        s.exited_scope.exit();
+
+        s.active_scope = try ctx.enterEventGroup(.{ .id = "still-active", .label = "Still Active" });
+        defer s.active_scope.exit();
+
+        try ctx.setQueryHandler(QExitActive, s, State.queryExitActive);
+        try ctx.setQueryHandler(QExitInert, s, State.queryExitInert);
+        try ctx.setQueryHandler(QExitAlready, s, State.queryExitAlready);
+        try ctx.setSignalHandler(SigEmit, s, State.onEmit);
+
+        // `buf_upd` was delivered in the same activation before registration, so
+        // `setUpdateHandlerWithValidator` validates it inline on this fiber while `active_scope` is active.
+        try ctx.setUpdateHandlerWithValidator(UBuffered, s, State.updateBuffered, State.validateBuffered);
+        try testing.expect(!s.active_scope.exited);
+        _ = ctx.executeActivityByName(void, "AfterBufferedValidator", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+
+        try ctx.await(s, State.shouldEmit);
+        try testing.expect(!s.active_scope.exited);
+        _ = ctx.executeActivityByName(void, "AfterQueryExits", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+    }
+};
+const ExitReadOnlyChecksWf = workflow.Def("ExitReadOnlyChecks", ExitReadOnlyChecks.run);
+
+test "event group scope: exit on active scope in query and inline buffered-update validator triggers ReadOnlyViolation, inert and exited scopes succeed" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const inst = try create(testing.allocator, ExitReadOnlyChecksWf.registered, .{});
+    defer inst.destroy();
+
+    const expected = [_]ExpectedMarker{.{ .label = .{ .id = "still-active", .label = "Still Active" } }};
+
+    // Activation 1: initialize workflow and deliver buf_upd before its handler is registered so
+    // `setUpdateHandlerWithValidator` validates buf_upd inline on the registering fiber;
+    // active_scope.exit() must be refused with ReadOnlyViolation and leave the scope active.
+    var act1 = try initActivation(a, "ExitReadOnlyChecks", .{});
+    try act1.jobs.append(a, .{ .variant = .{ .do_update = .{
+        .id = "u-buf",
+        .protocol_instance_id = "p-buf",
+        .name = "buf_upd",
+        .run_validator = true,
+    } } });
+    const c1 = commandsOf(try inst.activate(&act1, a));
+    var saw_rejected = false;
+    var saw_after_validator = false;
+    for (c1) |cmd| {
+        const v = cmd.variant orelse continue;
+        switch (v) {
+            .update_response => |ur| {
+                saw_rejected = true;
+                try testing.expectEqualStrings("p-buf", ur.protocol_instance_id);
+                try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(ur.response.?.rejected).?);
+                try expectMarkers(a, cmd.event_group_markers.items, &.{});
+            },
+            .schedule_activity => |sa_cmd| {
+                saw_after_validator = true;
+                try testing.expectEqualStrings("AfterBufferedValidator", sa_cmd.activity_type);
+                try expectMarkers(a, cmd.event_group_markers.items, &expected);
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_rejected and saw_after_validator);
+
+    // Activation 2: query calling exit() on active scope fails with ReadOnlyViolation.
+    const c2 = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = .{
+        .query_id = "q-active",
+        .query_type = "exit_active",
+    } }), a));
+    try testing.expectEqual(@as(usize, 1), c2.len);
+    const qr_active = c2[0].variant.?.respond_to_query;
+    try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(qr_active.variant.?.failed).?);
+
+    // Activation 3: query calling exit() on default-initialized inert scope succeeds.
+    const c3 = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = .{
+        .query_id = "q-inert",
+        .query_type = "exit_inert",
+    } }), a));
+    try testing.expectEqual(@as(usize, 1), c3.len);
+    const qr_inert = c3[0].variant.?.respond_to_query;
+    try testing.expectEqualStrings("inert-ok", try converter.fromPayload([]const u8, a, qr_inert.variant.?.succeeded.response.?));
+
+    // Activation 4: query calling exit() on already-exited scope succeeds.
+    const c4 = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = .{
+        .query_id = "q-already",
+        .query_type = "exit_already",
+    } }), a));
+    try testing.expectEqual(@as(usize, 1), c4.len);
+    const qr_already = c4[0].variant.?.respond_to_query;
+    try testing.expectEqualStrings("already-ok", try converter.fromPayload([]const u8, a, qr_already.variant.?.succeeded.response.?));
+
+    // Activation 5: signal workflow to emit AfterQueryExits -> active_scope must still be active.
+    const c5 = commandsOf(try inst.activate(&try oneJob(a, .{ .signal_workflow = .{
+        .signal_name = "emit",
+        .originating_event_id = 55,
+    } }), a));
+    var saw_after_queries = false;
+    for (c5) |cmd| {
+        const v = cmd.variant orelse continue;
+        if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterQueryExits")) {
+            saw_after_queries = true;
+            try expectMarkers(a, cmd.event_group_markers.items, &expected);
+        }
+    }
+    try testing.expect(saw_after_queries);
+}
+
+// ---------------------------------------------------------------- replay compatibility
+
+const replay_signal_history = @embedFile("../testdata/signal_history.json");
+const replay_update_history = @embedFile("../testdata/update_history.json");
+
+const ReplayFixtures = struct {
+    const Approve = workflow.SignalDef("approve", fn (approver: []const u8) void);
+
+    const Approvals = struct {
+        ctx: *workflow.Context,
+        greetings: std.ArrayList([]const u8) = .empty,
+        received: usize = 0,
+
+        fn approve(s: *Approvals, approver: []const u8) anyerror!void {
+            var step = try s.ctx.enterEventGroups(&.{
+                .{ .id = "approval-handler", .label = "Approve" },
+                .{ .id = approver },
+            });
+            defer step.exit();
+            s.received += 1;
+            const greeting = try s.ctx.executeActivityByName([]const u8, "Greet", .{ .start_to_close_timeout = .fromSeconds(10) }, .{approver}).get();
+            try s.greetings.append(s.ctx.allocator(), greeting);
+        }
+
+        fn approveWithoutActivity(s: *Approvals, approver: []const u8) anyerror!void {
+            var step = try s.ctx.enterEventGroup(.{ .id = "approval-handler", .label = "Approve" });
+            defer step.exit();
+            s.received += 1;
+            try s.greetings.append(s.ctx.allocator(), approver);
+        }
+
+        fn enough(s: *Approvals) bool {
+            return s.received >= 2;
+        }
+    };
+
+    fn collect(ctx: *workflow.Context, comptime handler: anytype) anyerror![]const u8 {
+        var main_group = try ctx.enterEventGroup(.{ .id = "collect-main", .label = "Collect Approvals" });
+        defer main_group.exit();
+        const s = try ctx.allocator().create(Approvals);
+        s.* = .{ .ctx = ctx };
+        try ctx.io().sleep(.fromSeconds(2), .awake);
+        try ctx.setSignalHandler(Approve, s, handler);
+        try ctx.await(s, Approvals.enough);
+        try ctx.await(ctx, workflow.Context.allHandlersFinished);
+        return std.mem.join(ctx.allocator(), " ", s.greetings.items);
+    }
+
+    fn collectApprovals(ctx: *workflow.Context) anyerror![]const u8 {
+        return collect(ctx, Approvals.approve);
+    }
+    const CollectApprovals = workflow.Def("CollectApprovals", collectApprovals);
+
+    fn collectApprovalsChanged(ctx: *workflow.Context) anyerror![]const u8 {
+        return collect(ctx, Approvals.approveWithoutActivity);
+    }
+    const CollectApprovalsChanged = workflow.Def("CollectApprovals", collectApprovalsChanged);
+
+    const Set = workflow.UpdateDef("set", fn (value: i64) i64);
+    const Greet = workflow.UpdateDef("greet", fn (name: []const u8) []const u8);
+    const Done = workflow.SignalDef("done", fn () void);
+
+    const UpdateState = struct {
+        ctx: *workflow.Context,
+        value: i64 = 0,
+        greetings: std.ArrayList([]const u8) = .empty,
+        done: bool = false,
+
+        fn set(s: *UpdateState, value: i64) workflow.EnterEventGroupError!i64 {
+            var g = try s.ctx.enterEventGroup(.{ .id = "update-set", .label = "Set Value" });
+            defer g.exit();
+            defer s.value = value;
+            return s.value;
+        }
+
+        fn positive(_: *UpdateState, value: i64) error{NotPositive}!void {
+            if (value <= 0) return error.NotPositive;
+        }
+
+        fn greet(s: *UpdateState, name: []const u8) anyerror![]const u8 {
+            var g = try s.ctx.enterEventGroups(&.{
+                .{ .id = "update-greet", .label = "Greet Update" },
+                .{ .id = name },
+            });
+            defer g.exit();
+            const greeting = try s.ctx.executeActivityByName([]const u8, "Greet", .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
+            try s.greetings.append(s.ctx.allocator(), greeting);
+            return greeting;
+        }
+
+        fn greetWithoutActivity(s: *UpdateState, name: []const u8) anyerror![]const u8 {
+            var g = try s.ctx.enterEventGroup(.{ .id = "update-greet", .label = "Greet Update" });
+            defer g.exit();
+            try s.greetings.append(s.ctx.allocator(), name);
+            return name;
+        }
+
+        fn finish(s: *UpdateState) workflow.EnterEventGroupError!void {
+            var g = try s.ctx.enterEventGroup(.{ .id = "signal-done" });
+            defer g.exit();
+            s.done = true;
+        }
+
+        fn finished(s: *UpdateState) bool {
+            return s.done;
+        }
+    };
+
+    fn handleUpdatesImpl(ctx: *workflow.Context, comptime greet_fn: anytype) anyerror![]const u8 {
+        var main_group = try ctx.enterEventGroups(&.{
+            .{ .id = "updates-main", .label = "Handle Updates" },
+        });
+        defer main_group.exit();
+        const s = try ctx.allocator().create(UpdateState);
+        s.* = .{ .ctx = ctx };
+        try ctx.setUpdateHandlerWithValidator(Set, s, UpdateState.set, UpdateState.positive);
+        try ctx.setUpdateHandler(Greet, s, greet_fn);
+        try ctx.setSignalHandler(Done, s, UpdateState.finish);
+        try ctx.await(s, UpdateState.finished);
+        try ctx.await(ctx, workflow.Context.allHandlersFinished);
+        return ctx.allocator().print("{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
+    }
+
+    fn handleUpdates(ctx: *workflow.Context) anyerror![]const u8 {
+        return handleUpdatesImpl(ctx, UpdateState.greet);
+    }
+    const HandleUpdates = workflow.Def("HandleUpdates", handleUpdates);
+
+    fn handleUpdatesChanged(ctx: *workflow.Context) anyerror![]const u8 {
+        return handleUpdatesImpl(ctx, UpdateState.greetWithoutActivity);
+    }
+    const HandleUpdatesChanged = workflow.Def("HandleUpdates", handleUpdatesChanged);
+};
+
+test "event group scope: WorkflowReplayer replays pre-existing signal and update histories with scopes and catches nondeterminism" {
+    {
+        var ok: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
+        defer ok.deinit();
+        try ok.registerWorkflow(ReplayFixtures.CollectApprovals);
+        try ok.replayHistoryJson(replay_signal_history);
+
+        var changed: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
+        defer changed.deinit();
+        try changed.registerWorkflow(ReplayFixtures.CollectApprovalsChanged);
+        try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(replay_signal_history));
+    }
+    {
+        var ok: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
+        defer ok.deinit();
+        try ok.registerWorkflow(ReplayFixtures.HandleUpdates);
+        try ok.replayHistoryJson(replay_update_history);
+
+        var changed: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
+        defer changed.deinit();
+        try changed.registerWorkflow(ReplayFixtures.HandleUpdatesChanged);
+        try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(replay_update_history));
     }
 }
