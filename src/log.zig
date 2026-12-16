@@ -113,6 +113,9 @@ pub const max_context_fields = 32;
 /// rest is cut.
 pub const max_print_len = 2048;
 
+/// Structured logger handed to workflow and activity code (`ctx.logger()`). Drops messages
+/// while `replaying` is true; attach context fields with `with` and emit records with `debug`,
+/// `info`, `warn`, `err`, `log`, or `print`.
 pub const Logger = struct {
     sink: Sink = .std_log,
     /// Fields added to every message, after the call's own.

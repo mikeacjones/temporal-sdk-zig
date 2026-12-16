@@ -35,6 +35,8 @@ pub const Failure = proto.temporal.api.failure.v1.Failure;
 /// The source recorded on failures this SDK creates.
 pub const source = "ZigSDK";
 
+/// Application-defined failure passed to `ctx.fail`, `Client.failActivity`, and
+/// `interceptor.rejectActivity`.
 pub const Application = struct {
     message: []const u8,
     /// Matched by retry policies' non-retryable types and by callers. Empty for none.

@@ -2918,6 +2918,7 @@ pub const Registered = struct {
     init_run: ?*const fn (ctx: *Context) anyerror!*anyopaque = null,
 };
 
+/// How a workflow run chooses its Worker Deployment version across workflow tasks.
 pub const VersioningBehavior = enum(i32) {
     /// The worker's `default_versioning_behavior` applies. A versioned worker without one
     /// refuses to run a workflow with this behavior.
