@@ -4293,10 +4293,9 @@ pub const Client = struct {
         try payload_pass.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.pipeline(), arena, c.io, base);
         // Decoding copied the list, keeping its length and order; the events decoded alone go
         // back into the copy, keeping the markers decoded under `base`.
-        for (own.items) |o| {
-            var restored = o.event;
-            restored.event_group_markers = response.history.?.events.items[o.index].event_group_markers;
-            response.history.?.events.items[o.index] = restored;
+        for (own.items) |*o| {
+            o.event.event_group_markers = response.history.?.events.items[o.index].event_group_markers;
+            response.history.?.events.items[o.index] = o.event;
         }
     }
 
