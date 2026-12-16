@@ -25,7 +25,7 @@
 //!   `<file> task-started-past-end <k>` for each workflow task started event k (sets its ID
 //!   to the last event's ID + 1). Nothing is random: the set depends only on the files.
 //!
-//! Each case gets a fresh `std.heap.DebugAllocator`, a `WorkflowReplayer` on it with the
+//! Each case gets a fresh `std.heap.SafeAllocator`, a `WorkflowReplayer` on it with the
 //! workflows of the three test histories registered, and one `replayHistories` call with
 //! the case's history (as workflow ID <name>) and then the file unmodified (as
 //! `unmodified`). A generated case passes when that call, the replayer's teardown included,
