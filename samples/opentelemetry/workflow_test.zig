@@ -68,6 +68,6 @@ test "the stdout exporter appends to a stdout that already holds the program's l
     const contents = try tmp.dir.readFileAlloc(testing.io, "out.log", testing.allocator, .limited(1024 * 1024));
     defer testing.allocator.free(contents);
     try testing.expectStringStartsWith(contents, before);
-    try testing.expect(std.mem.indexOf(u8, contents, "\"name\":\"exported-span\"") != null);
+    try testing.expect(std.mem.find(u8, contents, "\"name\":\"exported-span\"") != null);
     try testing.expectStringEndsWith(contents, after);
 }

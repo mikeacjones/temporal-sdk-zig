@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
 
     // 3. Ask for an eager start, 4. on the same client the worker uses.
     var run = client.executeWorkflow(helloworld.HelloWorld, .{
-        .id = try std.fmt.allocPrint(arena, "eager_wf{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("eager_wf{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = task_queue,
         .enable_eager_start = true,
     }, .{"Temporal"}) catch |err| {

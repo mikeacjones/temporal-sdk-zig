@@ -78,7 +78,7 @@ fn signalName(event: HistoryEvent) []const u8 {
 /// Whether the signal's argument contains `text`.
 fn signalCarries(event: HistoryEvent, text: []const u8) bool {
     const input = event.attributes.?.workflow_execution_signaled_event_attributes.input orelse return false;
-    return input.payloads.items.len == 1 and std.mem.indexOf(u8, input.payloads.items[0].data, text) != null;
+    return input.payloads.items.len == 1 and std.mem.find(u8, input.payloads.items[0].data, text) != null;
 }
 
 test "the caller remote workflow attaches approval context, starts, messages and approves two greeting workflows" {

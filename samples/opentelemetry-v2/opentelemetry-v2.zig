@@ -29,7 +29,7 @@ const trace = otel.api.trace;
 pub const setup = @import("opentelemetry").setup;
 
 fn greeting(a: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(a, "Hello, {s}!", .{name});
+    return a.print("Hello, {s}!", .{name});
 }
 
 pub const automatic_instrumentation = struct {

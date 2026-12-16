@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(safe_message_handler.ClusterManagerWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "ClusterManagerWorkflow-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("ClusterManagerWorkflow-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "safe-message-handlers-task-queue",
     }, .{.{ .test_continue_as_new = true }}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     var assignments: [6]safe_message_handler.ClusterManagerAssignNodesToJobInput = undefined;
     var deletions: [6]safe_message_handler.ClusterManagerDeleteJobInput = undefined;
     for (&assignments, &deletions, 0..) |*assign, *delete, i| {
-        const job_name = try std.fmt.allocPrint(arena, "task-{d}", .{i});
+        const job_name = try arena.print("task-{d}", .{i});
         assign.* = .{ .total_num_nodes = 2, .job_name = job_name };
         delete.* = .{ .job_name = job_name };
     }

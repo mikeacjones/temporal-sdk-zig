@@ -38,7 +38,7 @@ test "the hello caller workflow returns the greeting of the two-argument workflo
 }
 
 fn fakeHelloHandlerWorkflow(ctx: *temporal.workflow.Context, name: []const u8, language: service.Language) !service.HelloOutput {
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "fake:{t}:{s}", .{ language, name }) };
+    return .{ .message = try ctx.allocator().print("fake:{t}:{s}", .{ language, name }) };
 }
 
 test "the say-hello operation passes the input's name and language as the workflow's two arguments" {

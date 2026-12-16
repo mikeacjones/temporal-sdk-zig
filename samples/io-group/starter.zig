@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(io_group.IoGroup, .{
-        .id = try std.fmt.allocPrint(arena, "io-group-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("io-group-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "io-group",
     }, .{5}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

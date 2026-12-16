@@ -23,18 +23,18 @@ test "the codec server encodes and decodes for its namespaces only" {
     defer listener.deinit(io);
     var serving = try io.concurrent(server.CodecServer.serve, .{ &codec_service, &listener });
     defer serving.cancel(io) catch {};
-    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    const base = try a.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
 
     var http: std.http.Client = .{ .allocator = testing.allocator, .io = io };
     defer http.deinit();
 
     const original = try converter.toPayloads(a, .{ @as([]const u8, "Plain text input"), @as(i64, 3) });
     // The namespace in the path.
-    const encoded = try server.postPayloads(&http, a, try std.fmt.allocPrint(a, "{s}/default/encode", .{base}), "", original.items);
+    const encoded = try server.postPayloads(&http, a, try a.print("{s}/default/encode", .{base}), "", original.items);
     try testing.expectEqual(@as(usize, 2), encoded.len);
     try testing.expectEqualStrings("binary/snappy", converter.encodingOf(encoded[0]).?);
     // The namespace in the X-Namespace header.
-    const decoded = try server.postPayloads(&http, a, try std.fmt.allocPrint(a, "{s}/decode", .{base}), "default", encoded);
+    const decoded = try server.postPayloads(&http, a, try a.print("{s}/decode", .{base}), "default", encoded);
     const values = try converter.fromPayloads(struct { []const u8, i64 }, a, decoded);
     try testing.expectEqualStrings("Plain text input", values[0]);
     try testing.expectEqual(@as(i64, 3), values[1]);
@@ -52,15 +52,15 @@ test "the codec server encodes and decodes for its namespaces only" {
         }
     };
     const empty = "{\"payloads\":[]}";
-    try testing.expectEqual(.not_found, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/other/decode", .{base}), .POST, "", empty));
-    try testing.expectEqual(.not_found, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/decode", .{base}), .POST, "other", empty));
-    try testing.expectEqual(.not_found, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/decode", .{base}), .POST, "", empty));
-    try testing.expectEqual(.not_found, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/default/other", .{base}), .POST, "", empty));
-    try testing.expectEqual(.ok, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/decode", .{base}), .OPTIONS, "", null));
+    try testing.expectEqual(.not_found, try Status.of(&http, try a.print("{s}/other/decode", .{base}), .POST, "", empty));
+    try testing.expectEqual(.not_found, try Status.of(&http, try a.print("{s}/decode", .{base}), .POST, "other", empty));
+    try testing.expectEqual(.not_found, try Status.of(&http, try a.print("{s}/decode", .{base}), .POST, "", empty));
+    try testing.expectEqual(.not_found, try Status.of(&http, try a.print("{s}/default/other", .{base}), .POST, "", empty));
+    try testing.expectEqual(.ok, try Status.of(&http, try a.print("{s}/decode", .{base}), .OPTIONS, "", null));
     // Not a Snappy block.
     const corrupt = "{\"payloads\":[{\"metadata\":{\"encoding\":\"YmluYXJ5L3NuYXBweQ==\"},\"data\":\"bm90IHNuYXBweQ==\"}]}";
-    try testing.expectEqual(.bad_request, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/default/decode", .{base}), .POST, "", corrupt));
-    try testing.expectEqual(.bad_request, try Status.of(&http, try std.fmt.allocPrint(a, "{s}/default/decode", .{base}), .POST, "", "[1, 2"));
+    try testing.expectEqual(.bad_request, try Status.of(&http, try a.print("{s}/default/decode", .{base}), .POST, "", corrupt));
+    try testing.expectEqual(.bad_request, try Status.of(&http, try a.print("{s}/default/decode", .{base}), .POST, "", "[1, 2"));
 }
 
 test "the codec server answers preflight requests with CORS headers" {

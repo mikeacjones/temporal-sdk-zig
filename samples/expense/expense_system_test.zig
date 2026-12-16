@@ -165,13 +165,13 @@ test "the expense system serves its handlers over HTTP" {
         }
     };
 
-    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{port});
-    try testing.expectEqualStrings("SUCCEED", try Fetch.body(&http, arena, try std.fmt.allocPrint(arena, "{s}/create?is_api_call=true&id=x", .{base}), null));
-    try testing.expectEqualStrings("SUCCEED", try Fetch.body(&http, arena, try std.fmt.allocPrint(arena, "{s}/registerCallback?id=x", .{base}), "task_token=abc%20def"));
+    const base = try arena.print("http://127.0.0.1:{d}", .{port});
+    try testing.expectEqualStrings("SUCCEED", try Fetch.body(&http, arena, try arena.print("{s}/create?is_api_call=true&id=x", .{base}), null));
+    try testing.expectEqualStrings("SUCCEED", try Fetch.body(&http, arena, try arena.print("{s}/registerCallback?id=x", .{base}), "task_token=abc%20def"));
     try system.waitForCallback("x");
     try testing.expectEqualStrings("abc def", system.tokens.get("x").?);
-    try testing.expectEqualStrings("CREATED", try Fetch.body(&http, arena, try std.fmt.allocPrint(arena, "{s}/status?id=x", .{base}), null));
-    const page = try Fetch.body(&http, arena, try std.fmt.allocPrint(arena, "{s}/list", .{base}), null);
+    try testing.expectEqualStrings("CREATED", try Fetch.body(&http, arena, try arena.print("{s}/status?id=x", .{base}), null));
+    const page = try Fetch.body(&http, arena, try arena.print("{s}/list", .{base}), null);
     try testing.expect(std.mem.find(u8, page, "<td>x</td><td>CREATED</td>") != null);
 }
 

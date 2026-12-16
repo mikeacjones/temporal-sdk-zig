@@ -98,14 +98,14 @@ test "an invalid amount rejects the update and the workflow cancels the transact
     defer handle.deinit();
     try testing.expectError(error.UpdateFailed, handle.get(a));
     const update_cause = temporal.failure.rootCause(handle.failure().?);
-    try testing.expect(std.mem.indexOf(u8, update_cause.message, "invalid Amount") != null);
+    try testing.expect(std.mem.find(u8, update_cause.message, "invalid Amount") != null);
     try testing.expectEqualStrings("InvalidAmount", temporal.failure.applicationType(update_cause.*).?);
 
     var run = try env.client.getWorkflow(early_return.Transaction, handle.workflow_id, handle.run_id);
     defer run.deinit();
     var failure: ?temporal.Failure = null;
     try testing.expectError(error.WorkflowFailed, env.getResult(early_return.Workflow, &run, a, &failure));
-    try testing.expect(std.mem.indexOf(u8, temporal.failure.rootCause(&failure.?).message, "invalid Amount") != null);
+    try testing.expect(std.mem.find(u8, temporal.failure.rootCause(&failure.?).message, "invalid Amount") != null);
 }
 
 test "an invalid amount rejects the update and the workflow fails when cancelling fails" {
@@ -118,7 +118,7 @@ test "an invalid amount rejects the update and the workflow fails when cancellin
     var handle = try updateWithStart(env, invalid);
     defer handle.deinit();
     try testing.expectError(error.UpdateFailed, handle.get(a));
-    try testing.expect(std.mem.indexOf(u8, temporal.failure.rootCause(handle.failure().?).message, "invalid Amount") != null);
+    try testing.expect(std.mem.find(u8, temporal.failure.rootCause(handle.failure().?).message, "invalid Amount") != null);
 
     var run = try env.client.getWorkflow(early_return.Transaction, handle.workflow_id, handle.run_id);
     defer run.deinit();

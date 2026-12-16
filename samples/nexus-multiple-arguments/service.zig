@@ -32,5 +32,5 @@ pub const HelloService = nexus.ServiceDef("my-hello-service", .{SayHello});
 pub fn helloWorkflowId(arena: std.mem.Allocator, input: HelloInput) error{OutOfMemory}![]const u8 {
     const name = try std.ascii.allocLowerString(arena, std.mem.trim(u8, input.name, &std.ascii.whitespace));
     std.mem.replaceScalar(u8, name, ' ', '-');
-    return std.fmt.allocPrint(arena, "hello-{t}-{s}", .{ input.language, name });
+    return arena.print("hello-{t}-{s}", .{ input.language, name });
 }

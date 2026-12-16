@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Send the email if processing takes longer than 3 seconds.
     var run = client.executeWorkflow(timer.Timer, .{
-        .id = try std.fmt.allocPrint(arena, "timer-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("timer-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "timer",
     }, .{3000}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

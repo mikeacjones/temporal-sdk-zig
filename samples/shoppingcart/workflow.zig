@@ -60,7 +60,7 @@ const Cart = struct {
             if (item_id.len > 0) c.ctx.logger().warn("item_id is not needed for the \"list\" action", .{ .item_id = item_id });
         } else {
             return c.ctx.fail(.{
-                .message = try std.fmt.allocPrint(c.ctx.allocator(), "unsupported action type: {s}", .{action_type}),
+                .message = try c.ctx.allocator().print("unsupported action type: {s}", .{action_type}),
                 .type = "UnsupportedActionType",
             });
         }

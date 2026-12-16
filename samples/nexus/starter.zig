@@ -40,7 +40,7 @@ const Execution = struct { id: []const u8, run_id: []const u8 };
 /// Executes `Workflow` on the caller task queue, waits for its result, and logs it.
 fn runWorkflow(comptime Workflow: type, client: *Client, arena: std.mem.Allocator, io: std.Io, args: Workflow.Args) !Execution {
     var run = client.executeWorkflow(Workflow, .{
-        .id = try std.fmt.allocPrint(arena, "nexus_hello_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("nexus_hello_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = caller.task_queue,
     }, args) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

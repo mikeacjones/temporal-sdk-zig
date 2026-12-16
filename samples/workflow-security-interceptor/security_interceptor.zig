@@ -57,11 +57,11 @@ const WorkflowOutbound = struct {
         const validation = ctx.executeActivity(ValidateChildWorkflowTypeActivity, .{ .start_to_close_timeout = .fromSeconds(10) }, .{input.workflow_type});
         const allowed = validation.get() catch |err| {
             const cause = if (validation.failure()) |f| temporal.failure.rootCause(f).message else @errorName(err);
-            const message = std.fmt.allocPrint(ctx.allocator(), "Validating child workflow type \"{s}\" failed: {s}", .{ input.workflow_type, cause }) catch "Validating a child workflow type failed";
+            const message = ctx.allocator().print("Validating child workflow type \"{s}\" failed: {s}", .{ input.workflow_type, cause }) catch "Validating a child workflow type failed";
             return interceptor.rejectChildWorkflow(ctx, input.workflow_type, .{ .message = message, .type = "validation-failed" });
         };
         if (!allowed) {
-            const message = std.fmt.allocPrint(ctx.allocator(), "Child workflow type \"{s}\" not allowed", .{input.workflow_type}) catch "Child workflow type not allowed";
+            const message = ctx.allocator().print("Child workflow type \"{s}\" not allowed", .{input.workflow_type}) catch "Child workflow type not allowed";
             return interceptor.rejectChildWorkflow(ctx, input.workflow_type, .{ .message = message, .type = "not-allowed" });
         }
         return next.executeChildWorkflow(input);

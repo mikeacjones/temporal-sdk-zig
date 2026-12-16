@@ -58,7 +58,7 @@ test "the codec server decodes compressed payloads over HTTP" {
     var compressed: converter.Payloads = .{};
     try compressed.payloads.appendSlice(a, try codecs[0].encode(a, testing.io, &.{try converter.toPayload(a, @as([]const u8, "Testing"))}));
     const body = try compressed.jsonEncode(.{}, .{ .emit_oneof_field_name = false }, a);
-    const request = try std.fmt.allocPrint(a, "POST /decode HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n{s}", .{ body.len, body });
+    const request = try a.print("POST /decode HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n{s}", .{ body.len, body });
 
     var in: std.Io.Reader = .fixed(request);
     var out: std.Io.Writer.Allocating = .init(a);
@@ -69,6 +69,6 @@ test "the codec server decodes compressed payloads over HTTP" {
     const response = out.written();
     try testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
     // Base64 of the encoding "json/plain" and of the data "\"Testing\"".
-    try testing.expect(std.mem.indexOf(u8, response, "anNvbi9wbGFpbg==") != null);
-    try testing.expect(std.mem.indexOf(u8, response, "IlRlc3Rpbmci") != null);
+    try testing.expect(std.mem.find(u8, response, "anNvbi9wbGFpbg==") != null);
+    try testing.expect(std.mem.find(u8, response, "IlRlc3Rpbmci") != null);
 }

@@ -194,7 +194,7 @@ fn clusterManagerWorkflow(ctx: *workflow.Context, input: ClusterManagerInput) !C
         .test_continue_as_new = input.test_continue_as_new,
     };
     if (input.state == null) {
-        for (0..node_count) |i| try cm.state.nodes.map.put(a, try std.fmt.allocPrint(a, "{d}", .{i}), unassigned);
+        for (0..node_count) |i| try cm.state.nodes.map.put(a, try a.print("{d}", .{i}), unassigned);
     }
     // Every walk over the nodes goes in node-name order, the same on every replay.
     cm.state.nodes.map.sort(ByNodeName{ .names = cm.state.nodes.map.keys() });

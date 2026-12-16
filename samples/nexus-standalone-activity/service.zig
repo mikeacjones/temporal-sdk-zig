@@ -22,5 +22,5 @@ pub const GreetingService = nexus.ServiceDef("NexusGreetingService", .{Greet});
 /// (`error.ActivityExecutionAlreadyStarted`, a non-retryable handler error), because the
 /// handler sets no ID conflict policy. Allocated from `arena`.
 pub fn greetingActivityId(arena: std.mem.Allocator, input: GreetingInput) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "greeting-{s}", .{input.name});
+    return arena.print("greeting-{s}", .{input.name});
 }

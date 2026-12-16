@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     // This workflow ID can be user business logic identifier as well.
     var run = client.executeWorkflowByName(void, "SampleGreetingsWorkflow", .{
-        .id = try std.fmt.allocPrint(arena, "dynamic_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("dynamic_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "dynamic",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

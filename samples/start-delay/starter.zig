@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
 
     const started = std.Io.Timestamp.now(io, .real);
     var run = client.executeWorkflow(helloworld.HelloWorld, .{
-        .id = try std.fmt.allocPrint(arena, "start-delay-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("start-delay-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "start-delay",
         .start_delay = .fromSeconds(delay_seconds),
     }, .{"from a delayed workflow"}) catch |err| {

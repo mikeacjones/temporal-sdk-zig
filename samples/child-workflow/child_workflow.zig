@@ -1,12 +1,11 @@
 //! Child workflow: a parent workflow starts a child workflow, waits for it to complete, and
 //! returns the child's result.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 
 fn sampleChildWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-    const greeting = try std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    const greeting = try ctx.allocator().print("Hello {s}!", .{name});
     ctx.logger().info("Child workflow execution.", .{ .greeting = greeting });
     return greeting;
 }
@@ -20,7 +19,7 @@ fn sampleParentWorkflow(ctx: *workflow.Context) ![]const u8 {
 
     // The child's ID is derived from the parent's so that concurrent and repeated parents
     // don't collide on one child ID.
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+    const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
 
     const child = ctx.executeChildWorkflow(SampleChildWorkflow, .{ .id = child_id }, .{"World"});
     const result = child.get() catch |err| {

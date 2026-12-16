@@ -2,7 +2,6 @@
 //! time, rather than through their definitions. The starter likewise starts the workflow by its
 //! type name without importing this file.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;
@@ -18,7 +17,7 @@ fn getGreeting(ctx: *activity.Context) ![]const u8 {
 }
 
 fn sayGreeting(ctx: *activity.Context, greeting: []const u8, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Greeting: {s} {s}!\n", .{ greeting, name });
+    return ctx.allocator().print("Greeting: {s} {s}!\n", .{ greeting, name });
 }
 
 // The worker registers the activities under these names; the workflow refers to them only by

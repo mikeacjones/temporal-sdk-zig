@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     // deployment would use the host name or address.
     var activities: recovery_workflow.Activities = .{
         .cache = &cache,
-        .host_id = try std.fmt.allocPrint(arena, "recovery_{s}", .{try temporal.client.uuid(arena, io)}),
+        .host_id = try arena.print("recovery_{s}", .{try temporal.client.uuid(arena, io)}),
     };
     try w.registerActivitiesWith(&activities, .{ recovery_workflow.ListOpenExecutions, recovery_workflow.RecoverExecutions });
 

@@ -13,7 +13,7 @@ pub const BlobStore = struct {
     /// Returns some content for `file_id`, allocated from `arena`.
     pub fn downloadFile(b: *BlobStore, arena: std.mem.Allocator, file_id: []const u8) error{OutOfMemory}![]const u8 {
         _ = b;
-        return std.fmt.allocPrint(arena, "dummy content for fileID:{s}", .{file_id});
+        return arena.print("dummy content for fileID:{s}", .{file_id});
     }
 
     /// Reads the file at `path` and takes five seconds to "upload" it, heartbeating each
@@ -107,7 +107,7 @@ fn slowWork(ctx: *activity.Context) !void {
 fn saveToTmpFile(ctx: *activity.Context, data: []const u8) ![]const u8 {
     const a = ctx.allocator();
     const io = ctx.io();
-    const path = try std.fmt.allocPrint(a, "/tmp/temporal_sample{s}", .{try temporal.client.uuid(a, io)});
+    const path = try a.print("/tmp/temporal_sample{s}", .{try temporal.client.uuid(a, io)});
     // Exclusive, so a file this activity didn't create is never written or removed.
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
     file.writeStreamingAll(io, data) catch |err| {

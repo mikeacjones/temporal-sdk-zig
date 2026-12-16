@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(sleep_for_days.SleepForDaysWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "sleep-for-days-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("sleep-for-days-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "sleep-for-days",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(choice.ExclusiveChoice, .{
-        .id = try std.fmt.allocPrint(arena, "choice-exclusive-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("choice-exclusive-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "choice-exclusive",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
