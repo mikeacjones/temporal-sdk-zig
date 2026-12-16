@@ -350,9 +350,9 @@ test "event group scope: validation errors and verbatim UTF-8 id with json/plain
     try testing.expectEqual(@as(usize, 3), recorder.entries.items.len);
     try testing.expectEqualStrings("enterEventGroup: EventGroup.id is empty", recorder.entries.items[0].message);
     try testing.expectEqualStrings("0", recorder.entries.items[0].field("index").?);
-    try testing.expectEqualStrings("enterEventGroup: EventGroup.id is not valid UTF-8", recorder.entries.items[1].message);
+    try testing.expectEqualStrings("enterEventGroups: EventGroup.id is not valid UTF-8", recorder.entries.items[1].message);
     try testing.expectEqualStrings("1", recorder.entries.items[1].field("index").?);
-    try testing.expectEqualStrings("enterEventGroup: EventGroup.label is not valid UTF-8", recorder.entries.items[2].message);
+    try testing.expectEqualStrings("enterEventGroups: EventGroup.label is not valid UTF-8", recorder.entries.items[2].message);
     try testing.expectEqualStrings("1", recorder.entries.items[2].field("index").?);
     try testing.expectEqualStrings("bad-label", recorder.entries.items[2].field("EventGroupID").?);
 }
@@ -475,7 +475,10 @@ test "event group scope: read-only refusal in query, update validator, sideEffec
     // Activation 1: starts sideEffect local activity under "outer-se" (exit inside seFunc warned and left scope active).
     const c1 = commandsOf(try inst.activate(&try initActivation(a, "ReadOnlyChecks", .{}), a));
     try testing.expectEqual(@as(usize, 4), recorder.entries.items.len);
+    try testing.expectEqualStrings("enterEventGroup: called outside a workflow coroutine", recorder.entries.items[0].message);
+    try testing.expectEqualStrings("enterEventGroups: called outside a workflow coroutine", recorder.entries.items[1].message);
     try testing.expect(std.mem.find(u8, recorder.entries.items[2].message, "EventGroupScope.exit: called inside a sideEffect") != null);
+    try testing.expectEqualStrings("enterEventGroup: called inside a sideEffect or mutableSideEffect callback", recorder.entries.items[3].message);
     try testing.expectEqual(@as(usize, 1), c1.len);
     const se_seq = c1[0].variant.?.schedule_local_activity.seq;
     try expectMarkers(a, c1[0].event_group_markers.items, &.{
@@ -516,6 +519,8 @@ test "event group scope: read-only refusal in query, update validator, sideEffec
     try testing.expectEqual(@as(usize, 1), c4.len);
     const qr = c4[0].variant.?.respond_to_query;
     try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(qr.variant.?.failed).?);
+    try testing.expect(std.mem.find(u8, qr.variant.?.failed.message, "enterEventGroup") != null);
+    try testing.expect(std.mem.find(u8, qr.variant.?.failed.message, "enterEventGroups") == null);
     try expectMarkers(a, c4[0].event_group_markers.items, &.{});
 
     // Activation 5: update validator calling enterEventGroups(&.{}) rejects with ReadOnlyViolation.
@@ -528,6 +533,7 @@ test "event group scope: read-only refusal in query, update validator, sideEffec
     try testing.expectEqual(@as(usize, 1), c5.len);
     const ur = c5[0].variant.?.update_response;
     try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(ur.response.?.rejected).?);
+    try testing.expect(std.mem.find(u8, ur.response.?.rejected.message, "enterEventGroups") != null);
     try expectMarkers(a, c5[0].event_group_markers.items, &.{});
 }
 
