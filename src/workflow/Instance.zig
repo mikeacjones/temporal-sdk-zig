@@ -280,6 +280,11 @@ held_handlers: std.ArrayList(*HandlerRun) = .empty,
 continue_as_new: ?cmd_pb.ContinueAsNewWorkflowExecution = null,
 /// The header fields of `continue_as_new` the worker's codecs encode, sorted. Arena memory.
 continue_as_new_codec_fields: []const []const u8 = &.{},
+/// The event-group markers active when `recordContinueAsNew` ran (captured before `defer`
+/// blocks unwind). Arena memory.
+continue_as_new_event_groups: []const sdk_pb.EventGroupMarker = &.{},
+/// Next scope ID assigned by `enterEventGroups`; 0 is reserved for implicit handler roots.
+next_event_group_scope_id: u64 = 1,
 /// From the latest activation that wasn't query-only.
 history_length: u32 = 0,
 history_size_bytes: u64 = 0,
@@ -370,7 +375,13 @@ pub const SignalDecode = *const fn (out: Allocator, conv: *const converter.Conte
 
 /// A delivered signal, copied into the arena so it outlives its activation. `arrival` orders
 /// signals by delivery.
-const Signal = struct { name: []const u8, args: []const converter.Payload, header: converter.Header, arrival: u64 };
+const Signal = struct {
+    name: []const u8,
+    args: []const converter.Payload,
+    header: converter.Header,
+    arrival: u64,
+    originating_event_id: i64 = 0,
+};
 
 /// The untyped part of `workflow.SignalChannel`: the signals its handler took, with their
 /// decoded arguments, until a receive reads them. Arena memory, created by
@@ -657,6 +668,9 @@ pub const ActivityState = struct {
         user_metadata: ?sdk_pb.UserMetadata = null,
         /// The header fields the worker's codecs encode in every attempt's command, sorted.
         codec_fields: []const []const u8 = &.{},
+        /// The event-group markers active when the local activity was scheduled, re-attached to
+        /// the initial attempt, any backoff timer, and every retried attempt.
+        event_group_markers: []const sdk_pb.EventGroupMarker = &.{},
     };
 
     pub const Outcome = union(enum) {
@@ -691,6 +705,9 @@ pub const ChildState = struct {
     /// child's workflow ID and type, and the run's propagated values. The run's own for a
     /// child an interceptor refused.
     context: converter.Context = .{},
+    /// The event-group markers active when StartChildWorkflowExecution was emitted, re-attached
+    /// to RequestCancelExternalWorkflowExecution under `wait_cancellation_requested`.
+    start_event_groups: []const sdk_pb.EventGroupMarker = &.{},
 
     pub const Outcome = ActivityState.Outcome;
 
@@ -1472,6 +1489,201 @@ pub fn endSideEffect(inst: *Instance, previous: ?SideEffectMarker) void {
     inst.side_effect = previous;
 }
 
+// ---------------------------------------------------------------- event-group scopes
+
+/// One immutable frame on a coroutine's event-group scope stack. Arena memory.
+pub const EventGroupNode = struct {
+    scope_id: u64,
+    parent: ?*const EventGroupNode,
+    added: []const sdk_pb.EventGroupMarker,
+    effective: []const sdk_pb.EventGroupMarker,
+};
+
+fn currentEventGroupNode(inst: *const Instance) ?*const EventGroupNode {
+    const ptr = inst.wio.currentEventGroups() orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn currentEventGroupMarkers(inst: *const Instance) []const sdk_pb.EventGroupMarker {
+    const node = inst.currentEventGroupNode() orelse return &.{};
+    return node.effective;
+}
+
+fn eventGroupMarkerList(a: Allocator, markers: []const sdk_pb.EventGroupMarker) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
+    if (markers.len == 0) return .empty;
+    var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, markers.len);
+    for (markers) |m| list.appendAssumeCapacity(try m.dupe(a));
+    return list;
+}
+
+fn eventGroupMarkerKeyEql(a: sdk_pb.EventGroupMarker, b: sdk_pb.EventGroupMarker) bool {
+    const va = a.variant orelse return false;
+    const vb = b.variant orelse return false;
+    return switch (va) {
+        .label => |la| switch (vb) {
+            .label => |lb| std.mem.eql(u8, la.id, lb.id),
+            else => false,
+        },
+        .inbound_event => |ea| switch (vb) {
+            .inbound_event => |eb| ea.inbound_event_id == eb.inbound_event_id,
+            else => false,
+        },
+        .inbound_update => |ua| switch (vb) {
+            .inbound_update => |ub| std.mem.eql(u8, ua.inbound_update_id, ub.inbound_update_id),
+            else => false,
+        },
+    };
+}
+
+fn upsertEventGroupMarker(list: *std.ArrayList(sdk_pb.EventGroupMarker), marker: sdk_pb.EventGroupMarker) void {
+    for (list.items) |*existing| {
+        if (eventGroupMarkerKeyEql(existing.*, marker)) {
+            existing.* = marker;
+            return;
+        }
+    }
+    list.appendAssumeCapacity(marker);
+}
+
+fn mergeEventGroupMarkers(
+    a: Allocator,
+    base: []const sdk_pb.EventGroupMarker,
+    added: []const sdk_pb.EventGroupMarker,
+) error{OutOfMemory}![]const sdk_pb.EventGroupMarker {
+    if (base.len == 0) return added;
+    if (added.len == 0) return base;
+    var out: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + added.len);
+    out.appendSliceAssumeCapacity(base);
+    for (added) |m| upsertEventGroupMarker(&out, m);
+    return out.items;
+}
+
+fn newImplicitEventGroupNode(inst: *Instance, marker: sdk_pb.EventGroupMarker) error{OutOfMemory}!*const EventGroupNode {
+    const a = inst.arena();
+    const markers = try a.alloc(sdk_pb.EventGroupMarker, 1);
+    markers[0] = marker;
+    const node = try a.create(EventGroupNode);
+    node.* = .{
+        .scope_id = 0,
+        .parent = null,
+        .added = markers,
+        .effective = markers,
+    };
+    return node;
+}
+
+fn rebuildEventGroupNode(inst: *Instance, parent: ?*const EventGroupNode, orig: *const EventGroupNode) error{OutOfMemory}!*const EventGroupNode {
+    const a = inst.arena();
+    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, orig.added);
+    const node = try a.create(EventGroupNode);
+    node.* = .{
+        .scope_id = orig.scope_id,
+        .parent = parent,
+        .added = orig.added,
+        .effective = effective,
+    };
+    return node;
+}
+
+/// Pushes an immutable event-group scope onto the calling coroutine's scope stack.
+pub fn enterEventGroups(inst: *Instance, groups: []const workflow.EventGroup) workflow.EnterEventGroupError!workflow.EventGroupScope {
+    if (inst.wio.refuse("enterEventGroup")) return error.ReadOnly;
+    const fiber = inst.wio.scheduler.currentFiber() orelse {
+        inst.logger.warn("enterEventGroup: called outside a workflow coroutine", .{});
+        return error.ReadOnly;
+    };
+    if (inst.side_effect) |m| if (m.fiber == fiber) {
+        inst.logger.warn("enterEventGroup: called inside a sideEffect or mutableSideEffect callback", .{});
+        return error.ReadOnly;
+    };
+    if (groups.len == 0) return .{};
+
+    for (groups) |g| {
+        if (g.id.len == 0) {
+            inst.logger.warn("enterEventGroup: EventGroup.id is empty", .{});
+            return error.InvalidOptions;
+        }
+        if (!std.unicode.utf8ValidateSlice(g.id)) {
+            inst.logger.warn("enterEventGroup: EventGroup.id is not valid UTF-8", .{});
+            return error.InvalidOptions;
+        }
+        if (!std.unicode.utf8ValidateSlice(g.label)) {
+            inst.logger.warn("enterEventGroup: EventGroup.label is not valid UTF-8", .{ .EventGroupID = g.id });
+            return error.InvalidOptions;
+        }
+    }
+
+    const a = inst.arena();
+    var added: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, groups.len);
+    for (groups) |g| {
+        const id_copy = try a.dupe(u8, g.id);
+        const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
+        upsertEventGroupMarker(&added, .{ .variant = .{ .label = .{
+            .id = id_copy,
+            .label = label_payload,
+        } } });
+    }
+
+    const parent = inst.currentEventGroupNode();
+    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, added.items);
+    const scope_id = inst.next_event_group_scope_id;
+    const node = try a.create(EventGroupNode);
+    inst.next_event_group_scope_id += 1;
+    node.* = .{
+        .scope_id = scope_id,
+        .parent = parent,
+        .added = added.items,
+        .effective = effective,
+    };
+    inst.wio.setCurrentEventGroups(node);
+    return .{
+        .instance = inst,
+        .fiber = fiber,
+        .scope_id = scope_id,
+        .exited = false,
+    };
+}
+
+/// Removes `scope_id` from `fiber`'s event-group scope stack. Returns true when exited (or
+/// already absent), and false when called from another coroutine or on out-of-memory.
+pub fn exitEventGroupScope(inst: *Instance, fiber: ?*anyopaque, scope_id: u64) bool {
+    if (scope_id == 0) return true;
+    if (inst.wio.refuse("EventGroupScope.exit")) return false;
+    const cur = inst.wio.scheduler.currentFiber();
+    if (cur == null or @as(?*anyopaque, cur) != fiber) {
+        inst.logger.warn("EventGroupScope.exit: called from another coroutine; scope left active", .{});
+        return false;
+    }
+    const head = inst.currentEventGroupNode() orelse return true;
+    if (head.scope_id == scope_id) {
+        inst.wio.setCurrentEventGroups(head.parent);
+        return true;
+    }
+    const a = inst.arena();
+    var above: std.ArrayList(*const EventGroupNode) = .empty;
+    defer above.deinit(a);
+    var it: ?*const EventGroupNode = head;
+    const target = while (it) |n| : (it = n.parent) {
+        if (n.scope_id == scope_id) break n;
+        above.append(a, n) catch {
+            inst.task_failure = "out of memory exiting event group scope";
+            return false;
+        };
+    } else return true;
+
+    var rebuilt: ?*const EventGroupNode = target.parent;
+    var i = above.items.len;
+    while (i > 0) {
+        i -= 1;
+        rebuilt = inst.rebuildEventGroupNode(rebuilt, above.items[i]) catch {
+            inst.task_failure = "out of memory exiting event group scope";
+            return false;
+        };
+    }
+    inst.wio.setCurrentEventGroups(rebuilt);
+    return true;
+}
+
 // ---------------------------------------------------------------- stack trace query
 
 /// The query type Temporal's UI and CLI send to show where a running workflow waits. The
@@ -1861,7 +2073,13 @@ fn deliverSignal(inst: *Instance, job: *const act_pb.SignalWorkflow) !void {
     const args = try a.alloc(converter.Payload, job.input.items.len);
     for (job.input.items, args) |p, *d| d.* = try p.dupe(a);
     const signal = try a.create(Signal);
-    signal.* = .{ .name = try a.dupe(u8, job.signal_name), .args = args, .header = try .fromEntries(a, job.headers.items), .arrival = inst.signals_delivered };
+    signal.* = .{
+        .name = try a.dupe(u8, job.signal_name),
+        .args = args,
+        .header = try .fromEntries(a, job.headers.items),
+        .arrival = inst.signals_delivered,
+        .originating_event_id = job.originating_event_id,
+    };
     inst.signals_delivered += 1;
     if (inst.signal_handlers.get(signal.name)) |handler| return inst.startSignalHandler(handler, signal);
     if (inst.dynamic_signal_handler) |handler| return inst.startSignalHandler(handler, signal);
@@ -2068,12 +2286,27 @@ fn propagatedContext(inst: *Instance, n: proto.temporal.api.nexus.v1.PropagatedS
 /// `releaseHandlers`.
 fn startHandler(inst: *Instance, run: *HandlerRun) error{OutOfMemory}!void {
     if (inst.holding_handlers) return inst.held_handlers.append(inst.arena(), run);
+    const implicit_event_groups: ?*const EventGroupNode = switch (run.kind) {
+        .signal => |s| if (s.signal.originating_event_id > 0)
+            try inst.newImplicitEventGroupNode(.{ .variant = .{ .inbound_event = .{
+                .inbound_event_id = s.signal.originating_event_id,
+            } } })
+        else
+            null,
+        .update => |u| if (u.update.id.len > 0)
+            try inst.newImplicitEventGroupNode(.{ .variant = .{ .inbound_update = .{
+                .inbound_update_id = u.update.id,
+            } } })
+        else
+            null,
+    };
     try inst.handlers.ensureUnusedCapacity(inst.arena(), 1);
     run.task = inst.wio.spawn(@tagName(run.kind), handlerMain, .{ inst, run }) catch |err| {
         inst.logger.warn("starting a handler coroutine failed", .{ .HandlerName = run.name, .error_name = err });
         return error.OutOfMemory;
     };
     run.task.inherited = run.propagated;
+    run.task.event_groups = implicit_event_groups;
     inst.handlers.appendAssumeCapacity(run);
 }
 
@@ -2556,9 +2789,10 @@ fn finishIfDone(inst: *Instance, out: Allocator) !void {
         .completed => |result| try inst.emit(.{ .variant = .{
             .complete_workflow_execution = .{ .result = result },
         } }),
-        .continued_as_new => try inst.emit(.{ .variant = .{
-            .continue_as_new_workflow_execution = inst.continue_as_new.?,
-        } }),
+        .continued_as_new => try inst.emit(.{
+            .event_group_markers = try eventGroupMarkerList(a, inst.continue_as_new_event_groups),
+            .variant = .{ .continue_as_new_workflow_execution = inst.continue_as_new.? },
+        }),
         .failed => |err| switch (err) {
             error.Canceled => try inst.emit(.{ .variant = .{ .cancel_workflow_execution = .{} } }),
             else => try inst.emit(.{ .variant = .{
@@ -2638,9 +2872,11 @@ pub fn requestContinueAsNew(inst: *Instance, workflow_type: []const u8, options:
     const out = try inst.outgoing(context, args);
     const before = inst.continue_as_new;
     const before_codec_fields = inst.continue_as_new_codec_fields;
+    const before_event_groups = inst.continue_as_new_event_groups;
     errdefer {
         inst.continue_as_new = before;
         inst.continue_as_new_codec_fields = before_codec_fields;
+        inst.continue_as_new_event_groups = before_event_groups;
     }
     return inst.outboundNext().continueAsNew(.{ .workflow_type = workflow_type, .options = options, .args = out.args, .header = out.header });
 }
@@ -2691,6 +2927,7 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
     else
         try inst.search_attributes.toProto(a);
     inst.continue_as_new_codec_fields = try inst.copyCodecFields(codec_fields);
+    inst.continue_as_new_event_groups = inst.currentEventGroupMarkers();
     inst.continue_as_new = cmd;
 }
 
@@ -2719,7 +2956,10 @@ pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfM
             merged.insertAssumeCapacity(i, f);
         }
     }
-    try inst.emit(.{ .variant = .{ .modify_workflow_properties = .{ .upserted_memo = upserted } } });
+    try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .variant = .{ .modify_workflow_properties = .{ .upserted_memo = upserted } },
+    });
     inst.memo = merged.items;
 }
 
@@ -2750,7 +2990,10 @@ pub fn upsertSearchAttributes(inst: *Instance, updates: []const sa.Update) sa.En
     const a = inst.arena();
     const encoded = try sa.toProto(a, updates, .upsert);
     const view = try inst.search_attributes.withEntries(a, encoded.indexed_fields.items);
-    try inst.emit(.{ .variant = .{ .upsert_workflow_search_attributes = .{ .search_attributes = encoded } } });
+    try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .variant = .{ .upsert_workflow_search_attributes = .{ .search_attributes = encoded } },
+    });
     inst.search_attributes = view;
 }
 
@@ -2776,7 +3019,10 @@ fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bo
     const a = inst.arena();
     const id = try a.dupe(u8, patch_id);
     try inst.patches.put(a, id, used);
-    if (used) try inst.emit(.{ .variant = .{ .set_patch_marker = .{ .patch_id = id, .deprecated = deprecated } } });
+    if (used) try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .variant = .{ .set_patch_marker = .{ .patch_id = id, .deprecated = deprecated } },
+    });
 }
 
 /// The patch ID that records version `version` of change `change_id`. A version is an
@@ -3304,6 +3550,7 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
     try inst.reserveCodecFields(names);
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
         .variant = .{ .schedule_activity = cmd },
     });
     inst.markEmitted(.schedule_activity, seq, names);
@@ -3345,11 +3592,16 @@ fn scheduleLocalActivity(inst: *Instance, activity_type: []const u8, options: wo
         .id_from_seq = options.activity_id.len == 0,
         .user_metadata = try summaryMetadata(a, options.summary),
         .codec_fields = try inst.copyCodecFields(codec_fields),
+        .event_group_markers = inst.currentEventGroupMarkers(),
     };
     if (options.retry_policy) |rp| local.cmd.retry_policy = try protoRetryPolicy(a, rp);
     state.local = local;
     try inst.reserveCodecFields(local.codec_fields);
-    try inst.emit(.{ .user_metadata = local.user_metadata, .variant = .{ .schedule_local_activity = local.cmd } });
+    try inst.emit(.{
+        .user_metadata = local.user_metadata,
+        .event_group_markers = try eventGroupMarkerList(a, local.event_group_markers),
+        .variant = .{ .schedule_local_activity = local.cmd },
+    });
     inst.markEmitted(.schedule_local_activity, local.cmd.seq, local.codec_fields);
     return state;
 }
@@ -3368,10 +3620,13 @@ fn startLocalBackoff(inst: *Instance, state: *ActivityState, b: result_pb.DoBack
     inst.next_timer_seq += 1;
     try inst.backoffs.put(a, seq, state);
     local.backoff_timer = seq;
-    try inst.emit(.{ .variant = .{ .start_timer = .{
-        .seq = seq,
-        .start_to_fire_timeout = b.backoff_duration orelse .{},
-    } } });
+    try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, local.event_group_markers),
+        .variant = .{ .start_timer = .{
+            .seq = seq,
+            .start_to_fire_timeout = b.backoff_duration orelse .{},
+        } },
+    });
 }
 
 /// Schedules a local activity's next attempt after its backoff timer fired. The attempt gets
@@ -3390,7 +3645,11 @@ fn retryLocalActivity(inst: *Instance, state: *ActivityState) !void {
         state.context.activity_id = local.cmd.activity_id;
     }
     try inst.reserveCodecFields(local.codec_fields);
-    try inst.emit(.{ .user_metadata = local.user_metadata, .variant = .{ .schedule_local_activity = local.cmd } });
+    try inst.emit(.{
+        .user_metadata = local.user_metadata,
+        .event_group_markers = try eventGroupMarkerList(a, local.event_group_markers),
+        .variant = .{ .schedule_local_activity = local.cmd },
+    });
     inst.markEmitted(.schedule_local_activity, local.cmd.seq, local.codec_fields);
 }
 
@@ -3604,6 +3863,7 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
         .workflow_id = if (options.id.len > 0) try a.dupe(u8, options.id) else try client.uuid(a, inst.wio.io()),
         .workflow_type = try a.dupe(u8, workflow_type),
         .cancellation_type = options.cancellation_type,
+        .start_event_groups = inst.currentEventGroupMarkers(),
     };
     state.context = inst.converter_context;
     state.context.workflow_id = state.workflow_id;
@@ -3670,6 +3930,7 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
             .summary = if (options.static_summary.len > 0) try converter.toPayload(a, options.static_summary) else null,
             .details = if (options.static_details.len > 0) try converter.toPayload(a, options.static_details) else null,
         } else null,
+        .event_group_markers = try eventGroupMarkerList(a, state.start_event_groups),
         .variant = .{ .start_child_workflow_execution = cmd },
     });
     inst.markEmitted(.start_child_workflow_execution, state.seq, names);
@@ -3744,7 +4005,7 @@ pub fn cancelChild(inst: *Instance, state: *ChildState) void {
 /// that took the ID after the child closed; the core's lang command cannot set
 /// child_workflow_only, so this request can (see `workflow.ChildWorkflowCancellationType`).
 fn requestChildCancel(inst: *Instance, state: *ChildState) void {
-    const ext = inst.requestCancelExternal(state.workflow_id, "", "") catch {
+    const ext = inst.requestCancelExternal(state.workflow_id, "", "", state.start_event_groups) catch {
         inst.task_failure = "out of memory requesting child workflow cancellation";
         return;
     };
@@ -3901,6 +4162,7 @@ pub fn scheduleNexusOperation(inst: *Instance, service: []const u8, operation: [
     inst.next_nexus_seq += 1;
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
         .variant = .{ .schedule_nexus_operation = cmd },
     });
     return state;
@@ -4192,27 +4454,30 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
         try inst.intern(converted_with.workflow_type)
     else
         "";
-    try inst.emit(.{ .variant = .{ .signal_external_workflow_execution = .{
-        .seq = state.seq,
-        .signal_name = try a.dupe(u8, signal_name),
-        .args = try payloadList(a, args),
-        .headers = try header.toEntries(cmd_pb.SignalExternalWorkflowExecution.HeadersEntry, a),
-        .target = switch (target) {
-            .execution => |e| .{ .workflow_execution = .{
-                .namespace = inst.namespace,
-                .workflow_id = state.workflow_id,
-                .run_id = try a.dupe(u8, e.run_id),
-            } },
-            .child => .{ .child_workflow_id = state.workflow_id },
-        },
-    } } });
+    try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .variant = .{ .signal_external_workflow_execution = .{
+            .seq = state.seq,
+            .signal_name = try a.dupe(u8, signal_name),
+            .args = try payloadList(a, args),
+            .headers = try header.toEntries(cmd_pb.SignalExternalWorkflowExecution.HeadersEntry, a),
+            .target = switch (target) {
+                .execution => |e| .{ .workflow_execution = .{
+                    .namespace = inst.namespace,
+                    .workflow_id = state.workflow_id,
+                    .run_id = try a.dupe(u8, e.run_id),
+                } },
+                .child => .{ .child_workflow_id = state.workflow_id },
+            },
+        } },
+    });
     inst.markEmitted(.signal_external_workflow_execution, state.seq, names);
     return state;
 }
 
 /// Emits RequestCancelExternalWorkflowExecution for the workflow `workflow_id` (`run_id` empty
 /// for its latest run), with `reason` (empty for none). The strings are copied into the arena.
-fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8) ScheduleError!*ExternalState {
+fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, event_groups: []const sdk_pb.EventGroupMarker) ScheduleError!*ExternalState {
     if (workflow_id.len == 0) {
         inst.logger.warn("cancelExternalWorkflow: the target workflow ID is empty", .{});
         return error.InvalidOptions;
@@ -4225,15 +4490,18 @@ fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []con
     }
     const a = inst.arena();
     const state = try inst.newExternal(.cancel, workflow_id);
-    try inst.emit(.{ .variant = .{ .request_cancel_external_workflow_execution = .{
-        .seq = state.seq,
-        .workflow_execution = .{
-            .namespace = inst.namespace,
-            .workflow_id = state.workflow_id,
-            .run_id = try a.dupe(u8, run_id),
-        },
-        .reason = try a.dupe(u8, reason),
-    } } });
+    try inst.emit(.{
+        .event_group_markers = try eventGroupMarkerList(a, event_groups),
+        .variant = .{ .request_cancel_external_workflow_execution = .{
+            .seq = state.seq,
+            .workflow_execution = .{
+                .namespace = inst.namespace,
+                .workflow_id = state.workflow_id,
+                .run_id = try a.dupe(u8, run_id),
+            },
+            .reason = try a.dupe(u8, reason),
+        } },
+    });
     return state;
 }
 
@@ -4552,7 +4820,7 @@ fn rootSignalExternalWorkflow(ptr: *anyopaque, input: interceptor.SignalExternal
 
 fn rootCancelExternalWorkflow(ptr: *anyopaque, input: interceptor.CancelExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.CancelExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason) };
+    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason, inst.currentEventGroupMarkers()) };
 }
 
 fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
@@ -4623,10 +4891,18 @@ fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Du
         inst.task_failure = "out of memory starting a timer";
         return;
     };
-    inst.emit(.{ .user_metadata = metadata, .variant = .{ .start_timer = .{
-        .seq = seq,
-        .start_to_fire_timeout = proto_time.durationToProto(duration),
-    } } }) catch {
+    const markers = eventGroupMarkerList(inst.arena(), inst.currentEventGroupMarkers()) catch {
+        inst.task_failure = "out of memory starting a timer";
+        return;
+    };
+    inst.emit(.{
+        .user_metadata = metadata,
+        .event_group_markers = markers,
+        .variant = .{ .start_timer = .{
+            .seq = seq,
+            .start_to_fire_timeout = proto_time.durationToProto(duration),
+        } },
+    }) catch {
         inst.task_failure = "out of memory starting a timer";
     };
 }

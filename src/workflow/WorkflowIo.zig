@@ -319,6 +319,19 @@ pub fn currentInherited(w: *WorkflowIo) ?*const anyopaque {
     return t.inherited;
 }
 
+/// The running coroutine's `Task.event_groups`; null outside a coroutine.
+pub fn currentEventGroups(w: *const WorkflowIo) ?*const anyopaque {
+    const f = w.scheduler.currentFiber() orelse return null;
+    const t: *const Task = @ptrCast(@alignCast(f.user orelse return null));
+    return t.event_groups;
+}
+
+/// Sets the running coroutine's `Task.event_groups`. Does nothing outside a coroutine.
+pub fn setCurrentEventGroups(w: *WorkflowIo, ptr: ?*const anyopaque) void {
+    const t = w.currentTask() orelse return;
+    t.event_groups = ptr;
+}
+
 /// Renames the running coroutine. `name` is not copied and must outlive the coroutine. Does
 /// nothing outside a coroutine.
 pub fn setCurrentName(w: *WorkflowIo, name: []const u8) void {
@@ -392,6 +405,10 @@ pub const Task = struct {
     /// here. A future or group member starts with the value of the coroutine that started it;
     /// a top-level task starts with null.
     inherited: ?*const anyopaque = null,
+    /// The active event-group scope chain attached to this coroutine, borrowed and never
+    /// followed here. A future or group member starts with the value of the coroutine that
+    /// started it; a top-level task starts with null.
+    event_groups: ?*const anyopaque = null,
     group: ?*GroupState = null,
     group_next: ?*Task = null,
     /// For a group member: the address of its std.Io.Group, and where that is.
@@ -495,6 +512,7 @@ fn createTask(
         .result = memory[result_offset..][0..result_len],
         .kind = kind,
         .inherited = if (kind == .detached) null else if (w.currentTask()) |t| t.inherited else null,
+        .event_groups = if (kind == .detached) null else if (w.currentTask()) |t| t.event_groups else null,
         .memory = memory,
         .memory_align = alignment,
     };
