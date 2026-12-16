@@ -1512,8 +1512,12 @@ fn currentEventGroupMarkers(inst: *const Instance) []const sdk_pb.EventGroupMark
 fn eventGroupMarkerList(a: Allocator, markers: []const sdk_pb.EventGroupMarker) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
     if (markers.len == 0) return .empty;
     var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, markers.len);
-    for (markers) |m| list.appendAssumeCapacity(try m.dupe(a));
+    list.appendSliceAssumeCapacity(markers);
     return list;
+}
+
+fn ambientEventGroupMarkers(inst: *Instance) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
+    return eventGroupMarkerList(inst.arena(), inst.currentEventGroupMarkers());
 }
 
 fn eventGroupMarkerKeyEql(a: sdk_pb.EventGroupMarker, b: sdk_pb.EventGroupMarker) bool {
@@ -1598,17 +1602,17 @@ pub fn enterEventGroups(inst: *Instance, groups: []const workflow.EventGroup) wo
     };
     if (groups.len == 0) return .{};
 
-    for (groups) |g| {
+    for (groups, 0..) |g, i| {
         if (g.id.len == 0) {
-            inst.logger.warn("enterEventGroup: EventGroup.id is empty", .{});
+            inst.logger.warn("enterEventGroup: EventGroup.id is empty", .{ .index = i });
             return error.InvalidOptions;
         }
         if (!std.unicode.utf8ValidateSlice(g.id)) {
-            inst.logger.warn("enterEventGroup: EventGroup.id is not valid UTF-8", .{});
+            inst.logger.warn("enterEventGroup: EventGroup.id is not valid UTF-8", .{ .index = i });
             return error.InvalidOptions;
         }
         if (!std.unicode.utf8ValidateSlice(g.label)) {
-            inst.logger.warn("enterEventGroup: EventGroup.label is not valid UTF-8", .{ .EventGroupID = g.id });
+            inst.logger.warn("enterEventGroup: EventGroup.label is not valid UTF-8", .{ .index = i, .EventGroupID = g.id });
             return error.InvalidOptions;
         }
     }
@@ -2957,7 +2961,7 @@ pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfM
         }
     }
     try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .modify_workflow_properties = .{ .upserted_memo = upserted } },
     });
     inst.memo = merged.items;
@@ -2991,7 +2995,7 @@ pub fn upsertSearchAttributes(inst: *Instance, updates: []const sa.Update) sa.En
     const encoded = try sa.toProto(a, updates, .upsert);
     const view = try inst.search_attributes.withEntries(a, encoded.indexed_fields.items);
     try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .upsert_workflow_search_attributes = .{ .search_attributes = encoded } },
     });
     inst.search_attributes = view;
@@ -3020,7 +3024,7 @@ fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bo
     const id = try a.dupe(u8, patch_id);
     try inst.patches.put(a, id, used);
     if (used) try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .set_patch_marker = .{ .patch_id = id, .deprecated = deprecated } },
     });
 }
@@ -3550,7 +3554,7 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
     try inst.reserveCodecFields(names);
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .schedule_activity = cmd },
     });
     inst.markEmitted(.schedule_activity, seq, names);
@@ -4162,7 +4166,7 @@ pub fn scheduleNexusOperation(inst: *Instance, service: []const u8, operation: [
     inst.next_nexus_seq += 1;
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .schedule_nexus_operation = cmd },
     });
     return state;
@@ -4455,7 +4459,7 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
     else
         "";
     try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, inst.currentEventGroupMarkers()),
+        .event_group_markers = try inst.ambientEventGroupMarkers(),
         .variant = .{ .signal_external_workflow_execution = .{
             .seq = state.seq,
             .signal_name = try a.dupe(u8, signal_name),
@@ -4891,7 +4895,7 @@ fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Du
         inst.task_failure = "out of memory starting a timer";
         return;
     };
-    const markers = eventGroupMarkerList(inst.arena(), inst.currentEventGroupMarkers()) catch {
+    const markers = inst.ambientEventGroupMarkers() catch {
         inst.task_failure = "out of memory starting a timer";
         return;
     };
