@@ -1570,29 +1570,29 @@ fn newEventGroupNode(
 }
 
 /// Pushes an immutable event-group scope onto the calling coroutine's scope stack.
-pub fn enterEventGroups(inst: *Instance, groups: []const workflow.EventGroup) workflow.EnterEventGroupError!workflow.EventGroupScope {
-    if (inst.wio.refuse("enterEventGroup")) return error.ReadOnly;
+pub fn enterEventGroups(inst: *Instance, comptime op: []const u8, groups: []const workflow.EventGroup) workflow.EnterEventGroupError!workflow.EventGroupScope {
+    if (inst.wio.refuse(op)) return error.ReadOnly;
     const fiber = inst.wio.scheduler.currentFiber() orelse {
-        inst.logger.warn("enterEventGroup: called outside a workflow coroutine", .{});
+        inst.logger.warn(op ++ ": called outside a workflow coroutine", .{});
         return error.ReadOnly;
     };
     if (inst.side_effect) |m| if (m.fiber == fiber) {
-        inst.logger.warn("enterEventGroup: called inside a sideEffect or mutableSideEffect callback", .{});
+        inst.logger.warn(op ++ ": called inside a sideEffect or mutableSideEffect callback", .{});
         return error.ReadOnly;
     };
     if (groups.len == 0) return .{};
 
     for (groups, 0..) |g, i| {
         if (g.id.len == 0) {
-            inst.logger.warn("enterEventGroup: EventGroup.id is empty", .{ .index = i });
+            inst.logger.warn(op ++ ": EventGroup.id is empty", .{ .index = i });
             return error.InvalidOptions;
         }
         if (!std.unicode.utf8ValidateSlice(g.id)) {
-            inst.logger.warn("enterEventGroup: EventGroup.id is not valid UTF-8", .{ .index = i });
+            inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8", .{ .index = i });
             return error.InvalidOptions;
         }
         if (!std.unicode.utf8ValidateSlice(g.label)) {
-            inst.logger.warn("enterEventGroup: EventGroup.label is not valid UTF-8", .{ .index = i, .EventGroupID = g.id });
+            inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8", .{ .index = i, .EventGroupID = g.id });
             return error.InvalidOptions;
         }
     }

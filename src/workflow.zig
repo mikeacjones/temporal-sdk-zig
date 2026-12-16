@@ -893,14 +893,25 @@ pub const EnterEventGroupError = error{ OutOfMemory, InvalidOptions, ReadOnly };
 ///
 /// A default-initialized `.{}` value is inert (`exit` does nothing), so conditional scopes
 /// may declare `var scope: workflow.EventGroupScope = .{}; defer scope.exit();`.
+/// The struct's fields are internal SDK state set by `Context.enterEventGroup` and
+/// `Context.enterEventGroups`: callers must not read, construct, or mutate them directly;
+/// only default-initializing `.{}` and calling `exit` are supported.
 pub const EventGroupScope = struct {
     /// Experimental: may change or be removed without notice.
+    /// Internal SDK state set by `Context.enterEventGroup` and `Context.enterEventGroups`;
+    /// do not set, read, or mutate directly (only default-initializing `.{}` is supported).
     instance: ?*Instance = null,
     /// Experimental: may change or be removed without notice.
+    /// Internal SDK state set by `Context.enterEventGroup` and `Context.enterEventGroups`;
+    /// do not set, read, or mutate directly (only default-initializing `.{}` is supported).
     fiber_id: u32 = 0,
     /// Experimental: may change or be removed without notice.
+    /// Internal SDK state set by `Context.enterEventGroup` and `Context.enterEventGroups`;
+    /// do not set, read, or mutate directly (only default-initializing `.{}` is supported).
     scope_id: u64 = 0,
     /// Experimental: may change or be removed without notice.
+    /// Internal SDK state set by `Context.enterEventGroup` and `Context.enterEventGroups`;
+    /// do not set, read, or mutate directly (only default-initializing `.{}` is supported).
     exited: bool = false,
 
     /// Experimental: may change or be removed without notice.
@@ -1000,7 +1011,7 @@ pub const Context = struct {
     /// group replaces the outer one in place. `group.id` and `group.label` are copied/encoded
     /// into the run's arena during this call.
     pub fn enterEventGroup(ctx: *Context, group: EventGroup) EnterEventGroupError!EventGroupScope {
-        return ctx.enterEventGroups(&.{group});
+        return ctx.instance.enterEventGroups("enterEventGroup", &.{group});
     }
 
     /// Experimental: may change or be removed without notice.
@@ -1008,7 +1019,7 @@ pub const Context = struct {
     /// keep the last entry at the first entry's position. Passing an empty slice checks for
     /// read-only calls and returns an inert scope.
     pub fn enterEventGroups(ctx: *Context, groups: []const EventGroup) EnterEventGroupError!EventGroupScope {
-        return ctx.instance.enterEventGroups(groups);
+        return ctx.instance.enterEventGroups("enterEventGroups", groups);
     }
 
     /// Metadata for the current workflow run. Borrowed from the run and valid while it is

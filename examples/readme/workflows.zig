@@ -1051,5 +1051,30 @@ test "workflows: event group scopes attach to commands and run end to end" {
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("Hello, Ann!", try env.executeWorkflow(GreetInGroup, .{ "order-42", "Ann" }, arena.allocator(), null));
+    const a = arena.allocator();
+    var run = try env.startWorkflow(GreetInGroup, .{}, .{ "order-42", "Ann" });
+    defer run.deinit();
+    try testing.expectEqualStrings("Hello, Ann!", try env.getResult(GreetInGroup, &run, a, null));
+
+    const history = try env.client.fetchHistory(a, run.id, run.run_id);
+    var saw_scheduled = false;
+    for (history.events.items) |ev| {
+        if (ev.event_type != .EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) continue;
+        saw_scheduled = true;
+        const markers = ev.event_group_markers.items;
+        try testing.expectEqual(@as(usize, 3), markers.len);
+
+        const m0 = markers[0].variant.?.label;
+        try testing.expectEqualStrings("order-42", m0.id);
+        try testing.expectEqualStrings("Order fulfillment", try temporal.converter.fromPayload([]const u8, a, m0.label.?));
+
+        const m1 = markers[1].variant.?.label;
+        try testing.expectEqualStrings("notify", m1.id);
+        try testing.expectEqualStrings("Customer notification", try temporal.converter.fromPayload([]const u8, a, m1.label.?));
+
+        const m2 = markers[2].variant.?.label;
+        try testing.expectEqualStrings("vip", m2.id);
+        try testing.expect(m2.label == null);
+    }
+    try testing.expect(saw_scheduled);
 }
