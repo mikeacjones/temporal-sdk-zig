@@ -124,7 +124,7 @@ fn waitForCounter(ctx: *harness.Context, workflow_id: []const u8, run_id: []cons
         _ = scratch.reset(.retain_capacity);
         if (short.queryWorkflow(Counter, scratch.allocator(), workflow_id, run_id, .{})) |counter| {
             if (counter == expected) return;
-            last = std.fmt.bufPrint(&last_buf, "{d}", .{counter}) catch "?";
+            last = std.mem.print(&last_buf, "{d}", .{counter}) catch "?";
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => last = @errorName(err),

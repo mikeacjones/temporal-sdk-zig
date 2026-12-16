@@ -1,6 +1,5 @@
 //! A client outside any workflow signals a running workflow, which returns the signal's
 //! value; a signal to a workflow that does not exist returns an error.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const workflow = temporal.workflow;
@@ -25,7 +24,7 @@ fn execute(ctx: *harness.Context) !void {
     try ctx.client.signalWorkflow(ExternalSignal, run.id, run.run_id, .{signal_data});
     try ctx.expectEqualStrings(signal_data, try run.get(ctx.arena));
 
-    const missing_id = try std.fmt.allocPrint(ctx.arena, "{s}-missing", .{ctx.task_queue});
+    const missing_id = try ctx.arena.print("{s}-missing", .{ctx.task_queue});
     if (ctx.client.signalWorkflow(ExternalSignal, missing_id, "", .{signal_data})) {
         return ctx.fail("signaling the workflow {s}, which does not exist, succeeded; expected error.NotFound", .{missing_id});
     } else |err| switch (err) {

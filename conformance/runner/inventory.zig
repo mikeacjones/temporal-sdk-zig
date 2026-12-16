@@ -42,7 +42,7 @@ fn scanDirectory(
                 const subpath = if (path.len == 0)
                     try arena.dupe(u8, entry.name)
                 else
-                    try std.fmt.allocPrint(arena, "{s}/{s}", .{ path, entry.name });
+                    try arena.print("{s}/{s}", .{ path, entry.name });
                 const subdir = try dir.openDir(io, entry.name, .{ .iterate = true });
                 defer subdir.close(io);
                 try scanDirectory(arena, io, subdir, subpath, features, readme_only);
@@ -88,26 +88,26 @@ pub fn check(
 ) error{OutOfMemory}!?[]const u8 {
     for (written) |path| {
         if (!contains(inventory.features, path))
-            return try std.fmt.allocPrint(arena, "conformance/features/{s}/feature.zig has no feature in the suite", .{path});
+            return try arena.print("conformance/features/{s}/feature.zig has no feature in the suite", .{path});
     }
     for (not_applicable, 0..) |item, i| {
         if (std.mem.trim(u8, item.reason, " \t\r\n").len == 0)
-            return try std.fmt.allocPrint(arena, "not_applicable.zon lists {s} with an empty reason", .{item.feature});
+            return try arena.print("not_applicable.zon lists {s} with an empty reason", .{item.feature});
         if (!std.unicode.utf8ValidateSlice(item.reason))
-            return try std.fmt.allocPrint(arena, "not_applicable.zon lists {s} with a reason that is not valid UTF-8", .{item.feature});
+            return try arena.print("not_applicable.zon lists {s} with a reason that is not valid UTF-8", .{item.feature});
         if (!contains(inventory.features, item.feature))
-            return try std.fmt.allocPrint(arena, "not_applicable.zon lists {s}, which is absent from the suite", .{item.feature});
+            return try arena.print("not_applicable.zon lists {s}, which is absent from the suite", .{item.feature});
         if (contains(written, item.feature))
-            return try std.fmt.allocPrint(arena, "not_applicable.zon lists {s}, which has a Zig implementation", .{item.feature});
+            return try arena.print("not_applicable.zon lists {s}, which has a Zig implementation", .{item.feature});
         for (not_applicable[0..i]) |previous| {
             if (std.mem.eql(u8, previous.feature, item.feature))
-                return try std.fmt.allocPrint(arena, "not_applicable.zon lists {s} twice", .{item.feature});
+                return try arena.print("not_applicable.zon lists {s} twice", .{item.feature});
         }
     }
     for (patterns) |pattern| {
         for (inventory.features) |path| {
             if (matches(pattern, path)) break;
-        } else return try std.fmt.allocPrint(arena, "-Dfeature={s} matches no feature in the suite", .{pattern});
+        } else return try arena.print("-Dfeature={s} matches no feature in the suite", .{pattern});
     }
     return null;
 }
@@ -158,7 +158,7 @@ test "conformance inventory finds exact feature files and counts only README-onl
         "directory/feature.java/README.md", "directory/suffix/feature.javascript",
     };
     for (files) |path| {
-        if (std.fs.path.dirname(path)) |dir| try tmp.dir.createDirPath(io, dir);
+        if (std.Io.Dir.path.dirname(path)) |dir| try tmp.dir.createDirPath(io, dir);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
     }
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

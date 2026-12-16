@@ -38,7 +38,7 @@ pub const feature = harness.define(.{
 
 fn childOptions(ctx: *workflow.Context) error{OutOfMemory}!workflow.ChildWorkflowOptions {
     return .{
-        .id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id}),
+        .id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id}),
         .run_timeout = .fromSeconds(20),
         .parent_close_policy = .abandon,
         .cancellation_type = .abandon,
@@ -192,8 +192,8 @@ fn execute(ctx: *harness.Context) !void {
 
 fn scenario(ctx: *harness.Context, comptime Parent: type, comptime name: []const u8, input: []const u8, how: How) !void {
     var options = ctx.startOptions();
-    options.id = try std.fmt.allocPrint(ctx.arena, "{s}-{s}", .{ ctx.task_queue, name });
-    const child_id = try std.fmt.allocPrint(ctx.arena, "{s}-child", .{options.id});
+    options.id = try ctx.arena.print("{s}-{s}", .{ ctx.task_queue, name });
+    const child_id = try ctx.arena.print("{s}-child", .{options.id});
     var parent = try ctx.client.executeWorkflow(Parent, options, .{input});
     defer parent.deinit();
     // Every run is closed before `execute` returns, also when a check fails.

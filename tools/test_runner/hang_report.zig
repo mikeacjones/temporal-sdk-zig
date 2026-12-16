@@ -387,7 +387,7 @@ fn listThreads(watchdog_id: u64) !List {
                 _ = std.c.pthread_threadid_np(pt, &t.id);
                 var buf: [64:0]u8 = @splat(0);
                 if (std.c.pthread_getname_np(pt, &buf, buf.len) == 0) {
-                    const len = std.mem.indexOfScalar(u8, &buf, 0) orelse buf.len;
+                    const len = std.mem.findScalar(u8, &buf, 0) orelse buf.len;
                     @memcpy(t.name[0..len], buf[0..len]);
                     t.name_len = len;
                 }
@@ -412,14 +412,14 @@ fn listThreads(watchdog_id: u64) !List {
 /// SIGURG is pending for the thread or blocked by it.
 fn readLinuxSignalState(t: *Thread) void {
     var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{d}/status", .{t.id}) catch return;
+    const path = std.mem.print(&path_buf, "/proc/self/task/{d}/status", .{t.id}) catch return;
     var text_buf: [4096]u8 = undefined;
     const text = Io.Dir.cwd().readFile(io(), path, &text_buf) catch return;
     const urg_bit: u64 = @as(u64, 1) << (@as(u6, @intCast(@backingInt(freeze_signal))) - 1);
     var kernel: @typeInfo(@FieldType(Thread, "kernel")).optional.child = .{ .state = '?', .urg_pending = false, .urg_blocked = false };
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         const key = line[0..colon];
         if (std.mem.eql(u8, key, "State")) {
@@ -434,7 +434,7 @@ fn readLinuxSignalState(t: *Thread) void {
 
 fn readLinuxName(t: *Thread) void {
     var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{d}/comm", .{t.id}) catch return;
+    const path = std.mem.print(&path_buf, "/proc/self/task/{d}/comm", .{t.id}) catch return;
     const text = Io.Dir.cwd().readFile(io(), path, &t.name) catch return;
     t.name_len = std.mem.trimEnd(u8, text, "\n").len;
 }

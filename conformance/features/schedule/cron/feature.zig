@@ -28,7 +28,7 @@ fn execute(ctx: *harness.Context) !void {
     defer ctx.client.terminateWorkflow(started.id, "", "feature complete") catch |err|
         std.log.warn("terminating cron workflow {s} failed with error.{t}", .{ started.id, err });
 
-    const query = try std.fmt.allocPrint(ctx.arena, "WorkflowId = '{s}'", .{started.id});
+    const query = try ctx.arena.print("WorkflowId = '{s}'", .{started.id});
     var scratch: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer scratch.deinit();
     var completed: usize = 0;

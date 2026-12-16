@@ -154,7 +154,7 @@ const CrossSide = enum {
 /// "<sample>/<starter|worker>".
 fn goPackage(arena: Allocator, sample: []const u8, side: CrossSide, program: GoProgram) error{OutOfMemory}![]const u8 {
     if (program.package) |p| return p;
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ sample, side.program() });
+    return arena.print("{s}/{s}", .{ sample, side.program() });
 }
 
 /// One span the collector must have received.
@@ -266,7 +266,7 @@ pub fn main(init: std.process.Init) anyerror!void {
             continue;
         }
         const exe = args.next() orelse return usage();
-        const colon = std.mem.indexOfScalar(u8, arg, ':') orelse return usage();
+        const colon = std.mem.findScalar(u8, arg, ':') orelse return usage();
         const name = arg[0..colon];
         const program = arg[colon + 1 ..];
         const sample = for (samples.items) |*s| {
@@ -400,7 +400,7 @@ fn usage() noreturn {
 /// read only those two.
 fn childEnv(io: Io, arena: Allocator, caller: *const std.process.Environ.Map, work: Io.Dir, work_path: []const u8, address: []const u8) !std.process.Environ.Map {
     try work.writeFile(io, .{ .sub_path = "empty-temporal-config.toml", .data = "" });
-    const config_path = try std.fs.path.join(arena, &.{ work_path, "empty-temporal-config.toml" });
+    const config_path = try std.Io.Dir.path.join(arena, &.{ work_path, "empty-temporal-config.toml" });
     var env = try caller.clone(arena);
     var to_remove: std.ArrayList([]const u8) = .empty;
     for (env.keys()) |key| if (std.mem.startsWith(u8, key, "TEMPORAL_") or std.mem.startsWith(u8, key, "OTEL_")) try to_remove.append(arena, key);
@@ -559,7 +559,7 @@ fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sam
         if (sample.setup_failure != null) continue;
         const cross = (sample.manifest orelse continue).cross.?;
         const unpaired = cross.go_starter == .unpaired or cross.go_worker == .unpaired;
-        const row = std.fmt.allocPrint(arena, "| [{s}]({s}) |", .{ sample.name, sample.name }) catch return "out of memory";
+        const row = arena.print("| [{s}]({s}) |", .{ sample.name, sample.name }) catch return "out of memory";
         var listed = false;
         var lines = std.mem.splitScalar(u8, section, '\n');
         while (lines.next()) |line| if (std.mem.startsWith(u8, line, row)) {
@@ -567,9 +567,9 @@ fn readmeDisagreement(arena: Allocator, readme: []const u8, samples: []const Sam
             break;
         };
         if (unpaired and !listed)
-            return std.fmt.allocPrint(arena, "sample {s} has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives", .{sample.name}) catch "out of memory";
+            return arena.print("sample {s} has a direction that does not pair, but no row under \"Samples that do not pair\"; add one with the reason its sample.zon gives", .{sample.name}) catch "out of memory";
         if (!unpaired and listed)
-            return std.fmt.allocPrint(arena, "sample {s} is listed under \"Samples that do not pair\", but both its directions run; remove its row", .{sample.name}) catch "out of memory";
+            return arena.print("sample {s} is listed under \"Samples that do not pair\", but both its directions run; remove its row", .{sample.name}) catch "out of memory";
     }
     return null;
 }
@@ -698,7 +698,7 @@ fn buildGoProgram(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *Pa
     const arena = pairing.arena.allocator();
     const sample = pairing.sample;
     const oom = "out of memory";
-    pairing.result.name = std.fmt.allocPrint(arena, "{s} {s}", .{ sample.name, pairing.side.label() }) catch sample.name;
+    pairing.result.name = arena.print("{s} {s}", .{ sample.name, pairing.side.label() }) catch sample.name;
     const fail = struct {
         fn f(p: *Pairing, reason: []const u8) void {
             p.result.status = .fail;
@@ -716,11 +716,11 @@ fn buildGoProgram(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *Pa
         .run => |program| program,
     };
     const package = goPackage(arena, sample.name, pairing.side, program) catch return fail(pairing, oom);
-    const out_dir = std.fmt.allocPrint(arena, "go/{s}", .{sample.name}) catch return fail(pairing, oom);
+    const out_dir = arena.print("go/{s}", .{sample.name}) catch return fail(pairing, oom);
     queue.work.createDirPath(io, out_dir) catch return fail(pairing, "cannot create the directory for the samples-go programs");
-    const out = std.fs.path.join(arena, &.{ queue.work_abs, out_dir, pairing.side.program() }) catch return fail(pairing, oom);
-    const target = std.fmt.allocPrint(arena, "./{s}", .{package}) catch return fail(pairing, oom);
-    const failed = std.fmt.allocPrint(arena, "go build {s} failed", .{target}) catch return fail(pairing, oom);
+    const out = std.Io.Dir.path.join(arena, &.{ queue.work_abs, out_dir, pairing.side.program() }) catch return fail(pairing, oom);
+    const target = arena.print("./{s}", .{package}) catch return fail(pairing, oom);
+    const failed = arena.print("go build {s} failed", .{target}) catch return fail(pairing, oom);
     // -buildvcs=false: the fetched samples-go can sit inside this repository's own git
     // worktree, whose status Go would otherwise try to stamp into the binary.
     const argv = [_][]const u8{ queue.go_exe, "build", "-buildvcs=false", "-o", out, target };
@@ -751,7 +751,7 @@ fn runPairing(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *const 
     const manifest = sample.manifest.?;
     const program = pairing.side.of(manifest.cross.?).run;
     const oom: Outcome = .{ .fail = "out of memory" };
-    const label = std.fmt.allocPrint(arena, "{s}.{s}", .{ sample.name, pairing.side.label() }) catch return oom;
+    const label = arena.print("{s}.{s}", .{ sample.name, pairing.side.label() }) catch return oom;
     const go_side: PairProgram = .{
         .argv = std.mem.concat(arena, []const u8, &.{ &.{go}, program.args }) catch return oom,
         .cwd = queue.go_root,
@@ -761,7 +761,7 @@ fn runPairing(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *const 
             .label = label,
             .worker = .{
                 .argv = std.mem.concat(arena, []const u8, &.{ &.{sample.worker orelse return .{ .fail = "no worker program" }}, manifest.worker_args }) catch return oom,
-                .program = std.fmt.allocPrint(arena, "{s}:worker", .{sample.name}) catch return oom,
+                .program = arena.print("{s}:worker", .{sample.name}) catch return oom,
             },
             .starter = go_side,
             .expect = program.expect orelse manifest.expect,
@@ -772,7 +772,7 @@ fn runPairing(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *const 
             .worker = go_side,
             .starter = .{
                 .argv = std.mem.concat(arena, []const u8, &.{ &.{sample.starter orelse return .{ .fail = "no starter program" }}, manifest.starter_args }) catch return oom,
-                .program = std.fmt.allocPrint(arena, "{s}:starter", .{sample.name}) catch return oom,
+                .program = arena.print("{s}:starter", .{sample.name}) catch return oom,
             },
             .expect = manifest.expect,
             .timeout_seconds = manifest.timeout_seconds,
@@ -783,7 +783,7 @@ fn runPairing(gpa: Allocator, io: Io, queue: *const CrossQueue, pairing: *const 
 
 /// Reads samples/<name>/sample.zon; null (with the problem logged) if it is missing or invalid.
 fn readManifest(gpa: Allocator, io: Io, arena: Allocator, root: Io.Dir, name: []const u8) ?Manifest {
-    const manifest_path = std.fmt.allocPrint(arena, "samples/{s}/sample.zon", .{name}) catch return null;
+    const manifest_path = arena.print("samples/{s}/sample.zon", .{name}) catch return null;
     const manifest_src = root.readFileAllocOptions(io, manifest_path, arena, .limited(64 * 1024), .of(u8), 0) catch |err| {
         std.log.err("{s}: cannot read {s}: {t}", .{ name, manifest_path, err });
         return null;
@@ -811,16 +811,16 @@ fn checkManifest(arena: Allocator, manifest: Manifest) ?[]const u8 {
     for (manifest.namespaces) |ns| if (ns.len == 0) return "sample.zon declares an empty namespace";
     for (manifest.nexus_endpoints, 0..) |e, i| {
         if (e.name.len == 0 or e.namespace.len == 0 or e.task_queue.len == 0)
-            return std.fmt.allocPrint(arena, "sample.zon declares Nexus endpoint \"{s}\" with an empty name, namespace, or task queue", .{e.name}) catch "out of memory";
+            return arena.print("sample.zon declares Nexus endpoint \"{s}\" with an empty name, namespace, or task queue", .{e.name}) catch "out of memory";
         for (manifest.nexus_endpoints[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, e.name))
-            return std.fmt.allocPrint(arena, "sample.zon declares Nexus endpoint {s} twice", .{e.name}) catch "out of memory";
+            return arena.print("sample.zon declares Nexus endpoint {s} twice", .{e.name}) catch "out of memory";
         if (!std.mem.eql(u8, e.namespace, "default") and !contains(manifest.namespaces, e.namespace))
-            return std.fmt.allocPrint(arena, "sample.zon's Nexus endpoint {s} routes to namespace {s}, which is neither \"default\" nor in its namespaces", .{ e.name, e.namespace }) catch "out of memory";
+            return arena.print("sample.zon's Nexus endpoint {s} routes to namespace {s}, which is neither \"default\" nor in its namespaces", .{ e.name, e.namespace }) catch "out of memory";
     }
     for (manifest.otlp_spans, 0..) |span, i| {
         if (span.name.len == 0) return "sample.zon declares an OTLP span with an empty name";
         for (manifest.otlp_spans[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, span.name))
-            return std.fmt.allocPrint(arena, "sample.zon declares OTLP span \"{s}\" twice", .{span.name}) catch "out of memory";
+            return arena.print("sample.zon declares OTLP span \"{s}\" twice", .{span.name}) catch "out of memory";
     }
     for (manifest.otlp_spans) |span| {
         const parent = span.parent orelse continue;
@@ -829,7 +829,7 @@ fn checkManifest(arena: Allocator, manifest: Manifest) ?[]const u8 {
             if (std.mem.eql(u8, other.name, parent)) break true;
         } else false;
         if (!declared)
-            return std.fmt.allocPrint(arena, "sample.zon's OTLP span \"{s}\" has the parent \"{s}\", which is not another declared span", .{ span.name, parent }) catch "out of memory";
+            return arena.print("sample.zon's OTLP span \"{s}\" has the parent \"{s}\", which is not another declared span", .{ span.name, parent }) catch "out of memory";
     }
     if (manifest.cross) |cross| return checkCross(manifest, cross);
     return null;
@@ -868,7 +868,7 @@ fn endpointConflict(arena: Allocator, samples: []const Sample, i: usize) ?[]cons
         for (theirs.nexus_endpoints) |o| {
             if (!std.mem.eql(u8, e.name, o.name)) continue;
             if (std.mem.eql(u8, e.namespace, o.namespace) and std.mem.eql(u8, e.task_queue, o.task_queue)) continue;
-            return std.fmt.allocPrint(arena, "Nexus endpoint {s} routes to namespace {s}, task queue {s} here, but to namespace {s}, task queue {s} in sample {s}", .{ e.name, e.namespace, e.task_queue, o.namespace, o.task_queue, other.name }) catch "out of memory";
+            return arena.print("Nexus endpoint {s} routes to namespace {s}, task queue {s} here, but to namespace {s}, task queue {s} in sample {s}", .{ e.name, e.namespace, e.task_queue, o.namespace, o.task_queue, other.name }) catch "out of memory";
         }
     };
     return null;
@@ -926,11 +926,11 @@ fn createEndpoints(gpa: Allocator, io: Io, arena: Allocator, server: *const temp
     for (endpoints) |e| {
         if (client.* == null) client.* = temporal.client.Client.connect(gpa, io, server.clientOptions()) catch |err| {
             std.log.err("connecting to the dev server to create Nexus endpoints failed: {t}", .{err});
-            return std.fmt.allocPrint(arena, "cannot connect to the dev server to create Nexus endpoint {s}: {t}", .{ e.name, err }) catch "out of memory";
+            return arena.print("cannot connect to the dev server to create Nexus endpoint {s}: {t}", .{ e.name, err }) catch "out of memory";
         };
         temporal.testing.createNexusEndpoint(&client.*.?, e.name, .{ .namespace = e.namespace, .task_queue = e.task_queue }) catch |err| switch (err) {
             error.AlreadyExists => {},
-            else => return std.fmt.allocPrint(arena, "cannot create Nexus endpoint {s} (namespace {s}, task queue {s}): {t}; the server's reason is logged", .{ e.name, e.namespace, e.task_queue, err }) catch "out of memory",
+            else => return arena.print("cannot create Nexus endpoint {s} (namespace {s}, task queue {s}): {t}; the server's reason is logged", .{ e.name, e.namespace, e.task_queue, err }) catch "out of memory",
         };
     }
     return null;
@@ -966,7 +966,7 @@ fn runOnOwnDevServer(gpa: Allocator, io: Io, arena: Allocator, queue: *const Que
     const args = ownDevServerArgs(arena, manifest, own) catch return oom;
     var server = temporal.testing.DevServer.start(gpa, io, .{ .cli_version = own.cli_version, .extra_args = args }) catch |err| {
         std.log.err("{s}: starting the sample's own dev server (Temporal CLI {s}) failed: {t}", .{ sample.name, own.cli_version, err });
-        return std.fmt.allocPrint(arena, "cannot start the sample's own dev server (Temporal CLI {s}): {t}; the server's reason is logged", .{ own.cli_version, err }) catch oom;
+        return arena.print("cannot start the sample's own dev server (Temporal CLI {s}): {t}; the server's reason is logged", .{ own.cli_version, err }) catch oom;
     };
     defer server.stop(io);
     {
@@ -1007,11 +1007,11 @@ fn runPrograms(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path
         .label = sample.name,
         .worker = .{
             .argv = std.mem.concat(arena, []const u8, &.{ &.{worker_exe}, manifest.worker_args }) catch return oom,
-            .program = std.fmt.allocPrint(arena, "{s}:worker", .{sample.name}) catch return oom,
+            .program = arena.print("{s}:worker", .{sample.name}) catch return oom,
         },
         .starter = .{
             .argv = std.mem.concat(arena, []const u8, &.{ &.{starter_exe}, manifest.starter_args }) catch return oom,
-            .program = std.fmt.allocPrint(arena, "{s}:starter", .{sample.name}) catch return oom,
+            .program = arena.print("{s}:starter", .{sample.name}) catch return oom,
         },
         .expect = manifest.expect,
         .timeout_seconds = manifest.timeout_seconds,
@@ -1056,7 +1056,7 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
     var starter_env = base_env.clone(arena) catch return "out of memory";
     if (pair.starter.program) |p| starter_env.put("SAMPLE_PROGRAM", p) catch return "out of memory";
 
-    const log_name = std.fmt.allocPrint(arena, "{s}-worker.log", .{label}) catch return "out of memory";
+    const log_name = arena.print("{s}-worker.log", .{label}) catch return "out of memory";
     const log_file = work.createFile(io, log_name, .{}) catch return "cannot create worker log";
     defer log_file.close(io);
 
@@ -1075,7 +1075,7 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
                 return "the OTLP collector failed to start";
             },
         };
-        const endpoint = std.fmt.allocPrint(arena, "http://{s}", .{collector.?.address}) catch return "out of memory";
+        const endpoint = arena.print("http://{s}", .{collector.?.address}) catch return "out of memory";
         worker_env.put("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint) catch return "out of memory";
         starter_env.put("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint) catch return "out of memory";
     }
@@ -1130,7 +1130,7 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
         else => false,
     };
     var missing: ?[]const u8 = null;
-    for (pair.expect) |line| if (std.mem.indexOf(u8, output, line) == null) {
+    for (pair.expect) |line| if (std.mem.find(u8, output, line) == null) {
         missing = line;
         break;
     };
@@ -1146,11 +1146,11 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
     const reason: ?[]const u8 = if (!starter_ok)
         "starter exited with an error"
     else if (missing) |line|
-        std.fmt.allocPrint(arena, "starter output lacks \"{s}\"", .{line}) catch "starter output lacks an expected line"
+        arena.print("starter output lacks \"{s}\"", .{line}) catch "starter output lacks an expected line"
     else if (worker_code == null)
         "worker did not stop within 20s of SIGTERM"
     else if (worker_code.? != 0)
-        std.fmt.allocPrint(arena, "worker exited with status {d} after SIGTERM", .{worker_code.?}) catch "worker exited with an error"
+        arena.print("worker exited with status {d} after SIGTERM", .{worker_code.?}) catch "worker exited with an error"
     else if (collector) |c|
         // Both programs have exited, and each export was answered only once the collector had
         // written its spans, so the file holds every span they exported.
@@ -1181,7 +1181,7 @@ const Logs = struct {
 };
 
 fn collectorLogName(arena: Allocator, sample: []const u8) ?[]const u8 {
-    return std.fmt.allocPrint(arena, "{s}-otlp-collector.log", .{sample}) catch null;
+    return arena.print("{s}-otlp-collector.log", .{sample}) catch null;
 }
 
 /// A sample's OTLP collector (tools/fixtures/otlp_collector.zig), writing the spans it
@@ -1197,9 +1197,9 @@ const Collector = struct {
     /// Starts the collector and waits up to 30 s for it to print its address. On
     /// `error.StartFailed` the collector has been stopped and reaped.
     fn start(io: Io, arena: Allocator, work: Io.Dir, work_path: []const u8, exe: []const u8, sample: []const u8) error{ OutOfMemory, CannotCreateLog, StartFailed }!Collector {
-        const spans_name = try std.fmt.allocPrint(arena, "{s}-spans.jsonl", .{sample});
+        const spans_name = try arena.print("{s}-spans.jsonl", .{sample});
         const log_name = collectorLogName(arena, sample) orelse return error.OutOfMemory;
-        const spans_path = try std.fs.path.join(arena, &.{ work_path, spans_name });
+        const spans_path = try std.Io.Dir.path.join(arena, &.{ work_path, spans_name });
         const log_file = work.createFile(io, log_name, .{}) catch return error.CannotCreateLog;
         defer log_file.close(io);
         // Its stdout goes to the log too: the address it prints first is read from there.
@@ -1228,7 +1228,7 @@ const Collector = struct {
 
     /// The address the collector printed as the first line of `log`, once that line is whole.
     fn printedAddress(log: []const u8) ?[]const u8 {
-        const end = std.mem.indexOfScalar(u8, log, '\n') orelse return null;
+        const end = std.mem.findScalar(u8, log, '\n') orelse return null;
         const line = log[0..end];
         const prefix = "127.0.0.1:";
         if (!std.mem.startsWith(u8, line, prefix)) return null;
@@ -1252,10 +1252,10 @@ const Collector = struct {
 /// Why the spans in the work directory's `spans_name` don't satisfy `expected`, or null.
 fn checkCollectedSpans(io: Io, arena: Allocator, work: Io.Dir, spans_name: []const u8, expected: []const ExpectedSpan) ?[]const u8 {
     const jsonl = work.readFileAlloc(io, spans_name, arena, .limited(64 * 1024 * 1024)) catch |err|
-        return std.fmt.allocPrint(arena, "cannot read the collected spans: {s}: {t}", .{ spans_name, err }) catch "cannot read the collected spans";
+        return arena.print("cannot read the collected spans: {s}: {t}", .{ spans_name, err }) catch "cannot read the collected spans";
     const received = parseSpans(arena, jsonl) catch |err| return switch (err) {
         error.OutOfMemory => "out of memory",
-        error.InvalidSpans => std.fmt.allocPrint(arena, "cannot read the collected spans: {s} is not one span per line", .{spans_name}) catch "cannot read the collected spans",
+        error.InvalidSpans => arena.print("cannot read the collected spans: {s} is not one span per line", .{spans_name}) catch "cannot read the collected spans",
     };
     return checkSpans(arena, received, expected);
 }
@@ -1321,10 +1321,10 @@ fn checkSpans(arena: Allocator, received: []const ReceivedSpan, expected: []cons
         } else false;
         if (satisfied) continue;
         const oom = "out of memory";
-        if (!found) return std.fmt.allocPrint(arena, "the OTLP collector received no span \"{s}\"", .{e.name}) catch oom;
-        const parent = e.parent orelse return std.fmt.allocPrint(arena, "span \"{s}\" has a parent, expected a root span", .{e.name}) catch oom;
-        if (!with_parent) return std.fmt.allocPrint(arena, "span \"{s}\" has no parent, expected \"{s}\"", .{ e.name, parent }) catch oom;
-        return std.fmt.allocPrint(arena, "span \"{s}\" is not a child of \"{s}\"", .{ e.name, parent }) catch oom;
+        if (!found) return arena.print("the OTLP collector received no span \"{s}\"", .{e.name}) catch oom;
+        const parent = e.parent orelse return arena.print("span \"{s}\" has a parent, expected a root span", .{e.name}) catch oom;
+        if (!with_parent) return arena.print("span \"{s}\" has no parent, expected \"{s}\"", .{ e.name, parent }) catch oom;
+        return arena.print("span \"{s}\" is not a child of \"{s}\"", .{ e.name, parent }) catch oom;
     }
     return null;
 }
@@ -1462,7 +1462,7 @@ fn waitForWorkerStart(io: Io, arena: Allocator, work: Io.Dir, log_name: []const 
     var waited_ms: u32 = 0;
     while (waited_ms < 30_000) : (waited_ms += 50) {
         const contents = work.readFileAlloc(io, log_name, arena, .limited(1024 * 1024)) catch "";
-        if (std.mem.indexOf(u8, contents, "Started Worker") != null) return true;
+        if (std.mem.find(u8, contents, "Started Worker") != null) return true;
         // Signal 0 checks that the worker is still alive.
         std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
         io.sleep(.fromMilliseconds(50), .awake) catch return false;
@@ -1526,7 +1526,7 @@ const StackToolOutput = struct {
 /// logging why; when the tool printed no stacks, the reason logged is its stderr.
 fn stackToolOutput(gpa: Allocator, io: Io, pid: std.posix.pid_t) ?StackToolOutput {
     var pid_buf: [16]u8 = undefined;
-    const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return null;
+    const pid_text = std.mem.print(&pid_buf, "{d}", .{pid}) catch return null;
     const argv: []const []const u8 = switch (@import("builtin").os.tag) {
         // ptrace is usually limited to descendants, and gdb is not the worker's parent.
         .linux => &.{ "sudo", "-n", "gdb", "-p", pid_text, "-batch", "-ex", "thread apply all bt" },
@@ -1550,7 +1550,7 @@ fn stackToolOutput(gpa: Allocator, io: Io, pid: std.posix.pid_t) ?StackToolOutpu
         return null;
     }
     // The list of loaded images after the call graph is long and holds no stacks.
-    const keep = if (std.mem.indexOf(u8, stdout, "\nBinary Images:")) |i| i + 1 else stdout.len;
+    const keep = if (std.mem.find(u8, stdout, "\nBinary Images:")) |i| i + 1 else stdout.len;
     const len = @min(keep, max_stacks_len);
     const stacks = stacks: {
         if (len == stdout.len) break :stacks stdout;
@@ -1587,19 +1587,19 @@ fn prepareDocker(gpa: Allocator, io: Io, arena: Allocator) Docker {
         .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
     }) catch |err| return .{ .unavailable = switch (err) {
         error.FileNotFound => "docker is not installed",
-        else => std.fmt.allocPrint(arena, "docker info failed: {t}", .{err}) catch "docker info failed",
+        else => arena.print("docker info failed: {t}", .{err}) catch "docker info failed",
     } };
     defer gpa.free(info.stdout);
     defer gpa.free(info.stderr);
-    if (!succeeded(info.term)) return .{ .unavailable = std.fmt.allocPrint(arena, "docker is not running: {s}", .{firstLine(info.stderr)}) catch "docker is not running" };
+    if (!succeeded(info.term)) return .{ .unavailable = arena.print("docker is not running: {s}", .{firstLine(info.stderr)}) catch "docker is not running" };
 
     const pull = std.process.run(gpa, io, .{
         .argv = &.{ "docker", "pull", "--quiet", server_image },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(600), .clock = .awake } },
-    }) catch |err| return .{ .failed = std.fmt.allocPrint(arena, "docker pull {s} failed: {t}", .{ server_image, err }) catch "docker pull failed" };
+    }) catch |err| return .{ .failed = arena.print("docker pull {s} failed: {t}", .{ server_image, err }) catch "docker pull failed" };
     defer gpa.free(pull.stdout);
     defer gpa.free(pull.stderr);
-    if (!succeeded(pull.term)) return .{ .failed = std.fmt.allocPrint(arena, "docker pull {s} failed: {s}", .{ server_image, firstLine(pull.stderr) }) catch "docker pull failed" };
+    if (!succeeded(pull.term)) return .{ .failed = arena.print("docker pull {s} failed: {s}", .{ server_image, firstLine(pull.stderr) }) catch "docker pull failed" };
     return .ready;
 }
 
@@ -1614,12 +1614,12 @@ fn startServer(gpa: Allocator, io: Io, arena: Allocator, queue: *const Queue, sa
         }
     }.f;
     const oom = "out of memory";
-    const tls_dir = std.fs.path.join(arena, &.{ queue.root_abs, "tools", "fixtures", "tls" }) catch return fail(detail, oom);
-    const config = std.fs.path.join(arena, &.{ queue.root_abs, "tools", "fixtures", "server", "config.yaml" }) catch return fail(detail, oom);
-    const name = std.fmt.allocPrint(arena, "samples-{s}-{d}", .{ sample, std.c.getpid() }) catch return fail(detail, oom);
+    const tls_dir = std.Io.Dir.path.join(arena, &.{ queue.root_abs, "tools", "fixtures", "tls" }) catch return fail(detail, oom);
+    const config = std.Io.Dir.path.join(arena, &.{ queue.root_abs, "tools", "fixtures", "server", "config.yaml" }) catch return fail(detail, oom);
+    const name = arena.print("samples-{s}-{d}", .{ sample, std.c.getpid() }) catch return fail(detail, oom);
 
-    const config_mount = std.fmt.allocPrint(arena, "{s}:/etc/temporal/config.yaml:ro", .{config}) catch return fail(detail, oom);
-    const tls_mount = std.fmt.allocPrint(arena, "{s}:/etc/temporal/tls:ro", .{tls_dir}) catch return fail(detail, oom);
+    const config_mount = arena.print("{s}:/etc/temporal/config.yaml:ro", .{config}) catch return fail(detail, oom);
+    const tls_mount = arena.print("{s}:/etc/temporal/tls:ro", .{tls_dir}) catch return fail(detail, oom);
     var argv: std.ArrayList([]const u8) = .empty;
     argv.appendSlice(arena, &.{ "docker", "run", "--detach", "--rm", "--name", name }) catch return fail(detail, oom);
     // The frontend's gRPC and HTTP ports, published on random loopback ports.
@@ -1634,23 +1634,23 @@ fn startServer(gpa: Allocator, io: Io, arena: Allocator, queue: *const Queue, sa
     var admin_token: ?[]const u8 = null;
     if (options.jwt) {
         const key = Ecdsa.KeyPair.generate(io);
-        const jwks_name = std.fmt.allocPrint(arena, "{s}-jwks.json", .{sample}) catch return fail(detail, oom);
-        const key_name = std.fmt.allocPrint(arena, "{s}-jwt-key.json", .{sample}) catch return fail(detail, oom);
+        const jwks_name = arena.print("{s}-jwks.json", .{sample}) catch return fail(detail, oom);
+        const key_name = arena.print("{s}-jwt-key.json", .{sample}) catch return fail(detail, oom);
         const public_jwk = publicJwk(arena, key) catch return fail(detail, oom);
-        const jwks = std.fmt.allocPrint(arena, "{{\"keys\":[{s}]}}", .{public_jwk}) catch return fail(detail, oom);
+        const jwks = arena.print("{{\"keys\":[{s}]}}", .{public_jwk}) catch return fail(detail, oom);
         const d = base64Url(arena, &key.secret_key.toBytes()) catch return fail(detail, oom);
-        const private_jwk = std.fmt.allocPrint(arena, "{s},\"d\":\"{s}\"}}", .{ public_jwk[0 .. public_jwk.len - 1], d }) catch return fail(detail, oom);
+        const private_jwk = arena.print("{s},\"d\":\"{s}\"}}", .{ public_jwk[0 .. public_jwk.len - 1], d }) catch return fail(detail, oom);
         queue.work.writeFile(io, .{ .sub_path = jwks_name, .data = jwks }) catch return fail(detail, "cannot write the JWKS file");
         queue.work.writeFile(io, .{ .sub_path = key_name, .data = private_jwk }) catch return fail(detail, "cannot write the JWT key file");
-        const jwks_path = std.fs.path.join(arena, &.{ queue.work_abs, jwks_name }) catch return fail(detail, oom);
+        const jwks_path = std.Io.Dir.path.join(arena, &.{ queue.work_abs, jwks_name }) catch return fail(detail, oom);
         argv.appendSlice(arena, &.{
-            "--volume", std.fmt.allocPrint(arena, "{s}:/etc/temporal/jwks.json:ro", .{jwks_path}) catch return fail(detail, oom),
+            "--volume", arena.print("{s}:/etc/temporal/jwks.json:ro", .{jwks_path}) catch return fail(detail, oom),
             "--env",    "FIXTURE_JWKS=file:///etc/temporal/jwks.json",
         }) catch return fail(detail, oom);
         admin_token = mintJwt(arena, io, key, "temporal-system:admin") catch return fail(detail, "cannot sign a JWT");
         const token = mintJwt(arena, io, key, "default:admin") catch return fail(detail, "cannot sign a JWT");
         env.put("TEMPORAL_API_KEY", token) catch return fail(detail, oom);
-        env.put("SAMPLE_JWT_KEY", std.fs.path.join(arena, &.{ queue.work_abs, key_name }) catch return fail(detail, oom)) catch return fail(detail, oom);
+        env.put("SAMPLE_JWT_KEY", std.Io.Dir.path.join(arena, &.{ queue.work_abs, key_name }) catch return fail(detail, oom)) catch return fail(detail, oom);
     } else {
         argv.appendSlice(arena, &.{ "--env", "TEMPORAL_ALLOW_NO_AUTH=true" }) catch return fail(detail, oom);
     }
@@ -1661,42 +1661,42 @@ fn startServer(gpa: Allocator, io: Io, arena: Allocator, queue: *const Queue, sa
     const run = std.process.run(gpa, io, .{
         .argv = argv.items,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
-    }) catch |err| return fail(detail, std.fmt.allocPrint(arena, "docker run failed: {t}", .{err}) catch oom);
+    }) catch |err| return fail(detail, arena.print("docker run failed: {t}", .{err}) catch oom);
     defer gpa.free(run.stdout);
     defer gpa.free(run.stderr);
-    if (!succeeded(run.term)) return fail(detail, std.fmt.allocPrint(arena, "docker run {s} failed: {s}", .{ server_image, firstLine(run.stderr) }) catch oom);
+    if (!succeeded(run.term)) return fail(detail, arena.print("docker run {s} failed: {s}", .{ server_image, firstLine(run.stderr) }) catch oom);
 
     const grpc_port = publishedPort(gpa, io, arena, name, "7233/tcp") orelse return fail(detail, "cannot read the server container's published gRPC port");
     const http_port = publishedPort(gpa, io, arena, name, "7243/tcp") orelse return fail(detail, "cannot read the server container's published HTTP port");
-    const ca = std.fs.path.join(arena, &.{ tls_dir, "ca.pem" }) catch return fail(detail, oom);
-    const client_cert = std.fs.path.join(arena, &.{ tls_dir, "client.pem" }) catch return fail(detail, oom);
-    const client_key = std.fs.path.join(arena, &.{ tls_dir, "client.key" }) catch return fail(detail, oom);
+    const ca = std.Io.Dir.path.join(arena, &.{ tls_dir, "ca.pem" }) catch return fail(detail, oom);
+    const client_cert = std.Io.Dir.path.join(arena, &.{ tls_dir, "client.pem" }) catch return fail(detail, oom);
+    const client_key = std.Io.Dir.path.join(arena, &.{ tls_dir, "client.key" }) catch return fail(detail, oom);
 
     // The server starts without namespaces. Registering one also tells that the frontend is
     // up; the new namespace is usable at once. curl does it because the HTTP API needs a client
     // certificate, which std.crypto.tls.Client can't send.
     var curl: std.ArrayList([]const u8) = .empty;
-    const namespaces_url = std.fmt.allocPrint(arena, "https://localhost:{s}/api/v1/namespaces", .{http_port}) catch return fail(detail, oom);
+    const namespaces_url = arena.print("https://localhost:{s}/api/v1/namespaces", .{http_port}) catch return fail(detail, oom);
     const register = "{\"namespace\":\"default\",\"workflowExecutionRetentionPeriod\":\"86400s\"}";
     curl.appendSlice(arena, &.{ "curl", "--silent", "--show-error", "--fail-with-body", "--max-time", "5" }) catch return fail(detail, oom);
     curl.appendSlice(arena, &.{ "--cacert", ca, "--cert", client_cert, "--key", client_key }) catch return fail(detail, oom);
     curl.appendSlice(arena, &.{ "--header", "Content-Type: application/json", "--data", register, namespaces_url }) catch return fail(detail, oom);
-    if (admin_token) |t| curl.appendSlice(arena, &.{ "--header", std.fmt.allocPrint(arena, "Authorization: Bearer {s}", .{t}) catch return fail(detail, oom) }) catch return fail(detail, oom);
+    if (admin_token) |t| curl.appendSlice(arena, &.{ "--header", arena.print("Authorization: Bearer {s}", .{t}) catch return fail(detail, oom) }) catch return fail(detail, oom);
     const deadline = Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(60));
     var last_error: []const u8 = "";
     while (true) {
         const r = std.process.run(gpa, io, .{
             .argv = curl.items,
             .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
-        }) catch |err| return fail(detail, std.fmt.allocPrint(arena, "registering the default namespace with curl failed: {t}", .{err}) catch oom);
+        }) catch |err| return fail(detail, arena.print("registering the default namespace with curl failed: {t}", .{err}) catch oom);
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         if (succeeded(r.term)) break;
         // curl's error, then the server's response body.
-        last_error = std.fmt.allocPrint(arena, "{s} {s}", .{ firstLine(r.stderr), firstLine(r.stdout) }) catch return fail(detail, oom);
+        last_error = arena.print("{s} {s}", .{ firstLine(r.stderr), firstLine(r.stdout) }) catch return fail(detail, oom);
         if (Io.Timestamp.now(io, .awake).nanoseconds > deadline.nanoseconds) {
             showServerLog(gpa, io, name);
-            return fail(detail, std.fmt.allocPrint(arena, "the server container did not register the default namespace within 60s: {s}", .{last_error}) catch oom);
+            return fail(detail, arena.print("the server container did not register the default namespace within 60s: {s}", .{last_error}) catch oom);
         }
         io.sleep(.fromMilliseconds(250), .awake) catch return fail(detail, "canceled");
     }
@@ -1706,7 +1706,7 @@ fn startServer(gpa: Allocator, io: Io, arena: Allocator, queue: *const Queue, sa
             e.put(key, value) catch return fail(d, oom);
         }
     }.f;
-    try put(env, "TEMPORAL_ADDRESS", std.fmt.allocPrint(arena, "127.0.0.1:{s}", .{grpc_port}) catch return fail(detail, oom), detail);
+    try put(env, "TEMPORAL_ADDRESS", arena.print("127.0.0.1:{s}", .{grpc_port}) catch return fail(detail, oom), detail);
     try put(env, "TEMPORAL_NAMESPACE", "default", detail);
     try put(env, "TEMPORAL_TLS", "true", detail);
     try put(env, "TEMPORAL_TLS_SERVER_CA_CERT_PATH", ca, detail);
@@ -1749,7 +1749,7 @@ fn publishedPort(gpa: Allocator, io: Io, arena: Allocator, name: []const u8, por
     if (!succeeded(r.term)) return null;
     // "127.0.0.1:50685"
     const line = firstLine(r.stdout);
-    const colon = std.mem.lastIndexOfScalar(u8, line, ':') orelse return null;
+    const colon = std.mem.findScalarLast(u8, line, ':') orelse return null;
     _ = std.fmt.parseInt(u16, line[colon + 1 ..], 10) catch return null;
     return arena.dupe(u8, line[colon + 1 ..]) catch null;
 }
@@ -1757,7 +1757,7 @@ fn publishedPort(gpa: Allocator, io: Io, arena: Allocator, name: []const u8, por
 /// The public half of `key` as a JWK object.
 fn publicJwk(arena: Allocator, key: Ecdsa.KeyPair) error{OutOfMemory}![]const u8 {
     const point = key.public_key.toUncompressedSec1();
-    return std.fmt.allocPrint(arena, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
+    return arena.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
         jwt_key_id,
         try base64Url(arena, point[1..33]),
         try base64Url(arena, point[33..65]),
@@ -1769,10 +1769,10 @@ fn publicJwk(arena: Allocator, key: Ecdsa.KeyPair) error{OutOfMemory}![]const u8
 fn mintJwt(arena: Allocator, io: Io, key: Ecdsa.KeyPair, permission: []const u8) ![]const u8 {
     const now = Io.Clock.real.now(io).toSeconds();
     const header = try base64Url(arena, "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"" ++ jwt_key_id ++ "\"}");
-    const claims = try base64Url(arena, try std.fmt.allocPrint(arena, "{{\"sub\":\"samples-runner\",\"permissions\":[\"{s}\"],\"iat\":{d},\"exp\":{d}}}", .{ permission, now, now + std.time.s_per_day }));
-    const signed = try std.fmt.allocPrint(arena, "{s}.{s}", .{ header, claims });
+    const claims = try base64Url(arena, try arena.print("{{\"sub\":\"samples-runner\",\"permissions\":[\"{s}\"],\"iat\":{d},\"exp\":{d}}}", .{ permission, now, now + std.time.s_per_day }));
+    const signed = try arena.print("{s}.{s}", .{ header, claims });
     const signature = try key.sign(signed, null);
-    return std.fmt.allocPrint(arena, "{s}.{s}", .{ signed, try base64Url(arena, &signature.toBytes()) });
+    return arena.print("{s}.{s}", .{ signed, try base64Url(arena, &signature.toBytes()) });
 }
 
 fn base64Url(arena: Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
@@ -1790,7 +1790,7 @@ fn succeeded(term: std.process.Child.Term) bool {
 
 fn firstLine(text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    return trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
+    return trimmed[0 .. std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len];
 }
 
 const testing = std.testing;
@@ -1922,7 +1922,7 @@ test "a starter is killed at its deadline however much it prints" {
     defer testing.allocator.free(result.stderr);
     try expectKilledWithin(io, started, .fromSeconds(5));
     try testing.expectEqual(null, result.term);
-    try testing.expect(std.mem.indexOf(u8, result.stdout, "tick") != null);
+    try testing.expect(std.mem.find(u8, result.stdout, "tick") != null);
 }
 
 test "a starter that closes its output and keeps running is killed at its deadline" {
@@ -2464,9 +2464,9 @@ test "stacksText shows the call graph of a running process on macOS" {
     defer child.kill(io);
     const stacks = stacksText(testing.allocator, io, child.id.?) orelse return error.NoStacks;
     defer testing.allocator.free(stacks);
-    try testing.expect(std.mem.indexOf(u8, stacks, "Call graph:") != null);
-    try testing.expect(std.mem.indexOf(u8, stacks, "Thread_") != null);
-    try testing.expect(std.mem.indexOf(u8, stacks, "Binary Images:") == null);
+    try testing.expect(std.mem.find(u8, stacks, "Call graph:") != null);
+    try testing.expect(std.mem.find(u8, stacks, "Thread_") != null);
+    try testing.expect(std.mem.find(u8, stacks, "Binary Images:") == null);
 }
 
 test "stackToolOutput keeps the tool's stderr beside the stacks on macOS" {
@@ -2477,7 +2477,7 @@ test "stackToolOutput keeps the tool's stderr beside the stacks on macOS" {
     const output = stackToolOutput(testing.allocator, io, child.id.?) orelse return error.NoStacks;
     defer output.deinit(testing.allocator);
     try testing.expectEqualStrings("sample", output.tool);
-    try testing.expect(std.mem.indexOf(u8, output.stacks, "Call graph:") != null);
+    try testing.expect(std.mem.find(u8, output.stacks, "Call graph:") != null);
     // sample writes its progress lines to stderr, which dumpStacks logs after the stacks.
     try testing.expect(stderrHead(output.stderr) != null);
 }

@@ -73,7 +73,7 @@ fn execute(ctx: *harness.Context) !void {
     } else |err| switch (err) {
         error.UpdateFailed => {
             const failure = rejected.failure() orelse return ctx.fail("rejected update has no failure details", .{});
-            try ctx.expect(std.mem.indexOf(u8, failure.message, panic_msg) != null, "expected the rejection to contain \"{s}\", got \"{s}\"", .{ panic_msg, failure.message });
+            try ctx.expect(std.mem.find(u8, failure.message, panic_msg) != null, "expected the rejection to contain \"{s}\", got \"{s}\"", .{ panic_msg, failure.message });
         },
         else => return err,
     }
@@ -99,7 +99,7 @@ fn execute(ctx: *harness.Context) !void {
             .workflow_task_failed_event_attributes => |failed| {
                 const message = if (failed.failure) |f| f.message else "";
                 if (failed.cause == .WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE and
-                    std.mem.indexOf(u8, message, "IntentionalPanic") != null) task_failures += 1;
+                    std.mem.find(u8, message, "IntentionalPanic") != null) task_failures += 1;
             },
             else => {},
         }

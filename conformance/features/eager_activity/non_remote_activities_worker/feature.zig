@@ -48,7 +48,7 @@ fn runWorkflow(ctx: *workflow.Context) !void {
 }
 
 fn fail(ctx: *workflow.Context, comptime fmt: []const u8, args: anytype) error{ ApplicationFailure, OutOfMemory } {
-    return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), fmt, args) });
+    return ctx.fail(.{ .message = try ctx.allocator().print(fmt, args) });
 }
 
 fn execute(ctx: *harness.Context) !void {

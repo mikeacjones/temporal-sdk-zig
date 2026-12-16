@@ -40,14 +40,14 @@ pub fn validName(name: []const u8) bool {
 
 pub fn fileName(arena: Allocator, n: u32, workflow_type: []const u8) error{ OutOfMemory, InvalidName }![]u8 {
     if (n == 0 or !validName(workflow_type)) return error.InvalidName;
-    return std.fmt.allocPrint(arena, "{d}-{s}.json", .{ n, workflow_type });
+    return arena.print("{d}-{s}.json", .{ n, workflow_type });
 }
 
 pub fn parseFileName(name: []const u8) ?Name {
     const suffix = ".json";
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     const stem = name[0 .. name.len - suffix.len];
-    const dash = std.mem.indexOfScalar(u8, stem, '-') orelse return null;
+    const dash = std.mem.findScalar(u8, stem, '-') orelse return null;
     if (dash == 0 or stem[0] == '0') return null;
     for (stem[0..dash]) |c| if (!std.ascii.isDigit(c)) return null;
     const n = std.fmt.parseInt(u32, stem[0..dash], 10) catch return null;
@@ -60,9 +60,9 @@ pub fn directoryPath(arena: Allocator, feature: []const u8, version: []const u8,
     if (!validName(version)) return error.InvalidName;
     if (variant) |name| {
         if (!validName(name)) return error.InvalidName;
-        return std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ feature, version, name });
+        return arena.print("{s}/{s}/{s}", .{ feature, version, name });
     }
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ feature, version });
+    return arena.print("{s}/{s}", .{ feature, version });
 }
 
 /// The longest matching feature takes precedence. The result borrows both arguments.
@@ -121,7 +121,7 @@ pub fn startedWorkflowType(event: temporal.history.HistoryEvent) ?[]const u8 {
 const Oom = error{OutOfMemory};
 const Group = struct {
     manifest: ?File = null,
-    histories: std.StringArrayHashMapUnmanaged(HistoryFile) = .{},
+    histories: std.array_hash_map.String(HistoryFile) = .{},
 };
 
 const HistoryFile = struct {
@@ -133,9 +133,9 @@ const HistoryFile = struct {
 
 /// Report store defects and return the usable directories and histories. Paths borrow `files`.
 pub fn load(arena: Allocator, files: []const File, problems: *std.ArrayList([]const u8)) Oom![]const Directory {
-    var groups: std.StringArrayHashMapUnmanaged(Group) = .{};
+    var groups: std.array_hash_map.String(Group) = .{};
     for (files) |file| {
-        const slash = std.mem.lastIndexOfScalar(u8, file.path, '/') orelse {
+        const slash = std.mem.findScalarLast(u8, file.path, '/') orelse {
             try problem(arena, problems, file.path, "expected a file in a history directory", .{});
             continue;
         };
@@ -239,7 +239,7 @@ fn loadDirectory(arena: Allocator, path: []const u8, group: *Group, problems: *s
 }
 
 fn problem(arena: Allocator, problems: *std.ArrayList([]const u8), path: []const u8, comptime fmt: []const u8, args: anytype) Oom!void {
-    try problems.append(arena, try std.fmt.allocPrint(arena, "conformance/histories/{s}: " ++ fmt, .{path} ++ args));
+    try problems.append(arena, try arena.print("conformance/histories/{s}: " ++ fmt, .{path} ++ args));
 }
 
 test "conformance stored paths name numbered runs, versions and variants" {

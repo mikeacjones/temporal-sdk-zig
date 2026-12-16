@@ -37,7 +37,7 @@ fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
     }, .{}).get();
     // The update completed before the activity did, so its effect is visible now.
     if (!std.mem.eql(u8, state.value, expected_state)) {
-        const message = try std.fmt.allocPrint(ctx.allocator(), "expected state == \"{s}\" but found \"{s}\"", .{ expected_state, state.value });
+        const message = try ctx.allocator().print("expected state == \"{s}\" but found \"{s}\"", .{ expected_state, state.value });
         return ctx.fail(.{ .message = message });
     }
     return state.value;

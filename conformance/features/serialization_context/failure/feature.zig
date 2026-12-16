@@ -49,7 +49,7 @@ fn execute(ctx: *harness.Context) !void {
     }
     const failure = run.failure() orelse return ctx.fail("workflow failure has no details", .{});
     try ctx.expect(
-        std.mem.indexOf(u8, failure.message, workflow_error_message) != null,
+        std.mem.find(u8, failure.message, workflow_error_message) != null,
         "workflow failure message is \"{s}\", expected it to contain \"{s}\"",
         .{ failure.message, workflow_error_message },
     );

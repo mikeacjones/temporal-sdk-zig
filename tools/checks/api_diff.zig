@@ -127,7 +127,7 @@ fn succeeded(term: std.process.Child.Term) bool {
 
 fn compare(io: Io, arena: Allocator, base: []const u8, head: []const u8) !void {
     const Presence = enum { base, head, both };
-    var names: std.StringArrayHashMapUnmanaged(Presence) = .empty;
+    var names: std.array_hash_map.String(Presence) = .empty;
     for ([_][]const u8{ base, head }, [_]Presence{ .base, .head }) |path, side| {
         const contents = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| {
             std.debug.print("api-diff: cannot read {s}: {t}\n", .{ path, err });

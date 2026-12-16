@@ -133,28 +133,28 @@ pub fn collectRegions(arena: Allocator, file: []const u8, source: []const u8, re
         if (std.mem.startsWith(u8, trimmed, region_start)) {
             const id = std.mem.trim(u8, trimmed[region_start.len..], " \t");
             if (open) |o| {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" starts inside example \"{s}\" (line {d}); end it with {s} first", .{ file, line_no, id, o.id, o.line, region_end }));
+                try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" starts inside example \"{s}\" (line {d}); end it with {s} first", .{ file, line_no, id, o.id, o.line, region_end }));
                 continue;
             }
             if (id.len == 0) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example marker has no id", .{ file, line_no }));
+                try problems.append(arena, try arena.print("{s}:{d}: example marker has no id", .{ file, line_no }));
                 continue;
             }
             open = .{ .id = id, .line = line_no, .body = .empty };
         } else if (std.mem.eql(u8, trimmed, region_end)) {
             const o = open orelse {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: {s} with no example open", .{ file, line_no, region_end }));
+                try problems.append(arena, try arena.print("{s}:{d}: {s} with no example open", .{ file, line_no, region_end }));
                 continue;
             };
             open = null;
             if (findRegion(regions.items, o.id)) |r| {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" is already defined at {s}:{d}", .{ file, o.line, o.id, r.file, r.line }));
+                try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" is already defined at {s}:{d}", .{ file, o.line, o.id, r.file, r.line }));
             } else try regions.append(arena, .{ .id = o.id, .file = file, .line = o.line, .text = try dedent(arena, o.body.items) });
         } else if (open) |*o| {
             try o.body.append(arena, std.mem.trimEnd(u8, line, "\r"));
         }
     }
-    if (open) |o| try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" has no {s}", .{ file, o.line, o.id, region_end }));
+    if (open) |o| try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" has no {s}", .{ file, o.line, o.id, region_end }));
 }
 
 /// `lines` without their common leading whitespace or trailing blank lines, joined by
@@ -200,7 +200,7 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
             while (i < lines.items.len and isBlank(lines.items[i])) : (i += 1) try appendLine(arena, &out, lines.items[i]);
             const open = if (i < lines.items.len) Fence.parse(lines.items[i]) else null;
             if (open == null or !open.?.isZig()) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example marker \"{s}\" is not followed by a zig code block", .{ readme_name, marker_line, id }));
+                try problems.append(arena, try arena.print("{s}:{d}: example marker \"{s}\" is not followed by a zig code block", .{ readme_name, marker_line, id }));
                 continue;
             }
             const fence = open.?;
@@ -210,7 +210,7 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
             const body_start = i;
             while (i < lines.items.len and !fence.closedBy(lines.items[i])) i += 1;
             if (i == lines.items.len) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: the zig code block of example \"{s}\" is never closed", .{ readme_name, fence_line + 1, id }));
+                try problems.append(arena, try arena.print("{s}:{d}: the zig code block of example \"{s}\" is never closed", .{ readme_name, fence_line + 1, id }));
                 for (lines.items[body_start..]) |l| try appendLine(arena, &out, l);
                 break;
             }
@@ -221,7 +221,7 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
             } else if (findRegion(regions, id)) |region| {
                 region.used = true;
                 if (mode == .check) {
-                    if (firstDifference(fence, body, region.text)) |n| try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" differs from {s}:{d} at line {d} of the example; run zig build readme", .{ readme_name, body_start + 1 + n, id, region.file, region.line + 1 + n, n + 1 }));
+                    if (firstDifference(fence, body, region.text)) |n| try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" differs from {s}:{d} at line {d} of the example; run zig build readme", .{ readme_name, body_start + 1 + n, id, region.file, region.line + 1 + n, n + 1 }));
                     for (body) |l| try appendLine(arena, &out, l);
                 } else if (region.text.len > 0) {
                     var region_lines = std.mem.splitScalar(u8, region.text, '\n');
@@ -235,7 +235,7 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
                     }
                 }
             } else {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" names no region in the example files", .{ readme_name, marker_line, id }));
+                try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" names no region in the example files", .{ readme_name, marker_line, id }));
                 for (body) |l| try appendLine(arena, &out, l);
             }
             try appendLine(arena, &out, lines.items[i]);
@@ -243,7 +243,7 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
             continue;
         }
         if (Fence.parse(line)) |fence| {
-            if (fence.isZig()) try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: zig code block has no {s}<id>{s} marker before it", .{ readme_name, i + 1, marker_start, marker_end }));
+            if (fence.isZig()) try problems.append(arena, try arena.print("{s}:{d}: zig code block has no {s}<id>{s} marker before it", .{ readme_name, i + 1, marker_start, marker_end }));
             // Skip any fenced block whole, so marker-like lines inside it aren't read.
             try appendLine(arena, &out, line);
             i += 1;
@@ -257,8 +257,8 @@ pub fn process(arena: Allocator, mode: Mode, readme_name: []const u8, readme: []
         try appendLine(arena, &out, line);
         i += 1;
     }
-    if (unchecked > max_unchecked) try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: {d} blocks are marked {s}{s}{s}; at most {d} may be", .{ readme_name, unchecked, marker_start, unchecked_id, marker_end, max_unchecked }));
-    for (regions) |r| if (!r.used) try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: example \"{s}\" is used by no block in {s}", .{ r.file, r.line, r.id, readme_name }));
+    if (unchecked > max_unchecked) try problems.append(arena, try arena.print("{s}: {d} blocks are marked {s}{s}{s}; at most {d} may be", .{ readme_name, unchecked, marker_start, unchecked_id, marker_end, max_unchecked }));
+    for (regions) |r| if (!r.used) try problems.append(arena, try arena.print("{s}:{d}: example \"{s}\" is used by no block in {s}", .{ r.file, r.line, r.id, readme_name }));
     // splitScalar yields a last empty line for text ending in a newline; appendLine added a
     // newline after every line, so drop the one that line added.
     if (out.items.len > 0) out.items.len -= 1;
@@ -352,7 +352,7 @@ const Fixture = struct {
     }
 
     fn expectProblem(f: *Fixture, needle: []const u8) !void {
-        for (f.problems.items) |p| if (std.mem.indexOf(u8, p, needle) != null) return;
+        for (f.problems.items) |p| if (std.mem.find(u8, p, needle) != null) return;
         std.debug.print("no problem contains \"{s}\"; problems:\n", .{needle});
         for (f.problems.items) |p| std.debug.print("  {s}\n", .{p});
         return error.TestExpectedProblem;
@@ -490,7 +490,7 @@ test "every fence spelling with a zig info string is a zig block" {
         defer f.deinit();
         try f.add(&.{.{ "ex.zig", example_file }});
         const a = f.arena.allocator();
-        const block = try std.fmt.allocPrint(a, "{s}\nconst x = 1;\n{s}\n", .{ s[0], s[1] });
+        const block = try a.print("{s}\nconst x = 1;\n{s}\n", .{ s[0], s[1] });
         _ = try f.run(.check, try std.mem.concat(a, u8, &.{ block, "<!-- example: greet -->\n```zig\nconst name = \"Ann\";\n\n_ = name;\n```\n" }));
         f.expectProblem("README.md:1: zig code block has no") catch |err| {
             std.debug.print("fence: {s}\n", .{s[0]});
@@ -501,7 +501,7 @@ test "every fence spelling with a zig info string is a zig block" {
         var g: Fixture = .{ .arena = .init(testing.allocator) };
         defer g.deinit();
         try g.add(&.{.{ "ex.zig", example_file }});
-        _ = try g.run(.check, try std.fmt.allocPrint(g.arena.allocator(), "<!-- example: greet -->\n{s}\nconst name = \"Ann\";\n_ = nom;\n{s}\n", .{ s[0], s[1] }));
+        _ = try g.run(.check, try g.arena.allocator().print("<!-- example: greet -->\n{s}\nconst name = \"Ann\";\n_ = nom;\n{s}\n", .{ s[0], s[1] }));
         g.expectProblem("example \"greet\" differs") catch |err| {
             std.debug.print("fence: {s}\n", .{s[0]});
             return err;

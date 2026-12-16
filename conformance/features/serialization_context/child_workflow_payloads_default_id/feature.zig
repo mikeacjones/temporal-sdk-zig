@@ -21,7 +21,7 @@ fn runWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
 }
 
 fn runChildWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}|child", .{input});
+    return ctx.allocator().print("{s}|child", .{input});
 }
 
 fn execute(ctx: *harness.Context) !void {

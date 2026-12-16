@@ -1,4 +1,3 @@
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 
@@ -16,7 +15,7 @@ pub const feature = harness.define(.{
 });
 
 fn sayHello(ctx: *nexus.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 fn runWorkflow(ctx: *workflow.Context, endpoint: []const u8) ![]const u8 {
