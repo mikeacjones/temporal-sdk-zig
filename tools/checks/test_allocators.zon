@@ -7,7 +7,7 @@
     .{
         .file = "src/worker.zig",
         .test_name = "a failed activity's completion doesn't wait for std's debug info lock, and its stack trace still resolves",
-        .reason = "Holds std's debug info lock while a worker runs; testing.allocator captures a stack trace on each allocation, which takes that lock on macOS, so the worker gets a DebugAllocator without stack traces that still reports leaks.",
+        .reason = "Holds std's debug info lock while a worker runs; testing.allocator captures a stack trace on each allocation, which takes that lock on macOS, so the worker gets a SafeAllocator without stack traces that still reports leaks.",
     },
     .{
         .file = "src/worker.zig",

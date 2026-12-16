@@ -351,14 +351,7 @@ pub const Text = struct {
 /// or 0 if none does.
 fn sequenceLength(bytes: []const u8, i: usize) usize {
     const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return 0;
-    if (i + len > bytes.len) return 0;
-    switch (len) {
-        1 => {},
-        2 => _ = std.unicode.utf8Decode2(bytes[i..][0..2].*) catch return 0,
-        3 => _ = std.unicode.utf8Decode3(bytes[i..][0..3].*) catch return 0,
-        4 => _ = std.unicode.utf8Decode4(bytes[i..][0..4].*) catch return 0,
-        else => unreachable,
-    }
+    if (i + len > bytes.len or !std.unicode.utf8ValidateSlice(bytes[i..][0..len])) return 0;
     return len;
 }
 
