@@ -1112,11 +1112,6 @@ pub const Client = struct {
     /// `error.InvalidOptions`, logged, for a timeout that isn't positive, a metadata name
     /// that isn't a gRPC header name (an ASCII one ending in "-bin", or a binary one that
     /// doesn't), or an ASCII value with bytes other than visible ASCII, space and tab.
-    /// The logger the client's own diagnostics go through: `logger`, with no context fields.
-    fn sdkLog(c: *const Client) log_mod.Logger {
-        return .{ .sink = c.logger };
-    }
-
     pub fn withRpcOptions(c: *const Client, options: RpcOptions) error{InvalidOptions}!Client {
         var rejection: Rejection = .{};
         options.check(&rejection) catch |err| {
@@ -1126,6 +1121,11 @@ pub const Client = struct {
         var view = c.*;
         view.rpc_options = options;
         return view;
+    }
+
+    /// The logger the client's own diagnostics go through: `logger`, with no context fields.
+    fn sdkLog(c: *const Client) log_mod.Logger {
+        return .{ .sink = c.logger };
     }
 
     /// The deadline of this client's calls in milliseconds: `RpcOptions.timeout` on a view

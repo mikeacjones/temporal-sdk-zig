@@ -528,6 +528,9 @@ pub const DeploymentOptions = struct {
     default_versioning_behavior: workflow.VersioningBehavior = .unspecified,
 };
 
+/// Polls a Temporal task queue and runs registered workflows, activities, and Nexus services.
+/// Create with `init`, register handlers, run with `run` or `runInBackground`, request
+/// shutdown with `stop`, and release with `deinit`.
 pub const Worker = struct {
     gpa: Allocator,
     io: Io,
@@ -602,12 +605,12 @@ pub const Worker = struct {
     /// stays so that the Worker's public fields don't change.
     debug_info_read: ?std.Thread = null,
 
-    /// A worker for `task_queue` on `client`, which must outlive it. Applies the plugins
-    /// (`Options.plugins`): `error.InvalidOptions` or `error.OutOfMemory` from one's
-    /// `configureWorker` is returned, logged with the plugin's name, and so is
-    /// `error.InvalidOptions` for a plugin (the client's or `Options.plugins`) whose name or
-    /// version is not valid UTF-8, before any hook runs. The options themselves are checked
-    /// by `run`.
+    /// A worker for `task_queue` on `client`, which must outlive it. Free with `deinit` after
+    /// `run` returns. Applies the plugins (`Options.plugins`): `error.InvalidOptions` or
+    /// `error.OutOfMemory` from one's `configureWorker` is returned, logged with the plugin's
+    /// name, and so is `error.InvalidOptions` for a plugin (the client's or `Options.plugins`)
+    /// whose name or version is not valid UTF-8, before any hook runs. The options themselves
+    /// are checked by `run`.
     pub fn init(gpa: Allocator, io: Io, client: *client_mod.Client, task_queue: []const u8, options: Options) error{ OutOfMemory, InvalidOptions }!Worker {
         const queue = try gpa.dupe(u8, task_queue);
         errdefer gpa.free(queue);
@@ -662,6 +665,8 @@ pub const Worker = struct {
         w.options = options;
     }
 
+    /// Frees the worker's registrations and state, and invalidates `w`. Call after `run`
+    /// returns.
     pub fn deinit(w: *Worker) void {
         w.plugin_arena.deinit();
         w.workflows.deinit(w.gpa);
