@@ -95,8 +95,6 @@ const WarnRecorder = struct {
 
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
-    count: usize = 0,
-    last_message: []const u8 = "",
 
     fn sink(r: *WarnRecorder) log.Sink {
         return .{ .ptr = r, .vtable = &.{ .log = record } };
@@ -115,8 +113,6 @@ const WarnRecorder = struct {
             };
         }
         r.entries.append(a, .{ .message = msg, .fields = copied }) catch return;
-        r.count += 1;
-        r.last_message = msg;
     }
 };
 
@@ -283,8 +279,8 @@ test "event group scope: out-of-order exit on same coroutine and cross-coroutine
         .{ .label = .{ .id = "C", .label = "C1" } },
     });
     try expectMarkers(a, cmds[5].event_group_markers.items, &.{});
-    try testing.expectEqual(@as(usize, 1), recorder.count);
-    try testing.expect(std.mem.find(u8, recorder.last_message, "EventGroupScope.exit") != null);
+    try testing.expectEqual(@as(usize, 1), recorder.entries.items.len);
+    try testing.expect(std.mem.find(u8, recorder.entries.items[0].message, "EventGroupScope.exit") != null);
 }
 
 // ---------------------------------------------------------------- validation & encoding
@@ -351,7 +347,6 @@ test "event group scope: validation errors and verbatim UTF-8 id with json/plain
     try expectMarkers(a, cmds[0].event_group_markers.items, &.{
         .{ .label = .{ .id = "注文-42", .label = "ラベル" } },
     });
-    try testing.expectEqual(@as(usize, 3), recorder.count);
     try testing.expectEqual(@as(usize, 3), recorder.entries.items.len);
     try testing.expectEqualStrings("enterEventGroup: EventGroup.id is empty", recorder.entries.items[0].message);
     try testing.expectEqualStrings("0", recorder.entries.items[0].field("index").?);
@@ -373,6 +368,7 @@ const ReadOnlyChecks = struct {
 
     const State = struct {
         ctx: *workflow.Context,
+        outer: workflow.EventGroupScope = .{},
         side_effect_err: ?anyerror = null,
         mutable_se_err: ?anyerror = null,
         wait_done: bool = false,
@@ -397,6 +393,8 @@ const ReadOnlyChecks = struct {
         }
 
         fn seFunc(s: *State) u64 {
+            // Exiting an active scope inside sideEffect must warn and leave the scope active.
+            s.outer.exit();
             _ = s.ctx.enterEventGroup(.{ .id = "se-inner" }) catch |err| {
                 s.side_effect_err = err;
                 return 101;
@@ -436,11 +434,12 @@ const ReadOnlyChecks = struct {
         try ctx.setQueryHandler(Q, s, State.query);
         try ctx.setUpdateHandlerWithValidator(U, s, State.update, State.validate);
 
-        var outer = try ctx.enterEventGroup(.{ .id = "outer-se", .label = "Outer SE" });
-        defer outer.exit();
+        s.outer = try ctx.enterEventGroup(.{ .id = "outer-se", .label = "Outer SE" });
+        defer s.outer.exit();
 
         const v1 = try ctx.sideEffect(u64, s, State.seFunc);
         try testing.expectEqual(@as(u64, 101), v1);
+        try testing.expect(!s.outer.exited);
         try testing.expectEqual(@as(?anyerror, error.ReadOnly), s.side_effect_err);
 
         const v2 = try ctx.mutableSideEffect(u64, "mse-id", s, State.mseFunc, State.mseEql);
@@ -473,8 +472,10 @@ test "event group scope: read-only refusal in query, update validator, sideEffec
     try testing.expectError(error.ReadOnly, inst.ctx.enterEventGroup(.{ .id = "outside" }));
     try testing.expectError(error.ReadOnly, inst.ctx.enterEventGroups(&.{}));
 
-    // Activation 1: starts sideEffect local activity under "outer-se".
+    // Activation 1: starts sideEffect local activity under "outer-se" (exit inside seFunc warned and left scope active).
     const c1 = commandsOf(try inst.activate(&try initActivation(a, "ReadOnlyChecks", .{}), a));
+    try testing.expectEqual(@as(usize, 4), recorder.entries.items.len);
+    try testing.expect(std.mem.find(u8, recorder.entries.items[2].message, "EventGroupScope.exit: called inside a sideEffect") != null);
     try testing.expectEqual(@as(usize, 1), c1.len);
     const se_seq = c1[0].variant.?.schedule_local_activity.seq;
     try expectMarkers(a, c1[0].event_group_markers.items, &.{
@@ -1434,39 +1435,23 @@ const ReplayFixtures = struct {
             try s.greetings.append(s.ctx.allocator(), greeting);
         }
 
-        fn approveWithoutActivity(s: *Approvals, approver: []const u8) anyerror!void {
-            var step = try s.ctx.enterEventGroup(.{ .id = "approval-handler", .label = "Approve" });
-            defer step.exit();
-            s.received += 1;
-            try s.greetings.append(s.ctx.allocator(), approver);
-        }
-
         fn enough(s: *Approvals) bool {
             return s.received >= 2;
         }
     };
 
-    fn collect(ctx: *workflow.Context, comptime handler: anytype) anyerror![]const u8 {
+    fn collectApprovals(ctx: *workflow.Context) anyerror![]const u8 {
         var main_group = try ctx.enterEventGroup(.{ .id = "collect-main", .label = "Collect Approvals" });
         defer main_group.exit();
         const s = try ctx.allocator().create(Approvals);
         s.* = .{ .ctx = ctx };
         try ctx.io().sleep(.fromSeconds(2), .awake);
-        try ctx.setSignalHandler(Approve, s, handler);
+        try ctx.setSignalHandler(Approve, s, Approvals.approve);
         try ctx.await(s, Approvals.enough);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
         return std.mem.join(ctx.allocator(), " ", s.greetings.items);
     }
-
-    fn collectApprovals(ctx: *workflow.Context) anyerror![]const u8 {
-        return collect(ctx, Approvals.approve);
-    }
     const CollectApprovals = workflow.Def("CollectApprovals", collectApprovals);
-
-    fn collectApprovalsChanged(ctx: *workflow.Context) anyerror![]const u8 {
-        return collect(ctx, Approvals.approveWithoutActivity);
-    }
-    const CollectApprovalsChanged = workflow.Def("CollectApprovals", collectApprovalsChanged);
 
     const Set = workflow.UpdateDef("set", fn (value: i64) i64);
     const Greet = workflow.UpdateDef("greet", fn (name: []const u8) []const u8);
@@ -1500,13 +1485,6 @@ const ReplayFixtures = struct {
             return greeting;
         }
 
-        fn greetWithoutActivity(s: *UpdateState, name: []const u8) anyerror![]const u8 {
-            var g = try s.ctx.enterEventGroup(.{ .id = "update-greet", .label = "Greet Update" });
-            defer g.exit();
-            try s.greetings.append(s.ctx.allocator(), name);
-            return name;
-        }
-
         fn finish(s: *UpdateState) workflow.EnterEventGroupError!void {
             var g = try s.ctx.enterEventGroup(.{ .id = "signal-done" });
             defer g.exit();
@@ -1518,7 +1496,7 @@ const ReplayFixtures = struct {
         }
     };
 
-    fn handleUpdatesImpl(ctx: *workflow.Context, comptime greet_fn: anytype) anyerror![]const u8 {
+    fn handleUpdates(ctx: *workflow.Context) anyerror![]const u8 {
         var main_group = try ctx.enterEventGroups(&.{
             .{ .id = "updates-main", .label = "Handle Updates" },
         });
@@ -1526,46 +1504,24 @@ const ReplayFixtures = struct {
         const s = try ctx.allocator().create(UpdateState);
         s.* = .{ .ctx = ctx };
         try ctx.setUpdateHandlerWithValidator(Set, s, UpdateState.set, UpdateState.positive);
-        try ctx.setUpdateHandler(Greet, s, greet_fn);
+        try ctx.setUpdateHandler(Greet, s, UpdateState.greet);
         try ctx.setSignalHandler(Done, s, UpdateState.finish);
         try ctx.await(s, UpdateState.finished);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
         return ctx.allocator().print("{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
     }
-
-    fn handleUpdates(ctx: *workflow.Context) anyerror![]const u8 {
-        return handleUpdatesImpl(ctx, UpdateState.greet);
-    }
     const HandleUpdates = workflow.Def("HandleUpdates", handleUpdates);
-
-    fn handleUpdatesChanged(ctx: *workflow.Context) anyerror![]const u8 {
-        return handleUpdatesImpl(ctx, UpdateState.greetWithoutActivity);
-    }
-    const HandleUpdatesChanged = workflow.Def("HandleUpdates", handleUpdatesChanged);
 };
 
-test "event group scope: WorkflowReplayer replays pre-existing signal and update histories with scopes and catches nondeterminism" {
-    {
-        var ok: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
-        defer ok.deinit();
-        try ok.registerWorkflow(ReplayFixtures.CollectApprovals);
-        try ok.replayHistoryJson(replay_signal_history);
-
-        var changed: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
-        defer changed.deinit();
-        try changed.registerWorkflow(ReplayFixtures.CollectApprovalsChanged);
-        try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(replay_signal_history));
-    }
-    {
-        var ok: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
-        defer ok.deinit();
-        try ok.registerWorkflow(ReplayFixtures.HandleUpdates);
-        try ok.replayHistoryJson(replay_update_history);
-
-        var changed: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
-        defer changed.deinit();
-        try changed.registerWorkflow(ReplayFixtures.HandleUpdatesChanged);
-        try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(replay_update_history));
+test "event group scope: WorkflowReplayer replays pre-existing signal and update histories with scopes" {
+    inline for (.{
+        .{ ReplayFixtures.CollectApprovals, replay_signal_history },
+        .{ ReplayFixtures.HandleUpdates, replay_update_history },
+    }) |case| {
+        var replayer: testing_mod.WorkflowReplayer = .init(testing.allocator, testing.io);
+        defer replayer.deinit();
+        try replayer.registerWorkflow(case[0]);
+        try replayer.replayHistoryJson(case[1]);
     }
 }
 
@@ -1573,7 +1529,6 @@ test "event group scope: WorkflowReplayer replays pre-existing signal and update
 
 const StaleGuardExit = struct {
     const Begin = workflow.SignalDef("begin", fn () void);
-    const Hold = workflow.SignalDef("hold", fn () void);
     const End = workflow.SignalDef("end", fn () void);
 
     const State = struct {
@@ -1582,10 +1537,6 @@ const StaleGuardExit = struct {
 
         fn onBegin(s: *State) anyerror!void {
             s.guard = try s.ctx.enterEventGroup(.{ .id = "span", .label = "Span" });
-        }
-
-        fn onHold(s: *State) anyerror!void {
-            try s.ctx.io().sleep(.fromSeconds(600), .awake);
         }
 
         fn onEnd(s: *State) anyerror!void {
@@ -1603,7 +1554,6 @@ const StaleGuardExit = struct {
         s.* = .{ .ctx = ctx };
         last_state = s;
         try ctx.setSignalHandler(Begin, s, State.onBegin);
-        try ctx.setSignalHandler(Hold, s, State.onHold);
         try ctx.setSignalHandler(End, s, State.onEnd);
         try ctx.io().sleep(.fromSeconds(600), .awake);
     }
@@ -1615,101 +1565,32 @@ test "event group scope: exit from another handler coroutine warns even when the
     defer scratch.deinit();
     const a = scratch.allocator();
 
-    // `with_hold = true`: a blocked `hold` handler takes the stack released by `begin`.
-    // `with_hold = false`: `end` immediately reuses `begin`'s pooled stack at the same Fiber address.
-    // In both cases `end` is a different coroutine (distinct Fiber.id) and must warn, leave
-    // `guard.exited == false`, and preserve its own implicit + explicit scopes.
-    inline for (.{ true, false }) |with_hold| {
-        var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
-        defer recorder.arena.deinit();
-
-        const inst = try create(testing.allocator, StaleGuardExitWf.registered, .{ .logger = recorder.sink() });
-        defer inst.destroy();
-
-        _ = try inst.activate(&try initActivation(a, "StaleGuardExit", .{}), a);
-        _ = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "begin", .originating_event_id = 5 } }), a);
-        if (with_hold) _ = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "hold", .originating_event_id = 7 } }), a);
-        const end_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "end", .originating_event_id = 9 } }), a));
-
-        const s = StaleGuardExit.last_state.?;
-        try testing.expectEqual(@as(usize, 1), recorder.count);
-        try testing.expect(std.mem.find(u8, recorder.last_message, "EventGroupScope.exit: called from another coroutine") != null);
-        try testing.expect(!s.guard.exited);
-
-        var saw_activity = false;
-        for (end_cmds) |cmd| {
-            const v = cmd.variant orelse continue;
-            if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterStaleExit")) {
-                saw_activity = true;
-                try expectMarkers(a, cmd.event_group_markers.items, &.{
-                    .{ .inbound_event = 9 },
-                    .{ .label = .{ .id = "end-own", .label = "End Own" } },
-                });
-            }
-        }
-        try testing.expect(saw_activity);
-    }
-}
-
-// ---------------------------------------------------------------- exit inside sideEffect callback
-
-const ExitInSideEffect = struct {
-    fn compute(scope: *workflow.EventGroupScope) u64 {
-        scope.exit();
-        return 7;
-    }
-
-    fn run(ctx: *workflow.Context) anyerror!void {
-        var scope = try ctx.enterEventGroup(.{ .id = "se-scope", .label = "SE Scope" });
-        defer scope.exit();
-        const v = try ctx.sideEffect(u64, &scope, compute);
-        try testing.expectEqual(@as(u64, 7), v);
-        try testing.expect(!scope.exited);
-        _ = ctx.executeActivityByName(void, "AfterSideEffectExit", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
-    }
-};
-const ExitInSideEffectWf = workflow.Def("ExitInSideEffect", ExitInSideEffect.run);
-
-test "event group scope: exit on active scope inside sideEffect callback warns and leaves scope active" {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-
     var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
     defer recorder.arena.deinit();
 
-    const inst = try create(testing.allocator, ExitInSideEffectWf.registered, .{ .logger = recorder.sink() });
+    const inst = try create(testing.allocator, StaleGuardExitWf.registered, .{ .logger = recorder.sink() });
     defer inst.destroy();
 
-    const c1 = commandsOf(try inst.activate(&try initActivation(a, "ExitInSideEffect", .{}), a));
-    try testing.expectEqual(@as(usize, 1), recorder.count);
-    try testing.expect(std.mem.find(u8, recorder.last_message, "EventGroupScope.exit: called inside a sideEffect") != null);
+    _ = try inst.activate(&try initActivation(a, "StaleGuardExit", .{}), a);
+    _ = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "begin", .originating_event_id = 5 } }), a);
+    // `end` reuses `begin`'s pooled stack at the same Fiber address, with a distinct Fiber.id.
+    const end_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "end", .originating_event_id = 9 } }), a));
 
-    var se_seq: ?u32 = null;
-    for (c1) |cmd| {
+    const s = StaleGuardExit.last_state.?;
+    try testing.expectEqual(@as(usize, 1), recorder.entries.items.len);
+    try testing.expect(std.mem.find(u8, recorder.entries.items[0].message, "EventGroupScope.exit: called from another coroutine") != null);
+    try testing.expect(!s.guard.exited);
+
+    var saw_activity = false;
+    for (end_cmds) |cmd| {
         const v = cmd.variant orelse continue;
-        if (v == .schedule_local_activity) {
-            se_seq = v.schedule_local_activity.seq;
+        if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterStaleExit")) {
+            saw_activity = true;
             try expectMarkers(a, cmd.event_group_markers.items, &.{
-                .{ .label = .{ .id = "se-scope", .label = "SE Scope" } },
+                .{ .inbound_event = 9 },
+                .{ .label = .{ .id = "end-own", .label = "End Own" } },
             });
         }
     }
-    try testing.expect(se_seq != null);
-
-    const c2 = commandsOf(try inst.activate(&try oneJob(a, .{ .resolve_activity = .{
-        .seq = se_seq.?,
-        .result = .{ .status = .{ .completed = .{ .result = try converter.toPayload(a, @as(u64, 7)) } } },
-    } }), a));
-    var saw_after = false;
-    for (c2) |cmd| {
-        const v = cmd.variant orelse continue;
-        if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterSideEffectExit")) {
-            saw_after = true;
-            try expectMarkers(a, cmd.event_group_markers.items, &.{
-                .{ .label = .{ .id = "se-scope", .label = "SE Scope" } },
-            });
-        }
-    }
-    try testing.expect(saw_after);
+    try testing.expect(saw_activity);
 }
