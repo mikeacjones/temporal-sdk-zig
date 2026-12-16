@@ -128,25 +128,17 @@ pub fn codeWithOwnContexts(
         const header_fields: []const []const u8 = if (direction == .encode) headerFieldsOf(ctx, item) else &.{};
         if (own_context == null and header_fields.len == 0) continue;
         var copy = item.*;
-        const placeholder: Item = if (has_markers) blk: {
-            const markers = copy.event_group_markers;
-            copy.event_group_markers = .empty;
-            break :blk .{ .event_group_markers = markers };
-        } else .{};
+        const markers = if (has_markers) copy.event_group_markers else {};
+        if (has_markers) copy.event_group_markers = .empty;
         try Code.code(Item, &copy, pipeline, a, io, own_context orelse run_context, header_fields);
         try own.append(a, .{ .index = i, .item = copy });
-        item.* = placeholder;
+        item.* = if (has_markers) .{ .event_group_markers = markers } else .{};
     }
     try Code.code(Msg, msg, pipeline, a, io, run_context, &.{});
     // Coding copied the list, keeping its length and order; the items coded alone go back
     // into the copy, keeping the markers coded under `run_context`.
-    for (own.items) |o| {
-        if (has_markers) {
-            var restored = o.item;
-            restored.event_group_markers = list.items[o.index].event_group_markers;
-            list.items[o.index] = restored;
-        } else {
-            list.items[o.index] = o.item;
-        }
+    for (own.items) |*o| {
+        if (has_markers) o.item.event_group_markers = list.items[o.index].event_group_markers;
+        list.items[o.index] = o.item;
     }
 }

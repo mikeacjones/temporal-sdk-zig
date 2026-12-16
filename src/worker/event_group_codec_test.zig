@@ -55,27 +55,17 @@ fn payloadMetadata(p: converter.Payload, key: []const u8) ?[]const u8 {
 }
 
 /// A strict context-verifying codec: on encode it stamps the formatted `converter.Context`
-/// into payload metadata and data; on decode it requires the decoding context to match the
-/// stamped context exactly or fails with `error.CodecFailed`. Payloads it did not encode
-/// (such as unencoded header fields) pass through untouched.
+/// into payload metadata; on decode it requires the decoding context to match the stamped
+/// context or fails with `error.CodecFailed`. Payloads it did not encode pass through.
 const ContextStampCodec = struct {
     const encoding = "test/context-stamped";
     const ctx_key = "x-test-ctx";
     const orig_enc_key = "x-orig-encoding";
+    var sentinel: u8 = 0;
 
-    arena: Allocator,
-    mutex: Io.Mutex = .init,
-    encode_calls: std.ArrayList(Call) = .empty,
-    decode_calls: std.ArrayList(Call) = .empty,
-
-    const Call = struct {
-        ctx: []const u8,
-        data: []const u8,
-    };
-
-    fn codec(self: *ContextStampCodec) converter.PayloadCodec {
+    fn codec() converter.PayloadCodec {
         return .{
-            .ptr = self,
+            .ptr = &sentinel,
             .vtable = &.{
                 .encodeWithContext = encodeWithContext,
                 .decodeWithContext = decodeWithContext,
@@ -83,31 +73,21 @@ const ContextStampCodec = struct {
         };
     }
 
-    fn encodeWithContext(ptr: *anyopaque, arena: Allocator, io: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        const self: *ContextStampCodec = @ptrCast(@alignCast(ptr));
+    fn encodeWithContext(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const tag = try formatContext(arena, context);
         const out = try arena.alloc(converter.Payload, payloads.len);
         for (payloads, out) |p, *dst| {
-            const stamped_data = try std.mem.concat(arena, u8, &.{ tag, "::", p.data });
-            var coded = try converter.payloadWithEncoding(arena, encoding, stamped_data);
+            var coded = try converter.payloadWithEncoding(arena, encoding, try arena.dupe(u8, p.data));
             try coded.metadata.append(arena, .{ .key = ctx_key, .value = tag });
             if (payloadMetadata(p, "encoding")) |orig| {
                 try coded.metadata.append(arena, .{ .key = orig_enc_key, .value = try arena.dupe(u8, orig) });
             }
             dst.* = coded;
-
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            try self.encode_calls.append(self.arena, .{
-                .ctx = try self.arena.dupe(u8, tag),
-                .data = try self.arena.dupe(u8, p.data),
-            });
         }
         return out;
     }
 
-    fn decodeWithContext(ptr: *anyopaque, arena: Allocator, io: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        const self: *ContextStampCodec = @ptrCast(@alignCast(ptr));
+    fn decodeWithContext(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const expected = try formatContext(arena, context);
         const out = try arena.alloc(converter.Payload, payloads.len);
         for (payloads, out) |p, *dst| {
@@ -118,38 +98,27 @@ const ContextStampCodec = struct {
             }
             const stamped = payloadMetadata(p, ctx_key) orelse return error.CodecFailed;
             if (!std.mem.eql(u8, stamped, expected)) return error.CodecFailed;
-            const prefix = try std.mem.concat(arena, u8, &.{ expected, "::" });
-            if (!std.mem.startsWith(u8, p.data, prefix)) return error.CodecFailed;
-            const plain = try arena.dupe(u8, p.data[prefix.len..]);
-            var restored: converter.Payload = .{ .data = plain };
+            var restored: converter.Payload = .{ .data = try arena.dupe(u8, p.data) };
             if (payloadMetadata(p, orig_enc_key)) |orig| {
                 try restored.metadata.append(arena, .{ .key = "encoding", .value = try arena.dupe(u8, orig) });
             }
             dst.* = restored;
-
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            try self.decode_calls.append(self.arena, .{
-                .ctx = try self.arena.dupe(u8, expected),
-                .data = try self.arena.dupe(u8, plain),
-            });
         }
         return out;
     }
 };
 
 /// In-memory external storage driver that records the formatted `converter.Context` and
-/// stored payload bytes for every `store` call.
+/// stored payload for every `store` call.
 const RecordingStorageDriver = struct {
     arena: Allocator,
     mutex: Io.Mutex = .init,
-    stored: std.ArrayList(converter.Payload) = .empty,
-    records: std.ArrayList(Record) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
     retrieve_calls: usize = 0,
 
-    const Record = struct {
+    const Entry = struct {
         ctx: []const u8,
-        data: []const u8,
+        payload: converter.Payload,
     };
 
     fn driver(self: *RecordingStorageDriver) converter.StorageDriver {
@@ -168,12 +137,10 @@ const RecordingStorageDriver = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (payloads, claims) |p, *claim| {
-            const idx = self.stored.items.len;
-            const saved = try p.dupe(self.arena);
-            try self.stored.append(self.arena, saved);
-            try self.records.append(self.arena, .{
+            const idx = self.entries.items.len;
+            try self.entries.append(self.arena, .{
                 .ctx = try self.arena.dupe(u8, tag),
-                .data = try self.arena.dupe(u8, p.data),
+                .payload = try p.dupe(self.arena),
             });
             const entry = try arena.create(converter.StorageClaim.Entry);
             entry.* = .{ .key = "i", .value = try arena.print("{d}", .{idx}) };
@@ -191,65 +158,65 @@ const RecordingStorageDriver = struct {
         for (claims, out) |claim, *dst| {
             const raw = claim.get("i") orelse return error.StorageFailed;
             const idx = std.fmt.parseInt(usize, raw, 10) catch return error.StorageFailed;
-            if (idx >= self.stored.items.len) return error.StorageFailed;
-            dst.* = try self.stored.items[idx].dupe(arena);
+            if (idx >= self.entries.items.len) return error.StorageFailed;
+            dst.* = try self.entries.items[idx].payload.dupe(arena);
         }
         return out;
     }
 
-    fn storedContextFor(self: *const RecordingStorageDriver, ref: converter.Payload, arena: Allocator) error{ OutOfMemory, InvalidPayload }![]const u8 {
+    fn entryFor(self: *const RecordingStorageDriver, ref: converter.Payload, arena: Allocator) error{ OutOfMemory, InvalidPayload }!Entry {
         const decoded = try converter.StorageReference.decode(arena, ref);
         const raw = decoded.claim.get("i") orelse return error.InvalidPayload;
         const idx = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidPayload;
-        if (idx >= self.records.items.len) return error.InvalidPayload;
-        return self.records.items[idx].ctx;
-    }
-
-    fn storedPayloadFor(self: *const RecordingStorageDriver, ref: converter.Payload, arena: Allocator) error{ OutOfMemory, InvalidPayload }!converter.Payload {
-        const decoded = try converter.StorageReference.decode(arena, ref);
-        const raw = decoded.claim.get("i") orelse return error.InvalidPayload;
-        const idx = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidPayload;
-        if (idx >= self.stored.items.len) return error.InvalidPayload;
-        return self.stored.items[idx];
+        if (idx >= self.entries.items.len) return error.InvalidPayload;
+        return self.entries.items[idx];
     }
 };
 
-fn buildMarkers(a: Allocator, label_id: []const u8, label_value: []const u8, null_label_id: []const u8, inbound_event_id: i64, inbound_update_id: []const u8) error{OutOfMemory}!std.ArrayList(sdk_v1.EventGroupMarker) {
-    var markers: std.ArrayList(sdk_v1.EventGroupMarker) = .empty;
-    try markers.append(a, .{
-        .variant = .{ .label = .{
-            .id = label_id,
-            .label = try converter.toPayload(a, label_value),
-        } },
-    });
-    try markers.append(a, .{
-        .variant = .{ .label = .{
-            .id = null_label_id,
-            .label = null,
-        } },
-    });
-    try markers.append(a, .{
-        .variant = .{ .inbound_event = .{ .inbound_event_id = inbound_event_id } },
-    });
-    try markers.append(a, .{
-        .variant = .{ .inbound_update = .{ .inbound_update_id = inbound_update_id } },
-    });
-    return markers;
-}
+const MarkerSpec = struct {
+    id: []const u8,
+    label: []const u8,
+    null_id: []const u8,
+    event_id: i64,
+    update_id: []const u8,
 
-fn expectMarkersUnalteredNonPayloads(
-    markers: []const sdk_v1.EventGroupMarker,
-    label_id: []const u8,
-    null_label_id: []const u8,
-    inbound_event_id: i64,
-    inbound_update_id: []const u8,
-) error{ TestExpectedEqual, TestUnexpectedResult }!void {
-    try testing.expectEqual(@as(usize, 4), markers.len);
-    try testing.expectEqualStrings(label_id, markers[0].variant.?.label.id);
-    try testing.expectEqualStrings(null_label_id, markers[1].variant.?.label.id);
-    try testing.expect(markers[1].variant.?.label.label == null);
-    try testing.expectEqual(inbound_event_id, markers[2].variant.?.inbound_event.inbound_event_id);
-    try testing.expectEqualStrings(inbound_update_id, markers[3].variant.?.inbound_update.inbound_update_id);
+    fn build(self: MarkerSpec, a: Allocator) error{OutOfMemory}!std.ArrayList(sdk_v1.EventGroupMarker) {
+        var markers: std.ArrayList(sdk_v1.EventGroupMarker) = .empty;
+        try markers.append(a, .{ .variant = .{ .label = .{ .id = self.id, .label = try converter.toPayload(a, self.label) } } });
+        try markers.append(a, .{ .variant = .{ .label = .{ .id = self.null_id, .label = null } } });
+        try markers.append(a, .{ .variant = .{ .inbound_event = .{ .inbound_event_id = self.event_id } } });
+        try markers.append(a, .{ .variant = .{ .inbound_update = .{ .inbound_update_id = self.update_id } } });
+        return markers;
+    }
+
+    fn buildEncoded(self: MarkerSpec, a: Allocator, pipeline: payload_pass.Pipeline, context: *const converter.Context) anyerror!std.ArrayList(sdk_v1.EventGroupMarker) {
+        var markers = try self.build(a);
+        try payload_pass.encodeMessage(std.ArrayList(sdk_v1.EventGroupMarker), &markers, pipeline, a, testing.io, context, &.{});
+        return markers;
+    }
+
+    fn expectNonPayloads(self: MarkerSpec, markers: []const sdk_v1.EventGroupMarker) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+        try testing.expectEqual(@as(usize, 4), markers.len);
+        try testing.expectEqualStrings(self.id, markers[0].variant.?.label.id);
+        try testing.expectEqualStrings(self.null_id, markers[1].variant.?.label.id);
+        try testing.expect(markers[1].variant.?.label.label == null);
+        try testing.expectEqual(self.event_id, markers[2].variant.?.inbound_event.inbound_event_id);
+        try testing.expectEqualStrings(self.update_id, markers[3].variant.?.inbound_update.inbound_update_id);
+    }
+
+    fn expectEncoded(self: MarkerSpec, storage_driver: *const RecordingStorageDriver, a: Allocator, markers: []const sdk_v1.EventGroupMarker, expected_ctx: []const u8) anyerror!void {
+        try expectStoredUnderContext(storage_driver, a, markers[0].variant.?.label.label.?, expected_ctx);
+        try self.expectNonPayloads(markers);
+    }
+
+    fn expectDecoded(self: MarkerSpec, a: Allocator, markers: []const sdk_v1.EventGroupMarker) anyerror!void {
+        try expectPayloadText(a, markers[0].variant.?.label.label.?, self.label);
+        try self.expectNonPayloads(markers);
+    }
+};
+
+fn expectPayloadText(a: Allocator, payload: converter.Payload, expected: []const u8) anyerror!void {
+    try testing.expectEqualStrings(expected, try converter.fromPayload([]const u8, a, payload));
 }
 
 fn expectStoredUnderContext(
@@ -259,10 +226,21 @@ fn expectStoredUnderContext(
     expected_ctx: []const u8,
 ) anyerror!void {
     try testing.expect(converter.isStorageReference(payload));
-    const stored_ctx = try storage_driver.storedContextFor(payload, arena);
-    try testing.expectEqualStrings(expected_ctx, stored_ctx);
-    const stored = try storage_driver.storedPayloadFor(payload, arena);
-    try testing.expectEqualStrings(expected_ctx, payloadMetadata(stored, ContextStampCodec.ctx_key) orelse "");
+    const entry = try storage_driver.entryFor(payload, arena);
+    try testing.expectEqualStrings(expected_ctx, entry.ctx);
+    try testing.expectEqualStrings(expected_ctx, payloadMetadata(entry.payload, ContextStampCodec.ctx_key) orelse "");
+}
+
+fn addHeaders(a: Allocator, headers: anytype, secret: []const u8, plain: []const u8) error{OutOfMemory}!void {
+    try headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, secret) });
+    try headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, plain) });
+}
+
+fn expectHeadersEncoded(headers: anytype, expected_ctx: []const u8, plain_json: []const u8) error{ TestExpectedEqual, TestUnexpectedResult }!void {
+    try testing.expect(!converter.isStorageReference(headers[0].value.?));
+    try testing.expectEqualStrings(expected_ctx, payloadMetadata(headers[0].value.?, ContextStampCodec.ctx_key) orelse "");
+    try testing.expect(payloadMetadata(headers[1].value.?, ContextStampCodec.ctx_key) == null);
+    try testing.expectEqualStrings(plain_json, headers[1].value.?.data);
 }
 
 const CommandContexts = struct {
@@ -298,19 +276,17 @@ const CommandContexts = struct {
     }
 };
 
-test "event group codec context: codeWithOwnContexts encodes and decodes completion commands with isolated event_group_markers under codec and external storage" {
+test "event group codec context: codeWithOwnContexts isolates event_group_markers across completion commands and activation jobs" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var stamp_codec: ContextStampCodec = .{ .arena = a };
-    const codecs = [_]converter.PayloadCodec{stamp_codec.codec()};
+    const codecs = [_]converter.PayloadCodec{ContextStampCodec.codec()};
     var storage_driver: RecordingStorageDriver = .{ .arena = a };
     const drivers = [_]converter.StorageDriver{storage_driver.driver()};
     const external_storage: converter.ExternalStorage = .{
         .drivers = &drivers,
-        // Small non-zero threshold so stamped command/label payloads offload while proving
-        // threshold offloading runs under the expected context.
+        // Small non-zero threshold so stamped command/label payloads offload under their contexts.
         .payload_size_threshold = 48,
     };
     const pipeline: payload_pass.Pipeline = .{ .codecs = &codecs, .storage = &external_storage };
@@ -321,33 +297,11 @@ test "event group codec context: codeWithOwnContexts encodes and decodes complet
         .workflow_type = "CallerWorkflow",
     };
     const cmd_contexts: CommandContexts = .{
-        .activity = .{
-            .namespace = "ns-main",
-            .workflow_id = "wf-caller",
-            .workflow_type = "CallerWorkflow",
-            .activity_type = "RemoteActivity",
-            .activity_id = "act-1",
-        },
-        .local_activity = .{
-            .namespace = "ns-main",
-            .workflow_id = "wf-caller",
-            .workflow_type = "CallerWorkflow",
-            .activity_type = "LocalActivity",
-            .activity_id = "local-2",
-        },
-        .child = .{
-            .namespace = "ns-main",
-            .workflow_id = "wf-child",
-            .workflow_type = "ChildWorkflow",
-        },
-        .signal_target = .{
-            .namespace = "ns-main",
-            .workflow_id = "wf-target",
-        },
-        .nexus = .{
-            .namespace = "ns-main",
-            .nexus = .{ .endpoint = "ep-1", .service = "svc-1", .operation = "op-1" },
-        },
+        .activity = .{ .namespace = "ns-main", .workflow_id = "wf-caller", .workflow_type = "CallerWorkflow", .activity_type = "RemoteActivity", .activity_id = "act-1" },
+        .local_activity = .{ .namespace = "ns-main", .workflow_id = "wf-caller", .workflow_type = "CallerWorkflow", .activity_type = "LocalActivity", .activity_id = "local-2" },
+        .child = .{ .namespace = "ns-main", .workflow_id = "wf-child", .workflow_type = "ChildWorkflow" },
+        .signal_target = .{ .namespace = "ns-main", .workflow_id = "wf-target" },
+        .nexus = .{ .namespace = "ns-main", .nexus = .{ .endpoint = "ep-1", .service = "svc-1", .operation = "op-1" } },
     };
 
     const run_tag = try formatContext(a, &run_context);
@@ -357,51 +311,36 @@ test "event group codec context: codeWithOwnContexts encodes and decodes complet
     const sig_tag = try formatContext(a, &cmd_contexts.signal_target);
     const nexus_tag = try formatContext(a, &cmd_contexts.nexus);
 
-    // 1. ScheduleActivity
-    var sched_act: cmd_pb.ScheduleActivity = .{
-        .seq = 1,
-        .activity_id = "act-1",
-        .activity_type = "RemoteActivity",
+    const specs = [_]MarkerSpec{
+        .{ .id = "lbl-act", .label = "activity-group-label-payload", .null_id = "lbl-act-null", .event_id = 101, .update_id = "upd-act-1" },
+        .{ .id = "lbl-local", .label = "local-activity-group-label-payload", .null_id = "lbl-local-null", .event_id = 102, .update_id = "upd-local-2" },
+        .{ .id = "lbl-child", .label = "child-group-label-payload", .null_id = "lbl-child-null", .event_id = 103, .update_id = "upd-child-3" },
+        .{ .id = "lbl-sig", .label = "signal-group-label-payload", .null_id = "lbl-sig-null", .event_id = 104, .update_id = "upd-sig-4" },
+        .{ .id = "lbl-nexus", .label = "nexus-group-label-payload", .null_id = "lbl-nexus-null", .event_id = 105, .update_id = "upd-nexus-5" },
+        .{ .id = "lbl-can", .label = "can-group-label-payload", .null_id = "lbl-can-null", .event_id = 106, .update_id = "upd-can-6" },
+        .{ .id = "lbl-timer", .label = "timer-group-label-payload", .null_id = "lbl-timer-null", .event_id = 107, .update_id = "upd-timer-7" },
     };
+
+    var sched_act: cmd_pb.ScheduleActivity = .{ .seq = 1, .activity_id = "act-1", .activity_type = "RemoteActivity" };
     try sched_act.arguments.append(a, try converter.toPayload(a, @as([]const u8, "activity-arg-payload-exceeding-threshold")));
-    try sched_act.headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, @as([]const u8, "act-secret-header")) });
-    try sched_act.headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, @as([]const u8, "act-plain-header")) });
-    const act_markers = try buildMarkers(a, "lbl-act", "activity-group-label-payload", "lbl-act-null", 101, "upd-act-1");
+    try addHeaders(a, &sched_act.headers, "act-secret-header", "act-plain-header");
 
-    // 2. ScheduleLocalActivity
-    var sched_local: cmd_pb.ScheduleLocalActivity = .{
-        .seq = 2,
-        .activity_id = "local-2",
-        .activity_type = "LocalActivity",
-    };
+    var sched_local: cmd_pb.ScheduleLocalActivity = .{ .seq = 2, .activity_id = "local-2", .activity_type = "LocalActivity" };
     try sched_local.arguments.append(a, try converter.toPayload(a, @as([]const u8, "local-activity-arg-payload-exceeding-threshold")));
-    try sched_local.headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, @as([]const u8, "local-secret-header")) });
-    try sched_local.headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, @as([]const u8, "local-plain-header")) });
-    const local_markers = try buildMarkers(a, "lbl-local", "local-activity-group-label-payload", "lbl-local-null", 102, "upd-local-2");
+    try addHeaders(a, &sched_local.headers, "local-secret-header", "local-plain-header");
 
-    // 3. StartChildWorkflowExecution
-    var start_child: cmd_pb.StartChildWorkflowExecution = .{
-        .seq = 3,
-        .workflow_id = "wf-child",
-        .workflow_type = "ChildWorkflow",
-    };
+    var start_child: cmd_pb.StartChildWorkflowExecution = .{ .seq = 3, .workflow_id = "wf-child", .workflow_type = "ChildWorkflow" };
     try start_child.input.append(a, try converter.toPayload(a, @as([]const u8, "child-input-payload-exceeding-threshold")));
-    try start_child.headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, @as([]const u8, "child-secret-header")) });
-    try start_child.headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, @as([]const u8, "child-plain-header")) });
-    const child_markers = try buildMarkers(a, "lbl-child", "child-group-label-payload", "lbl-child-null", 103, "upd-child-3");
+    try addHeaders(a, &start_child.headers, "child-secret-header", "child-plain-header");
 
-    // 4. SignalExternalWorkflowExecution
     var sig_ext: cmd_pb.SignalExternalWorkflowExecution = .{
         .seq = 4,
         .signal_name = "ping",
         .target = .{ .workflow_execution = .{ .namespace = "ns-main", .workflow_id = "wf-target" } },
     };
     try sig_ext.args.append(a, try converter.toPayload(a, @as([]const u8, "signal-arg-payload-exceeding-threshold")));
-    try sig_ext.headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, @as([]const u8, "sig-secret-header")) });
-    try sig_ext.headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, @as([]const u8, "sig-plain-header")) });
-    const sig_markers = try buildMarkers(a, "lbl-sig", "signal-group-label-payload", "lbl-sig-null", 104, "upd-sig-4");
+    try addHeaders(a, &sig_ext.headers, "sig-secret-header", "sig-plain-header");
 
-    // 5. ScheduleNexusOperation
     const sched_nexus: cmd_pb.ScheduleNexusOperation = .{
         .seq = 5,
         .endpoint = "ep-1",
@@ -409,217 +348,75 @@ test "event group codec context: codeWithOwnContexts encodes and decodes complet
         .operation = "op-1",
         .input = try converter.toPayload(a, @as([]const u8, "nexus-input-payload-exceeding-threshold")),
     };
-    const nexus_markers = try buildMarkers(a, "lbl-nexus", "nexus-group-label-payload", "lbl-nexus-null", 105, "upd-nexus-5");
 
-    // 6. StartTimer (no own context)
-    const timer_markers = try buildMarkers(a, "lbl-timer", "timer-group-label-payload", "lbl-timer-null", 106, "upd-timer-6");
+    // Header-only own pass: own_context == null, header_fields == &.{"encoded-hdr"}.
+    var can: cmd_pb.ContinueAsNewWorkflowExecution = .{ .workflow_type = "NextWorkflow" };
+    try can.arguments.append(a, try converter.toPayload(a, @as([]const u8, "can-arg-payload-exceeding-threshold")));
+    try addHeaders(a, &can.headers, "can-secret-header", "can-plain-header");
 
+    const act_markers = try specs[0].build(a);
     var commands: std.ArrayList(cmd_pb.WorkflowCommand) = .empty;
     try commands.append(a, .{ .variant = .{ .schedule_activity = sched_act }, .event_group_markers = act_markers });
-    try commands.append(a, .{ .variant = .{ .schedule_local_activity = sched_local }, .event_group_markers = local_markers });
-    try commands.append(a, .{ .variant = .{ .start_child_workflow_execution = start_child }, .event_group_markers = child_markers });
-    try commands.append(a, .{ .variant = .{ .signal_external_workflow_execution = sig_ext }, .event_group_markers = sig_markers });
-    try commands.append(a, .{ .variant = .{ .schedule_nexus_operation = sched_nexus }, .event_group_markers = nexus_markers });
-    try commands.append(a, .{ .variant = .{ .start_timer = .{ .seq = 6 } }, .event_group_markers = timer_markers });
+    try commands.append(a, .{ .variant = .{ .schedule_local_activity = sched_local }, .event_group_markers = try specs[1].build(a) });
+    try commands.append(a, .{ .variant = .{ .start_child_workflow_execution = start_child }, .event_group_markers = try specs[2].build(a) });
+    try commands.append(a, .{ .variant = .{ .signal_external_workflow_execution = sig_ext }, .event_group_markers = try specs[3].build(a) });
+    try commands.append(a, .{ .variant = .{ .schedule_nexus_operation = sched_nexus }, .event_group_markers = try specs[4].build(a) });
+    try commands.append(a, .{ .variant = .{ .continue_as_new_workflow_execution = can }, .event_group_markers = try specs[5].build(a) });
+    try commands.append(a, .{ .variant = .{ .start_timer = .{ .seq = 7 } }, .event_group_markers = try specs[6].build(a) });
 
-    // Keep references to the caller's original slices to prove codeWithOwnContexts does not
-    // mutate caller slices in place.
+    // Caller slices must not be mutated in place.
     const orig_commands_ptr = commands.items.ptr;
-    const orig_act_markers_slice = act_markers.items;
-    const orig_act_label_data = orig_act_markers_slice[0].variant.?.label.label.?.data;
+    const orig_act_markers = act_markers.items;
+    const orig_act_label_data = orig_act_markers[0].variant.?.label.label.?.data;
 
     var completion: done_pb.WorkflowActivationCompletion = .{
         .run_id = "run-1",
         .status = .{ .successful = .{ .commands = commands } },
     };
 
-    try common.codeWithOwnContexts(
-        done_pb.WorkflowActivationCompletion,
-        &completion,
-        &completion.status.?.successful.commands,
-        CommandContexts.contextOf,
-        CommandContexts.headerFieldsOf,
-        &cmd_contexts,
-        pipeline,
-        a,
-        testing.io,
-        &run_context,
-        .encode,
-    );
+    try common.codeWithOwnContexts(done_pb.WorkflowActivationCompletion, &completion, &completion.status.?.successful.commands, CommandContexts.contextOf, CommandContexts.headerFieldsOf, &cmd_contexts, pipeline, a, testing.io, &run_context, .encode);
 
-    const encoded_cmds = completion.status.?.successful.commands.items;
-    try testing.expect(encoded_cmds.ptr != orig_commands_ptr);
-    try testing.expectEqualStrings(orig_act_label_data, orig_act_markers_slice[0].variant.?.label.label.?.data);
-    try testing.expect(!converter.isStorageReference(orig_act_markers_slice[0].variant.?.label.label.?));
+    const enc = completion.status.?.successful.commands.items;
+    try testing.expect(enc.ptr != orig_commands_ptr);
+    try testing.expectEqualStrings(orig_act_label_data, orig_act_markers[0].variant.?.label.label.?.data);
+    try testing.expect(!converter.isStorageReference(orig_act_markers[0].variant.?.label.label.?));
 
-    // Verify each command's own payloads used its own context, header filtering worked, and
-    // every EventGroupMarker.Label.label was encoded and stored under `run_context`.
-    // 1. ScheduleActivity
-    const enc_act = encoded_cmds[0].variant.?.schedule_activity;
-    try expectStoredUnderContext(&storage_driver, a, enc_act.arguments.items[0], act_tag);
-    try testing.expect(!converter.isStorageReference(enc_act.headers.items[0].value.?));
-    try testing.expectEqualStrings(act_tag, payloadMetadata(enc_act.headers.items[0].value.?, ContextStampCodec.ctx_key) orelse "");
-    try testing.expect(payloadMetadata(enc_act.headers.items[1].value.?, ContextStampCodec.ctx_key) == null);
-    try testing.expectEqualStrings("\"act-plain-header\"", enc_act.headers.items[1].value.?.data);
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[0].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[0].event_group_markers.items, "lbl-act", "lbl-act-null", 101, "upd-act-1");
+    try expectStoredUnderContext(&storage_driver, a, enc[0].variant.?.schedule_activity.arguments.items[0], act_tag);
+    try expectHeadersEncoded(enc[0].variant.?.schedule_activity.headers.items, act_tag, "\"act-plain-header\"");
 
-    // 2. ScheduleLocalActivity
-    const enc_local = encoded_cmds[1].variant.?.schedule_local_activity;
-    try expectStoredUnderContext(&storage_driver, a, enc_local.arguments.items[0], local_tag);
-    try testing.expect(!converter.isStorageReference(enc_local.headers.items[0].value.?));
-    try testing.expectEqualStrings(local_tag, payloadMetadata(enc_local.headers.items[0].value.?, ContextStampCodec.ctx_key) orelse "");
-    try testing.expect(payloadMetadata(enc_local.headers.items[1].value.?, ContextStampCodec.ctx_key) == null);
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[1].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[1].event_group_markers.items, "lbl-local", "lbl-local-null", 102, "upd-local-2");
+    try expectStoredUnderContext(&storage_driver, a, enc[1].variant.?.schedule_local_activity.arguments.items[0], local_tag);
+    try expectHeadersEncoded(enc[1].variant.?.schedule_local_activity.headers.items, local_tag, "\"local-plain-header\"");
 
-    // 3. StartChildWorkflowExecution
-    const enc_child = encoded_cmds[2].variant.?.start_child_workflow_execution;
-    try expectStoredUnderContext(&storage_driver, a, enc_child.input.items[0], child_tag);
-    try testing.expect(!converter.isStorageReference(enc_child.headers.items[0].value.?));
-    try testing.expectEqualStrings(child_tag, payloadMetadata(enc_child.headers.items[0].value.?, ContextStampCodec.ctx_key) orelse "");
-    try testing.expect(payloadMetadata(enc_child.headers.items[1].value.?, ContextStampCodec.ctx_key) == null);
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[2].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[2].event_group_markers.items, "lbl-child", "lbl-child-null", 103, "upd-child-3");
+    try expectStoredUnderContext(&storage_driver, a, enc[2].variant.?.start_child_workflow_execution.input.items[0], child_tag);
+    try expectHeadersEncoded(enc[2].variant.?.start_child_workflow_execution.headers.items, child_tag, "\"child-plain-header\"");
 
-    // 4. SignalExternalWorkflowExecution
-    const enc_sig = encoded_cmds[3].variant.?.signal_external_workflow_execution;
-    try expectStoredUnderContext(&storage_driver, a, enc_sig.args.items[0], sig_tag);
-    try testing.expect(!converter.isStorageReference(enc_sig.headers.items[0].value.?));
-    try testing.expectEqualStrings(sig_tag, payloadMetadata(enc_sig.headers.items[0].value.?, ContextStampCodec.ctx_key) orelse "");
-    try testing.expect(payloadMetadata(enc_sig.headers.items[1].value.?, ContextStampCodec.ctx_key) == null);
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[3].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[3].event_group_markers.items, "lbl-sig", "lbl-sig-null", 104, "upd-sig-4");
+    try expectStoredUnderContext(&storage_driver, a, enc[3].variant.?.signal_external_workflow_execution.args.items[0], sig_tag);
+    try expectHeadersEncoded(enc[3].variant.?.signal_external_workflow_execution.headers.items, sig_tag, "\"sig-plain-header\"");
 
-    // 5. ScheduleNexusOperation
-    const enc_nexus = encoded_cmds[4].variant.?.schedule_nexus_operation;
-    try expectStoredUnderContext(&storage_driver, a, enc_nexus.input.?, nexus_tag);
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[4].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[4].event_group_markers.items, "lbl-nexus", "lbl-nexus-null", 105, "upd-nexus-5");
+    try expectStoredUnderContext(&storage_driver, a, enc[4].variant.?.schedule_nexus_operation.input.?, nexus_tag);
 
-    // 6. StartTimer
-    try expectStoredUnderContext(&storage_driver, a, encoded_cmds[5].event_group_markers.items[0].variant.?.label.label.?, run_tag);
-    try expectMarkersUnalteredNonPayloads(encoded_cmds[5].event_group_markers.items, "lbl-timer", "lbl-timer-null", 106, "upd-timer-6");
+    try expectStoredUnderContext(&storage_driver, a, enc[5].variant.?.continue_as_new_workflow_execution.arguments.items[0], run_tag);
+    try expectHeadersEncoded(enc[5].variant.?.continue_as_new_workflow_execution.headers.items, run_tag, "\"can-plain-header\"");
 
-    // Round-trip `.decode` through `codeWithOwnContexts` with the strict context-verifying
-    // codec and external storage: any context mismatch fails with `error.CodecFailed`.
-    try common.codeWithOwnContexts(
-        done_pb.WorkflowActivationCompletion,
-        &completion,
-        &completion.status.?.successful.commands,
-        CommandContexts.contextOf,
-        CommandContexts.headerFieldsOf,
-        &cmd_contexts,
-        pipeline,
-        a,
-        testing.io,
-        &run_context,
-        .decode,
-    );
+    for (enc, specs) |cmd, spec| try spec.expectEncoded(&storage_driver, a, cmd.event_group_markers.items, run_tag);
 
-    const dec_cmds = completion.status.?.successful.commands.items;
-    try testing.expectEqualStrings("activity-arg-payload-exceeding-threshold", try converter.fromPayload([]const u8, a, dec_cmds[0].variant.?.schedule_activity.arguments.items[0]));
-    try testing.expectEqualStrings("act-secret-header", try converter.fromPayload([]const u8, a, dec_cmds[0].variant.?.schedule_activity.headers.items[0].value.?));
-    try testing.expectEqualStrings("act-plain-header", try converter.fromPayload([]const u8, a, dec_cmds[0].variant.?.schedule_activity.headers.items[1].value.?));
-    try testing.expectEqualStrings("activity-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[0].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[0].event_group_markers.items, "lbl-act", "lbl-act-null", 101, "upd-act-1");
+    // Round-trip `.decode` with the strict context-verifying codec and external storage.
+    try common.codeWithOwnContexts(done_pb.WorkflowActivationCompletion, &completion, &completion.status.?.successful.commands, CommandContexts.contextOf, CommandContexts.headerFieldsOf, &cmd_contexts, pipeline, a, testing.io, &run_context, .decode);
 
-    try testing.expectEqualStrings("local-activity-arg-payload-exceeding-threshold", try converter.fromPayload([]const u8, a, dec_cmds[1].variant.?.schedule_local_activity.arguments.items[0]));
-    try testing.expectEqualStrings("local-secret-header", try converter.fromPayload([]const u8, a, dec_cmds[1].variant.?.schedule_local_activity.headers.items[0].value.?));
-    try testing.expectEqualStrings("local-activity-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[1].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[1].event_group_markers.items, "lbl-local", "lbl-local-null", 102, "upd-local-2");
-
-    try testing.expectEqualStrings("child-input-payload-exceeding-threshold", try converter.fromPayload([]const u8, a, dec_cmds[2].variant.?.start_child_workflow_execution.input.items[0]));
-    try testing.expectEqualStrings("child-secret-header", try converter.fromPayload([]const u8, a, dec_cmds[2].variant.?.start_child_workflow_execution.headers.items[0].value.?));
-    try testing.expectEqualStrings("child-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[2].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[2].event_group_markers.items, "lbl-child", "lbl-child-null", 103, "upd-child-3");
-
-    try testing.expectEqualStrings("signal-arg-payload-exceeding-threshold", try converter.fromPayload([]const u8, a, dec_cmds[3].variant.?.signal_external_workflow_execution.args.items[0]));
-    try testing.expectEqualStrings("sig-secret-header", try converter.fromPayload([]const u8, a, dec_cmds[3].variant.?.signal_external_workflow_execution.headers.items[0].value.?));
-    try testing.expectEqualStrings("signal-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[3].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[3].event_group_markers.items, "lbl-sig", "lbl-sig-null", 104, "upd-sig-4");
-
-    try testing.expectEqualStrings("nexus-input-payload-exceeding-threshold", try converter.fromPayload([]const u8, a, dec_cmds[4].variant.?.schedule_nexus_operation.input.?));
-    try testing.expectEqualStrings("nexus-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[4].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[4].event_group_markers.items, "lbl-nexus", "lbl-nexus-null", 105, "upd-nexus-5");
-
-    try testing.expectEqualStrings("timer-group-label-payload", try converter.fromPayload([]const u8, a, dec_cmds[5].event_group_markers.items[0].variant.?.label.label.?));
-    try expectMarkersUnalteredNonPayloads(dec_cmds[5].event_group_markers.items, "lbl-timer", "lbl-timer-null", 106, "upd-timer-6");
-}
-
-test "event group codec context: codeWithOwnContexts handles header-only own pass and items without event_group_markers" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-
-    var stamp_codec: ContextStampCodec = .{ .arena = a };
-    const codecs = [_]converter.PayloadCodec{stamp_codec.codec()};
-    const pipeline: payload_pass.Pipeline = .{ .codecs = &codecs };
-
-    const run_context: converter.Context = .{
-        .namespace = "ns-main",
-        .workflow_id = "wf-caller",
-        .workflow_type = "CallerWorkflow",
-    };
-    const run_tag = try formatContext(a, &run_context);
-    const cmd_contexts: CommandContexts = .{
-        .activity = .{ .namespace = "ns-main", .workflow_id = "wf-caller", .workflow_type = "CallerWorkflow", .activity_type = "A", .activity_id = "1" },
-        .local_activity = .{ .namespace = "ns-main", .workflow_id = "wf-caller", .workflow_type = "CallerWorkflow", .activity_type = "L", .activity_id = "2" },
-        .child = .{ .namespace = "ns-main", .workflow_id = "wf-child", .workflow_type = "Child" },
-        .signal_target = .{ .namespace = "ns-main", .workflow_id = "wf-target" },
-        .nexus = .{ .namespace = "ns-main", .nexus = .{ .endpoint = "ep", .service = "svc", .operation = "op" } },
-    };
-
-    // ContinueAsNewWorkflowExecution returns own_context == null, header_fields == &.{"encoded-hdr"}.
-    var can: cmd_pb.ContinueAsNewWorkflowExecution = .{ .workflow_type = "NextWorkflow" };
-    try can.arguments.append(a, try converter.toPayload(a, @as([]const u8, "can-arg")));
-    try can.headers.append(a, .{ .key = "encoded-hdr", .value = try converter.toPayload(a, @as([]const u8, "can-secret")) });
-    try can.headers.append(a, .{ .key = "plain-hdr", .value = try converter.toPayload(a, @as([]const u8, "can-plain")) });
-
-    var commands: std.ArrayList(cmd_pb.WorkflowCommand) = .empty;
-    try commands.append(a, .{
-        .variant = .{ .continue_as_new_workflow_execution = can },
-        .event_group_markers = try buildMarkers(a, "lbl-can", "can-label", "lbl-can-null", 201, "upd-can"),
-    });
-    var completion: done_pb.WorkflowActivationCompletion = .{
-        .run_id = "run-can",
-        .status = .{ .successful = .{ .commands = commands } },
-    };
-
-    try common.codeWithOwnContexts(
-        done_pb.WorkflowActivationCompletion,
-        &completion,
-        &completion.status.?.successful.commands,
-        CommandContexts.contextOf,
-        CommandContexts.headerFieldsOf,
-        &cmd_contexts,
-        pipeline,
-        a,
-        testing.io,
-        &run_context,
-        .encode,
-    );
-
-    const enc_can = completion.status.?.successful.commands.items[0];
-    try testing.expectEqualStrings(run_tag, payloadMetadata(enc_can.variant.?.continue_as_new_workflow_execution.headers.items[0].value.?, ContextStampCodec.ctx_key) orelse "");
-    try testing.expect(payloadMetadata(enc_can.variant.?.continue_as_new_workflow_execution.headers.items[1].value.?, ContextStampCodec.ctx_key) == null);
-    try testing.expectEqualStrings(run_tag, payloadMetadata(enc_can.event_group_markers.items[0].variant.?.label.label.?, ContextStampCodec.ctx_key) orelse "");
-    try expectMarkersUnalteredNonPayloads(enc_can.event_group_markers.items, "lbl-can", "lbl-can-null", 201, "upd-can");
-
-    try common.codeWithOwnContexts(
-        done_pb.WorkflowActivationCompletion,
-        &completion,
-        &completion.status.?.successful.commands,
-        CommandContexts.contextOf,
-        CommandContexts.headerFieldsOf,
-        &cmd_contexts,
-        pipeline,
-        a,
-        testing.io,
-        &run_context,
-        .decode,
-    );
-    try testing.expectEqualStrings("can-label", try converter.fromPayload([]const u8, a, completion.status.?.successful.commands.items[0].event_group_markers.items[0].variant.?.label.label.?));
+    const dec = completion.status.?.successful.commands.items;
+    try expectPayloadText(a, dec[0].variant.?.schedule_activity.arguments.items[0], "activity-arg-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[0].variant.?.schedule_activity.headers.items[0].value.?, "act-secret-header");
+    try expectPayloadText(a, dec[0].variant.?.schedule_activity.headers.items[1].value.?, "act-plain-header");
+    try expectPayloadText(a, dec[1].variant.?.schedule_local_activity.arguments.items[0], "local-activity-arg-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[1].variant.?.schedule_local_activity.headers.items[0].value.?, "local-secret-header");
+    try expectPayloadText(a, dec[2].variant.?.start_child_workflow_execution.input.items[0], "child-input-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[2].variant.?.start_child_workflow_execution.headers.items[0].value.?, "child-secret-header");
+    try expectPayloadText(a, dec[3].variant.?.signal_external_workflow_execution.args.items[0], "signal-arg-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[3].variant.?.signal_external_workflow_execution.headers.items[0].value.?, "sig-secret-header");
+    try expectPayloadText(a, dec[4].variant.?.schedule_nexus_operation.input.?, "nexus-input-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[5].variant.?.continue_as_new_workflow_execution.arguments.items[0], "can-arg-payload-exceeding-threshold");
+    try expectPayloadText(a, dec[5].variant.?.continue_as_new_workflow_execution.headers.items[0].value.?, "can-secret-header");
+    for (dec, specs) |cmd, spec| try spec.expectDecoded(a, cmd.event_group_markers.items);
 
     // Also exercise `has_markers == false` with `WorkflowActivationJob`.
     const JobCtx = struct {
@@ -627,10 +424,7 @@ test "event group codec context: codeWithOwnContexts handles header-only own pas
 
         fn contextOf(self: *const @This(), job: *const act_pb.WorkflowActivationJob) ?*const converter.Context {
             const v = job.variant orelse return null;
-            return switch (v) {
-                .resolve_activity => &self.act_ctx,
-                else => null,
-            };
+            return if (v == .resolve_activity) &self.act_ctx else null;
         }
 
         fn noHeaders(_: *const @This(), _: *const act_pb.WorkflowActivationJob) []const []const u8 {
@@ -638,29 +432,15 @@ test "event group codec context: codeWithOwnContexts handles header-only own pas
         }
     };
     const job_ctx: JobCtx = .{ .act_ctx = cmd_contexts.activity };
-    var encoded_result = try converter.toPayload(a, @as([]const u8, "act-result"));
-    try payload_pass.encodeMessage(converter.Payload, &encoded_result, pipeline, a, testing.io, &job_ctx.act_ctx, &.{});
     var act: act_pb.WorkflowActivation = .{ .run_id = "run-1" };
     try act.jobs.append(a, .{
         .variant = .{ .resolve_activity = .{
             .seq = 1,
-            .result = .{ .status = .{ .completed = .{ .result = encoded_result } } },
+            .result = .{ .status = .{ .completed = .{ .result = try encodePayloadUnder(a, pipeline, &job_ctx.act_ctx, "act-result") } } },
         } },
     });
-    try common.codeWithOwnContexts(
-        act_pb.WorkflowActivation,
-        &act,
-        &act.jobs,
-        JobCtx.contextOf,
-        JobCtx.noHeaders,
-        &job_ctx,
-        pipeline,
-        a,
-        testing.io,
-        &run_context,
-        .decode,
-    );
-    try testing.expectEqualStrings("act-result", try converter.fromPayload([]const u8, a, act.jobs.items[0].variant.?.resolve_activity.result.?.status.?.completed.result.?));
+    try common.codeWithOwnContexts(act_pb.WorkflowActivation, &act, &act.jobs, JobCtx.contextOf, JobCtx.noHeaders, &job_ctx, pipeline, a, testing.io, &run_context, .decode);
+    try expectPayloadText(a, act.jobs.items[0].variant.?.resolve_activity.result.?.status.?.completed.result.?, "act-result");
 }
 
 const Answer = struct {
@@ -686,20 +466,20 @@ const OverrideServer = struct {
         if (!std.mem.eql(u8, req.rpc(), answer.rpc)) return req.respond(testing.allocator, .{ .status_code = 9, .message = "unexpected rpc" });
         req.respond(testing.allocator, .{ .proto = answer.proto });
     }
-};
 
-fn connectToOverrideServer(c: *Client, server: *OverrideServer) anyerror!void {
-    server.override.ctx = server;
-    const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, .{
-        .target_url = "http://" ++ closed_port,
-        .identity = c.identity,
-        .grpc_override = &server.override,
-        .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 2, .max_elapsed_time_ms = 0 },
-    }, null);
-    c.shared.connection_mutex.lockUncancelable(testing.io);
-    c.shared.connection = conn;
-    c.shared.connection_mutex.unlock(testing.io);
-}
+    fn connect(self: *OverrideServer, c: *Client) anyerror!void {
+        self.override.ctx = self;
+        const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, .{
+            .target_url = "http://" ++ closed_port,
+            .identity = c.identity,
+            .grpc_override = &self.override,
+            .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 2, .max_elapsed_time_ms = 0 },
+        }, null);
+        c.shared.connection_mutex.lockUncancelable(testing.io);
+        c.shared.connection = conn;
+        c.shared.connection_mutex.unlock(testing.io);
+    }
+};
 
 fn encodeProto(arena: Allocator, msg: anytype) error{ OutOfMemory, WriteFailed }![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
@@ -718,19 +498,32 @@ fn encodePayloadUnder(
     return p;
 }
 
-fn buildEncodedMarkers(
-    arena: Allocator,
-    pipeline: payload_pass.Pipeline,
-    context: *const converter.Context,
-    label_id: []const u8,
-    label_value: []const u8,
-    null_label_id: []const u8,
-    inbound_event_id: i64,
-    inbound_update_id: []const u8,
-) anyerror!std.ArrayList(sdk_v1.EventGroupMarker) {
-    var markers = try buildMarkers(arena, label_id, label_value, null_label_id, inbound_event_id, inbound_update_id);
-    try payload_pass.encodeMessage(std.ArrayList(sdk_v1.EventGroupMarker), &markers, pipeline, arena, testing.io, context, &.{});
-    return markers;
+const history_marker_specs = [4]MarkerSpec{
+    .{ .id = "lbl-start", .label = "start-group-label", .null_id = "lbl-start-null", .event_id = 1, .update_id = "upd-start" },
+    .{ .id = "lbl-nexus-sched", .label = "nexus-sched-group-label", .null_id = "lbl-nexus-sched-null", .event_id = 1, .update_id = "upd-nexus-sched" },
+    .{ .id = "lbl-nexus-done", .label = "nexus-done-group-label", .null_id = "lbl-nexus-done-null", .event_id = 1, .update_id = "upd-nexus-done" },
+    .{ .id = "lbl-close", .label = "close-group-label", .null_id = "lbl-close-null", .event_id = 1, .update_id = "upd-close" },
+};
+
+fn expectDecodedEvent(
+    a: Allocator,
+    ev: history_v1.HistoryEvent,
+    expected_id: i64,
+    payload: converter.Payload,
+    expected_payload: []const u8,
+    spec: MarkerSpec,
+) anyerror!void {
+    try testing.expectEqual(expected_id, ev.event_id);
+    try expectPayloadText(a, payload, expected_payload);
+    try spec.expectDecoded(a, ev.event_group_markers.items);
+}
+
+fn expectDecodedHistory(a: Allocator, events: []const history_v1.HistoryEvent) anyerror!void {
+    try testing.expectEqual(@as(usize, 4), events.len);
+    try expectDecodedEvent(a, events[0], 1, events[0].attributes.?.workflow_execution_started_event_attributes.input.?.payloads.items[0], "workflow-start-arg", history_marker_specs[0]);
+    try expectDecodedEvent(a, events[1], 2, events[1].attributes.?.nexus_operation_scheduled_event_attributes.input.?, "nexus-op-input", history_marker_specs[1]);
+    try expectDecodedEvent(a, events[2], 3, events[2].attributes.?.nexus_operation_completed_event_attributes.result.?, "nexus-op-result", history_marker_specs[2]);
+    try expectDecodedEvent(a, events[3], 4, events[3].attributes.?.workflow_execution_completed_event_attributes.result.?.payloads.items[0], "nexus-started-wf-result", history_marker_specs[3]);
 }
 
 test "event group codec context: Client.fetchHistory and historyIterator decode Nexus and close event_group_markers under run base context" {
@@ -739,21 +532,14 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var stamp_codec: ContextStampCodec = .{ .arena = a };
-    const codecs = [_]converter.PayloadCodec{stamp_codec.codec()};
+    const codecs = [_]converter.PayloadCodec{ContextStampCodec.codec()};
     var storage_driver: RecordingStorageDriver = .{ .arena = a };
     const drivers = [_]converter.StorageDriver{storage_driver.driver()};
-    const external_storage: converter.ExternalStorage = .{
-        .drivers = &drivers,
-        .payload_size_threshold = 0,
-    };
+    const external_storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
     const pipeline: payload_pass.Pipeline = .{ .codecs = &codecs, .storage = &external_storage };
 
     const workflow_id = "wf-nexus-history";
-    const base_ctx: converter.Context = .{
-        .namespace = "default",
-        .workflow_id = workflow_id,
-    };
+    const base_ctx: converter.Context = .{ .namespace = "default", .workflow_id = workflow_id };
     const op_nexus_ctx: converter.Context = .{
         .namespace = "default",
         .nexus = .{ .endpoint = "my-endpoint", .service = "my-service", .operation = "my-op" },
@@ -765,11 +551,7 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     };
     const close_nexus_ctx: converter.Context = .{
         .namespace = "default",
-        .nexus = .{
-            .endpoint = propagated.endpoint,
-            .service = propagated.service,
-            .operation = propagated.operation,
-        },
+        .nexus = .{ .endpoint = propagated.endpoint, .service = propagated.service, .operation = propagated.operation },
     };
 
     // Page 1: WorkflowExecutionStarted (propagating caller Nexus context) + non-system
@@ -783,7 +565,7 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     try page1_history.events.append(a, .{
         .event_id = 1,
         .attributes = .{ .workflow_execution_started_event_attributes = started_attrs },
-        .event_group_markers = try buildEncodedMarkers(a, pipeline, &base_ctx, "lbl-start", "start-group-label", "lbl-start-null", 1, "upd-start"),
+        .event_group_markers = try history_marker_specs[0].buildEncoded(a, pipeline, &base_ctx),
     });
     try page1_history.events.append(a, .{
         .event_id = 2,
@@ -793,7 +575,7 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
             .operation = "my-op",
             .input = try encodePayloadUnder(a, pipeline, &op_nexus_ctx, "nexus-op-input"),
         } },
-        .event_group_markers = try buildEncodedMarkers(a, pipeline, &base_ctx, "lbl-nexus-sched", "nexus-sched-group-label", "lbl-nexus-sched-null", 1, "upd-nexus-sched"),
+        .event_group_markers = try history_marker_specs[1].buildEncoded(a, pipeline, &base_ctx),
     });
     const page1_bytes = try encodeProto(a, wfs.GetWorkflowExecutionHistoryResponse{
         .history = page1_history,
@@ -801,8 +583,7 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     });
 
     // Page 2: NexusOperationCompleted + Nexus-started WorkflowExecutionCompleted, both
-    // carrying event_group_markers encoded under `base_ctx` while their own payloads are
-    // encoded under their Nexus contexts.
+    // carrying event_group_markers encoded under `base_ctx`.
     var page2_history: history_v1.History = .{};
     try page2_history.events.append(a, .{
         .event_id = 3,
@@ -810,21 +591,18 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
             .scheduled_event_id = 2,
             .result = try encodePayloadUnder(a, pipeline, &op_nexus_ctx, "nexus-op-result"),
         } },
-        .event_group_markers = try buildEncodedMarkers(a, pipeline, &base_ctx, "lbl-nexus-done", "nexus-done-group-label", "lbl-nexus-done-null", 1, "upd-nexus-done"),
+        .event_group_markers = try history_marker_specs[2].buildEncoded(a, pipeline, &base_ctx),
     });
     var completed_attrs: history_v1.WorkflowExecutionCompletedEventAttributes = .{ .result = .{} };
     try completed_attrs.result.?.payloads.append(a, try encodePayloadUnder(a, pipeline, &close_nexus_ctx, "nexus-started-wf-result"));
     try page2_history.events.append(a, .{
         .event_id = 4,
         .attributes = .{ .workflow_execution_completed_event_attributes = completed_attrs },
-        .event_group_markers = try buildEncodedMarkers(a, pipeline, &base_ctx, "lbl-close", "close-group-label", "lbl-close-null", 1, "upd-close"),
+        .event_group_markers = try history_marker_specs[3].buildEncoded(a, pipeline, &base_ctx),
     });
-    const page2_bytes = try encodeProto(a, wfs.GetWorkflowExecutionHistoryResponse{
-        .history = page2_history,
-    });
+    const page2_bytes = try encodeProto(a, wfs.GetWorkflowExecutionHistoryResponse{ .history = page2_history });
 
-    // Single close-event response carrying `propagated_nexus_serialization_context` on the
-    // response itself (no WorkflowExecutionStarted in the page).
+    // Single close-event response carrying response-level `propagated_nexus_serialization_context`.
     var close_only_history: history_v1.History = .{};
     try close_only_history.events.append(a, page2_history.events.items[1]);
     const close_only_bytes = try encodeProto(a, wfs.GetWorkflowExecutionHistoryResponse{
@@ -833,13 +611,10 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     });
 
     const answers = [_]Answer{
-        // For fetchHistory (2 pages)
         .{ .rpc = "GetWorkflowExecutionHistory", .proto = page1_bytes },
         .{ .rpc = "GetWorkflowExecutionHistory", .proto = page2_bytes },
-        // For historyIterator(.all) (2 pages)
         .{ .rpc = "GetWorkflowExecutionHistory", .proto = page1_bytes },
         .{ .rpc = "GetWorkflowExecutionHistory", .proto = page2_bytes },
-        // For historyIterator(.close_event) (1 page with response-level propagated context)
         .{ .rpc = "GetWorkflowExecutionHistory", .proto = close_only_bytes },
     };
     var server: OverrideServer = .{ .answers = &answers };
@@ -851,7 +626,7 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
         .external_storage = external_storage,
     });
     defer client.close();
-    try connectToOverrideServer(&client, &server);
+    try server.connect(&client);
 
     // 1. Client.fetchHistory
     const fetched = try client.fetchHistory(a, workflow_id, "run-hist");
@@ -869,66 +644,6 @@ test "event group codec context: Client.fetchHistory and historyIterator decode 
     defer close_it.deinit();
     const close_ev = (try close_it.next(a)).?;
     try testing.expect((try close_it.next(a)) == null);
-    try testing.expectEqualStrings(
-        "nexus-started-wf-result",
-        try converter.fromPayload([]const u8, a, close_ev.attributes.?.workflow_execution_completed_event_attributes.result.?.payloads.items[0]),
-    );
-    try testing.expectEqualStrings(
-        "close-group-label",
-        try converter.fromPayload([]const u8, a, close_ev.event_group_markers.items[0].variant.?.label.label.?),
-    );
-    try expectMarkersUnalteredNonPayloads(close_ev.event_group_markers.items, "lbl-close", "lbl-close-null", 1, "upd-close");
+    try expectDecodedEvent(a, close_ev, 4, close_ev.attributes.?.workflow_execution_completed_event_attributes.result.?.payloads.items[0], "nexus-started-wf-result", history_marker_specs[3]);
     try testing.expect(storage_driver.retrieve_calls > 0);
-}
-
-fn expectDecodedHistory(a: Allocator, events: []const history_v1.HistoryEvent) anyerror!void {
-    try testing.expectEqual(@as(usize, 4), events.len);
-
-    // Event 1: WorkflowExecutionStarted
-    try testing.expectEqual(@as(i64, 1), events[0].event_id);
-    try testing.expectEqualStrings(
-        "workflow-start-arg",
-        try converter.fromPayload([]const u8, a, events[0].attributes.?.workflow_execution_started_event_attributes.input.?.payloads.items[0]),
-    );
-    try testing.expectEqualStrings(
-        "start-group-label",
-        try converter.fromPayload([]const u8, a, events[0].event_group_markers.items[0].variant.?.label.label.?),
-    );
-    try expectMarkersUnalteredNonPayloads(events[0].event_group_markers.items, "lbl-start", "lbl-start-null", 1, "upd-start");
-
-    // Event 2: NexusOperationScheduled
-    try testing.expectEqual(@as(i64, 2), events[1].event_id);
-    try testing.expectEqualStrings(
-        "nexus-op-input",
-        try converter.fromPayload([]const u8, a, events[1].attributes.?.nexus_operation_scheduled_event_attributes.input.?),
-    );
-    try testing.expectEqualStrings(
-        "nexus-sched-group-label",
-        try converter.fromPayload([]const u8, a, events[1].event_group_markers.items[0].variant.?.label.label.?),
-    );
-    try expectMarkersUnalteredNonPayloads(events[1].event_group_markers.items, "lbl-nexus-sched", "lbl-nexus-sched-null", 1, "upd-nexus-sched");
-
-    // Event 3: NexusOperationCompleted
-    try testing.expectEqual(@as(i64, 3), events[2].event_id);
-    try testing.expectEqualStrings(
-        "nexus-op-result",
-        try converter.fromPayload([]const u8, a, events[2].attributes.?.nexus_operation_completed_event_attributes.result.?),
-    );
-    try testing.expectEqualStrings(
-        "nexus-done-group-label",
-        try converter.fromPayload([]const u8, a, events[2].event_group_markers.items[0].variant.?.label.label.?),
-    );
-    try expectMarkersUnalteredNonPayloads(events[2].event_group_markers.items, "lbl-nexus-done", "lbl-nexus-done-null", 1, "upd-nexus-done");
-
-    // Event 4: WorkflowExecutionCompleted (Nexus-started run)
-    try testing.expectEqual(@as(i64, 4), events[3].event_id);
-    try testing.expectEqualStrings(
-        "nexus-started-wf-result",
-        try converter.fromPayload([]const u8, a, events[3].attributes.?.workflow_execution_completed_event_attributes.result.?.payloads.items[0]),
-    );
-    try testing.expectEqualStrings(
-        "close-group-label",
-        try converter.fromPayload([]const u8, a, events[3].event_group_markers.items[0].variant.?.label.label.?),
-    );
-    try expectMarkersUnalteredNonPayloads(events[3].event_group_markers.items, "lbl-close", "lbl-close-null", 1, "upd-close");
 }
