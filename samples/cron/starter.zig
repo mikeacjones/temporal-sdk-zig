@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer client.close();
 
-    const workflow_id = try std.fmt.allocPrint(arena, "cron-{s}", .{try temporal.client.uuid(arena, io)});
+    const workflow_id = try arena.print("cron-{s}", .{try temporal.client.uuid(arena, io)});
     var run = client.executeWorkflow(cron.Cron, .{
         .id = workflow_id,
         .task_queue = "cron",

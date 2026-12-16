@@ -20,7 +20,7 @@ fn dynamicWorkflow(ctx: *workflow.Context, args: EncodedValues) ![]const u8 {
         const ao: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
         return ctx.executeActivityByName([]const u8, "random-activity-name", ao, .{ arg1, arg2 }).get();
     }
-    return std.fmt.allocPrint(ctx.allocator(), "{s} - {s} - {s}", .{ workflow_type, arg1, arg2 });
+    return ctx.allocator().print("{s} - {s} - {s}", .{ workflow_type, arg1, arg2 });
 }
 
 pub const DynamicWorkflow = workflow.DynamicDef(dynamicWorkflow);
@@ -31,7 +31,7 @@ fn dynamicActivity(ctx: *activity.Context, args: EncodedValues) ![]const u8 {
         ctx.logger().err("Failed to decode arguments.", .{ .err = err });
         return err;
     };
-    return std.fmt.allocPrint(ctx.allocator(), "{s} - {s} - {s}", .{ ctx.info().workflow_type, arg1, arg2 });
+    return ctx.allocator().print("{s} - {s} - {s}", .{ ctx.info().workflow_type, arg1, arg2 });
 }
 
 pub const DynamicActivity = activity.DynamicDef(dynamicActivity);

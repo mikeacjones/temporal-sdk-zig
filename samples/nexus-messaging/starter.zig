@@ -44,7 +44,7 @@ const Start = struct {
 /// Runs `Workflow` and waits for its result; exits 1 when it can't start or fails.
 fn runWorkflow(comptime Workflow: type, client: *Client, arena: std.mem.Allocator, io: std.Io, start: Start, args: Workflow.Args) !Workflow.Result {
     var run = client.executeWorkflow(Workflow, .{
-        .id = try std.fmt.allocPrint(arena, "{s}-{s}", .{ start.id_prefix, try temporal.client.uuid(arena, io) }),
+        .id = try arena.print("{s}-{s}", .{ start.id_prefix, try temporal.client.uuid(arena, io) }),
         .task_queue = start.task_queue,
     }, args) catch |err| {
         std.log.err("Unable to execute workflow {s}: {t}", .{ Workflow.workflow_name, err });

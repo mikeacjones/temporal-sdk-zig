@@ -125,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
 
 const fixture_names = blk: {
     var text: []const u8 = "";
-    for (std.meta.fieldNames(Fixture), 0..) |name, i| text = text ++ (if (i == 0) "" else ", ") ++ name;
+    for (@typeInfo(Fixture).@"enum".field_names, 0..) |name, i| text = text ++ (if (i == 0) "" else ", ") ++ name;
     break :blk text;
 };
 
@@ -165,16 +165,16 @@ fn startRainbowStatuses(client: *Client, arena: std.mem.Allocator, io: std.Io, s
             const label = rainbow_statuses.label(status);
             const now = std.Io.Clock.real.now(io);
             var run = client.executeWorkflow(rainbow_statuses.RainbowStatusesWorkflow, .{
-                .id = try std.fmt.allocPrint(arena, "{s}_{s}", .{ prefix, label }),
+                .id = try arena.print("{s}_{s}", .{ prefix, label }),
                 .task_queue = rainbow_statuses.task_queue,
                 .execution_timeout = if (status == .timed_out) .fromSeconds(1) else null,
                 .search_attributes = &.{
-                    custom_keyword_field.set(try std.fmt.allocPrint(arena, "rainbow-statuses-{s}", .{prefix})),
+                    custom_keyword_field.set(try arena.print("rainbow-statuses-{s}", .{prefix})),
                     custom_int_field.set(@intCast(i)),
                     custom_double_field.set(@floatFromInt(i)),
                     custom_bool_field.set(i % 2 == 0),
                     custom_datetime_field.set(.fromTimestamp(now)),
-                    custom_text_field.set(try std.fmt.allocPrint(arena, "rainbow statuses {s} {s}", .{ prefix, label })),
+                    custom_text_field.set(try arena.print("rainbow statuses {s} {s}", .{ prefix, label })),
                 },
             }, .{status}) catch |err| fail("execute workflow", err);
             defer run.deinit();
@@ -191,7 +191,7 @@ fn startRainbowStatuses(client: *Client, arena: std.mem.Allocator, io: std.Io, s
             }
 
             try started.append(arena, .{
-                .label = try std.fmt.allocPrint(arena, "rainbow-statuses {s}", .{label}),
+                .label = try arena.print("rainbow-statuses {s}", .{label}),
                 .id = try arena.dupe(u8, run.id),
                 .run_id = try arena.dupe(u8, run.run_id),
                 .status = switch (status) {
@@ -210,7 +210,7 @@ fn startRainbowStatuses(client: *Client, arena: std.mem.Allocator, io: std.Io, s
 
 fn startLargeEventHistory(client: *Client, arena: std.mem.Allocator, io: std.Io, started: *std.ArrayList(Started)) !void {
     var run = client.executeWorkflow(large_event_history.LargeEventHistoryWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "largeeventhistory_{s}", .{try shortId(arena, io, 4)}),
+        .id = try arena.print("largeeventhistory_{s}", .{try shortId(arena, io, 4)}),
         .task_queue = large_event_history.task_queue,
     }, .{ length_of_history, will_fail }) catch |err| fail("execute workflow", err);
     defer run.deinit();
@@ -231,14 +231,14 @@ fn startLargePayload(client: *Client, arena: std.mem.Allocator, io: std.Io, star
     const memo = try temporal.converter.toFields(arena, .{ .attr1 = temporal.converter.Bytes{ .data = memo_token } });
     for (1..largepayload_workflows + 1) |i| {
         var run = client.executeWorkflow(largepayload.LargePayloadWorkflow, .{
-            .id = try std.fmt.allocPrint(arena, "largepayload_{s}_{d}", .{ id, i }),
+            .id = try arena.print("largepayload_{s}_{d}", .{ id, i }),
             .task_queue = largepayload.task_queue,
             .memo = memo,
         }, .{payload_size}) catch |err| fail("execute workflow", err);
         defer run.deinit();
         logStarted(run);
         try started.append(arena, .{
-            .label = try std.fmt.allocPrint(arena, "largepayload {d}", .{i}),
+            .label = try arena.print("largepayload {d}", .{i}),
             .id = try arena.dupe(u8, run.id),
             .run_id = try arena.dupe(u8, run.run_id),
             .status = .completed,
@@ -250,13 +250,13 @@ fn startOpenNClosed(client: *Client, arena: std.mem.Allocator, io: std.Io, start
     const id = try shortId(arena, io, 8);
     for (1..open_n_closed_workflows + 1) |i| {
         var run = client.executeWorkflow(open_n_closed.OpenNClosedWorkflow, .{
-            .id = try std.fmt.allocPrint(arena, "{s}###___{d}", .{ id, i }),
+            .id = try arena.print("{s}###___{d}", .{ id, i }),
             .task_queue = open_n_closed.task_queue,
         }, .{keep_open}) catch |err| fail("execute workflow", err);
         defer run.deinit();
         logStarted(run);
         try started.append(arena, .{
-            .label = try std.fmt.allocPrint(arena, "openNclosed {d}", .{i}),
+            .label = try arena.print("openNclosed {d}", .{i}),
             .id = try arena.dupe(u8, run.id),
             .run_id = try arena.dupe(u8, run.run_id),
             .status = if (keep_open) .running else .completed,
@@ -272,13 +272,13 @@ fn startStuckWorkflows(client: *Client, arena: std.mem.Allocator, io: std.Io, st
     };
     for (runs) |r| {
         var run = client.executeWorkflow(stuck_workflows.StuckWorkflow, .{
-            .id = try std.fmt.allocPrint(arena, "{s}_{s}", .{ id, r.suffix }),
+            .id = try arena.print("{s}_{s}", .{ id, r.suffix }),
             .task_queue = r.task_queue,
         }, .{}) catch |err| fail("execute workflow", err);
         defer run.deinit();
         logStarted(run);
         try started.append(arena, .{
-            .label = try std.fmt.allocPrint(arena, "stuck-workflows {s}", .{r.suffix}),
+            .label = try arena.print("stuck-workflows {s}", .{r.suffix}),
             .id = try arena.dupe(u8, run.id),
             .run_id = try arena.dupe(u8, run.run_id),
             .status = .running,
@@ -290,8 +290,8 @@ fn registerNamespaces(client: *Client, arena: std.mem.Allocator, io: std.Io) !vo
     const id = try shortId(arena, io, 6);
     for (1..number_of_namespaces + 1) |i| {
         _ = client.callService(.workflow, "RegisterNamespace", arena, .{
-            .namespace = try std.fmt.allocPrint(arena, "{s}_{d}", .{ id, i }),
-            .description = try std.fmt.allocPrint(arena, "Namespace Description {d}", .{i}),
+            .namespace = try arena.print("{s}_{d}", .{ id, i }),
+            .description = try arena.print("Namespace Description {d}", .{i}),
             .owner_email = "owner@mail.com",
             .workflow_execution_retention_period = .{ .seconds = 24 * std.time.s_per_hour },
         }, null) catch |err| fail("register namespace", err);

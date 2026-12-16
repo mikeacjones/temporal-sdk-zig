@@ -78,7 +78,7 @@ fn Harness(comptime Workflow: type) type {
             h.arena_state = .init(testing.allocator);
             errdefer h.arena_state.deinit();
             h.recorder = .{ .io = testing.io, .arena = h.arena() };
-            h.external_task_queue = try std.fmt.allocPrint(h.arena(), "{s}-external", .{h.env.task_queue});
+            h.external_task_queue = try h.arena().print("{s}-external", .{h.env.task_queue});
             h.external = try .init(testing.allocator, testing.io, &h.env.client, h.external_task_queue, .{});
             errdefer h.external.deinit();
             try h.external.registerActivityWith(ExternalActivity, &h.recorder);
@@ -188,7 +188,7 @@ test "continues as new once every request has been answered" {
     const first_run_id = try a.dupe(u8, run.run_id);
 
     for (0..limit) |i| {
-        try h.request(run.id, try std.fmt.allocPrint(a, "request{d}", .{i}), try std.fmt.allocPrint(a, "foo{d}", .{i}));
+        try h.request(run.id, try a.print("request{d}", .{i}), try a.print("foo{d}", .{i}));
     }
     try testing.expectError(error.WorkflowContinuedAsNew, run.getWithOptions(a, .{ .follow_runs = false }));
 
@@ -197,7 +197,7 @@ test "continues as new once every request has been answered" {
     var answered: [limit]bool = @splat(false);
     for (h.recorder.responses.items) |response| {
         const i = try std.fmt.parseInt(usize, response.id["request".len..], 10);
-        try expectResponse(.{ .id = response.id, .output = try std.fmt.allocPrint(a, "FOO{d}", .{i}) }, response);
+        try expectResponse(.{ .id = response.id, .output = try a.print("FOO{d}", .{i}) }, response);
         answered[i] = true;
     }
     try testing.expectEqual(@as([limit]bool, @splat(true)), answered);

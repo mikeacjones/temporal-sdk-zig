@@ -74,7 +74,7 @@ test "the expense system completes the waiting activity with the decision" {
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
     defer serving.cancel(io) catch {};
 
-    var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
+    var activities: expense.Activities = .{ .server_url = try arena.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
     try env.registerWorkflow(expense.SampleExpenseWorkflow);
     try env.registerActivitiesWith(&activities, .{ expense.CreateExpenseActivity, expense.WaitForDecisionActivity, expense.PaymentActivity });
 
@@ -136,7 +136,7 @@ fn decideBeforeRegistration(id: []const u8, action: []const u8, arena: std.mem.A
         // best-effort server shutdown
     };
 
-    var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
+    var activities: expense.Activities = .{ .server_url = try arena.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
     try env.registerWorkflow(expense.SampleExpenseWorkflow);
     try env.registerActivitiesWith(&activities, .{ expense.CreateExpenseActivity, expense.WaitForDecisionActivity, expense.PaymentActivity });
 
@@ -145,7 +145,7 @@ fn decideBeforeRegistration(id: []const u8, action: []const u8, arena: std.mem.A
     defer run.deinit();
     // Bounded like the run, so a workflow that never reaches the activity fails the test.
     try hold.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
-    try testing.expectEqualStrings("SUCCEED", (try system.handle(arena, try std.fmt.allocPrint(arena, "/action?is_api_call=true&type={s}&id={s}", .{ action, id }), "")).body);
+    try testing.expectEqualStrings("SUCCEED", (try system.handle(arena, try arena.print("/action?is_api_call=true&type={s}&id={s}", .{ action, id }), "")).body);
     hold.release.set(io);
     return env.getResult(expense.SampleExpenseWorkflow, &run, arena, null);
 }
@@ -177,7 +177,7 @@ test "creating an expense again from the same workflow succeeds, as a retry afte
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
     defer serving.cancel(io) catch {};
-    var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
+    var activities: expense.Activities = .{ .server_url = try arena.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
 
     var activity_env: temporal.testing.ActivityEnvironment = .init(io);
     activity_env.info.workflow_id = "expense-workflow";
@@ -210,7 +210,7 @@ test "the activities percent-encode the expense ID in their requests" {
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
     defer serving.cancel(io) catch {};
-    var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
+    var activities: expense.Activities = .{ .server_url = try arena.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
 
     const id = "a<b\"c&d e#f+g";
     var activity_env: temporal.testing.ActivityEnvironment = .init(io);

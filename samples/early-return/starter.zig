@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     const request: early_return.TransactionRequest = .{ .source_account = "Bob", .target_account = "Alice", .amount = 100 };
 
     var handle = client.updateWithStartWorkflow(early_return.Workflow, .{
-        .id = try std.fmt.allocPrint(arena, "early-return-workflow-ID-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("early-return-workflow-ID-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = early_return.task_queue,
         // Update-with-start requires a conflict policy. The ID is new, so a running workflow
         // with it would be an error.

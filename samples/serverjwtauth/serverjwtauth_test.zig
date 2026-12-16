@@ -32,7 +32,7 @@ fn decode(arena: std.mem.Allocator, text: []const u8) ![]u8 {
 
 fn tmpPath(arena: std.mem.Allocator, tmp: *testing.TmpDir, name: []const u8) ![]const u8 {
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    return std.fs.path.join(arena, &.{ dir, name });
+    return std.Io.Dir.path.join(arena, &.{ dir, name });
 }
 
 test "a generated key is written and read back" {
@@ -92,7 +92,7 @@ fn runnerJwk(arena: std.mem.Allocator, pair: Ecdsa.KeyPair) ![]const u8 {
     var x: [43]u8 = undefined;
     var y: [43]u8 = undefined;
     var d: [43]u8 = undefined;
-    return std.fmt.allocPrint(arena, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"samples-runner\",\"x\":\"{s}\",\"y\":\"{s}\",\"d\":\"{s}\"}}", .{
+    return arena.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"samples-runner\",\"x\":\"{s}\",\"y\":\"{s}\",\"d\":\"{s}\"}}", .{
         base64.Encoder.encode(&x, point[1..33]),
         base64.Encoder.encode(&y, point[33..65]),
         base64.Encoder.encode(&d, &pair.secret_key.toBytes()),
@@ -141,17 +141,17 @@ test "readKey rejects what is not a P-256 private JWK" {
     const cases = [_]Case{
         .{ .json = "not json", .reason = "it is not JSON" },
         .{ .json = "[1,2]", .reason = "it is not a JSON object" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"RSA\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its kty is not \"EC\"" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its kty is not \"EC\"" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its crv is not \"P-256\"" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"\",\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":7,\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
+        .{ .json = try a.print("{{\"kty\":\"RSA\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its kty is not \"EC\"" },
+        .{ .json = try a.print("{{\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its kty is not \"EC\"" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{good_d}), .reason = "its crv is not \"P-256\"" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"\",\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":7,\"d\":\"{s}\"}}", .{good_d}), .reason = "it has no kid" },
         .{ .json = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\"}", .reason = "it has no d" },
         .{ .json = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"AAAA\"}", .reason = "its d is not 32 bytes" },
         .{ .json = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\"}", .reason = "its d is not base64url" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{base64.Encoder.encode(&order_text, &order)}), .reason = "its d is not less than the P-256 group order" },
-        .{ .json = try std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{base64.Encoder.encode(&zero_text, &@as([32]u8, @splat(0)))}), .reason = "its d is zero" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{base64.Encoder.encode(&order_text, &order)}), .reason = "its d is not less than the P-256 group order" },
+        .{ .json = try a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"d\":\"{s}\"}}", .{base64.Encoder.encode(&zero_text, &@as([32]u8, @splat(0)))}), .reason = "its d is zero" },
     };
     for (cases) |case| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "key.json", .data = case.json });
@@ -162,7 +162,7 @@ test "readKey rejects what is not a P-256 private JWK" {
             std.debug.print("key file: {s}\n", .{case.json});
             return err;
         };
-        try testing.expectStringStartsWith(e.log.written(), try std.fmt.allocPrint(a, "the JWT key file {s} is not a P-256 private key: {s}", .{ path, case.reason }));
+        try testing.expectStringStartsWith(e.log.written(), try a.print("the JWT key file {s} is not a P-256 private key: {s}", .{ path, case.reason }));
     }
 }
 
@@ -177,7 +177,7 @@ test "readKey reports a key file it cannot read" {
     e.init();
     defer e.deinit();
     try testing.expectError(error.KeyFileUnreadable, serverjwtauth.readKey(a, testing.io, path));
-    try testing.expectStringStartsWith(e.log.written(), try std.fmt.allocPrint(a, "cannot read the JWT key file {s}: FileNotFound", .{path}));
+    try testing.expectStringStartsWith(e.log.written(), try a.print("cannot read the JWT key file {s}: FileNotFound", .{path}));
 }
 
 test "a minted token decodes, holds its claims and verifies with the public key" {

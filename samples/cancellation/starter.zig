@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer client.close();
 
-    const workflow_id = try std.fmt.allocPrint(arena, "workflowID-to-cancel-{s}", .{try temporal.client.uuid(arena, io)});
+    const workflow_id = try arena.print("workflowID-to-cancel-{s}", .{try temporal.client.uuid(arena, io)});
     var run = client.executeWorkflow(cancellation.YourWorkflow, .{
         .id = workflow_id,
         .task_queue = "cancel-activity",

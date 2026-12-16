@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
 
     const expense_id = try temporal.client.uuid(arena, io);
     var run = client.executeWorkflow(expense.SampleExpenseWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "expense_{s}", .{expense_id}),
+        .id = try arena.print("expense_{s}", .{expense_id}),
         .task_queue = expense.task_queue,
     }, .{expense_id}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     try system.waitForCallback(expense_id);
     var http: std.http.Client = .{ .allocator = gpa, .io = io };
     defer http.deinit();
-    const approve_url = try std.fmt.allocPrint(arena, "http://{s}:{d}/action?type=approve&id={f}", .{
+    const approve_url = try arena.print("http://{s}:{d}/action?type=approve&id={f}", .{
         expense.expense_server_host,
         expense.expense_server_port,
         std.fmt.alt(std.Uri.Component{ .raw = expense_id }, .formatEscaped),

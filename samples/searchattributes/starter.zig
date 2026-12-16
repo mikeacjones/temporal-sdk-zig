@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(searchattributes.SearchAttributesWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "search_attributes_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("search_attributes_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "search-attributes",
         .search_attributes = &.{searchattributes.custom_int_field.set(1)},
         .memo = try temporal.converter.toFields(arena, .{ .description = "Test search attributes workflow" }),
@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("Described search attribute: CustomDoubleField is unset", .{});
 
     // Visibility catches up with the workflow's last changes a moment after it closes.
-    const query = try std.fmt.allocPrint(arena, "WorkflowId = '{s}' AND {s} = 2 AND ExecutionStatus = 'Completed'", .{
+    const query = try arena.print("WorkflowId = '{s}' AND {s} = 2 AND ExecutionStatus = 'Completed'", .{
         run.id,
         searchattributes.custom_int_field.name,
     });

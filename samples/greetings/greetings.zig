@@ -3,7 +3,6 @@
 //! calls the activities through it, and the worker registers all of them from it, bound to an
 //! instance, so both sides use the same names.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;
@@ -24,7 +23,7 @@ pub const Activities = struct {
 
     pub fn sayGreeting(a: *Activities, ctx: *activity.Context, greeting: []const u8, name: []const u8) ![]const u8 {
         _ = a;
-        return std.fmt.allocPrint(ctx.allocator(), "Greeting: {s} {s}!\n", .{ greeting, name });
+        return ctx.allocator().print("Greeting: {s} {s}!\n", .{ greeting, name });
     }
 };
 

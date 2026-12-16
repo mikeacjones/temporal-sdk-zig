@@ -8,11 +8,11 @@ const testing = std.testing;
 
 // Test doubles for Step1 and Step2 that don't sleep.
 fn step1Test(ctx: *temporal.activity.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}, Step1", .{input});
+    return ctx.allocator().print("{s}, Step1", .{input});
 }
 
 fn step2Test(ctx: *temporal.activity.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}, Step2", .{input});
+    return ctx.allocator().print("{s}, Step2", .{input});
 }
 
 fn lessThan(_: void, x: []const u8, y: []const u8) bool {

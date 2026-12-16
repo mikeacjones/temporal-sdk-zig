@@ -23,7 +23,7 @@ test "parent workflow sees only the result of the child's last run" {
 
     // Walk the child's runs from the last back to the first: each run names the run it
     // continued from, and each earlier run ended by continuing as new.
-    const child_id = try std.fmt.allocPrint(a, "child_workflow:{s}", .{run.run_id});
+    const child_id = try a.print("child_workflow:{s}", .{run.run_id});
     var run_id: []const u8 = "";
     var runs: usize = 0;
     while (true) : (runs += 1) {

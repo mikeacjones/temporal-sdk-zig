@@ -64,7 +64,7 @@ test "an update to an order that doesn't exist fails" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const result = try update(env, arena.allocator(), "no-such-order", sp.register_stage, "user@example.com");
-    try testing.expect(std.mem.indexOf(u8, result.rejected, "not found (workflow ID \"no-such-order\")") != null);
+    try testing.expect(std.mem.find(u8, result.rejected, "not found (workflow ID \"no-such-order\")") != null);
 }
 
 const delivery_date: Time = .{ .unix_ns = 1_700_000_000 * std.time.ns_per_s };

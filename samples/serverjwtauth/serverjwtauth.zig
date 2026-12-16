@@ -51,7 +51,7 @@ pub fn generateKey(arena: Allocator, io: Io) error{OutOfMemory}!Key {
     const pair = Ecdsa.KeyPair.generate(io);
     const point = pair.public_key.toUncompressedSec1();
     // RFC 7638: the required members only, in lexicographic order, with no whitespace.
-    const canonical = try std.fmt.allocPrint(arena, "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
+    const canonical = try arena.print("{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
         try base64Url(arena, point[1..33]),
         try base64Url(arena, point[33..65]),
     });
@@ -67,7 +67,7 @@ pub const WriteKeyError = Io.File.OpenError || Io.File.SetPermissionsError || Io
 pub fn writeKey(arena: Allocator, io: Io, path: []const u8, key: Key) WriteKeyError!void {
     const public = try publicJwk(arena, key);
     const d = try base64Url(arena, &key.pair.secret_key.toBytes());
-    const private = try std.fmt.allocPrint(arena, "{s},\"d\":\"{s}\"}}\n", .{ public[0 .. public.len - 1], d });
+    const private = try arena.print("{s},\"d\":\"{s}\"}}\n", .{ public[0 .. public.len - 1], d });
     const owner_only: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
     var file = try Io.Dir.cwd().createFile(io, path, .{ .permissions = owner_only });
     defer file.close(io);
@@ -132,7 +132,7 @@ fn memberIs(object: std.json.ObjectMap, name: []const u8, expected: []const u8) 
 
 /// `{"keys":[<public JWK>]}`: what the server's JWT key provider reads.
 pub fn publicJwks(arena: Allocator, key: Key) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"keys\":[{s}]}}", .{try publicJwk(arena, key)});
+    return arena.print("{{\"keys\":[{s}]}}", .{try publicJwk(arena, key)});
 }
 
 /// The public half of `key` as a JWK object.
@@ -155,8 +155,8 @@ fn publicJwk(arena: Allocator, key: Key) error{OutOfMemory}![]const u8 {
 /// "<namespace>:read" and "<namespace>:write".
 pub fn namespacePermissions(arena: Allocator, namespace: []const u8) error{OutOfMemory}![]const []const u8 {
     const permissions = try arena.alloc([]const u8, 2);
-    permissions[0] = try std.fmt.allocPrint(arena, "{s}:read", .{namespace});
-    permissions[1] = try std.fmt.allocPrint(arena, "{s}:write", .{namespace});
+    permissions[0] = try arena.print("{s}:read", .{namespace});
+    permissions[1] = try arena.print("{s}:write", .{namespace});
     return permissions;
 }
 
@@ -179,9 +179,9 @@ pub const JwtConfig = struct {
             .iat = now,
             .exp = now + c.expiration.toSeconds(),
         }, .{}));
-        const signed = try std.fmt.allocPrint(arena, "{s}.{s}", .{ header, claims });
+        const signed = try arena.print("{s}.{s}", .{ header, claims });
         const signature = c.key.pair.sign(signed, null) catch return error.SigningFailed;
-        return std.fmt.allocPrint(arena, "{s}.{s}", .{ signed, try base64Url(arena, &signature.toBytes()) });
+        return arena.print("{s}.{s}", .{ signed, try base64Url(arena, &signature.toBytes()) });
     }
 };
 
@@ -202,7 +202,7 @@ pub const HeaderRefresher = struct {
         const token = try r.config.mint(arena, io);
         var list: std.ArrayList(HeaderEntry) = try .initCapacity(arena, r.base_headers.len + 1);
         for (r.base_headers) |h| if (!std.ascii.eqlIgnoreCase(h.key, "authorization")) list.appendAssumeCapacity(h);
-        list.appendAssumeCapacity(.{ .key = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{token}) });
+        list.appendAssumeCapacity(.{ .key = "authorization", .value = try arena.print("Bearer {s}", .{token}) });
         return list.items;
     }
 

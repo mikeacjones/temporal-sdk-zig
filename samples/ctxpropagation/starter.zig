@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     try values.put(ctxpropagation.propagate_key, .{ .key = "test", .value = "tested" });
 
     var run = client.executeWorkflow(ctxpropagation.CtxPropWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "ctx-propagation_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("ctx-propagation_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "ctx-propagation",
         .context = &values,
     }, .{}) catch |err| {

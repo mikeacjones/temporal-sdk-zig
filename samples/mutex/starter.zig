@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     const resource_id = try temporal.client.uuid(arena, io);
 
     var run1 = client.executeWorkflow(mutex.SampleWorkflowWithMutex, .{
-        .id = try std.fmt.allocPrint(arena, "SampleWorkflow1WithMutex_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("SampleWorkflow1WithMutex_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = mutex.task_queue,
     }, .{resource_id}) catch |err| {
         std.log.err("Unable to execute workflow1: {t}", .{err});
@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("Started workflow1 WorkflowID={s} RunID={s}", .{ run1.id, run1.run_id });
 
     var run2 = client.executeWorkflow(mutex.SampleWorkflowWithMutex, .{
-        .id = try std.fmt.allocPrint(arena, "SampleWorkflow2WithMutex_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("SampleWorkflow2WithMutex_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = mutex.task_queue,
     }, .{resource_id}) catch |err| {
         std.log.err("Unable to execute workflow2: {t}", .{err});

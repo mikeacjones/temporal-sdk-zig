@@ -74,7 +74,7 @@ pub const SnappyCodec = struct {
 
 fn activityFn(ctx: *activity.Context, input: []const u8) ![]const u8 {
     ctx.logger().info("Activity", .{ .input = input });
-    return std.fmt.allocPrint(ctx.allocator(), "Received {s}", .{input});
+    return ctx.allocator().print("Received {s}", .{input});
 }
 
 pub const Activity = activity.Def("Activity", activityFn);

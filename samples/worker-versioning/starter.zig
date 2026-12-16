@@ -97,7 +97,7 @@ fn rollOut(bw: *worker_versioning.BuildWorker, gpa: std.mem.Allocator, io: std.I
 }
 
 fn start(client: *temporal.client.Client, arena: std.mem.Allocator, io: std.Io, workflow_type: []const u8, id_prefix: []const u8) worker_versioning.Run {
-    const id = std.fmt.allocPrint(arena, "{s}_{s}", .{ id_prefix, temporal.client.uuid(arena, io) catch std.process.exit(1) }) catch std.process.exit(1);
+    const id = arena.print("{s}_{s}", .{ id_prefix, temporal.client.uuid(arena, io) catch std.process.exit(1) }) catch std.process.exit(1);
     return client.executeWorkflowByName(void, workflow_type, .{ .id = id, .task_queue = worker_versioning.task_queue }, .{}) catch |err| {
         std.log.err("Unable to start workflow {s}: {t}", .{ workflow_type, err });
         std.process.exit(1);

@@ -88,7 +88,7 @@ fn searchAttributesWorkflow(ctx: *workflow.Context) !void {
     // store can index them.
     try ctx.io().sleep(.fromSeconds(1), .awake);
 
-    const query = try std.fmt.allocPrint(a, "{s}=2 AND {s} STARTS_WITH 'Keyword fields'", .{
+    const query = try a.print("{s}=2 AND {s} STARTS_WITH 'Keyword fields'", .{
         custom_int_field.name,
         custom_keyword_field.name,
     });

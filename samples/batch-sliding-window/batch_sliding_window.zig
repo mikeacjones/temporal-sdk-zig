@@ -47,7 +47,7 @@ pub const RecordLoader = struct {
     pub fn getRecords(l: *RecordLoader, ctx: *activity.Context, input: GetRecordsInput) !GetRecordsOutput {
         if (input.max_offset > l.record_count) {
             return ctx.fail(.{
-                .message = try std.fmt.allocPrint(ctx.allocator(), "max_offset {d} is past the record count {d}", .{ input.max_offset, l.record_count }),
+                .message = try ctx.allocator().print("max_offset {d} is past the record count {d}", .{ input.max_offset, l.record_count }),
                 .type = "InvalidOffset",
                 .non_retryable = true,
             });
@@ -82,7 +82,7 @@ fn processBatchWorkflow(ctx: *workflow.Context, input: ProcessBatchWorkflowInput
     if (input.page_size == 0) return failPageSize(ctx);
     if (input.partitions == 0 or input.sliding_window_size < input.partitions) {
         return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "sliding_window_size {d} cannot be less than the number of partitions {d}, which must be at least 1", .{ input.sliding_window_size, input.partitions }),
+            .message = try ctx.allocator().print("sliding_window_size {d} cannot be less than the number of partitions {d}, which must be at least 1", .{ input.sliding_window_size, input.partitions }),
             .type = "invalidInput",
         });
     }
@@ -104,7 +104,7 @@ fn processBatchWorkflow(ctx: *workflow.Context, input: ProcessBatchWorkflowInput
     var offset: u32 = 0;
     for (children, partitions, window_sizes, 0..) |*child, partition_size, window_size, i| {
         // A readable child ID: the batch's ID and the partition's index.
-        const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}/{d}", .{ ctx.info().workflow_id, i });
+        const child_id = try ctx.allocator().print("{s}/{d}", .{ ctx.info().workflow_id, i });
         child.* = ctx.executeChildWorkflow(SlidingWindowWorkflow, .{ .id = child_id }, .{.{
             .page_size = input.page_size,
             .sliding_window_size = window_size,
@@ -184,7 +184,7 @@ const SlidingWindow = struct {
 
     fn recordCompletion(s: *SlidingWindow, record_id: u32) void {
         // A record counts once, even if its completion is reported again.
-        const i = std.mem.indexOfScalar(u32, s.current_records.items, record_id) orelse return;
+        const i = std.mem.findScalar(u32, s.current_records.items, record_id) orelse return;
         _ = s.current_records.orderedRemove(i);
         s.progress += 1;
     }
@@ -250,7 +250,7 @@ fn slidingWindowWorkflow(ctx: *workflow.Context, input: SlidingWindowWorkflowInp
         // Continuing as new with the offset unchanged would load the same empty page forever.
         if (page.records.len == 0) {
             return ctx.fail(.{
-                .message = try std.fmt.allocPrint(gpa, "GetRecords returned no records at offset {d}, before maximum_offset {d}", .{ s.offset, input.maximum_offset }),
+                .message = try gpa.print("GetRecords returned no records at offset {d}, before maximum_offset {d}", .{ s.offset, input.maximum_offset }),
                 .type = "emptyPage",
             });
         }
@@ -262,7 +262,7 @@ fn slidingWindowWorkflow(ctx: *workflow.Context, input: SlidingWindowWorkflowInp
         const child = ctx.executeChildWorkflow(RecordProcessorWorkflow, .{
             // The children must survive this run continuing as new.
             .parent_close_policy = .abandon,
-            .id = try std.fmt.allocPrint(gpa, "{s}/{d}", .{ ctx.info().workflow_id, record.id }),
+            .id = try gpa.print("{s}/{d}", .{ ctx.info().workflow_id, record.id }),
         }, .{record});
         try s.children_started_by_this_run.append(gpa, child);
         try s.addRecord(gpa, record.id);

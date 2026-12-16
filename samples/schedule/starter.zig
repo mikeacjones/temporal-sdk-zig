@@ -22,8 +22,8 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     // This schedule ID can be a business identifier as well.
-    const schedule_id = try std.fmt.allocPrint(arena, "schedule_{s}", .{try temporal.client.uuid(arena, io)});
-    const workflow_id = try std.fmt.allocPrint(arena, "schedule_workflow_{s}", .{try temporal.client.uuid(arena, io)});
+    const schedule_id = try arena.print("schedule_{s}", .{try temporal.client.uuid(arena, io)});
+    const workflow_id = try arena.print("schedule_workflow_{s}", .{try temporal.client.uuid(arena, io)});
     // Create the schedule with an empty spec, so it doesn't run on its own.
     var handle = client.createSchedule(schedule_id, .{ .schedule = .{
         .action = try schedule.startWorkflow(arena, sample.SampleScheduleWorkflow, .{}, .{

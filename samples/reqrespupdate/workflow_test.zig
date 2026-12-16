@@ -21,11 +21,11 @@ fn gatedUppercase(ctx: *temporal.activity.Context, input: []const u8) ![]const u
 }
 
 fn request(arena: std.mem.Allocator, i: usize) !reqrespupdate.Uppercase.Args {
-    return .{.{ .input = try std.fmt.allocPrint(arena, "foo {d}", .{i}) }};
+    return .{.{ .input = try arena.print("foo {d}", .{i}) }};
 }
 
 fn expectResponse(arena: std.mem.Allocator, i: usize, response: reqrespupdate.Response) !void {
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "FOO {d}", .{i}), response.output);
+    try testing.expectEqualStrings(try arena.print("FOO {d}", .{i}), response.output);
 }
 
 /// Sends `limit` requests, the last held in its activity, then `extra` more while the

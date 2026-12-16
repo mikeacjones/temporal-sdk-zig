@@ -2,7 +2,6 @@
 //! new several times, carrying its counters from run to run. The parent waits on one child
 //! future and sees only the result of the child's last run.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 
@@ -16,7 +15,7 @@ fn sampleChildWorkflow(ctx: *workflow.Context, total_count: i64, run_count: i64)
     logger.info("Child workflow execution started.", .{});
     if (run_count <= 0) {
         return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "invalid run count {d}: it must be at least 1", .{run_count}),
+            .message = try ctx.allocator().print("invalid run count {d}: it must be at least 1", .{run_count}),
             .type = "InvalidRunCount",
         });
     }
@@ -24,7 +23,7 @@ fn sampleChildWorkflow(ctx: *workflow.Context, total_count: i64, run_count: i64)
     const total = total_count + 1;
     const remaining = run_count - 1;
     if (remaining == 0) {
-        const result = try std.fmt.allocPrint(ctx.allocator(), "Child workflow execution completed after {d} runs", .{total});
+        const result = try ctx.allocator().print("Child workflow execution completed after {d} runs", .{total});
         logger.info("Child workflow completed.", .{ .result = result });
         return result;
     }
@@ -39,7 +38,7 @@ fn sampleParentWorkflow(ctx: *workflow.Context) ![]const u8 {
     const logger = ctx.logger();
 
     // The child's ID is unique per parent run. Every run of the child keeps this ID.
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "child_workflow:{s}", .{ctx.info().run_id});
+    const child_id = try ctx.allocator().print("child_workflow:{s}", .{ctx.info().run_id});
 
     const child = ctx.executeChildWorkflow(SampleChildWorkflow, .{ .id = child_id }, .{ 0, child_runs });
     const result = child.get() catch |err| {

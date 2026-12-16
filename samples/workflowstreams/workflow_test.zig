@@ -15,7 +15,7 @@ const WorkflowEnvironment = temporal.testing.WorkflowEnvironment;
 /// Answers like `ChargeCard` without publishing. It never fails: a failed activity would be
 /// retried, not fail the test. The result names the order, so the test checks the argument.
 fn standInChargeCard(ctx: *temporal.activity.Context, order_id: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "charge-{s}", .{order_id});
+    return ctx.allocator().print("charge-{s}", .{order_id});
 }
 
 test "OrderWorkflow returns the charge ID from ChargeCard" {

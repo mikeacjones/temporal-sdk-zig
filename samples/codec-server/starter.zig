@@ -88,7 +88,7 @@ pub fn main(init: std.process.Init) !void {
 
     var http: std.http.Client = .{ .allocator = gpa, .io = io };
     defer http.deinit();
-    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/{s}/decode", .{ listener.socket.address.getPort(), client.namespace });
+    const url = try arena.print("http://127.0.0.1:{d}/{s}/decode", .{ listener.socket.address.getPort(), client.namespace });
     const decoded = server.postPayloads(&http, arena, url, "", encoded_input) catch |err| {
         std.log.err("Unable to decode the workflow input with the codec server at {s}: {t}", .{ url, err });
         std.process.exit(1);

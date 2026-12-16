@@ -59,8 +59,8 @@ test "continues as new once every request has been answered" {
     const first_run_id = try a.dupe(u8, run.run_id);
 
     for (0..uppercase.requests_before_continue_as_new) |i| {
-        const id = try std.fmt.allocPrint(a, "request{d}", .{i});
-        const input = try std.fmt.allocPrint(a, "foo{d}", .{i});
+        const id = try a.print("request{d}", .{i});
+        const input = try a.print("foo{d}", .{i});
         try env.signalWorkflow(uppercase.RequestSignal, run.id, .{.{ .id = id, .input = input }});
     }
     try testing.expectError(error.WorkflowContinuedAsNew, run.getWithOptions(a, .{ .follow_runs = false }));
@@ -68,8 +68,8 @@ test "continues as new once every request has been answered" {
     // The first run answered every request before it continued as new, and still answers
     // queries now that it is closed.
     const last = uppercase.requests_before_continue_as_new - 1;
-    const last_id = try std.fmt.allocPrint(a, "request{d}", .{last});
-    const last_output = try std.fmt.allocPrint(a, "FOO{d}", .{last});
+    const last_id = try a.print("request{d}", .{last});
+    const last_output = try a.print("FOO{d}", .{last});
     for ([_][]const u8{ "request0", last_id }, [_][]const u8{ "FOO0", last_output }) |id, output| {
         const response = try env.client.queryWorkflow(uppercase.ResponseQuery, a, run.id, first_run_id, .{id}) orelse
             return error.TestMissingResponse;

@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(retryactivity.RetryActivity, .{
-        .id = try std.fmt.allocPrint(arena, "retry-activity-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("retry-activity-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "retry-activity",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

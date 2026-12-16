@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
 
     const file_id = try temporal.client.uuid(arena, io);
     var run = client.executeWorkflow(sample.SampleFileProcessingWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "fileprocessing_{s}", .{file_id}),
+        .id = try arena.print("fileprocessing_{s}", .{file_id}),
         .task_queue = sample.task_queue,
     }, .{file_id}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

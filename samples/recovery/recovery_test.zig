@@ -43,7 +43,7 @@ const Env = struct {
 fn signalTrips(env: *WorkflowEnvironment, workflow_id: []const u8, count: usize) !void {
     for (0..count) |i| {
         var buf: [16]u8 = undefined;
-        const id = try std.fmt.bufPrint(&buf, "Trip{d}", .{i + 1});
+        const id = try std.mem.print(&buf, "Trip{d}", .{i + 1});
         try env.signalWorkflow(trip_workflow.TripSignal, workflow_id, .{.{ .id = id, .total = @intCast(10 * (i + 1)) }});
     }
 }
@@ -111,7 +111,7 @@ fn startWithQueuedTrips(env: *WorkflowEnvironment, workflow_id: []const u8, coun
     errdefer run.deinit();
     for (0..count) |i| {
         var buf: [16]u8 = undefined;
-        const id = try std.fmt.bufPrint(&buf, "Trip{d}", .{i + 1});
+        const id = try std.mem.print(&buf, "Trip{d}", .{i + 1});
         try env.client.signalWorkflow(trip_workflow.TripSignal, workflow_id, run.run_id, .{.{ .id = id, .total = @intCast(10 * (i + 1)) }});
     }
     return run;
@@ -255,7 +255,7 @@ const SignalBeforeTerminate = struct {
         const client = c.client.?;
         for (0..c.trips) |i| {
             var buf: [16]u8 = undefined;
-            const id = try std.fmt.bufPrint(&buf, "Late{d}", .{i + 1});
+            const id = try std.mem.print(&buf, "Late{d}", .{i + 1});
             try client.signalWorkflow(trip_workflow.TripSignal, c.workflow_id, c.run_id, .{.{ .id = id, .total = 1 }});
         }
         if (!c.wait_for_continue) return;

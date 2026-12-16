@@ -70,7 +70,7 @@ pub const Requester = struct {
         errdefer gpa.destroy(r);
         const id = try temporal.client.uuid(gpa, io);
         defer gpa.free(id);
-        const task_queue = try std.fmt.allocPrint(gpa, "requester-{s}", .{id});
+        const task_queue = try gpa.print("requester-{s}", .{id});
         errdefer gpa.free(task_queue);
         r.* = .{
             .gpa = gpa,
