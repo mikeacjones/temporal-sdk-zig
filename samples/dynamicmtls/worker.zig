@@ -35,7 +35,9 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to start watching the client certificate: {t}", .{err});
         std.process.exit(1);
     };
-    defer watching.cancel(io) catch {};
+    defer watching.cancel(io) catch {
+        // best-effort watcher shutdown
+    };
 
     w.runUntilSignal() catch |err| {
         std.log.err("Unable to start worker: {t}", .{err});

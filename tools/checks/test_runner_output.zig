@@ -128,7 +128,9 @@ fn resultProblem(w: *Io.Writer, outcome: Outcome, tests: u32, results: []const I
 }
 
 fn problem(w: *Io.Writer, comptime format: []const u8, args: anytype) []const u8 {
-    w.print(format, args) catch {};
+    w.print(format, args) catch {
+        // fixed buffer full; return the formatted prefix
+    };
     return w.buffered();
 }
 
@@ -183,7 +185,9 @@ fn check(io: Io, arena: std.mem.Allocator, args: Args) u8 {
     // SIGKILL first, to the child this handle owns (not yet reaped, so its pid cannot have been
     // reused): kill sends SIGTERM and then waits, and the wait must not depend on the program.
     defer if (child.id) |pid| {
-        std.posix.kill(pid, .KILL) catch {};
+        std.posix.kill(pid, .KILL) catch {
+            // child may have already exited
+        };
         child.kill(io);
     };
 
@@ -237,7 +241,9 @@ fn check(io: Io, arena: std.mem.Allocator, args: Args) u8 {
 /// ended. A program that closed both pipes and goes on running is killed, and shows as SIGKILL.
 fn stop(io: Io, child: *std.process.Child) std.process.Child.Term {
     const pid = child.id orelse return .{ .unknown = 0 };
-    std.posix.kill(pid, .KILL) catch {};
+    std.posix.kill(pid, .KILL) catch {
+        // child may have already exited
+    };
     return child.wait(io) catch .{ .unknown = 0 };
 }
 

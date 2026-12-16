@@ -156,7 +156,9 @@ fn tunnel(proxy: *Proxy, client: net.Stream) Io.Cancelable!void {
     const started = io.concurrent(pumpThenShutdown, .{ io, target, client });
     _ = io.swapCancelProtection(protection);
     var downstream = started catch return;
-    defer downstream.cancel(io) catch {};
+    defer downstream.cancel(io) catch {
+        // best-effort tunnel teardown
+    };
     const upstream = pump(io, client, target);
     // Shutdown is a cancelation point: a cancel it reports is consumed, so pass it on, or
     // the await below could never be canceled and `stop` would wait forever.
@@ -208,7 +210,9 @@ fn connectTarget(io: Io, target: []const u8) !net.Stream {
     if (net.IpAddress.parseLiteral(target)) |address| {
         if (address.getPort() == 0) return error.InvalidTarget;
         return address.connect(io, options);
-    } else |_| {}
+    } else |_| {
+        // not an IP literal; resolve as host:port below
+    }
     const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return error.InvalidTarget;
     const port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return error.InvalidTarget;
     if (port == 0) return error.InvalidTarget;
@@ -422,7 +426,9 @@ const CancelBeforeShutdown = struct {
             _ = inner.swapCancelProtection(userdata, protection);
             if (protection == .unblocked) while (true) {
                 inner.checkCancel(userdata) catch return error.Canceled;
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch {
+                    // yield is only a scheduling hint
+                };
             };
         }
         return inner.netShutdown(userdata, handle, how);
@@ -520,10 +526,16 @@ const CancelInSpawn = struct {
         _ = inner.swapCancelProtection(userdata, protection);
         if (protection == .unblocked) while (true) {
             inner.checkCancel(userdata) catch return;
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch {
+                // yield is only a scheduling hint
+            };
         };
-        while (!stopping.load(.acquire)) std.Thread.yield() catch {};
-        testing.io.sleep(.fromMilliseconds(50), .boot) catch {};
+        while (!stopping.load(.acquire)) std.Thread.yield() catch {
+            // yield is only a scheduling hint
+        };
+        testing.io.sleep(.fromMilliseconds(50), .boot) catch {
+            // delay only simulates shutdown linger
+        };
     }
 
     fn concurrent(

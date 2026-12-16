@@ -235,7 +235,9 @@ const TestServer = struct {
                     const prev = io.swapCancelProtection(.blocked);
                     defer _ = io.swapCancelProtection(prev);
                     // The delay past the limit is what the test measures, not a wait on a condition.
-                    io.sleep(fixture.linger, .boot) catch {};
+                    io.sleep(fixture.linger, .boot) catch {
+                        // cancel protection is blocked; sleep measures the linger delay
+                    };
                 }
                 return error.Canceled;
             };

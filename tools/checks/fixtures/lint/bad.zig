@@ -12,3 +12,8 @@ pub fn fail() void {
 }
 
 pub fn inferredError() !void {}
+
+pub fn swallowError(res: error{Fail}!void) void {
+    res catch {};
+    if (res) |_| {} else |_| {}
+}

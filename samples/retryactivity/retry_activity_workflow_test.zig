@@ -16,7 +16,9 @@ const Recorder = struct {
         _ = task_ms;
         var i = first_task_id;
         if (ctx.hasHeartbeatDetails()) {
-            if (ctx.heartbeatDetails(i64)) |completed_idx| i = completed_idx + 1 else |_| {}
+            if (ctx.heartbeatDetails(i64)) |completed_idx| i = completed_idx + 1 else |_| {
+                // undecodable heartbeat details fall back to first_task_id
+            }
         }
         {
             try mutex.lock(ctx.io());

@@ -32,7 +32,9 @@ const Observed = struct {
         o.mutex.lockUncancelable(o.io);
         defer o.mutex.unlock(o.io);
         const event = std.fmt.allocPrint(o.arena.allocator(), fmt, args) catch return;
-        o.events.append(o.arena.allocator(), event) catch {};
+        o.events.append(o.arena.allocator(), event) catch {
+            // void recorder; missing entries fail test assertions
+        };
     }
 
     fn has(o: *Observed, event: []const u8) bool {
@@ -60,7 +62,9 @@ const Records = struct {
         defer r.mutex.unlock(r.io);
         for (fields) |f| if (std.mem.endsWith(u8, f.key, "Tagged")) {
             const line = std.fmt.allocPrint(r.arena.allocator(), "{s} {s}={s}", .{ message, f.key, f.value }) catch return;
-            r.lines.append(r.arena.allocator(), line) catch {};
+            r.lines.append(r.arena.allocator(), line) catch {
+                // void recorder; missing entries fail test assertions
+            };
         };
     }
 
@@ -138,7 +142,9 @@ const Tagging = struct {
 
         pub fn executeActivity(r: *WorkflowRun, input: interceptor.ActivityInput, next: interceptor.WorkflowOutbound.Next) workflow.ActivityFuture(Payload) {
             r.t.observed.add("activity:{s}", .{input.activity_type});
-            input.header.set("via", @as([]const u8, "interceptor")) catch {};
+            input.header.set("via", @as([]const u8, "interceptor")) catch {
+                // void interceptor hook; missing header fails test assertions
+            };
             return next.executeActivity(input);
         }
 
@@ -148,7 +154,9 @@ const Tagging = struct {
                 return interceptor.rejectChildWorkflow(r.ctx, input.workflow_type, .{ .message = "child workflow Forbidden is not allowed", .type = "Forbidden", .non_retryable = true });
             }
             r.t.observed.add("child:{s}", .{input.workflow_type});
-            input.header.set("via", @as([]const u8, "interceptor")) catch {};
+            input.header.set("via", @as([]const u8, "interceptor")) catch {
+                // void interceptor hook; missing header fails test assertions
+            };
             return next.executeChildWorkflow(input);
         }
 
@@ -455,9 +463,13 @@ const RefusingWithCause = struct {
 
     fn refused(ctx: *workflow.Context) ![]const u8 {
         const act = ctx.executeActivity(Fixtures.Echo, .{ .start_to_close_timeout = .fromSeconds(10) }, .{"x"});
-        _ = act.get() catch {};
+        _ = act.get() catch {
+            // expected to fail; inspected via act.failure() below
+        };
         const kid = ctx.executeChildWorkflow(Fixtures.Kid, .{}, .{});
-        _ = kid.get() catch {};
+        _ = kid.get() catch {
+            // expected to fail; inspected via kid.failure() below
+        };
         return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}", .{ failure_mod.rootCause(act.failure().?).message, failure_mod.rootCause(kid.failure().?).message });
     }
     const Refused = workflow.Def("RefusedWithCause", refused);

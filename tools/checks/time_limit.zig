@@ -67,7 +67,9 @@ pub fn main(init: std.process.Init) anyerror!void {
     // One load decides both the line and the status, so they cannot disagree.
     const forced = forced_status.load(.acquire);
     if (try signalLine(arena, case, term, forced)) |line|
-        std.Io.File.stderr().writeStreamingAll(init.io, line) catch {};
+        std.Io.File.stderr().writeStreamingAll(init.io, line) catch {
+            // best-effort diagnostic output before exit
+        };
     std.process.exit(statusFor(term, forced));
 }
 
@@ -110,9 +112,13 @@ fn signalLine(gpa: std.mem.Allocator, case: []const u8, term: std.process.Child.
 /// status and the message come first: the kill wakes the main thread, which may exit
 /// before this thread does, and must then exit with the same status after the message.
 fn watch(io: std.Io, seconds: u32, message: []const u8) void {
-    std.Io.sleep(io, .fromSeconds(seconds), .awake) catch {};
+    std.Io.sleep(io, .fromSeconds(seconds), .awake) catch {
+        // proceed to enforce timeout on cancel
+    };
     forced_status.store(timeout_status, .release);
-    std.Io.File.stderr().writeStreamingAll(io, message) catch {};
+    std.Io.File.stderr().writeStreamingAll(io, message) catch {
+        // best-effort diagnostic output before exit
+    };
     killGroup();
     std.process.exit(timeout_status);
 }
@@ -133,7 +139,9 @@ fn exitNow(status: u8) noreturn {
 
 fn killGroup() void {
     const pgid = group.load(.acquire);
-    if (pgid > 0) posix.kill(-pgid, .KILL) catch {};
+    if (pgid > 0) posix.kill(-pgid, .KILL) catch {
+        // process group may have already exited
+    };
 }
 
 /// A whole number of seconds from 1 to a day, or null.
@@ -216,7 +224,9 @@ fn expectGroupKilledAfter(script: []const u8) !std.process.Child.Term {
     defer stderr.close(io);
     // Without the fix, the sleep is still running here; end it so no process outlives the test.
     defer {
-        posix.kill(-pgid, .KILL) catch {};
+        posix.kill(-pgid, .KILL) catch {
+            // process group may have already exited
+        };
         group.store(0, .release);
     }
     const term = try waitThenKillGroup(io, &child);

@@ -1347,6 +1347,12 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         linter.addRule(.{ .builtin = .no_inferred_error_unions }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});
         linter.addRule(.{ .builtin = .no_panic }, .{ .severity = .@"error" });
+        linter.addRule(.{ .builtin = .no_swallow_error }, .{
+            .detect_catch_unreachable = .off,
+            .detect_else_unreachable = .off,
+            .detect_empty_catch = .@"error",
+            .detect_empty_else = .@"error",
+        });
         linter.addRule(.{ .builtin = .no_todo }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_unsafe_undefined }, .{
             .return_value = .@"error",
@@ -1381,6 +1387,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
             .{ .name = "check zlinter rejects an inferred error union", .rule = "no_inferred_error_unions" },
             .{ .name = "check zlinter rejects a literal-only condition", .rule = "no_literal_only_bool_expression" },
             .{ .name = "check zlinter rejects a panic", .rule = "no_panic" },
+            .{ .name = "check zlinter rejects a swallowed error", .rule = "no_swallow_error" },
             .{ .name = "check zlinter rejects an unsafe undefined initializer", .rule = "no_unsafe_undefined" },
             .{ .name = "check zlinter rejects an unused declaration", .rule = "no_unused" },
         }) |case| {

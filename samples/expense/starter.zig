@@ -35,7 +35,9 @@ pub fn main(init: std.process.Init) !void {
         std.log.err("Unable to start the expense system: {t}", .{err});
         std.process.exit(1);
     };
-    defer serving.cancel(io) catch {};
+    defer serving.cancel(io) catch {
+        // best-effort server shutdown
+    };
 
     const expense_id = try temporal.client.uuid(arena, io);
     var run = client.executeWorkflow(expense.SampleExpenseWorkflow, .{

@@ -61,7 +61,9 @@ fn runFlow(client: *client_mod.Client, task_queue: []const u8) !void {
     var running = try testing.io.concurrent(Fixtures.runWorker, .{&w});
     defer {
         w.stop();
-        running.await(testing.io) catch {};
+        running.await(testing.io) catch {
+            // best-effort worker shutdown
+        };
     }
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

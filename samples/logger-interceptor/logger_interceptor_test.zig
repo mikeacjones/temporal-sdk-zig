@@ -31,7 +31,9 @@ const CapturingSink = struct {
         const c: *CapturingSink = @ptrCast(@alignCast(ptr.?));
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        c.append(level, message, fields) catch {};
+        c.append(level, message, fields) catch {
+            // void log sink; missing records fail test assertions
+        };
     }
 
     fn append(c: *CapturingSink, level: log.Level, message: []const u8, fields: []const log.Field) Allocator.Error!void {

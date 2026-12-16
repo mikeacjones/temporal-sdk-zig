@@ -43,7 +43,9 @@ const Setup = struct {
     fn deinit(s: *Setup) void {
         if (s.running) |*r| {
             s.handler_worker.stop();
-            r.await(testing.io) catch {};
+            r.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
         }
         s.handler_worker.deinit();
         s.env.deinit();

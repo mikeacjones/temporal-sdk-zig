@@ -69,9 +69,13 @@ fn recordActivityEnd(io: std.Io, handler: metrics.Handler, start_time: std.Io.Ti
     if (handler.histogramDuration(activity_latency, .{})) |latency| {
         defer latency.deinit();
         latency.record(start_time.durationTo(.now(io, .awake)), .{});
-    } else |_| {}
+    } else |_| {
+        // best-effort metric; activity outcome does not depend on it
+    }
     if (handler.counter(if (succeeded) activity_success_count else activity_failed_count, .{})) |outcome| {
         defer outcome.deinit();
         outcome.add(1, .{});
-    } else |_| {}
+    } else |_| {
+        // best-effort metric; activity outcome does not depend on it
+    }
 }

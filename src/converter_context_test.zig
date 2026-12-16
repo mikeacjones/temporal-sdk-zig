@@ -452,7 +452,9 @@ const CanceledChildFixtures = struct {
         }, .{"canceled-child-arg"});
         _ = try f.started();
         var waiting = io.async(getChild, .{f});
-        if (waiting.cancel(io)) |_| return error.ChildNotCanceled else |_| {}
+        if (waiting.cancel(io)) |_| return error.ChildNotCanceled else |_| {
+            // expected cancellation error
+        }
         try (try f.signal(Finish, .{})).get();
         _ = try (try ctx.signalChannel(Done)).receive();
         return ctx.allocator().dupe(u8, "done");
@@ -689,7 +691,9 @@ const ByIdFixtures = struct {
     /// ends; returns without doing anything when woken because the run is over.
     fn watch(client: *client_mod.Client, io: std.Io, run_workflow_id: []const u8, run_id: []const u8) void {
         SigningCodec.mismatch.wake.wait(io) catch return;
-        if (SigningCodec.mismatch.happened()) client.terminateWorkflow(run_workflow_id, run_id, "codec refused a payload") catch {};
+        if (SigningCodec.mismatch.happened()) client.terminateWorkflow(run_workflow_id, run_id, "codec refused a payload") catch {
+            // best-effort termination; the run may already have ended
+        };
     }
 };
 

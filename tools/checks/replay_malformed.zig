@@ -406,7 +406,9 @@ fn expect(result: WorkflowReplayer.ReplayResult, err: ?WorkflowReplayer.ReplayEr
 /// `limit_seconds`. A replay that never returns can't be recovered in the process.
 fn watch(io: std.Io) void {
     while (true) {
-        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {
+            // watchdog polls until the process exits
+        };
         const record = armed.load(.acquire) orelse continue;
         const elapsed = record.since.durationTo(std.Io.Timestamp.now(io, .awake));
         if (elapsed.toSeconds() < limit_seconds) continue;

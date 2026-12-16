@@ -435,7 +435,7 @@ const State = struct {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {
                     // The exchange may have finished just as the wait timed out.
-                    if (job.result) |exchange| if (exchange == .response) return else {} else |_| {}
+                    if (job.result catch null) |exchange| if (exchange == .response) return;
                     log.warn("converter.RemoteCodec: {s} payloads with {s} failed: no answer within RemoteCodecOptions.timeout ({f})", .{ op.verb(), s.url(op), timeout });
                     return error.CodecFailed;
                 },
@@ -1523,7 +1523,9 @@ const CancelDroppingAllocator = struct {
         if (self.armed.load(.acquire)) {
             const prev = self.io.swapCancelProtection(.blocked);
             _ = self.io.swapCancelProtection(prev);
-            if (prev == .unblocked and self.armed.swap(false, .acq_rel)) self.never.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {};
+            if (prev == .unblocked and self.armed.swap(false, .acq_rel)) self.never.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                // timeout or cancel ends the probe
+            };
         }
         return self.child.rawAlloc(len, alignment, ret_addr);
     }

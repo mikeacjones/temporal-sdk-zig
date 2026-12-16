@@ -46,7 +46,9 @@ fn execute(ctx: *harness.Context) !void {
     var run = try client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Closes whichever run is still open if the feature fails part way.
-    defer client.terminateWorkflow(run.id, "", "feature cleanup") catch {};
+    defer client.terminateWorkflow(run.id, "", "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     const original_run_id = run.run_id;
 
     for (0..signal_count) |_| try client.signalWorkflow(DriveSignal, run.id, original_run_id, .{""});

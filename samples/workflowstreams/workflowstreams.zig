@@ -81,7 +81,9 @@ fn chargeCard(ctx: *activity.Context, order_id: []const u8) ![]const u8 {
     const stream = try workflowstreams.Client.initFromActivity(ctx, .{ .batch_interval = .fromMilliseconds(200) });
     defer stream.deinit();
     // On an early return, still send what is buffered.
-    errdefer stream.close() catch {};
+    errdefer stream.close() catch {
+        // best-effort flush on early return
+    };
 
     const progress = stream.topic(topic_progress);
     try progress.publish(ProgressEvent{ .message = "charging card..." }, false);

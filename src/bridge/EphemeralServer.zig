@@ -1741,7 +1741,9 @@ const ConcurrentStart = struct {
         var threads: [16]?std.Thread = @splat(null);
         std.debug.assert(starts.len <= threads.len);
         defer for (starts) |*s| {
-            if (s.server) |*server| server.shutdown(testing.io, null) catch {};
+            if (s.server) |*server| server.shutdown(testing.io, null) catch {
+                // best-effort shutdown
+            };
             if (s.failure) |f| testing.allocator.free(f);
         };
         for (threads[0..starts.len], starts) |*t, *s| t.* = std.Thread.spawn(.{}, run, .{s}) catch null;
@@ -2429,12 +2431,16 @@ const Stall = struct {
         const end = monotonicMs() + give_up_ms;
         while (!armed.load(.acquire)) {
             if (monotonicMs() > end) return;
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch {
+                // yield is only a scheduling hint
+            };
         }
         if (std.c.pthread_kill(target, .WINCH) != 0) return;
         while (!entered.load(.acquire)) {
             if (monotonicMs() > end) return;
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch {
+                // yield is only a scheduling hint
+            };
         }
         const fd = socketCloexec(std.c.AF.INET) orelse return;
         client.* = fd;
@@ -2784,7 +2790,9 @@ const SlowStartCli = struct {
         for ([_][]const u8{ "temporal", "real" }) |name| {
             if (cli.file(&buf, name)) |path| {
                 _ = std.c.unlink(path.ptr);
-            } else |_| {}
+            } else |_| {
+                // path lookup failed; nothing to unlink
+            }
         }
         _ = std.c.rmdir(cli.dir[0..cli.dir_len :0].ptr);
     }

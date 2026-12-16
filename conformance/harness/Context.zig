@@ -127,7 +127,9 @@ pub fn startWorkerWith(ctx: *Context, options: temporal.worker.Options) error{ F
             // The run task must end before the worker is freed, even if this task was canceled.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            restarted.running.await(io) catch {};
+            restarted.running.await(io) catch {
+                // best-effort worker shutdown
+            };
         }
         worker.deinit();
         gpa.destroy(restarted);

@@ -87,7 +87,9 @@ fn Harness(comptime Workflow: type) type {
 
         fn deinit(h: *Self) void {
             h.external.stop();
-            h.running.await(testing.io) catch {};
+            h.running.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
             h.external.deinit();
             h.env.deinit();
             h.arena_state.deinit();

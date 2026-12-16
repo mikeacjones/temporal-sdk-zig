@@ -132,7 +132,9 @@ fn decideBeforeRegistration(id: []const u8, action: []const u8, arena: std.mem.A
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var serving = try io.concurrent(ExpenseSystem.serve, .{ &system, &listener });
-    defer serving.cancel(io) catch {};
+    defer serving.cancel(io) catch {
+        // best-effort server shutdown
+    };
 
     var activities: expense.Activities = .{ .server_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}) };
     try env.registerWorkflow(expense.SampleExpenseWorkflow);
