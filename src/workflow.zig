@@ -177,7 +177,7 @@
 //! `ctx.setDynamicSignalHandler` receives every signal with no handler of its own, with its
 //! name and its arguments still encoded (`converter.EncodedValues`):
 //!
-//!     const name = try std.fmt.allocPrint(ctx.allocator(), "release-{s}", .{ctx.info().workflow_id});
+//!     const name = try ctx.allocator().print("release-{s}", .{ctx.info().workflow_id});
 //!     try ctx.setSignalHandlerByName(name, struct { []const u8 }, state, State.approve);
 //!     try ctx.setDynamicSignalHandler(state, State.other); // fn (*State, []const u8, EncodedValues) void
 //!
@@ -317,7 +317,7 @@
 //!
 //!     fn anyWorkflow(ctx: *temporal.workflow.Context, args: temporal.converter.EncodedValues) ![]const u8 {
 //!         const name = try args.get([]const u8, ctx.allocator(), 0);
-//!         return std.fmt.allocPrint(ctx.allocator(), "{s} greets {s}", .{ ctx.info().workflow_type, name });
+//!         return ctx.allocator().print("{s} greets {s}", .{ ctx.info().workflow_type, name });
 //!     }
 //!     pub const AnyWorkflow = temporal.workflow.DynamicDef(anyWorkflow);
 //!     // worker: try w.registerDynamicWorkflow(AnyWorkflow);
@@ -1841,7 +1841,7 @@ pub const Context = struct {
     /// with `handler(context, args...)`. `name` is copied into `ctx.allocator()`. Buffering,
     /// replacement, and errors work as in `setSignalHandler`.
     ///
-    ///     const name = try std.fmt.allocPrint(ctx.allocator(), "unlock-{s}", .{holder_id});
+    ///     const name = try ctx.allocator().print("unlock-{s}", .{holder_id});
     ///     try ctx.setSignalHandlerByName(name, struct { []const u8 }, state, State.unlock);
     pub fn setSignalHandlerByName(ctx: *Context, name: []const u8, comptime Args: type, context: anytype, comptime handler: anytype) SetSignalHandlerError!void {
         return ctx.setSignalHandlerByNameWithOptions(name, Args, context, handler, .{});
