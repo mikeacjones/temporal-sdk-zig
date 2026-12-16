@@ -24,7 +24,7 @@ const permission_denied = 7;
 
 const Fixtures = struct {
     fn greet(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = workflow.Def("TlsGreet", greet);
 };
@@ -66,22 +66,22 @@ const DockerServer = struct {
             _ = try run(a, &.{ "docker", "pull", "--quiet", server_image }, 300);
         }
 
-        const tls_dir = try std.fs.path.join(a, &.{ root, "tools", "fixtures", "tls" });
-        s.ca_path = try std.fs.path.join(a, &.{ tls_dir, "ca.pem" });
-        s.client_cert_path = try std.fs.path.join(a, &.{ tls_dir, "client.pem" });
-        s.client_key_path = try std.fs.path.join(a, &.{ tls_dir, "client.key" });
-        s.server_cert_path = try std.fs.path.join(a, &.{ tls_dir, "server.pem" });
-        s.server_key_path = try std.fs.path.join(a, &.{ tls_dir, "server.key" });
+        const tls_dir = try std.Io.Dir.path.join(a, &.{ root, "tools", "fixtures", "tls" });
+        s.ca_path = try std.Io.Dir.path.join(a, &.{ tls_dir, "ca.pem" });
+        s.client_cert_path = try std.Io.Dir.path.join(a, &.{ tls_dir, "client.pem" });
+        s.client_key_path = try std.Io.Dir.path.join(a, &.{ tls_dir, "client.key" });
+        s.server_cert_path = try std.Io.Dir.path.join(a, &.{ tls_dir, "server.pem" });
+        s.server_key_path = try std.Io.Dir.path.join(a, &.{ tls_dir, "server.key" });
 
         var suffix: [6]u8 = undefined;
         io.random(&suffix);
-        s.name = try std.fmt.allocPrint(a, "zig-sdk-test-{d}-{x}", .{ std.c.getpid(), &suffix });
+        s.name = try a.print("zig-sdk-test-{d}-{x}", .{ std.c.getpid(), &suffix });
         // The server reads the JWKS file while it runs: it stays until `stop`. Docker mounts
         // need an absolute path.
         const key = Ecdsa.KeyPair.generate(io);
-        s.jwks_path = try std.fmt.allocPrint(a, "{s}/.zig-cache/tmp/{s}-jwks.json", .{ root, s.name });
-        try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(s.jwks_path).?);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = s.jwks_path, .data = try std.fmt.allocPrint(a, "{{\"keys\":[{s}]}}", .{try publicJwk(a, key)}) });
+        s.jwks_path = try a.print("{s}/.zig-cache/tmp/{s}-jwks.json", .{ root, s.name });
+        try Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(s.jwks_path).?);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = s.jwks_path, .data = try a.print("{{\"keys\":[{s}]}}", .{try publicJwk(a, key)}) });
         errdefer Io.Dir.cwd().deleteFile(io, s.jwks_path) catch {
             // best-effort cleanup
         };
@@ -91,10 +91,10 @@ const DockerServer = struct {
 
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(a, &.{ "docker", "run", "--detach", "--rm", "--name", s.name, "--publish", "127.0.0.1::7233" });
-        const config = try std.fs.path.join(a, &.{ root, "tools", "fixtures", "server", "config.yaml" });
-        try argv.appendSlice(a, &.{ "--volume", try std.fmt.allocPrint(a, "{s}:/etc/temporal/config.yaml:ro", .{config}) });
-        try argv.appendSlice(a, &.{ "--volume", try std.fmt.allocPrint(a, "{s}:/etc/temporal/tls:ro", .{tls_dir}) });
-        try argv.appendSlice(a, &.{ "--volume", try std.fmt.allocPrint(a, "{s}:/etc/temporal/jwks.json:ro", .{s.jwks_path}) });
+        const config = try std.Io.Dir.path.join(a, &.{ root, "tools", "fixtures", "server", "config.yaml" });
+        try argv.appendSlice(a, &.{ "--volume", try a.print("{s}:/etc/temporal/config.yaml:ro", .{config}) });
+        try argv.appendSlice(a, &.{ "--volume", try a.print("{s}:/etc/temporal/tls:ro", .{tls_dir}) });
+        try argv.appendSlice(a, &.{ "--volume", try a.print("{s}:/etc/temporal/jwks.json:ro", .{s.jwks_path}) });
         try argv.appendSlice(a, &.{
             "--env",      "TEMPORAL_SERVER_CONFIG_FILE_PATH=/etc/temporal/config.yaml",
             "--env",      "TEMPORAL_SERVICES=frontend,internal-frontend,history,matching,worker",
@@ -106,8 +106,8 @@ const DockerServer = struct {
         errdefer s.removeContainer();
         _ = try run(a, argv.items, 60);
         const port_line = try run(a, &.{ "docker", "port", s.name, "7233/tcp" }, 30);
-        const colon = std.mem.lastIndexOfScalar(u8, port_line, ':') orelse return error.UnexpectedDockerOutput;
-        s.address = try std.fmt.allocPrint(a, "127.0.0.1:{s}", .{port_line[colon + 1 ..]});
+        const colon = std.mem.findScalarLast(u8, port_line, ':') orelse return error.UnexpectedDockerOutput;
+        s.address = try a.print("127.0.0.1:{s}", .{port_line[colon + 1 ..]});
         try s.registerNamespace(admin_token);
     }
 
@@ -129,7 +129,7 @@ const DockerServer = struct {
         const a = s.arena_state.allocator();
         const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
         defer rt.deinit();
-        const url = try std.fmt.allocPrint(a, "https://{s}", .{s.address});
+        const url = try a.print("https://{s}", .{s.address});
         const tls: bridge.Connection.Options.Tls = .{
             .server_root_ca_cert = try readFile(a, s.ca_path),
             .domain = "localhost",
@@ -241,9 +241,9 @@ test "client credentials against a server with mutual TLS and JWT authorization"
         try shared.updateApiKey(server.token);
         try testing.expectEqual(0, try describeStatus(&c, a));
         try c.updateApiKey("");
-        try shared.updateHeaders(&.{.{ .key = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{server.other_token}) }});
+        try shared.updateHeaders(&.{.{ .key = "authorization", .value = try a.print("Bearer {s}", .{server.other_token}) }});
         try testing.expectEqual(permission_denied, try describeStatus(&c, a));
-        try c.updateHeaders(&.{.{ .key = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{server.token}) }});
+        try c.updateHeaders(&.{.{ .key = "authorization", .value = try a.print("Bearer {s}", .{server.token}) }});
         try testing.expectEqual(0, try describeStatus(&shared, a));
         try shared.updateHeaders(&.{});
         try shared.updateApiKey(server.token);
@@ -255,8 +255,8 @@ test "client credentials against a server with mutual TLS and JWT authorization"
     // rotation on disk.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cert_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "client.pem" });
-    const key_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "client.key" });
+    const cert_path = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "client.pem" });
+    const key_path = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "client.key" });
     const good_cert = try readFile(a, server.client_cert_path);
     const good_key = try readFile(a, server.client_key_path);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "client.pem", .data = good_cert });
@@ -311,8 +311,8 @@ test "client credentials against a server with mutual TLS and JWT authorization"
 /// The directory above the working directory that holds tools/fixtures, or null.
 fn repoRoot(a: Allocator) !?[]const u8 {
     var dir: ?[]const u8 = try Io.Dir.cwd().realPathFileAlloc(testing.io, ".", a);
-    while (dir) |d| : (dir = std.fs.path.dirname(d)) {
-        const config = try std.fs.path.join(a, &.{ d, "tools", "fixtures", "server", "config.yaml" });
+    while (dir) |d| : (dir = std.Io.Dir.path.dirname(d)) {
+        const config = try std.Io.Dir.path.join(a, &.{ d, "tools", "fixtures", "server", "config.yaml" });
         Io.Dir.cwd().access(testing.io, config, .{}) catch continue;
         return d;
     }
@@ -345,7 +345,7 @@ fn encode(a: Allocator, msg: anytype) ![]const u8 {
 
 fn publicJwk(a: Allocator, key: Ecdsa.KeyPair) ![]const u8 {
     const point = key.public_key.toUncompressedSec1();
-    return std.fmt.allocPrint(a, "{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
+    return a.print("{{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{
         jwt_key_id,
         try base64Url(a, point[1..33]),
         try base64Url(a, point[33..65]),
@@ -356,10 +356,10 @@ fn publicJwk(a: Allocator, key: Ecdsa.KeyPair) ![]const u8 {
 fn mintJwt(a: Allocator, key: Ecdsa.KeyPair, permission: []const u8) ![]const u8 {
     const now = Io.Clock.real.now(testing.io).toSeconds();
     const header = try base64Url(a, "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"" ++ jwt_key_id ++ "\"}");
-    const claims = try base64Url(a, try std.fmt.allocPrint(a, "{{\"sub\":\"zig-sdk-tests\",\"permissions\":[\"{s}\"],\"iat\":{d},\"exp\":{d}}}", .{ permission, now, now + std.time.s_per_day }));
-    const signed = try std.fmt.allocPrint(a, "{s}.{s}", .{ header, claims });
+    const claims = try base64Url(a, try a.print("{{\"sub\":\"zig-sdk-tests\",\"permissions\":[\"{s}\"],\"iat\":{d},\"exp\":{d}}}", .{ permission, now, now + std.time.s_per_day }));
+    const signed = try a.print("{s}.{s}", .{ header, claims });
     const signature = try key.sign(signed, null);
-    return std.fmt.allocPrint(a, "{s}.{s}", .{ signed, try base64Url(a, &signature.toBytes()) });
+    return a.print("{s}.{s}", .{ signed, try base64Url(a, &signature.toBytes()) });
 }
 
 fn base64Url(a: Allocator, bytes: []const u8) ![]const u8 {
@@ -449,7 +449,7 @@ test "loadOptions reads the config file's tls.disabled bool, rejects a non-bool,
     defer env.deinit();
     try env.put("TEMPORAL_TLS", "garbage");
     for ([_][]const u8{ "true", "false" }) |disabled| {
-        const config = try std.fmt.allocPrint(a, "[profile.default]\ntls = {{ disabled = {s} }}\n", .{disabled});
+        const config = try a.print("[profile.default]\ntls = {{ disabled = {s} }}\n", .{disabled});
         try testing.expectError(error.InvalidConfig, client_mod.loadOptions(a, .{ .env = &env, .config_data = config }));
     }
     // A good TEMPORAL_TLS overrides the file's bool either way.

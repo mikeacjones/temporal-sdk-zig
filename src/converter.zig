@@ -495,7 +495,7 @@ fn jsonUnconvertible(comptime Root: type, comptime direction: Direction, comptim
             @setEvalBranchQuota(100_000 + 8 * proved.work);
             const T = stack[stack.len - 1];
             stack = stack[0 .. stack.len - 1];
-            if (std.mem.indexOfScalar(type, proved.types, T) != null) continue;
+            if (std.mem.findScalar(type, proved.types, T) != null) continue;
             proved.types = proved.types ++ .{T};
             var children: []const type = &.{};
             switch (@typeInfo(T)) {
@@ -554,7 +554,7 @@ fn holdsTimestamp(comptime Root: type) bool {
             const T = stack[stack.len - 1];
             stack = stack[0 .. stack.len - 1];
             if (T == proto.google.protobuf.Timestamp) return true;
-            if (std.mem.indexOfScalar(type, visited, T) != null) continue;
+            if (std.mem.findScalar(type, visited, T) != null) continue;
             visited = visited ++ .{T};
             var children: []const type = &.{};
             switch (@typeInfo(T)) {
@@ -858,7 +858,7 @@ pub fn payloadJsonAlloc(arena: Allocator, p: Payload) error{OutOfMemory}![]const
     const shown = if (std.unicode.utf8ValidateSlice(encoding))
         encoding
     else
-        try std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(encoding)});
+        try arena.print("{f}", .{std.unicode.fmtUtf8(encoding)});
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.writeAll("{\"encoding\":") catch return error.OutOfMemory;
@@ -1052,8 +1052,8 @@ pub fn isProtoMessage(comptime T: type) bool {
 pub fn protoMessageType(comptime T: type) []const u8 {
     return comptime blk: {
         const name = @typeName(T);
-        const pb = std.mem.indexOf(u8, name, ".pb.") orelse break :blk name;
-        const first = std.mem.indexOfScalar(u8, name, '.').?;
+        const pb = std.mem.find(u8, name, ".pb.") orelse break :blk name;
+        const first = std.mem.findScalar(u8, name, '.').?;
         if (first == pb) break :blk name[pb + ".pb.".len ..];
         break :blk name[first + 1 .. pb] ++ name[pb + ".pb".len ..];
     };
@@ -1180,7 +1180,7 @@ pub const Time = struct {
         }) catch unreachable;
         if (nanos != 0) {
             var frac: [9]u8 = undefined;
-            _ = std.fmt.bufPrint(&frac, "{d:0>9}", .{nanos}) catch unreachable;
+            _ = std.mem.print(&frac, "{d:0>9}", .{nanos}) catch unreachable;
             const digits = std.mem.trimEnd(u8, &frac, "0");
             w.print(".{s}", .{digits}) catch unreachable;
         }
@@ -1656,7 +1656,7 @@ test "payloadJsonAlloc shows JSON payloads as stored, null as null, and anything
     inline for (.{ "", "{\"a\":", "1 2", "\"\xff\"", "nan" }) |bad| {
         const p = try payloadOf(a, "json/plain", bad);
         const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(bad.len));
-        const want = try std.fmt.allocPrint(a, "{{\"encoding\":\"json/plain\",\"data\":\"{s}\"}}", .{std.base64.standard.Encoder.encode(b64, bad)});
+        const want = try a.print("{{\"encoding\":\"json/plain\",\"data\":\"{s}\"}}", .{std.base64.standard.Encoder.encode(b64, bad)});
         try testing.expectEqualStrings(want, try payloadJsonAlloc(a, p));
     }
     // An encoding a codec left, with characters JSON must escape.
@@ -1863,7 +1863,7 @@ const Stamped = struct {
     decoded_for: []const u8 = "",
 
     fn describe(arena: Allocator, context: *const Context) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(arena, "{s}/{s}/{s}/{s}/{s}/{d}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id, context.values.count() });
+        return arena.print("{s}/{s}/{s}/{s}/{s}/{d}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id, context.values.count() });
     }
 
     pub fn toPayloadWithContext(v: Stamped, arena: Allocator, context: *const Context) error{OutOfMemory}!Payload {
@@ -1988,14 +1988,14 @@ test "FailureConverter calls its vtable with the context, the error and the fail
             p.last_err = err;
             p.last_workflow_id = context.workflow_id;
             var out = f;
-            out.message = try std.fmt.allocPrint(arena, "sent: {s}", .{f.message});
+            out.message = try arena.print("sent: {s}", .{f.message});
             return out;
         }
         fn fromFailure(ptr: *anyopaque, arena: Allocator, context: *const Context, f: Failure) error{OutOfMemory}!Failure {
             const p: *@This() = @ptrCast(@alignCast(ptr));
             p.last_workflow_id = context.workflow_id;
             var out = f;
-            out.message = try std.fmt.allocPrint(arena, "read: {s}", .{f.message});
+            out.message = try arena.print("read: {s}", .{f.message});
             return out;
         }
     };
@@ -2118,7 +2118,7 @@ test "a plain struct holding a protobuf Timestamp on 29 February writes it as st
         const p = try toPayload(a, value);
         try testing.expectEqualStrings("json/plain", encodingOf(p).?);
         try testing.expectEqual(@as(usize, 8), std.mem.count(u8, p.data, text));
-        try testing.expect(std.mem.indexOf(u8, p.data, "-03-01") == null);
+        try testing.expect(std.mem.find(u8, p.data, "-03-01") == null);
         const back = try fromPayload(struct { at: Timestamp, maybe: ?Timestamp }, a, p);
         try testing.expectEqual(ts, back.at);
         try testing.expectEqual(ts, back.maybe.?);
@@ -2192,7 +2192,7 @@ test "a plain struct holding a protobuf Timestamp on 29 February writes it as st
         if (leap) {
             var buf: [proto_time.timestamp_text_max]u8 = undefined;
             const text = try proto_time.formatTimestamp(ts, &buf);
-            const want = try std.fmt.allocPrint(a,
+            const want = try a.print(
                 \\{{"steps":{{"ship":{{"due":"{0s}","notes":{{"set":"{0s}","unset":null}}}}}},"maybe":{{"audit":"{0s}"}},"empty":{{}},"plain":{{"n":1}}}}
             , .{text});
             try testing.expectEqualStrings(want, p.data);
@@ -2208,7 +2208,7 @@ test "a plain struct holding a protobuf Timestamp on 29 February writes it as st
     const HistoryEvent = proto.temporal.api.history.v1.HistoryEvent;
     const Wrapped = struct { event: HistoryEvent };
     const wrapped = try toPayload(a, Wrapped{ .event = .{ .event_id = 1, .event_time = leap_2024 } });
-    try testing.expect(std.mem.indexOf(u8, wrapped.data, "\"event_time\":\"2024-02-29T12:00:00Z\"") != null);
+    try testing.expect(std.mem.find(u8, wrapped.data, "\"event_time\":\"2024-02-29T12:00:00Z\"") != null);
 }
 
 test "a value holding a protobuf Timestamp beside comptime fields still encodes as std.json writes it" {
@@ -2311,7 +2311,7 @@ test "under-aligned and volatile pointers to a protobuf Timestamp on 29 February
             "],\"many\":[" ++ leap ++ "," ++ leap_2000 ++ "]}",
         p.data,
     );
-    try testing.expect(std.mem.indexOf(u8, p.data, "-03-01") == null);
+    try testing.expect(std.mem.find(u8, p.data, "-03-01") == null);
 
     // Every other day is written as through an ordinary pointer.
     var other: Timestamp = .{ .seconds = 1_700_000_000, .nanos = 123_000_000 };

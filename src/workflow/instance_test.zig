@@ -38,7 +38,7 @@ const activity = @import("../activity.zig");
 
 const TestActivities = struct {
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
 };
 const Greet = activity.Def("Activity", TestActivities.greet);
@@ -276,7 +276,7 @@ test "durations beyond protobuf's range are clamped in workflow commands, and ne
     try testing.expectEqual(longest, creation.schedule_to_start_timeout.?);
     try testing.expectEqual(longest, creation.start_to_close_timeout.?);
     try testing.expectEqual(longest, creation.heartbeat_timeout.?);
-    try testing.expect(std.mem.indexOf(u8, creation.arguments.items[0].data, "\"heartbeat_interval_ms\":105192000000333") != null);
+    try testing.expect(std.mem.find(u8, creation.arguments.items[0].data, "\"heartbeat_interval_ms\":105192000000333") != null);
 
     // A negative heartbeat timeout is sent with seconds and nanos of the same sign.
     const neg_inst = try create(testing.allocator, LongTimes.Def.registered, .{});
@@ -369,7 +369,7 @@ test "a job of a kind this SDK doesn't know fails the workflow task" {
     const c = try inst.activate(&act, a);
     const f = c.status.?.failed.failure.?;
     try testing.expectEqualStrings("UnsupportedJob", failure_mod.applicationType(f).?);
-    try testing.expect(std.mem.indexOf(u8, f.message, "doesn't know") != null);
+    try testing.expect(std.mem.find(u8, f.message, "doesn't know") != null);
 }
 
 // Patches: the workflow reports what `patched`, `deprecatePatch` and `getVersion` decided.
@@ -380,7 +380,7 @@ const Patches = struct {
         ctx.deprecatePatch("old");
         const v = try ctx.getVersion("pricing", min_version, 2);
         const v_again = try ctx.getVersion("pricing", min_version, 2);
-        return std.fmt.allocPrint(ctx.allocator(), "{} {} {d} {d}", .{ first, again, v, v_again });
+        return ctx.allocator().print("{} {} {d} {d}", .{ first, again, v, v_again });
     }
 };
 const PatchesWf = workflow.Def("Patches", Patches.run);
@@ -521,7 +521,7 @@ test "patches: getVersion fails the task for a recorded version below min_suppor
     defer inst.destroy();
     const old_run = try runPatches(inst, a, true, &.{"pricing@v1"}, 2);
     const message = old_run.status.?.failed.failure.?.message;
-    try testing.expect(std.mem.indexOf(u8, message, "getVersion(\"pricing\", 2, 2): the run uses version 1") != null);
+    try testing.expect(std.mem.find(u8, message, "getVersion(\"pricing\", 2, 2): the run uses version 1") != null);
     // A run from before the change has the default version, also below 2.
     const older = try create(testing.allocator, PatchesWf.registered, .{});
     defer older.destroy();
@@ -533,7 +533,7 @@ const MutableSideEffects = struct {
     fn run(ctx: *workflow.Context) ![]const u8 {
         const first = try ctx.mutableSideEffect(u32, "cfg", {}, seven, eqlU32);
         const second = try ctx.mutableSideEffect(u32, "cfg", {}, seven, eqlU32);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {d}", .{ first, second });
+        return ctx.allocator().print("{d} {d}", .{ first, second });
     }
 
     fn seven(_: void) u32 {
@@ -555,7 +555,7 @@ const MutableSideEffectsConcurrent = struct {
         var second = io.async(read, .{ctx});
         const a = try first.await(io);
         const b = try second.await(io);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {d}", .{ a, b });
+        return ctx.allocator().print("{d} {d}", .{ a, b });
     }
 
     fn read(ctx: *workflow.Context) workflow.Context.SideEffectError!u32 {
@@ -686,7 +686,7 @@ const Versioning = struct {
         try ctx.io().sleep(.fromSeconds(1), .awake);
         ctx.setVersioningBehavior(switch_to);
         const after = ctx.currentDeploymentVersion().?;
-        return std.fmt.allocPrint(ctx.allocator(), "{} {s}.{s}", .{ before == null, after.deployment_name, after.build_id });
+        return ctx.allocator().print("{} {s}.{s}", .{ before == null, after.deployment_name, after.build_id });
     }
 };
 const PinnedWf = workflow.DefWithOptions("Pinned", Versioning.run, .{ .versioning_behavior = .pinned });
@@ -1419,7 +1419,7 @@ const RuntimeSignals = struct {
         try ctx.io().sleep(.fromSeconds(10), .awake);
         const s = try Signals.State.create(ctx, want);
         var buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "unlock-{s}", .{ctx.info().workflow_id});
+        const name = try std.mem.print(&buf, "unlock-{s}", .{ctx.info().workflow_id});
         try ctx.setSignalHandlerByName(name, struct { []const u8 }, s, Signals.State.approve);
         @memset(&buf, 'x'); // the handler keeps its own copy of the name
         try ctx.setDynamicSignalHandler(s, dynamic);
@@ -1428,13 +1428,13 @@ const RuntimeSignals = struct {
     }
     fn dynamic(s: *Signals.State, name: []const u8, args: converter.EncodedValues) !void {
         const value = args.get([]const u8, s.ctx.allocator(), 0) catch |err| @errorName(err);
-        try s.add(try std.fmt.allocPrint(s.ctx.allocator(), "{s}={s}", .{ name, value }));
+        try s.add(try s.ctx.allocator().print("{s}={s}", .{ name, value }));
     }
 
     /// Sends "unlock-<target>" to `target`, with the name built at run time.
     fn unlock(ctx: *workflow.Context, target: []const u8) !void {
         var buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "unlock-{s}", .{target});
+        const name = try std.mem.print(&buf, "unlock-{s}", .{target});
         const future = ctx.signalExternalWorkflowByName(name, target, "", .{"releaser"});
         @memset(&buf, 'x');
         try future.get();
@@ -1519,7 +1519,7 @@ const ChannelSignals = struct {
         try ctx.await(ch, hasTwo);
         const first = ch.tryReceive().?;
         const second = ch.tryReceive().?;
-        return std.fmt.allocPrint(ctx.allocator(), "{} {}+{} {}+{} {} {}", .{ before, first[0], first[1], second[0], second[1], ch.tryReceive() == null, ch.len() });
+        return ctx.allocator().print("{} {}+{} {}+{} {} {}", .{ before, first[0], first[1], second[0], second[1], ch.tryReceive() == null, ch.len() });
     }
 
     /// Waits for an approval; returns how the wait ended.
@@ -1554,7 +1554,7 @@ const ChannelSignals = struct {
         }
         try io.sleep(.fromSeconds(10), .awake);
         const left = try join(ctx, try ctx.unhandledSignalNames());
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{}|{s}", .{ try join(ctx, got.items), ch.len(), left });
+        return ctx.allocator().print("{s}|{}|{s}", .{ try join(ctx, got.items), ch.len(), left });
     }
 
     /// Takes approvals through a channel that it never reads, sleeps 10 s, and returns the
@@ -1576,18 +1576,18 @@ const ChannelSignals = struct {
         ctx.removeSignalHandler(Approve);
         ctx.removeSignalHandlerByName("unlock");
         try ctx.io().sleep(.fromSeconds(10), .awake);
-        try s.add(try std.fmt.allocPrint(ctx.allocator(), "[{s}]", .{try join(ctx, try ctx.unhandledSignalNames())}));
+        try s.add(try ctx.allocator().print("[{s}]", .{try join(ctx, try ctx.unhandledSignalNames())}));
         try ctx.setDynamicSignalHandler(s, RuntimeSignals.dynamic);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
         ctx.removeDynamicSignalHandler();
         try ctx.io().sleep(.fromSeconds(10), .awake);
-        try s.add(try std.fmt.allocPrint(ctx.allocator(), "[{s}]", .{try join(ctx, try ctx.unhandledSignalNames())}));
+        try s.add(try ctx.allocator().print("[{s}]", .{try join(ctx, try ctx.unhandledSignalNames())}));
         return s.joined();
     }
     fn approveThenSleep(s: *Signals.State, approver: []const u8) !void {
         try s.add(approver);
         try s.ctx.io().sleep(.fromSeconds(5), .awake);
-        try s.add(try std.fmt.allocPrint(s.ctx.allocator(), "{s}!", .{approver}));
+        try s.add(try s.ctx.allocator().print("{s}!", .{approver}));
     }
 
     /// Sleeps 10 s, opens a channel over the buffered approvals, and reports at once, without
@@ -1596,7 +1596,7 @@ const ChannelSignals = struct {
         try ctx.io().sleep(.fromSeconds(10), .awake);
         const ch = try ctx.signalChannel(Approve);
         const names = try join(ctx, try ctx.unhandledSignalNames());
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{}|{}", .{ names, ch.len(), ch.tryReceive() != null });
+        return ctx.allocator().print("{s}|{}|{}", .{ names, ch.len(), ch.tryReceive() != null });
     }
 
     const Reject = workflow.SignalDef("reject", fn (who: []const u8) void);
@@ -1606,8 +1606,8 @@ const ChannelSignals = struct {
     /// Records a received signal; a receive that the Select canceled got none.
     fn either(ctx: *workflow.Context, got: *std.ArrayList([]const u8), result: Either) !void {
         const entry = switch (result) {
-            .approve => |r| try std.fmt.allocPrint(ctx.allocator(), "a:{s}", .{r catch return}),
-            .reject => |r| try std.fmt.allocPrint(ctx.allocator(), "r:{s}", .{r catch return}),
+            .approve => |r| try ctx.allocator().print("a:{s}", .{r catch return}),
+            .reject => |r| try ctx.allocator().print("r:{s}", .{r catch return}),
         };
         try got.append(ctx.allocator(), entry);
     }
@@ -1657,7 +1657,7 @@ const ChannelSignals = struct {
         const kept = ch.tryReceive().?;
         const again = try ctx.signalChannel(Approve);
         if (again == ch) return "the removed channel";
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}|{}", .{ kept, left, try again.receive(), ch.len() });
+        return ctx.allocator().print("{s}|{s}|{s}|{}", .{ kept, left, try again.receive(), ch.len() });
     }
 };
 const ChannelLateWf = workflow.Def("ChannelLate", ChannelSignals.receiveLate);
@@ -1833,7 +1833,7 @@ const GroupReceivers = struct {
         group.async(io, receiver, .{ ch, &a });
         group.async(io, receiver, .{ ch, &b });
         try group.await(io);
-        return std.fmt.allocPrint(ctx.allocator(), "{s},{s}", .{ a, b });
+        return ctx.allocator().print("{s},{s}", .{ a, b });
     }
 
     const St = struct { got: ?[]const u8 = null };
@@ -1905,7 +1905,7 @@ const GroupReceivers = struct {
                 // canceled timeout branch is not recorded
             },
         };
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|left={d}", .{ try std.mem.join(ctx.allocator(), ",", got.items), ch.len() });
+        return ctx.allocator().print("{s}|left={d}", .{ try std.mem.join(ctx.allocator(), ",", got.items), ch.len() });
     }
 
     const Race = union(enum) { approval: error{Canceled}![]const u8, timeout: std.Io.Cancelable!void };
@@ -2364,7 +2364,7 @@ const UpdateOrderDynamicWf = workflow.Def("UpdateOrderDynamic", UpdateOrder.dyna
 fn updateOrderOf(a: Allocator, cmds: []const cmd_pb.WorkflowCommand) ![]const []const u8 {
     const out = try a.alloc([]const u8, cmds.len);
     for (cmds, out) |cmd, *o| o.* = switch (cmd.variant.?) {
-        .update_response => |r| try std.fmt.allocPrint(a, "{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
+        .update_response => |r| try a.print("{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
         .start_timer => "timer",
         else => @tagName(cmd.variant.?),
     };
@@ -3722,7 +3722,7 @@ const Goroutines = struct {
         var group: std.Io.Group = .init;
         defer group.cancel(ctx.io());
         for (0..n) |i| {
-            const input = try std.fmt.allocPrint(ctx.allocator(), "{d}", .{i});
+            const input = try ctx.allocator().print("{d}", .{i});
             group.async(ctx.io(), branch, .{ ctx, &state, input });
         }
         try ctx.await(&state, done);
@@ -3792,7 +3792,7 @@ const AwaitTimeoutTie = struct {
         ready.* = false;
         try ctx.setSignalHandler(Ready, ready, markReady);
         const result = try ctx.awaitTimeout(.fromSeconds(5), ready, isReady);
-        return std.fmt.allocPrint(ctx.allocator(), "result={},ready={}", .{ result, ready.* });
+        return ctx.allocator().print("result={},ready={}", .{ result, ready.* });
     }
 };
 const AwaitTimeoutTieWf = workflow.Def("AwaitTimeoutTie", AwaitTimeoutTie.run);
@@ -3845,7 +3845,7 @@ const AwaitTimeoutResultTie = struct {
         var f = ctx.io().async(fetch, .{ ctx, ready });
         const result = try ctx.awaitTimeout(.fromSeconds(5), ready, isReady);
         f.await(ctx.io());
-        return std.fmt.allocPrint(ctx.allocator(), "result={},ready={}", .{ result, ready.* });
+        return ctx.allocator().print("result={},ready={}", .{ result, ready.* });
     }
 };
 const AwaitTimeoutResultTieWf = workflow.Def("AwaitTimeoutResultTie", AwaitTimeoutResultTie.run);
@@ -3904,7 +3904,7 @@ const AwaitTimeoutRelayTie = struct {
         var f = ctx.io().async(relay, .{ ctx, s });
         const result = try ctx.awaitTimeout(.fromSeconds(5), s, isReady);
         f.await(ctx.io());
-        return std.fmt.allocPrint(ctx.allocator(), "result={},ready={}", .{ result, s.ready });
+        return ctx.allocator().print("result={},ready={}", .{ result, s.ready });
     }
 };
 const AwaitTimeoutRelayTieWf = workflow.Def("AwaitTimeoutRelayTie", AwaitTimeoutRelayTie.run);
@@ -3976,7 +3976,7 @@ fn expectCoroutineStartFailed(c: done_pb.WorkflowActivationCompletion, mode: u8,
     const f = c.status.?.failed.failure.?;
     try testing.expectEqualStrings("WorkflowCoroutineStartFailed", failure_mod.applicationType(f).?);
     var buf: [512]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "{f}", .{WorkflowIo.StartFailure{ .operation = coroutine_start_operations[mode], .cause = cause }});
+    const want = try std.mem.print(&buf, "{f}", .{WorkflowIo.StartFailure{ .operation = coroutine_start_operations[mode], .cause = cause }});
     try testing.expect(std.mem.startsWith(u8, f.message, want));
     try testing.expect(std.mem.endsWith(u8, f.message, "; the workflow task fails, and the run is evicted and replayed from history on a later task"));
 }
@@ -4802,7 +4802,7 @@ const SharedFuture = struct {
                 const mine = outcome(f);
                 order.returned("root");
                 const theirs = other.await(io);
-                return std.fmt.allocPrint(ctx.allocator(), "{s} {s}: async={s} root={s}", .{ order.who[0], order.who[1], theirs, mine });
+                return ctx.allocator().print("{s} {s}: async={s} root={s}", .{ order.who[0], order.who[1], theirs, mine });
             }
         };
     }
@@ -5453,17 +5453,17 @@ const StartInfoWf = struct {
     fn run(ctx: *workflow.Context) ![]const u8 {
         const a = ctx.allocator();
         const info = ctx.info();
-        const policy = if (info.retry_policy) |p| try std.fmt.allocPrint(a, "attempts={d},initial={?d},max={?d},types={s}", .{
+        const policy = if (info.retry_policy) |p| try a.print("attempts={d},initial={?d},max={?d},types={s}", .{
             p.maximum_attempts,
             if (p.initial_interval) |d| @divTrunc(d.nanoseconds, std.time.ns_per_s) else null,
             if (p.maximum_interval) |d| @divTrunc(d.nanoseconds, std.time.ns_per_s) else null,
             try std.mem.join(a, ",", p.non_retryable_error_types),
         }) else "none";
         const previous = if (ctx.previousRunFailure()) |f|
-            try std.fmt.allocPrint(a, "{s} <- {s}", .{ f.message, if (f.cause) |c| c.message else "none" })
+            try a.print("{s} <- {s}", .{ f.message, if (f.cause) |c| c.message else "none" })
         else
             "none";
-        return std.fmt.allocPrint(a, "{s}|{d}/{s}/{d}|{s}|{s}", .{
+        return a.print("{s}|{d}/{s}/{d}|{s}|{s}", .{
             policy,
             info.priority.priority_key,
             info.priority.fairness_key,
@@ -5545,7 +5545,7 @@ const TimeoutInfoWf = struct {
     /// Returns "<execution>/<run>/<task>" in whole seconds, "null" for each unset one.
     fn run(ctx: *workflow.Context) ![]const u8 {
         const info = ctx.info();
-        return std.fmt.allocPrint(ctx.allocator(), "{?d}/{?d}/{?d}", .{
+        return ctx.allocator().print("{?d}/{?d}/{?d}", .{
             seconds(info.execution_timeout),
             seconds(info.run_timeout),
             seconds(info.task_timeout),
@@ -5607,7 +5607,7 @@ const CurrentUpdateWf = struct {
             var inner = s.ctx.io().async(note, .{s});
             try inner.await(s.ctx.io());
             const u = s.ctx.currentUpdate() orelse return error.NoUpdate;
-            return std.fmt.allocPrint(s.ctx.allocator(), "{s}/{s}", .{ u.id, u.name });
+            return s.ctx.allocator().print("{s}/{s}", .{ u.id, u.name });
         }
         fn probe(s: *State) void {
             s.note() catch {
@@ -5686,7 +5686,7 @@ const NestedValidatorWf = struct {
 
         fn seen(s: *State) ![]const u8 {
             const u = s.ctx.currentUpdate() orelse return "none";
-            return std.fmt.allocPrint(s.ctx.allocator(), "{s}/{s}", .{ u.id, u.name });
+            return s.ctx.allocator().print("{s}/{s}", .{ u.id, u.name });
         }
         fn register(s: *State) !void {
             try s.ctx.setUpdateHandlerWithValidator(Set, s, State.noop, State.validateSet);
@@ -5720,7 +5720,7 @@ const NestedValidatorWf = struct {
         try ctx.setSignalHandler(Done, s, State.finish);
         try ctx.await(s, State.finished);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}", .{ s.set_validator, s.signal_after, s.b_validator });
+        return ctx.allocator().print("{s}|{s}|{s}", .{ s.set_validator, s.signal_after, s.b_validator });
     }
 };
 const NestedValidatorWfDef = workflow.Def("NestedValidator", NestedValidatorWf.run);
@@ -5780,7 +5780,7 @@ const MemoWf = struct {
         });
         try ctx.upsertMemo(.{});
         const after = (try ctx.memoValue([]const u8, "status")).?;
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}->{s}", .{ try keys(ctx, start), try keys(ctx, ctx.memo()), before, after });
+        return ctx.allocator().print("{s}|{s}|{s}->{s}", .{ try keys(ctx, start), try keys(ctx, ctx.memo()), before, after });
     }
 };
 const MemoWfDef = workflow.Def("Memo", MemoWf.run);
@@ -5828,7 +5828,7 @@ const SearchAttributesWf = struct {
         if (again) return ctx.continueAsNew(Def, .{}, .{false});
         var names: std.ArrayList([]const u8) = .empty;
         for (ctx.searchAttributes().fields) |f| try names.append(a, f.name);
-        return std.fmt.allocPrint(a, "{s}|{s}|{d}", .{ before, try std.mem.join(a, ",", names.items), (try ctx.searchAttributes().get(a, priority)).? });
+        return a.print("{s}|{s}|{d}", .{ before, try std.mem.join(a, ",", names.items), (try ctx.searchAttributes().get(a, priority)).? });
     }
     const Def = workflow.Def("SearchAttributes", run);
 
@@ -6156,7 +6156,7 @@ const DynamicUpdates = struct {
         try ctx.setSignalHandler(Done, s, State.finish);
         try ctx.await(s, State.finished);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {s}", .{ s.value, s.log.items });
+        return ctx.allocator().print("{d} {s}", .{ s.value, s.log.items });
     }
 
     /// Handles `set` with its own handler and every other update with the dynamic handler and
@@ -6339,7 +6339,7 @@ fn startUnfinished(inst: *Instance, a: Allocator, workflow_type: []const u8, arg
     _ = try inst.activate(&try initActivation(a, workflow_type, args), a);
     var act: act_pb.WorkflowActivation = .{ .run_id = "run-1", .timestamp = .{ .seconds = 1_700_000_005 } };
     for (signals) |name| try act.jobs.append(a, .{ .variant = try signalJob(a, name, .{}) });
-    for (updates) |name| try act.jobs.append(a, .{ .variant = try updateJob(a, try std.fmt.allocPrint(a, "u-{s}", .{name}), name, .{}, true) });
+    for (updates) |name| try act.jobs.append(a, .{ .variant = try updateJob(a, try a.print("u-{s}", .{name}), name, .{}, true) });
     for (commandsOf(try inst.activate(&act, a))) |cmd| switch (cmd.variant.?) {
         .update_response => |r| try testing.expect(r.response.? == .accepted),
         .start_timer => {},
@@ -6373,7 +6373,7 @@ test "unfinished handlers: completing, canceling or continuing as new logs one w
             .complete_workflow_execution;
         try testing.expectEqual(want, std.meta.activeTag(cmds[cmds.len - 1].variant.?));
         try testing.expectEqual(@as(usize, 1), recorder.count);
-        try testing.expect(std.mem.indexOf(u8, recorder.message, "allHandlersFinished") != null);
+        try testing.expect(std.mem.find(u8, recorder.message, "allHandlersFinished") != null);
         try testing.expectEqualStrings("slow (ID u-slow), other (ID u-other)", recorder.get("UpdateHandlers").?);
         try testing.expectEqualStrings("wait, ping, by_name", recorder.get("SignalNames").?);
     }
@@ -6493,7 +6493,7 @@ const ReadOnlyWf = struct {
             if (std.mem.eql(u8, name, "dynamic_fails")) return error.NoAnswer;
             if (std.mem.eql(u8, name, "dynamic_sleep")) try s.ctx.sleep(.fromSeconds(1), .{});
             const arg = if (args.payloads.len > 0) try args.get([]const u8, a, 0) else "none";
-            return std.fmt.allocPrint(a, "{s}({s}) value={d}", .{ name, arg, s.value });
+            return a.print("{s}({s}) value={d}", .{ name, arg, s.value });
         }
 
         fn set(s: *State, value: i64) i64 {
@@ -6549,7 +6549,7 @@ const DynamicOnStackWf = workflow.Def("DynamicOnStack", ReadOnlyWf.dynamicOnStac
 /// Checks that a query or update failed for calling `call` read-only.
 fn expectReadOnlyViolation(f: Failure, what: []const u8, name: []const u8, call: []const u8) !void {
     try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(f).?);
-    const prefix = try std.fmt.allocPrint(testing.allocator, "{s} for \"{s}\" called {s}, ", .{ what, name, call });
+    const prefix = try testing.allocator.print("{s} for \"{s}\" called {s}, ", .{ what, name, call });
     defer testing.allocator.free(prefix);
     if (!std.mem.startsWith(u8, f.message, prefix)) {
         std.debug.print("message: {s}\nexpected prefix: {s}\n", .{ f.message, prefix });
@@ -7106,7 +7106,7 @@ const ChannelQueryWf = struct {
         try ctx.sleep(.fromSeconds(60), .{});
         const first = s.ch.tryReceive() orelse "none";
         const second = s.ch.tryReceive() orelse "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s},{s}", .{ first, second });
+        return ctx.allocator().print("{s},{s}", .{ first, second });
     }
 };
 const ChannelQueryWfDef = workflow.Def("ChannelQuery", ChannelQueryWf.run);
@@ -7156,7 +7156,7 @@ const ReadOnlyStateWf = struct {
                 var y: u64 = 0;
                 ctx.io().random(std.mem.asBytes(&x));
                 ctx.io().random(std.mem.asBytes(&y));
-                return std.fmt.allocPrint(a, "{d},{d}", .{ x, y });
+                return a.print("{d},{d}", .{ x, y });
             }
             if (std.mem.eql(u8, what, "set_event")) {
                 s.ev.set(ctx.io());
@@ -7262,7 +7262,7 @@ test "query: read-only code keeps the run's state as replay sees it" {
     var expected_rng = rng_before;
     var expected: u64 = 0;
     expected_rng.fill(std.mem.asBytes(&expected));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{expected}), done[0].variant.?.complete_workflow_execution.result.?.data);
+    try testing.expectEqualStrings(try a.print("{d}", .{expected}), done[0].variant.?.complete_workflow_execution.result.?.data);
 }
 
 /// Registers a signal, an update and a query under the workflow stream protocol's
@@ -7546,7 +7546,7 @@ test "update: a validator that only looks at cancellation in a canceled workflow
 // Child workflows. `Kid` itself never runs here: the tests resolve it.
 const ChildWf = struct {
     fn kid(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "hi {s}", .{name});
+        return ctx.allocator().print("hi {s}", .{name});
     }
     const Kid = workflow.Def("Kid", kid);
 
@@ -7566,11 +7566,11 @@ const ChildWf = struct {
             .priority = .{ .priority_key = 2, .fairness_key = "tenant-b" },
         }, .{"kid"});
         const exec = f.started() catch |err| switch (err) {
-            error.ChildWorkflowAlreadyStarted => return std.fmt.allocPrint(a, "already started: {s}", .{f.failure().?.message}),
+            error.ChildWorkflowAlreadyStarted => return a.print("already started: {s}", .{f.failure().?.message}),
             else => return err,
         };
         if (!std.mem.eql(u8, exec.workflow_id, ctx.info().workflow_id) and f.isReady()) return error.ReadyTooSoon;
-        return std.fmt.allocPrint(a, "{s} {s}: {s}", .{ exec.workflow_id, exec.run_id, try f.get() });
+        return a.print("{s} {s}: {s}", .{ exec.workflow_id, exec.run_id, try f.get() });
     }
     const Run = workflow.Def("RunChild", run);
 
@@ -7655,7 +7655,7 @@ const ChildWf = struct {
         _ = f.started() catch |err| switch (err) {
             error.ChildWorkflowInvalidVersioningOverride => {
                 if (f.get()) |_| return error.TestUnexpectedResult else |e| if (e != error.ChildWorkflowInvalidVersioningOverride) return e;
-                return std.fmt.allocPrint(a, "refused: {s}", .{f.failure().?.message});
+                return a.print("refused: {s}", .{f.failure().?.message});
             },
             else => return err,
         };
@@ -7758,7 +7758,7 @@ test "child workflow: StartChildWorkflowExecution with the options, then the sta
     try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try childStarted(a, 1, "kid-run"), a)).len);
     const done = commandsOf(try inst.activate(&try childResolved(a, 1, .{ .completed = .{ .result = try converter.toPayload(a, @as([]const u8, "hi kid")) } }), a));
     try testing.expectEqual(@as(usize, 1), done.len);
-    const want = try std.fmt.allocPrint(a, "\"{s} kid-run: hi kid\"", .{start.workflow_id});
+    const want = try a.print("\"{s} kid-run: hi kid\"", .{start.workflow_id});
     try testing.expectEqualStrings(want, done[0].variant.?.complete_workflow_execution.result.?.data);
 }
 
@@ -7773,7 +7773,7 @@ test "child workflow: a ResolveChildWorkflowExecutionStart without a status fail
         const c = try inst.activate(&try oneJob(a, .{ .resolve_child_workflow_execution_start = .{ .seq = seq } }), a);
         const f = c.status.?.failed.failure.?;
         try testing.expectEqualStrings("MalformedActivationJob", failure_mod.applicationType(f).?);
-        const want = try std.fmt.allocPrint(a, "the core sent ResolveChildWorkflowExecutionStart for child workflow seq {d} without a status; the workflow task fails and is retried", .{seq});
+        const want = try a.print("the core sent ResolveChildWorkflowExecutionStart for child workflow seq {d} without a status; the workflow task fails and is retried", .{seq});
         try testing.expectEqualStrings(want, f.message);
         try testing.expect(!inst.finished);
         try testing.expect(inst.children.get(1).?.outcome == null);
@@ -8308,14 +8308,14 @@ const NexusWf = struct {
         const token = f.started() catch |err| return failed(ctx, f, err);
         if (token == null and !f.isReady()) return error.SyncStartWithoutResult;
         const result = f.get() catch |err| return failed(ctx, f, err);
-        return std.fmt.allocPrint(a, "{s}: {s}", .{ token orelse "sync", result });
+        return a.print("{s}: {s}", .{ token orelse "sync", result });
     }
 
     fn failed(ctx: *workflow.Context, f: Future, err: workflow.NexusOperationError) ![]const u8 {
         if (err != error.NexusOperationFailed) return err;
         const fl = f.failure().?;
         const state = try f.state;
-        return std.fmt.allocPrint(ctx.allocator(), "{t}: {s} <- {s} ({s})", .{ err, fl.message, failure_mod.rootCause(fl).message, @tagName(state.outcome.?) });
+        return ctx.allocator().print("{t}: {s} <- {s} ({s})", .{ err, fl.message, failure_mod.rootCause(fl).message, @tagName(state.outcome.?) });
     }
 
     /// Calls `Echo` with the cancellation type named by `mode`, and returns its result after
@@ -8323,7 +8323,7 @@ const NexusWf = struct {
     /// the future once the operation started, and one ending in "+now" right after
     /// scheduling it.
     fn cancel(ctx: *workflow.Context, mode: []const u8) ![]const u8 {
-        const end = std.mem.indexOfScalar(u8, mode, '+') orelse mode.len;
+        const end = std.mem.findScalar(u8, mode, '+') orelse mode.len;
         const cancellation_type = std.meta.stringToEnum(workflow.NexusOperationCancellationType, mode[0..end]) orelse return error.InvalidPayload;
         const f = ctx.executeNexusOperation(Service, Echo, .{ .endpoint = "hello-endpoint", .cancellation_type = cancellation_type }, .{ .message = "hi" });
         if (std.mem.endsWith(u8, mode, "+now")) f.cancel();
@@ -8349,7 +8349,7 @@ const NexusWf = struct {
         const first = ctx.executeNexusOperation(Service, Echo, .{ .endpoint = "hello-endpoint" }, .{ .message = "one" });
         const second = ctx.executeNexusOperation(Service, Echo, .{ .endpoint = "hello-endpoint" }, .{ .message = "two" });
         const one = try first.get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ one, try second.get() });
+        return ctx.allocator().print("{s} {s}", .{ one, try second.get() });
     }
     const Two = workflow.Def("TwoNexus", two);
 
@@ -8537,7 +8537,7 @@ test "nexus: a failed start returns error.NexusOperationFailed from started, wit
         const inst = try create(testing.allocator, NexusWf.Run.registered, .{});
         defer inst.destroy();
         _ = try inst.activate(&try initActivation(a, "RunNexus", .{}), a);
-        const want = try std.fmt.allocPrint(a, "\"NexusOperationFailed: {s}\"", .{c[1]});
+        const want = try a.print("\"NexusOperationFailed: {s}\"", .{c[1]});
         try testing.expectEqualStrings(want, nexusResultOf(try inst.activate(&try nexusStart(a, 1, .{ .failed = c[0] }), a)));
         // No result follows a failed start; one that did anyway would be ignored.
         try testing.expectEqual(@as(usize, 0), inst.nexus_operations.count());
@@ -8735,7 +8735,7 @@ test "nexus: a ResolveNexusOperationStart without a status fails the workflow ta
         const c = try inst.activate(&try oneJob(a, .{ .resolve_nexus_operation_start = .{ .seq = seq } }), a);
         const f = c.status.?.failed.failure.?;
         try testing.expectEqualStrings("MalformedActivationJob", failure_mod.applicationType(f).?);
-        const want = try std.fmt.allocPrint(a, "the core sent ResolveNexusOperationStart for Nexus operation seq {d} without a status; the workflow task fails and is retried", .{seq});
+        const want = try a.print("the core sent ResolveNexusOperationStart for Nexus operation seq {d} without a status; the workflow task fails and is retried", .{seq});
         try testing.expectEqualStrings(want, f.message);
         // The operation is still waiting for its start: the retried task can resolve it.
         try testing.expect(!inst.finished);
@@ -8893,7 +8893,7 @@ const ExternalWf = struct {
     /// Describes how `get` ended: "delivered", or the error and the failure's message.
     fn outcome(ctx: *workflow.Context, f: workflow.SignalExternalFuture) ![]const u8 {
         f.get() catch |err| switch (err) {
-            error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed => return std.fmt.allocPrint(ctx.allocator(), "{t}: {s}", .{ err, f.failure().?.message }),
+            error.ExternalWorkflowNotFound, error.ExternalWorkflowRequestFailed => return ctx.allocator().print("{t}: {s}", .{ err, f.failure().?.message }),
             else => return err,
         };
         return "delivered";
@@ -9126,7 +9126,7 @@ test "signal external: cancel() in a query handler is refused, fails the query a
     const c = try inst.activate(&try queryActivation(a, &.{.{ "q1", "withdraw", &.{} }}), a);
     try testing.expectEqual(@as(usize, 1), commandsOf(c).len);
     const failed = answer(c, 0).variant.?.failed;
-    try testing.expect(std.mem.indexOf(u8, failed.message, "SignalExternalFuture.cancel") != null);
+    try testing.expect(std.mem.find(u8, failed.message, "SignalExternalFuture.cancel") != null);
     const done = try inst.activate(&try signalResolved(a, 1, null, .SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED_CAUSE_UNSPECIFIED), a);
     try testing.expectEqualStrings("\"delivered\"", completedWith(done));
 }
@@ -9203,7 +9203,7 @@ test "signal external: the codec context of a signal names its target, and of a 
 const SelfSignalTest = struct {
     const Tagged = struct {
         pub fn toPayloadWithContext(_: Tagged, out: Allocator, context: *const converter.Context) error{OutOfMemory}!converter.Payload {
-            return converter.toPayload(out, try std.fmt.allocPrint(out, "{s}/{s}", .{ context.workflow_id, context.workflow_type }));
+            return converter.toPayload(out, try out.print("{s}/{s}", .{ context.workflow_id, context.workflow_type }));
         }
         pub fn fromPayloadWithContext(_: Allocator, _: *const converter.Context, _: converter.Payload) converter.DecodeError!Tagged {
             return .{};
@@ -9610,7 +9610,7 @@ test "continue-as-new: error.ContinueAsNew without ctx.continueAsNew fails the w
     const cmds = commandsOf(try inst.activate(&try initActivation(a, "Bare", .{}), a));
     try testing.expectEqual(@as(usize, 1), cmds.len);
     const f = cmds[0].variant.?.fail_workflow_execution.failure.?;
-    try testing.expect(std.mem.indexOf(u8, f.message, "without calling ctx.continueAsNew") != null);
+    try testing.expect(std.mem.find(u8, f.message, "without calling ctx.continueAsNew") != null);
     try testing.expectEqualStrings("ContinueAsNew", failure_mod.applicationType(f).?);
 }
 
@@ -9625,7 +9625,7 @@ test "continue-as-new: a signal handler's error.ContinueAsNew fails the workflow
     const cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "again" } }), a));
     try testing.expectEqual(@as(usize, 1), cmds.len);
     const f = cmds[0].variant.?.fail_workflow_execution.failure.?;
-    try testing.expect(std.mem.indexOf(u8, f.message, "only the workflow function can continue as new") != null);
+    try testing.expect(std.mem.find(u8, f.message, "only the workflow function can continue as new") != null);
 }
 
 test "continue-as-new: history length, size and suggestion follow each activation but not query-only ones" {
@@ -10111,12 +10111,12 @@ test "a run over its memory limit fails the workflow task, the same way when rep
         const c = try inst.activate(&third, a);
         const f = c.status.?.failed.failure.?;
         try testing.expectEqualStrings("WorkflowMemoryLimitExceeded", failure_mod.applicationType(f).?);
-        const want = try std.fmt.allocPrint(a, "workflow run holds {d} bytes ({d} allocated from ctx.allocator() and the runtime, {d} in 1 coroutine stacks), over worker.Options.workflow_memory_limit = {d}; raise the limit, or keep less state in the run (continue-as-new sooner)", .{ used[2], used[2] - hog_stack, hog_stack, limit });
+        const want = try a.print("workflow run holds {d} bytes ({d} allocated from ctx.allocator() and the runtime, {d} in 1 coroutine stacks), over worker.Options.workflow_memory_limit = {d}; raise the limit, or keep less state in the run (continue-as-new sooner)", .{ used[2], used[2] - hog_stack, hog_stack, limit });
         try testing.expectEqualStrings(want, f.message);
         try testing.expectEqual(@as(usize, 1), recorder.count);
         try testing.expectEqualStrings(want, recorder.message);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{used[2]}), recorder.get("used").?);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{limit}), recorder.get("limit").?);
+        try testing.expectEqualStrings(try a.print("{d}", .{used[2]}), recorder.get("used").?);
+        try testing.expectEqualStrings(try a.print("{d}", .{limit}), recorder.get("limit").?);
     }
 }
 
@@ -10225,7 +10225,7 @@ test "a coroutine that refuses to exit on eviction is reported, and the rest of 
     try testing.expectEqual(@as(usize, 1), recorder.count);
     try testing.expectEqualStrings("workflow coroutines did not exit on eviction (blocked with cancel protection on?); leaking their stacks", recorder.message);
     try testing.expectEqualStrings("1", recorder.get("count").?);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{hog_stack}), recorder.get("stack_bytes").?);
+    try testing.expectEqualStrings(try a.print("{d}", .{hog_stack}), recorder.get("stack_bytes").?);
 }
 
 // A workflow that logs an error when its activity wait fails, as ordinary workflow code does.
@@ -10411,8 +10411,8 @@ fn taskFailure(c: done_pb.WorkflowActivationCompletion) !Failure {
 fn expectConfigMissingTask(c: done_pb.WorkflowActivationCompletion, what: []const u8) !void {
     const f = try taskFailure(c);
     try testing.expectEqualStrings("ConfigMissing", failure_mod.applicationType(f).?);
-    try testing.expect(std.mem.indexOf(u8, f.message, "error.ConfigMissing") != null);
-    try testing.expect(std.mem.indexOf(u8, f.message, what) != null);
+    try testing.expect(std.mem.find(u8, f.message, "error.ConfigMissing") != null);
+    try testing.expect(std.mem.find(u8, f.message, what) != null);
 }
 
 fn expectWorkflowFailed(c: done_pb.WorkflowActivationCompletion, message: []const u8) !void {
@@ -10481,7 +10481,7 @@ test "failure policy: a listed error from a signal handler fails the task, not t
     _ = try inst.activate(&try initActivation(a, "Rejectable", .{}), a);
     const f = try taskFailure(try inst.activate(&try oneJob(a, try signalJob(a, "reject", .{})), a));
     try testing.expectEqualStrings("Rejected", failure_mod.applicationType(f).?);
-    try testing.expect(std.mem.indexOf(u8, f.message, "signal handler \"reject\" of workflow \"Rejectable\" returned error.Rejected") != null);
+    try testing.expect(std.mem.find(u8, f.message, "signal handler \"reject\" of workflow \"Rejectable\" returned error.Rejected") != null);
 }
 
 test "failure policy: a listed error from an update handler fails the task without rejecting the update" {
@@ -10494,7 +10494,7 @@ test "failure policy: a listed error from an update handler fails the task witho
     _ = try inst.activate(&try initActivation(a, "Updates", .{}), a);
     const f = try taskFailure(try inst.activate(&try oneJob(a, try updateJob(a, "u1", "break", .{}, true)), a));
     try testing.expectEqualStrings("Broken", failure_mod.applicationType(f).?);
-    try testing.expect(std.mem.indexOf(u8, f.message, "update handler \"break\" (update ID u1) of workflow \"Updates\" returned error.Broken") != null);
+    try testing.expect(std.mem.find(u8, f.message, "update handler \"break\" (update ID u1) of workflow \"Updates\" returned error.Broken") != null);
 }
 
 test "failure policy: listing error.Canceled doesn't stop an accepted cancellation" {
@@ -10574,14 +10574,14 @@ const StampingFailures = struct {
     fn toFailure(ptr: *anyopaque, a: Allocator, c: *const converter.Context, err: ?anyerror, f: Failure) error{OutOfMemory}!Failure {
         note(ptr);
         var out = f;
-        out.message = try std.fmt.allocPrint(a, "to {s} {s}/{s}/{s}/{s}: {s}", .{ if (err) |e| @errorName(e) else "null", c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, f.message });
+        out.message = try a.print("to {s} {s}/{s}/{s}/{s}: {s}", .{ if (err) |e| @errorName(e) else "null", c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, f.message });
         return out;
     }
 
     fn fromFailure(ptr: *anyopaque, a: Allocator, c: *const converter.Context, f: Failure) error{OutOfMemory}!Failure {
         note(ptr);
         var out = f;
-        out.message = try std.fmt.allocPrint(a, "from {s}/{s}/{s}/{s}: {s}", .{ c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, f.message });
+        out.message = try a.print("from {s}/{s}/{s}/{s}: {s}", .{ c.workflow_id, c.workflow_type, c.activity_type, c.activity_id, f.message });
         return out;
     }
 };
@@ -10696,7 +10696,7 @@ const SignalWithStartWf = struct {
             .search_attributes = &.{Tier.set("gold")},
         }, .{"go"}, Add, .{"one"});
         const r = f.get() catch |err| return @errorName(err);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
+        return ctx.allocator().print("{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
     }
     const Full = workflow.Def("FullSignalWithStart", full);
 
@@ -10704,7 +10704,7 @@ const SignalWithStartWf = struct {
     fn byName(ctx: *workflow.Context) ![]const u8 {
         const f = ctx.signalWithStartWorkflowByName("Target", .{ .id = "target-2", .task_queue = "other-tq" }, .{"go"}, "add", .{});
         const r = f.get() catch |err| return @errorName(err);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
+        return ctx.allocator().print("{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
     }
     const ByName = workflow.Def("ByNameSignalWithStart", byName);
 };
@@ -10818,7 +10818,7 @@ test "signal-with-start: get maps a taken ID, other failures, cancellation and a
         const inst = try create(testing.allocator, SignalWithStartWf.Full.registered, .{});
         defer inst.destroy();
         _ = try signalWithStartCommand(inst, a, "FullSignalWithStart");
-        const want = try std.fmt.allocPrint(a, "\"{s}\"", .{c.want});
+        const want = try a.print("\"{s}\"", .{c.want});
         try testing.expectEqualStrings(want, nexusResultOf(try inst.activate(&try nexusResolved(a, 1, c.status), a)));
     }
 }
@@ -11093,12 +11093,12 @@ const NexusTagged = struct {
     text: []const u8 = "",
 
     fn describe(a: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
-        if (context.nexus) |n| return std.fmt.allocPrint(a, "nexus={s}/{s}/{s} wf={s} ns={s}", .{ n.endpoint, n.service, n.operation, context.workflow_id, context.namespace });
-        return std.fmt.allocPrint(a, "run wf={s}", .{context.workflow_id});
+        if (context.nexus) |n| return a.print("nexus={s}/{s}/{s} wf={s} ns={s}", .{ n.endpoint, n.service, n.operation, context.workflow_id, context.namespace });
+        return a.print("run wf={s}", .{context.workflow_id});
     }
 
     pub fn toPayloadWithContext(self: NexusTagged, out: Allocator, context: *const converter.Context) error{OutOfMemory}!converter.Payload {
-        return converter.toPayload(out, try std.fmt.allocPrint(out, "{s} -> {s}", .{ self.text, try describe(out, context) }));
+        return converter.toPayload(out, try out.print("{s} -> {s}", .{ self.text, try describe(out, context) }));
     }
 
     pub fn fromPayloadWithContext(out: Allocator, context: *const converter.Context, _: converter.Payload) converter.DecodeError!NexusTagged {
@@ -11114,13 +11114,13 @@ const NexusContextFailures = struct {
 
     fn toFailure(_: *anyopaque, a: Allocator, c: *const converter.Context, _: ?anyerror, f: Failure) error{OutOfMemory}!Failure {
         var out = f;
-        out.message = try std.fmt.allocPrint(a, "to [{s}]: {s}", .{ try NexusTagged.describe(a, c), f.message });
+        out.message = try a.print("to [{s}]: {s}", .{ try NexusTagged.describe(a, c), f.message });
         return out;
     }
 
     fn fromFailure(_: *anyopaque, a: Allocator, c: *const converter.Context, f: Failure) error{OutOfMemory}!Failure {
         var out = f;
-        out.message = try std.fmt.allocPrint(a, "from [{s}]: {s}", .{ try NexusTagged.describe(a, c), f.message });
+        out.message = try a.print("from [{s}]: {s}", .{ try NexusTagged.describe(a, c), f.message });
         return out;
     }
 };
@@ -11375,13 +11375,13 @@ test "an inbound interceptor calling next for a signal or an update from another
     try testing.expectEqual(@as(usize, 2), updated.len);
     try testing.expect(try updateResponse(updated[0], "u1") == .accepted);
     const rejected = (try updateResponse(updated[1], "u1")).rejected;
-    try testing.expect(std.mem.indexOf(u8, rejected.message, "NotHandlerCoroutine") != null);
-    try testing.expect(std.mem.indexOf(u8, recorder.message, "from another coroutine than the handler's") != null);
+    try testing.expect(std.mem.find(u8, rejected.message, "NotHandlerCoroutine") != null);
+    try testing.expect(std.mem.find(u8, recorder.message, "from another coroutine than the handler's") != null);
 
     // The signal's error fails the workflow.
     const signaled = commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "done", .{})), a));
     const failed = signaled[signaled.len - 1].variant.?.fail_workflow_execution.failure.?;
-    try testing.expect(std.mem.indexOf(u8, failed.message, "NotHandlerCoroutine") != null);
+    try testing.expect(std.mem.find(u8, failed.message, "NotHandlerCoroutine") != null);
 }
 
 /// Keeps each update's `next` and input, and calls them again from the next signal's
@@ -11471,7 +11471,7 @@ test "a continue-as-new outbound interceptor's own error comes back from ctx.con
         const cmds = commandsOf(try failing.activate(&try initActivation(a, "RefusedContinue", .{true}), a));
         for (cmds) |cmd| try testing.expect(cmd.variant.? != .continue_as_new_workflow_execution);
         const failed = cmds[cmds.len - 1].variant.?.fail_workflow_execution.failure.?;
-        try testing.expect(std.mem.indexOf(u8, failed.message, "OverQuota") != null);
+        try testing.expect(std.mem.find(u8, failed.message, "OverQuota") != null);
         try testing.expectEqual(@as(u32, 2), impl.calls);
     }
 }
@@ -11622,7 +11622,7 @@ const NestedOrder = struct {
     fn orderOf(a: Allocator, cmds: []const cmd_pb.WorkflowCommand) ![]const []const u8 {
         const out = try a.alloc([]const u8, cmds.len);
         for (cmds, out) |cmd, *o| o.* = switch (cmd.variant.?) {
-            .update_response => |r| try std.fmt.allocPrint(a, "{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
+            .update_response => |r| try a.print("{s}:{s}", .{ r.protocol_instance_id, @tagName(r.response.?) }),
             .start_timer => "timer",
             else => @tagName(cmd.variant.?),
         };

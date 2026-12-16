@@ -261,14 +261,14 @@ fn coercesTo(comptime From: type, comptime To: type) bool {
 
 /// Whether a pointer `from` coerces to `to` of the same size class: the same child, and only
 /// `const` added, a sentinel dropped or the alignment lowered.
-fn samePointerCoerces(comptime from: std.builtin.Type.Pointer, comptime to: std.builtin.Type.Pointer) bool {
+fn samePointerCoerces(comptime from: std.lang.Type.Pointer, comptime to: std.lang.Type.Pointer) bool {
     if (from.size != to.size or from.child != to.child or !pointerAttrsCoerce(from, to)) return false;
     return to.sentinel_ptr == null or (from.sentinel_ptr != null and std.meta.eql(from.sentinel().?, to.sentinel().?));
 }
 
 /// Whether a pointer with `from`'s attributes coerces to one with `to`'s: it may only gain
 /// `const` or lose alignment.
-fn pointerAttrsCoerce(comptime from: std.builtin.Type.Pointer, comptime to: std.builtin.Type.Pointer) bool {
+fn pointerAttrsCoerce(comptime from: std.lang.Type.Pointer, comptime to: std.lang.Type.Pointer) bool {
     const f = from.attrs;
     const t = to.attrs;
     if (f.@"const" and !t.@"const") return false;
@@ -932,7 +932,7 @@ pub const Context = struct {
         var e = plainError(ctx.arena, what, err);
         if (isOutcomeError(err)) if (ctx.outcome_.failureFor(err)) |f| {
             e.cause.?.cause = f;
-            e.message = std.fmt.allocPrint(ctx.arena, "{s}: {t}: {s}", .{ what, err, f.message }) catch e.message;
+            e.message = ctx.arena.print("{s}: {t}: {s}", .{ what, err, f.message }) catch e.message;
         };
         return .{ .handler_error = e };
     }
@@ -955,7 +955,7 @@ fn isOutcomeError(err: anyerror) bool {
         error.ActivityTimedOut,         error.NexusOperationFailed,   error.NexusOperationCanceled,
         error.NexusOperationTerminated, error.NexusOperationTimedOut,
     };
-    return std.mem.indexOfScalar(anyerror, &outcome_errors, err) != null;
+    return std.mem.findScalar(anyerror, &outcome_errors, err) != null;
 }
 
 /// The handler error for `err` from a client call, which the server rejected with gRPC
@@ -965,13 +965,13 @@ fn rpcError(arena: Allocator, what: []const u8, err: anyerror, rejected: ?client
     const plain = err == error.WorkflowExecutionAlreadyStarted or err == error.ActivityExecutionAlreadyStarted or err == error.InvalidOptions or err == error.InvalidSearchAttribute or isOutcomeError(err);
     var e: HandlerError = .{
         .type = if (err == error.NotFound) .not_found else if (err == error.SignalAlreadySent) .bad_request else .internal,
-        .message = std.fmt.allocPrint(arena, "{s}: {t}", .{ what, err }) catch @errorName(err),
+        .message = arena.print("{s}: {t}", .{ what, err }) catch @errorName(err),
         .retry = if (plain) .non_retryable else .default,
         .cause = .{ .message = @errorName(err), .type = @errorName(err) },
     };
     if (err != error.RpcFailed) return e;
     const r = rejected orelse return e;
-    e.message = std.fmt.allocPrint(arena, "{s}: the server rejected the call with gRPC status {t}: {s}", .{ what, r.code, r.message }) catch e.message;
+    e.message = arena.print("{s}: the server rejected the call with gRPC status {t}: {s}", .{ what, r.code, r.message }) catch e.message;
     switch (r.code) {
         .invalid_argument => e.type = .bad_request,
         .already_exists, .failed_precondition, .out_of_range => e.retry = .non_retryable,
@@ -1138,7 +1138,7 @@ fn Implementation(comptime service: []const u8, comptime Op: type, comptime func
                 .message = if (err == error.StorageFailed)
                     what ++ ": storing its output in external storage failed: StorageFailed"
                 else
-                    std.fmt.allocPrint(a, "{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": encoding its output with the client's codecs failed",
+                    a.print("{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": encoding its output with the client's codecs failed",
             } };
             return .{ .succeeded = .{ .result = encoded[0], .links = ctx.response_links_.items } };
         }
@@ -1161,7 +1161,7 @@ fn decodeInput(comptime T: type, comptime what: []const u8, ctx: *Context, input
             failed.* = .{ .type = .internal, .message = if (err == error.StorageFailed)
                 what ++ ": retrieving its input from external storage failed: StorageFailed"
             else
-                std.fmt.allocPrint(a, "{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": decoding its input with the client's codecs failed" };
+                a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": decoding its input with the client's codecs failed" };
             return error.Failed;
         };
         payload = decoded[0];
@@ -1173,7 +1173,7 @@ fn decodeInput(comptime T: type, comptime what: []const u8, ctx: *Context, input
         }
         failed.* = .{
             .type = .bad_request,
-            .message = std.fmt.allocPrint(a, "{s}: its input doesn't decode as {s}: {t} (encoding \"{s}\")", .{ what, @typeName(T), err, converter.encodingOf(payload) orelse "none" }) catch what ++ ": its input doesn't decode as " ++ @typeName(T),
+            .message = a.print("{s}: its input doesn't decode as {s}: {t} (encoding \"{s}\")", .{ what, @typeName(T), err, converter.encodingOf(payload) orelse "none" }) catch what ++ ": its input doesn't decode as " ++ @typeName(T),
             .retry = .non_retryable,
         };
         return error.Failed;
@@ -1258,7 +1258,7 @@ fn cancelWorkflow(comptime what: []const u8, ctx: *Context, token: []const u8) C
         error.OutOfMemory => .{ .type = .internal, .message = what ++ ": out of memory decoding its operation token" },
         error.InvalidToken => .{
             .type = .bad_request,
-            .message = std.fmt.allocPrint(a, "{s}: the operation token to cancel is not a workflow-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not a workflow-run token",
+            .message = a.print("{s}: the operation token to cancel is not a workflow-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not a workflow-run token",
             .retry = .non_retryable,
         },
     } };
@@ -1269,12 +1269,12 @@ fn cancelWorkflow(comptime what: []const u8, ctx: *Context, token: []const u8) C
     } };
     if (!std.mem.eql(u8, t.namespace, c.namespace)) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = std.fmt.allocPrint(a, "{s}: the operation token names workflow \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.workflow_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
+        .message = a.print("{s}: the operation token names workflow \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.workflow_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
         .retry = .non_retryable,
     } };
     var rejected: ?client_mod.RpcRejection = null;
     c.cancelNexusWorkflow(a, t.workflow_id, &rejected) catch |err|
-        return .{ .handler_error = rpcError(a, std.fmt.allocPrint(a, "{s}: canceling workflow \"{s}\" failed", .{ what, t.workflow_id }) catch what ++ ": canceling its workflow failed", err, rejected) };
+        return .{ .handler_error = rpcError(a, a.print("{s}: canceling workflow \"{s}\" failed", .{ what, t.workflow_id }) catch what ++ ": canceling its workflow failed", err, rejected) };
     return .requested;
 }
 
@@ -1327,11 +1327,11 @@ fn parseToken(comptime Fields: type, a: Allocator, token: []const u8, comptime t
         return error.InvalidToken;
     };
     if (fields.t != token_type) {
-        why.* = std.fmt.allocPrint(a, "its type is {d}, not {d} (" ++ type_name ++ ")", .{ fields.t, token_type }) catch "its type is not " ++ type_name;
+        why.* = a.print("its type is {d}, not {d} (" ++ type_name ++ ")", .{ fields.t, token_type }) catch "its type is not " ++ type_name;
         return error.InvalidToken;
     }
     if (fields.v) |v| if (v != 0) {
-        why.* = std.fmt.allocPrint(a, "its version is {d}; this worker reads version 0", .{v}) catch "its version is not 0";
+        why.* = a.print("its version is {d}; this worker reads version 0", .{v}) catch "its version is not 0";
         return error.InvalidToken;
     };
     return fields;
@@ -1392,7 +1392,7 @@ fn cancelActivity(comptime what: []const u8, ctx: *Context, token: []const u8) C
         error.OutOfMemory => .{ .type = .internal, .message = what ++ ": out of memory decoding its operation token" },
         error.InvalidToken => .{
             .type = .bad_request,
-            .message = std.fmt.allocPrint(a, "{s}: the operation token to cancel is not an activity-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not an activity-run token",
+            .message = a.print("{s}: the operation token to cancel is not an activity-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not an activity-run token",
             .retry = .non_retryable,
         },
     } };
@@ -1403,12 +1403,12 @@ fn cancelActivity(comptime what: []const u8, ctx: *Context, token: []const u8) C
     } };
     if (!std.mem.eql(u8, t.namespace, c.namespace)) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = std.fmt.allocPrint(a, "{s}: the operation token names activity \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.activity_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
+        .message = a.print("{s}: the operation token names activity \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.activity_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
         .retry = .non_retryable,
     } };
     var rejected: ?client_mod.RpcRejection = null;
     c.cancelNexusActivity(a, t.activity_id, t.run_id, &rejected) catch |err|
-        return .{ .handler_error = rpcError(a, std.fmt.allocPrint(a, "{s}: canceling activity \"{s}\" failed", .{ what, t.activity_id }) catch what ++ ": canceling its activity failed", err, rejected) };
+        return .{ .handler_error = rpcError(a, a.print("{s}: canceling activity \"{s}\" failed", .{ what, t.activity_id }) catch what ++ ": canceling its activity failed", err, rejected) };
     return .requested;
 }
 
@@ -1457,7 +1457,7 @@ const TestHandlers = struct {
     var pings: u32 = 0;
 
     fn echo(ctx: *Context, input: EchoInput) !EchoOutput {
-        return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "{s}/{s}", .{ ctx.info().operation, input.message }), .length = input.message.len };
+        return .{ .message = try ctx.allocator().print("{s}/{s}", .{ ctx.info().operation, input.message }), .length = input.message.len };
     }
 
     fn ping(ctx: *Context) !void {
@@ -1481,7 +1481,7 @@ const TestHandlers = struct {
         calls: u32 = 0,
         fn greet(g: *Greeter, ctx: *Context, name: []const u8) ![]const u8 {
             g.calls += 1;
-            return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ g.greeting, name });
+            return ctx.allocator().print("{s} {s}", .{ g.greeting, name });
         }
     };
 };
@@ -1642,7 +1642,7 @@ test "a handler returning an optional that Zig won't coerce to the output's opti
             return error.TestExpectedCompileError;
         },
         .bad => |m| inline for (.{ "nexus service \"svc\" operation \"" ++ case[0].operation_name ++ "\"", case[2], "which does not coerce" }) |part| {
-            if (std.mem.indexOf(u8, m, part) == null) {
+            if (std.mem.find(u8, m, part) == null) {
                 std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
                 return error.TestUnexpectedMessage;
             }
@@ -1762,7 +1762,7 @@ test "an input that doesn't decode, or is missing, is a non-retryable bad reques
     const wrong = (try startOp(a, &reg, "echo", @as(u32, 5))).handler_error;
     try testing.expectEqual(HandlerErrorType.bad_request, wrong.type);
     try testing.expect(!wrong.retryable());
-    try testing.expect(std.mem.indexOf(u8, wrong.message, "nexus operation \"echo\" of service \"test-service\": its input doesn't decode as") != null);
+    try testing.expect(std.mem.find(u8, wrong.message, "nexus operation \"echo\" of service \"test-service\": its input doesn't decode as") != null);
 
     var ctx = testContext(a, "echo");
     const unknown = reg.find("echo").?.start(&ctx, .{ .data = "??" });
@@ -1770,7 +1770,7 @@ test "an input that doesn't decode, or is missing, is a non-retryable bad reques
 
     const none = (try startOp(a, &reg, "echo", null)).handler_error;
     try testing.expectEqual(HandlerErrorType.bad_request, none.type);
-    try testing.expect(std.mem.indexOf(u8, none.message, "the request carries none") != null);
+    try testing.expect(std.mem.find(u8, none.message, "the request carries none") != null);
 }
 
 test "the input and a synchronous result go through the context's codecs" {
@@ -1798,11 +1798,11 @@ const ContextNamed = struct {
 
     fn describe(a: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
         const n = context.nexus orelse return "no nexus";
-        return std.fmt.allocPrint(a, "{s}/{s}/{s} ns={s} wf={s}", .{ n.endpoint, n.service, n.operation, context.namespace, context.workflow_id });
+        return a.print("{s}/{s}/{s} ns={s} wf={s}", .{ n.endpoint, n.service, n.operation, context.namespace, context.workflow_id });
     }
 
     pub fn toPayloadWithContext(v: ContextNamed, a: Allocator, context: *const converter.Context) error{OutOfMemory}!Payload {
-        return converter.toPayload(a, try std.fmt.allocPrint(a, "{s} -> {s}", .{ v.text, try describe(a, context) }));
+        return converter.toPayload(a, try a.print("{s} -> {s}", .{ v.text, try describe(a, context) }));
     }
 
     pub fn fromPayloadWithContext(a: Allocator, context: *const converter.Context, _: Payload) converter.DecodeError!ContextNamed {
@@ -1939,7 +1939,7 @@ test "a workflow-run operation's garbage token is a bad request, before any clie
     try testing.expectEqual(Operation.Kind.workflow_run, op.operation.kind);
     const result = op.cancel(&ctx, "garbage");
     try testing.expectEqual(HandlerErrorType.bad_request, result.handler_error.type);
-    try testing.expect(std.mem.indexOf(u8, result.handler_error.message, "not a workflow-run token") != null);
+    try testing.expect(std.mem.find(u8, result.handler_error.message, "not a workflow-run token") != null);
     // Starting needs a client.
     const started = op.start(&ctx, try converter.toPayload(arena.allocator(), @as([]const u8, "x")));
     try testing.expectEqual(HandlerErrorType.internal, started.handler_error.type);
@@ -2101,8 +2101,8 @@ test "a rejected workflow start or cancel maps to a handler error by its gRPC st
         try testing.expectEqual(case.type, e.type);
         try testing.expectEqual(case.retryable, e.retryable());
         if (case.code) |code| {
-            try testing.expect(std.mem.indexOf(u8, e.message, @tagName(code)) != null);
-            try testing.expect(std.mem.indexOf(u8, e.message, "workflow ID exceeds the length limit") != null);
+            try testing.expect(std.mem.find(u8, e.message, @tagName(code)) != null);
+            try testing.expect(std.mem.find(u8, e.message, "workflow ID exceeds the length limit") != null);
         }
     }
     // Errors from before the call aren't retried; the status only matters for RpcFailed.
@@ -2215,7 +2215,7 @@ test "an activity-run token has the shared JSON layout, with or without its run 
     }) |bad| {
         why = "";
         try testing.expectError(error.InvalidToken, decodeActivityToken(a, bad.token, &why));
-        try testing.expect(std.mem.indexOf(u8, why, bad.why) != null);
+        try testing.expect(std.mem.find(u8, why, bad.why) != null);
     }
     // And a workflow-run token reader refuses an activity-run token.
     try testing.expectError(error.InvalidToken, decodeWorkflowToken(a, token, &why));
@@ -2241,14 +2241,14 @@ test "an activity-run operation is refused before any call without a client or a
     const no_client = run.start(&ctx, input).handler_error;
     try testing.expectEqual(HandlerErrorType.internal, no_client.type);
     try testing.expect(!no_client.retryable());
-    try testing.expect(std.mem.indexOf(u8, no_client.message, "starts activity \"NexusShout\", but its context has no client") != null);
+    try testing.expect(std.mem.find(u8, no_client.message, "starts activity \"NexusShout\", but its context has no client") != null);
 
     // The timeout is checked first.
     var timed_ctx = testContext(a, "untimed");
     const untimed = ActivityShoutOp("untimed").start(&timed_ctx, input).handler_error;
     try testing.expectEqual(HandlerErrorType.bad_request, untimed.type);
     try testing.expect(!untimed.retryable());
-    try testing.expect(std.mem.indexOf(u8, untimed.message, "options.start_to_close_timeout or options.schedule_to_close_timeout") != null);
+    try testing.expect(std.mem.find(u8, untimed.message, "options.start_to_close_timeout or options.schedule_to_close_timeout") != null);
 
     // An activity-run operation takes only activity-run tokens, and a workflow-run one only
     // workflow-run tokens.
@@ -2256,12 +2256,12 @@ test "an activity-run operation is refused before any call without a client or a
         const refused = run.cancel(&ctx, token).handler_error;
         try testing.expectEqual(HandlerErrorType.bad_request, refused.type);
         try testing.expect(!refused.retryable());
-        try testing.expect(std.mem.indexOf(u8, refused.message, "not an activity-run token") != null);
+        try testing.expect(std.mem.find(u8, refused.message, "not an activity-run token") != null);
     }
     const workflow_run = WaitingWorkflow.Handler.registered.find("run").?;
     const crossed = workflow_run.cancel(&ctx, try encodeActivityToken(a, "default", "a", "r")).handler_error;
     try testing.expectEqual(HandlerErrorType.bad_request, crossed.type);
-    try testing.expect(std.mem.indexOf(u8, crossed.message, "its type is 2, not 1 (workflow run)") != null);
+    try testing.expect(std.mem.find(u8, crossed.message, "its type is 2, not 1 (workflow run)") != null);
     // A well-formed token still needs a client to cancel with.
     const no_client_cancel = run.cancel(&ctx, try encodeActivityToken(a, "default", "a", "r")).handler_error;
     try testing.expectEqual(HandlerErrorType.internal, no_client_cancel.type);
@@ -2368,7 +2368,7 @@ test "compile errors name the operation, the service, and what to fix" {
     const expectMessage = struct {
         fn f(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
             const m = message orelse return error.TestExpectedCompileError;
-            inline for (parts) |part| if (std.mem.indexOf(u8, m, part) == null) {
+            inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
                 std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
                 return error.TestUnexpectedMessage;
             };

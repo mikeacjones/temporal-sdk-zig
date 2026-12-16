@@ -121,7 +121,7 @@ pub fn startDevServer(gpa: Allocator, io: Io, runtime: Runtime, options: DevServ
     var args: std.ArrayList([]const u8) = .empty;
     for (options.search_attributes) |sa| {
         try args.append(arena, "--search-attribute");
-        try args.append(arena, try std.fmt.allocPrint(arena, "{s}={t}", .{ sa.name, sa.type }));
+        try args.append(arena, try arena.print("{s}={t}", .{ sa.name, sa.type }));
     }
     try args.appendSlice(arena, options.extra_args);
 
@@ -333,7 +333,7 @@ const OutputRedirect = struct {
         if (total > capture_tail_max) {
             var before: [1]u8 = undefined;
             const at_line_start = (preadFull(fd, &before, total - want - 1) orelse return .not_captured) == 1 and before[0] == '\n';
-            if (!at_line_start) if (std.mem.indexOfScalar(u8, text, '\n')) |nl| {
+            if (!at_line_start) if (std.mem.findScalar(u8, text, '\n')) |nl| {
                 const rest = text[nl + 1 ..];
                 if (std.mem.trimEnd(u8, rest, &std.ascii.whitespace).len > 0) text = rest;
             };
@@ -447,7 +447,7 @@ const OutputRedirect = struct {
         var path_buf: [1024]u8 = undefined;
         for (0..8) |_| {
             capture_seq +%= 1;
-            const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/temporal-zig-server-output-{d}-{d}", .{ dir, std.c.getpid(), capture_seq }, 0) catch return -1;
+            const path = std.mem.printSentinel(&path_buf, "{s}/temporal-zig-server-output-{d}-{d}", .{ dir, std.c.getpid(), capture_seq }, 0) catch return -1;
             const flags: std.c.O = .{ .ACCMODE = .RDWR, .APPEND = true, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
             const fd = keepAbove2(std.c.open(path.ptr, flags, @as(c_uint, 0o600)));
             if (fd < 0) {
@@ -588,7 +588,7 @@ fn isDownloadFailure(message: []const u8) bool {
 fn isStartupTimeout(message: []const u8) bool {
     const core_message = if (std.mem.startsWith(u8, message, bridge_failure_prefix)) message[bridge_failure_prefix.len..] else message;
     return std.mem.startsWith(u8, core_message, "ephemeral server at ") and
-        std.mem.indexOf(u8, core_message, " did not start within ") != null;
+        std.mem.find(u8, core_message, " did not start within ") != null;
 }
 
 /// What one attempt starts.
@@ -617,9 +617,9 @@ fn failureMessage(gpa: Allocator, core_message: []const u8, attempt: u32, elapse
     const ms: u64 = @intCast(@max(0, elapsed.toMilliseconds()));
     // Fits the longest lines: a u32 and a u64 in decimal, then a u64 and the option's name.
     var timing_buf: ["\nstart attempt  failed after .000 s".len + 10 + 20 + "\nthe server was given .000 s to start; raise  for a slower host".len + 20 + 64]u8 = undefined;
-    var timing = std.fmt.bufPrint(&timing_buf, "\nstart attempt {d} failed after {d}.{d:0>3} s", .{ attempt, ms / 1000, ms % 1000 }) catch unreachable;
+    var timing = std.mem.print(&timing_buf, "\nstart attempt {d} failed after {d}.{d:0>3} s", .{ attempt, ms / 1000, ms % 1000 }) catch unreachable;
     if (timeout) |t| {
-        const line = std.fmt.bufPrint(timing_buf[timing.len..], "\nthe server was given {d}.{d:0>3} s to start; raise {s} for a slower host", .{ t.ms / 1000, t.ms % 1000, t.option }) catch unreachable;
+        const line = std.mem.print(timing_buf[timing.len..], "\nthe server was given {d}.{d:0>3} s to start; raise {s} for a slower host", .{ t.ms / 1000, t.ms % 1000, t.option }) catch unreachable;
         timing = timing_buf[0 .. timing.len + line.len];
     }
     const heading = "\nserver output (stdout and stderr";
@@ -629,9 +629,9 @@ fn failureMessage(gpa: Allocator, core_message: []const u8, attempt: u32, elapse
         .text => |t| if (t.total == 0)
             std.mem.concat(gpa, u8, &.{ core_message, timing, heading ++ "): none; nothing was written before the start failed" })
         else if (t.total <= capture_tail_max)
-            std.fmt.allocPrint(gpa, "{s}{s}" ++ heading ++ ", {d} bytes):\n{s}", .{ core_message, timing, t.total, t.bytes })
+            gpa.print("{s}{s}" ++ heading ++ ", {d} bytes):\n{s}", .{ core_message, timing, t.total, t.bytes })
         else
-            std.fmt.allocPrint(gpa, "{s}{s}" ++ heading ++ ", the last {d} of {d} bytes):\n{s}", .{ core_message, timing, t.bytes.len, t.total, t.bytes }),
+            gpa.print("{s}{s}" ++ heading ++ ", the last {d} of {d} bytes):\n{s}", .{ core_message, timing, t.bytes.len, t.total, t.bytes }),
     };
 }
 
@@ -694,7 +694,7 @@ fn startRetrying(gpa: Allocator, io: Io, runtime: Runtime, output: ServerOutput,
         if (builtin.is_test) {
             countTestAttempt();
             if (takeInjectedFailure()) {
-                const message = try std.fmt.allocPrint(gpa, "invalid ephemeral server download: injected by a test on attempt {d}", .{attempt});
+                const message = try gpa.print("invalid ephemeral server download: injected by a test on attempt {d}", .{attempt});
                 if (last or !isDownloadFailure(message) or !backoff(io, attempt)) {
                     if (failure) |f| f.* = message else gpa.free(message);
                     return error.StartFailed;
@@ -798,8 +798,8 @@ fn pickTestServerPort(gpa: Allocator, failure: ?*?[]u8) error{StartFailed}!Picke
     };
     if (failure) |f| f.* = switch (probe) {
         .free => unreachable,
-        .taken => |port| std.fmt.allocPrint(gpa, "no free port for the time-skipping test server: binding [::]:<port> failed with EADDRINUSE on each of the {d} ports tried, the last {d}", .{ max_port_picks, port }),
-        .failed => |call| std.fmt.allocPrint(gpa, "picking a port for the time-skipping test server failed: {s}: {t}", .{ call.name, call.err }),
+        .taken => |port| gpa.print("no free port for the time-skipping test server: binding [::]:<port> failed with EADDRINUSE on each of the {d} ports tried, the last {d}", .{ max_port_picks, port }),
+        .failed => |call| gpa.print("picking a port for the time-skipping test server failed: {s}: {t}", .{ call.name, call.err }),
     } catch null;
     return error.StartFailed;
 }
@@ -836,7 +836,7 @@ fn pickDevServerPort(gpa: Allocator, ip: []const u8, failure: ?*?[]u8) error{Sta
             .failed => |call| call,
         },
     };
-    if (failure) |f| f.* = std.fmt.allocPrint(gpa, "picking a port for the dev server on {s} failed: {s}: {t}", .{ ip, call.name, call.err }) catch null;
+    if (failure) |f| f.* = gpa.print("picking a port for the dev server on {s} failed: {s}: {t}", .{ ip, call.name, call.err }) catch null;
     return error.StartFailed;
 }
 
@@ -1290,7 +1290,7 @@ fn testServerOptions(
     extra_args: []const []const u8,
     startup_timeout_ms: u64,
 ) StartError!*c.TemporalCoreTestServerOptions {
-    for (extra_args) |a| if (std.mem.indexOfScalar(u8, a, '\n') != null) return error.InvalidOptions;
+    for (extra_args) |a| if (std.mem.findScalar(u8, a, '\n') != null) return error.InvalidOptions;
     const joined = try std.mem.join(arena, "\n", extra_args);
     const opts = try arena.create(c.TemporalCoreTestServerOptions);
     opts.* = .{
@@ -1448,7 +1448,7 @@ test "a dev server serves its HTTP API on a reserved port" {
     var failure: ?[]u8 = null;
     defer if (failure) |f| testing.allocator.free(f);
     var server = startDevServer(testing.allocator, testing.io, rt, .{
-        .extra_args = &.{ "--http-port", try std.fmt.bufPrint(&port_text, "{d}", .{port}) },
+        .extra_args = &.{ "--http-port", try std.mem.print(&port_text, "{d}", .{port}) },
     }, &failure) catch |err| {
         std.debug.print("dev server failed to start: {s}\n", .{failure orelse "(no message)"});
         return err;
@@ -1475,8 +1475,8 @@ test "a missing executable fails with the core's message" {
 
 /// Whether `output` holds the Temporal CLI's own words for a frontend port it cannot bind.
 fn holdsBindError(output: []const u8) bool {
-    return std.mem.indexOf(u8, output, "address already in use") != null or
-        std.mem.indexOf(u8, output, "can't set frontend port") != null;
+    return std.mem.find(u8, output, "address already in use") != null or
+        std.mem.find(u8, output, "can't set frontend port") != null;
 }
 
 test "a dev server start on a port another socket holds reports the server's own error" {
@@ -1501,7 +1501,7 @@ test "a dev server start on a port another socket holds reports the server's own
     var real_buf: [SlowStartCli.path_max]u8 = undefined;
     const real = try SlowStartCli.realCli(rt, &real_buf);
     var port_text: [8]u8 = undefined;
-    const port_arg = try std.fmt.bufPrint(&port_text, "{d}", .{port});
+    const port_arg = try std.mem.print(&port_text, "{d}", .{port});
     const direct = try std.process.run(testing.allocator, testing.io, .{
         .argv = &.{
             real,
@@ -1540,7 +1540,7 @@ test "a dev server start on a port another socket holds reports the server's own
     const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
-    try testing.expect(std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") != null);
+    try testing.expect(std.mem.find(u8, message, "\nserver output (stdout and stderr") != null);
     try testing.expect(holdsBindError(message));
     // The core polled for its whole startup limit before it gave up.
     const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
@@ -1552,13 +1552,13 @@ test "a dev server start on a port another socket holds reports the server's own
 /// when it has no such line.
 fn reportedElapsedMs(message: []const u8) ?i64 {
     const marker = "\nstart attempt ";
-    const at = std.mem.indexOf(u8, message, marker) orelse return null;
+    const at = std.mem.find(u8, message, marker) orelse return null;
     const rest = message[at + marker.len ..];
     const after = " failed after ";
-    const after_at = std.mem.indexOf(u8, rest, after) orelse return null;
+    const after_at = std.mem.find(u8, rest, after) orelse return null;
     _ = std.fmt.parseInt(u32, rest[0..after_at], 10) catch return null;
     const value = rest[after_at + after.len ..];
-    const dot = std.mem.indexOfScalar(u8, value, '.') orelse return null;
+    const dot = std.mem.findScalar(u8, value, '.') orelse return null;
     if (value.len < dot + 1 + 3 + 2 or !std.mem.eql(u8, value[dot + 4 ..][0..2], " s")) return null;
     if (value.len > dot + 6 and value[dot + 6] != '\n') return null;
     const seconds = std.fmt.parseInt(i64, value[0..dot], 10) catch return null;
@@ -1580,8 +1580,8 @@ test "a start that fails at once reports how long the attempt took" {
     const measured_ms = started.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
-    const line = std.mem.indexOf(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
-    const heading = std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
+    const line = std.mem.find(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
+    const heading = std.mem.find(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
     // After the core's message, before the server-output heading.
     try testing.expect(line > 0);
     try testing.expect(line < heading);
@@ -2667,7 +2667,7 @@ test "a real download failure from the core is retried" {
         .executable = .{ .download = .{ .dest_dir = "/nonexistent/temporal-sdk-zig-download-dir" } },
     }, &failure));
     try testing.expect(failure != null);
-    try testing.expect(std.mem.indexOf(u8, failure.?, "failed to download ephemeral server executable") != null);
+    try testing.expect(std.mem.find(u8, failure.?, "failed to download ephemeral server executable") != null);
     try testing.expectEqual(max_start_attempts, test_start_attempts.load(.monotonic));
 }
 
@@ -2742,7 +2742,7 @@ const SlowStartCli = struct {
         };
         try primer.shutdown(testing.io, null);
 
-        const real = try std.fmt.bufPrintSentinel(buf, "{s}/temporal-{s}-{s}", .{ tmp, sdk_name, sdk_version }, 0);
+        const real = try std.mem.printSentinel(buf, "{s}/temporal-{s}-{s}", .{ tmp, sdk_name, sdk_version }, 0);
         if (std.c.access(real.ptr, std.c.X_OK) != 0) {
             std.debug.print("the Temporal CLI sdk-core downloaded is not at {s}\n", .{real});
             return error.TestUnexpectedResult;
@@ -2758,7 +2758,7 @@ const SlowStartCli = struct {
 
         const dir = for (0..8) |_| {
             seq +%= 1;
-            const d = try std.fmt.bufPrintSentinel(&cli.dir, "{s}/temporal-zig-slow-start-{d}-{d}", .{ tmp, std.c.getpid(), seq }, 0);
+            const d = try std.mem.printSentinel(&cli.dir, "{s}/temporal-zig-slow-start-{d}-{d}", .{ tmp, std.c.getpid(), seq }, 0);
             if (std.c.mkdir(d.ptr, 0o700) == 0) break d;
             if (std.c.errno(@as(c_int, -1)) != .EXIST) return error.TestUnexpectedResult;
         } else return error.TestUnexpectedResult;
@@ -2777,7 +2777,7 @@ const SlowStartCli = struct {
     }
 
     fn file(cli: *const SlowStartCli, buf: *[path_max]u8, name: []const u8) ![:0]const u8 {
-        return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ cli.dir[0..cli.dir_len], name }, 0);
+        return std.mem.printSentinel(buf, "{s}/{s}", .{ cli.dir[0..cli.dir_len], name }, 0);
     }
 
     /// The wrapper's path, for `Executable.existing_path`.
@@ -2836,11 +2836,11 @@ test "a 2 s startup timeout ends a start that needs 8 s and names the option" {
     const message = failure orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("failure: {s}\n", .{message});
     try testing.expectEqual(1, test_start_attempts.load(.monotonic));
-    try testing.expect(std.mem.indexOf(u8, message, "did not start within 2s") != null);
+    try testing.expect(std.mem.find(u8, message, "did not start within 2s") != null);
     const line = "\nthe server was given 2.000 s to start; raise testing.DevServer.Options.startup_timeout for a slower host";
-    const line_at = std.mem.indexOf(u8, message, line) orelse return error.TestUnexpectedResult;
-    const attempt_at = std.mem.indexOf(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
-    const heading_at = std.mem.indexOf(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
+    const line_at = std.mem.find(u8, message, line) orelse return error.TestUnexpectedResult;
+    const attempt_at = std.mem.find(u8, message, "\nstart attempt 1 failed after ") orelse return error.TestUnexpectedResult;
+    const heading_at = std.mem.find(u8, message, "\nserver output (stdout and stderr") orelse return error.TestUnexpectedResult;
     try testing.expect(attempt_at < line_at and line_at < heading_at);
     const reported_ms = reportedElapsedMs(message) orelse return error.TestUnexpectedResult;
     try testing.expect(reported_ms >= 2000);
@@ -3070,7 +3070,7 @@ fn checkCapturesInOrder(r: *const OutputRedirect) !void {
     if (tail.text.total < 34) return error.TestUnexpectedResult;
     var at: usize = 0;
     for ([_][]const u8{ "to stdout\n", "to stderr\n", "stdout again" }) |piece| {
-        at = (std.mem.indexOfPos(u8, tail.text.bytes, at, piece) orelse return error.TestUnexpectedResult) + piece.len;
+        at = (std.mem.findPos(u8, tail.text.bytes, at, piece) orelse return error.TestUnexpectedResult) + piece.len;
     }
     if (std.ascii.isWhitespace(tail.text.bytes[tail.text.bytes.len - 1])) return error.TestUnexpectedResult;
 }
@@ -3083,13 +3083,13 @@ test "a discard redirect captures writes to fds 1 and 2 in order in an unlinked 
 fn checkLongTail(r: *const OutputRedirect) !void {
     // 300 lines of 20 bytes: 6000 bytes, more than the tail holds.
     var line_buf: [32]u8 = undefined;
-    for (0..300) |i| try writeAll(if (i % 2 == 0) 1 else 2, std.fmt.bufPrint(&line_buf, "line {d:0>4} of output\n", .{i}) catch unreachable);
+    for (0..300) |i| try writeAll(if (i % 2 == 0) 1 else 2, std.mem.print(&line_buf, "line {d:0>4} of output\n", .{i}) catch unreachable);
     var buf: [capture_tail_max]u8 = undefined;
     const tail = r.readTail(&buf);
     if (tail != .text) return error.TestUnexpectedResult;
     const text = tail.text.bytes;
     if (tail.text.total < 6000 or text.len > capture_tail_max) return error.TestUnexpectedResult;
-    if (std.mem.indexOf(u8, text, "line 0299 of output") == null) return error.TestUnexpectedResult;
+    if (std.mem.find(u8, text, "line 0299 of output") == null) return error.TestUnexpectedResult;
     // Threads left over from earlier tests may log into the file too, so the expected cut is
     // worked out from the whole file: a suffix of it without trailing whitespace, starting
     // right after a newline.
@@ -3132,7 +3132,7 @@ fn expectTailOf(data: []const u8, want: []const u8) !void {
 /// `count` lines of 32 bytes each, the last ending in a newline.
 fn numberedLines(out: []u8, count: usize) []const u8 {
     for (0..count) |i| {
-        const line = std.fmt.bufPrint(out[i * 32 ..][0..32], "line {d:0>4} of the server output.\n", .{i}) catch unreachable;
+        const line = std.mem.print(out[i * 32 ..][0..32], "line {d:0>4} of the server output.\n", .{i}) catch unreachable;
         std.debug.assert(line.len == 32);
     }
     return out[0 .. count * 32];
@@ -3144,13 +3144,13 @@ test "a capture tail over 4096 bytes whose window begins at a line start keeps i
     const lines = numberedLines(&lines_buf, 128);
     var data_buf: [capture_tail_max + 16]u8 = undefined;
     for ([_][]const u8{ "\n", "an earlier line\n" }) |before| {
-        const data = std.fmt.bufPrint(&data_buf, "{s}{s}", .{ before, lines }) catch unreachable;
+        const data = std.mem.print(&data_buf, "{s}{s}", .{ before, lines }) catch unreachable;
         try expectTailOf(data, std.mem.trimEnd(u8, lines, "\n"));
     }
     // Exactly 4096 bytes: nothing is cut. One byte more that is not a newline: the window
     // begins mid-line, so the rest of that line goes.
     try expectTailOf(lines, std.mem.trimEnd(u8, lines, "\n"));
-    const mid = std.fmt.bufPrint(&data_buf, "x{s}", .{lines}) catch unreachable;
+    const mid = std.mem.print(&data_buf, "x{s}", .{lines}) catch unreachable;
     try expectTailOf(mid, std.mem.trimEnd(u8, lines[32..], "\n"));
 }
 
@@ -3173,7 +3173,7 @@ test "a capture tail whose last line alone is over 4096 bytes keeps the end of t
         var buf: [capture_tail_max]u8 = undefined;
         const message = try failureMessage(gpa, "core", 1, .fromMilliseconds(0), OutputRedirect.readTailOf(fd, &buf), null);
         defer gpa.free(message);
-        const want = try std.fmt.allocPrint(gpa, "core\nstart attempt 1 failed after 0.000 s\nserver output (stdout and stderr, the last {d} of {d} bytes):\n{s}", .{ kept, data.len, line[line.len - kept ..] });
+        const want = try gpa.print("core\nstart attempt 1 failed after 0.000 s\nserver output (stdout and stderr, the last {d} of {d} bytes):\n{s}", .{ kept, data.len, line[line.len - kept ..] });
         defer gpa.free(want);
         try testing.expectEqualStrings(want, message);
     };

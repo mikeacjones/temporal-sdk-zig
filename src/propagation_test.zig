@@ -26,7 +26,7 @@ const Fixtures = struct {
 
     fn whoAmI(ctx: *activity.Context) ![]const u8 {
         const header = if (ctx.headers().get("tenant") != null) "header" else "no header";
-        return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ ctx.propagated().get(tenant) orelse "none", header });
+        return ctx.allocator().print("{s} ({s})", .{ ctx.propagated().get(tenant) orelse "none", header });
     }
     const WhoAmI = activity.Def("WhoAmI", whoAmI);
 
@@ -42,7 +42,7 @@ const Fixtures = struct {
         const remote = try ctx.executeActivity(WhoAmI, opts, .{}).get();
         const local = try ctx.executeLocalActivity(WhoAmI, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
         const from_child = try ctx.executeChildWorkflow(Child, .{}, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "workflow={s} header={s} activity={s} local={s} child={s}", .{
+        return ctx.allocator().print("workflow={s} header={s} activity={s} local={s} child={s}", .{
             own, if (ctx.headers().get("tenant") != null) "yes" else "no", remote, local, from_child,
         });
     }
@@ -76,7 +76,7 @@ const NexusFixtures = struct {
     /// The tenant the handler's context reports, and the raw propagation header it received.
     fn who(ctx: *nexus.Context) ![]const u8 {
         const raw = ctx.info().header(propagation.nexus_header_name) orelse "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s} (header {s})", .{
+        return ctx.allocator().print("{s} (header {s})", .{
             ctx.propagated().get(tenant) orelse "none",
             if (std.mem.eql(u8, raw, "stale")) "stale" else if (std.mem.eql(u8, raw, "none")) "none" else "propagated",
         });
@@ -88,7 +88,7 @@ const NexusFixtures = struct {
     const Started = workflow.Def("PropagationNexusStarted", started);
 
     fn whoRun(ctx: *nexus.Context) !nexus.WorkflowStart(Started) {
-        return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "propagation-{s}", .{ctx.info().request_id}) }, .args = .{} };
+        return .{ .options = .{ .id = try ctx.allocator().print("propagation-{s}", .{ctx.info().request_id}) }, .args = .{} };
     }
 
     const Handler = nexus.ServiceHandler(Service, .{
@@ -105,7 +105,7 @@ const NexusFixtures = struct {
         };
         const sync = try ctx.executeNexusOperation(Service, Who, options, {}).get();
         const run = try ctx.executeNexusOperation(Service, WhoRun, .{ .endpoint = endpoint, .schedule_to_close_timeout = .fromSeconds(60) }, {}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "sync={s} workflow={s}", .{ sync, run });
+        return ctx.allocator().print("sync={s} workflow={s}", .{ sync, run });
     }
     const Call = workflow.Def("PropagationNexusCaller", call);
 };
@@ -121,7 +121,7 @@ test "a propagated value reaches a synchronous Nexus handler and the workflow a 
     const a = arena.allocator();
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const endpoint = try std.fmt.allocPrint(a, "zig-propagation-{x}", .{suffix});
+    const endpoint = try a.print("zig-propagation-{x}", .{suffix});
     try env.createNexusEndpoint(endpoint, .{});
 
     // The propagated header replaces the caller's header of the same name.
@@ -203,7 +203,7 @@ const CodecFixtures = struct {
                 return converter.encodingOf(p) orelse "unset";
             }
         }.f;
-        return std.fmt.allocPrint(a, "secret={s} ({s}) tenant={s} ({s})", .{
+        return a.print("secret={s} ({s}) tenant={s} ({s})", .{
             values.get(secret) orelse "none", encodingOf(header, "secret"),
             values.get(tenant) orelse "none", encodingOf(header, "tenant"),
         });
@@ -217,7 +217,7 @@ const CodecFixtures = struct {
     fn flow(ctx: *workflow.Context) ![]const u8 {
         const own = try describe(ctx.allocator(), ctx.propagated(), ctx.headers());
         const from_activity = try ctx.executeActivity(Report, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "workflow: {s}; activity: {s}", .{ own, from_activity });
+        return ctx.allocator().print("workflow: {s}; activity: {s}", .{ own, from_activity });
     }
     const Flow = workflow.Def("HeaderCodecFlow", flow);
 
@@ -395,12 +395,12 @@ const HandlerFixtures = struct {
     /// "<tenant>/<user>" as `ctx.propagated()` holds them here.
     fn seen(ctx: *workflow.Context) ![]const u8 {
         const v = ctx.propagated();
-        return std.fmt.allocPrint(ctx.allocator(), "{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
+        return ctx.allocator().print("{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
     }
 
     fn whoAmI(ctx: *activity.Context) ![]const u8 {
         const v = ctx.propagated();
-        return std.fmt.allocPrint(ctx.allocator(), "{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
+        return ctx.allocator().print("{s}/{s}", .{ v.get(tenant) orelse "none", v.get(user) orelse "none" });
     }
     const WhoAmI = activity.Def("PropagationHandlerWhoAmI", whoAmI);
 
@@ -420,7 +420,7 @@ const HandlerFixtures = struct {
         fn ask(s: *State) ![]const u8 {
             const own = try seen(s.ctx);
             const sent = try s.ctx.executeActivity(WhoAmI, Fixtures.opts, .{}).get();
-            return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity={s}", .{ own, sent });
+            return s.ctx.allocator().print("{s} activity={s}", .{ own, sent });
         }
         fn noted(s: *const State) bool {
             return s.signal_saw != null;
@@ -435,7 +435,7 @@ const HandlerFixtures = struct {
         try ctx.setQueryHandler(Peek, s, State.peek);
         try ctx.setUpdateHandlerWithValidator(Ask, s, State.ask, State.validate);
         try ctx.await(s, State.noted);
-        return std.fmt.allocPrint(ctx.allocator(), "signal={s} workflow={s}", .{ s.signal_saw.?, try seen(ctx) });
+        return ctx.allocator().print("signal={s} workflow={s}", .{ s.signal_saw.?, try seen(ctx) });
     }
     const Handlers = workflow.Def("PropagationHandlers", handlers);
 };
@@ -494,9 +494,9 @@ const SpawnFixtures = struct {
         /// replay that sees other values than the recorded run sends other commands.
         fn probe(s: *State) ![]const u8 {
             const own = try HandlerFixtures.seen(s.ctx);
-            if (s.ctx.propagated().get(user) == null) return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity=skipped", .{own});
+            if (s.ctx.propagated().get(user) == null) return s.ctx.allocator().print("{s} activity=skipped", .{own});
             const sent = try s.ctx.executeActivity(HandlerFixtures.WhoAmI, Fixtures.opts, .{}).get();
-            return std.fmt.allocPrint(s.ctx.allocator(), "{s} activity={s}", .{ own, sent });
+            return s.ctx.allocator().print("{s} activity={s}", .{ own, sent });
         }
 
         /// Probes once the handler that started it has returned.
@@ -535,7 +535,7 @@ const SpawnFixtures = struct {
         try s.group.await(ctx.io());
         var f = ctx.io().async(State.probe, .{s});
         const own = try f.await(ctx.io());
-        return std.fmt.allocPrint(ctx.allocator(), "signal={s} later={s} workflow={s} async={s}", .{
+        return ctx.allocator().print("signal={s} later={s} workflow={s} async={s}", .{
             s.signal_async.?, s.signal_later.?, try HandlerFixtures.seen(ctx), own,
         });
     }

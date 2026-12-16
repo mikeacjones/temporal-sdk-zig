@@ -87,8 +87,8 @@ fn sample(body: []const u8, name: []const u8, labels: []const []const u8) ?[]con
     var lines = std.mem.splitScalar(u8, body, '\n');
     next: while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, name) or line.len <= name.len or line[name.len] != '{') continue;
-        const close = std.mem.lastIndexOfScalar(u8, line, '}') orelse continue;
-        for (labels) |l| if (std.mem.indexOf(u8, line[name.len..close], l) == null) continue :next;
+        const close = std.mem.findScalarLast(u8, line, '}') orelse continue;
+        for (labels) |l| if (std.mem.find(u8, line[name.len..close], l) == null) continue :next;
         return std.mem.trim(u8, line[close + 1 ..], " ");
     }
     return null;
@@ -102,7 +102,7 @@ test "workflow, activity, and core metrics are scraped from the Prometheus expor
     const reserved = try bridge.EphemeralServer.reserveLoopbackPort();
     defer reserved.release();
     var addr_buf: [32]u8 = undefined;
-    const bind_address = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{reserved.port});
+    const bind_address = try std.mem.print(&addr_buf, "127.0.0.1:{d}", .{reserved.port});
     var options = server.clientOptions();
     options.metrics = .{
         .exporter = .{ .prometheus = .{ .bind_address = bind_address } },
@@ -120,7 +120,7 @@ test "workflow, activity, and core metrics are scraped from the Prometheus expor
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://{s}/metrics", .{bind_address});
+    const url = try std.mem.print(&url_buf, "http://{s}/metrics", .{bind_address});
     const body = try scrape(arena.allocator(), url);
 
     const wf_labels: []const []const u8 = &.{ "namespace=\"default\"", "task_queue=\"metrics-prometheus\"", "workflow_type=\"MetricsWorkflow\"", "service_name=\"temporal-core-sdk\"", "deployment=\"test\"" };

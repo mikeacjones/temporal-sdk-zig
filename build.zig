@@ -1343,6 +1343,7 @@ fn addCheckSteps(b: *std.Build, in: CheckInputs) void {
         var linter = zlinter.builder(b, .{});
         linter.addRule(.{ .builtin = .file_naming }, .{});
         linter.addRule(.{ .builtin = .no_comment_out_code }, .{ .severity = .@"error" });
+        linter.addRule(.{ .builtin = .no_deprecated }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_hidden_allocations }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_inferred_error_unions }, .{ .severity = .@"error" });
         linter.addRule(.{ .builtin = .no_literal_only_bool_expression }, .{});

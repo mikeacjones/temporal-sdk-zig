@@ -68,8 +68,8 @@ const LimitRecords = struct {
         const r: *LimitRecords = @ptrCast(@alignCast(ptr.?));
         var rec: Record = .{
             .level = level,
-            .memo = std.mem.indexOf(u8, message, "upload memo ") != null,
-            .error_limit = std.mem.indexOf(u8, message, "the error limit") != null,
+            .memo = std.mem.find(u8, message, "upload memo ") != null,
+            .error_limit = std.mem.find(u8, message, "the error limit") != null,
         };
         for (fields) |f| {
             if (std.mem.eql(u8, f.key, "size")) rec.size = std.fmt.parseInt(u64, f.value, 10) catch null;

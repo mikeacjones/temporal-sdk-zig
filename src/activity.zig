@@ -5,7 +5,7 @@
 //!
 //!     pub fn greet(ctx: *temporal.activity.Context, name: []const u8) ![]const u8 {
 //!         ctx.logger().info("Activity", .{ .name = name });
-//!         return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+//!         return ctx.allocator().print("Hello {s}!", .{name});
 //!     }
 //!     pub const Greet = temporal.activity.Def("Activity", greet);
 //!
@@ -57,7 +57,7 @@
 //!
 //!     fn anyActivity(ctx: *temporal.activity.Context, args: temporal.converter.EncodedValues) ![]const u8 {
 //!         const name, const count = try args.decode(struct { []const u8, u32 }, ctx.allocator());
-//!         return std.fmt.allocPrint(ctx.allocator(), "{s}: {s} x{d}", .{ ctx.info().activity_type, name, count });
+//!         return ctx.allocator().print("{s}: {s} x{d}", .{ ctx.info().activity_type, name, count });
 //!     }
 //!     pub const AnyActivity = temporal.activity.DynamicDef(anyActivity);
 //!     // worker: try w.registerDynamicActivity(AnyActivity);
@@ -686,7 +686,7 @@ fn ArgsAfter(comptime F: type, comptime skip: usize) type {
 test "Def decodes arguments, calls the function, and encodes the result" {
     const S = struct {
         fn greet(ctx: *Context, name: []const u8) ![]const u8 {
-            return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+            return ctx.allocator().print("Hello {s}!", .{name});
         }
     };
     const Greet = Def("Activity", S.greet);
@@ -705,7 +705,7 @@ test "Def binds methods to a receiver" {
     const Activities = struct {
         greeting: []const u8,
         fn say(a: *@This(), ctx: *Context, name: []const u8) ![]const u8 {
-            return std.fmt.allocPrint(ctx.allocator(), "{s} {s}!", .{ a.greeting, name });
+            return ctx.allocator().print("{s} {s}!", .{ a.greeting, name });
         }
     };
     const Say = Def("SayGreeting", Activities.say);
@@ -802,7 +802,7 @@ test "defs skips the dynamic activity shape and non-pub helpers that take the co
 
         pub fn fallback(r: *@This(), ctx: *Context, args: converter.EncodedValues) ![]const u8 {
             _ = r;
-            return std.fmt.allocPrint(ctx.allocator(), "{s} with {d} arguments", .{ ctx.info().activity_type, args.len() });
+            return ctx.allocator().print("{s} with {d} arguments", .{ ctx.info().activity_type, args.len() });
         }
         // zlinter-enable no_inferred_error_unions
 
@@ -1092,11 +1092,11 @@ test "DynamicDef hands the arguments over undecoded, to a function or a method" 
     const S = struct {
         fn echo(ctx: *Context, args: converter.EncodedValues) ![]const u8 {
             const name = try args.get([]const u8, ctx.allocator(), 0);
-            return std.fmt.allocPrint(ctx.allocator(), "{s}: {s} ({d} args)", .{ ctx.info().activity_type, name, args.len() });
+            return ctx.allocator().print("{s}: {s} ({d} args)", .{ ctx.info().activity_type, name, args.len() });
         }
         prefix: []const u8,
         fn method(s: *@This(), ctx: *Context, args: converter.EncodedValues) ![]const u8 {
-            return std.fmt.allocPrint(ctx.allocator(), "{s}{d}", .{ s.prefix, try args.get(i64, ctx.allocator(), 0) });
+            return ctx.allocator().print("{s}{d}", .{ s.prefix, try args.get(i64, ctx.allocator(), 0) });
         }
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

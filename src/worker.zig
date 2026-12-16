@@ -1839,7 +1839,7 @@ pub const Worker = struct {
     /// keeps the run's first failure and its text, and shuts the run's core workers down
     /// (`shutDownRun`; not a `stop`, so the Worker can run again).
     fn recordPollFailure(w: *Worker, kind: PollKind, task_queue: []const u8, err: PollError, detail: ?[]const u8) void {
-        const text = std.fmt.allocPrint(w.gpa, "polling for {t} tasks on task queue {s} failed: {s}", .{ kind, task_queue, detail orelse @errorName(err) }) catch null;
+        const text = w.gpa.print("polling for {t} tasks on task queue {s} failed: {s}", .{ kind, task_queue, detail orelse @errorName(err) }) catch null;
         {
             w.stop_mutex.lockUncancelable(w.io);
             defer w.stop_mutex.unlock(w.io);
@@ -2272,7 +2272,7 @@ pub const WorkflowRunner = struct {
         const too_big: Response = .{ .evict = .{ .run_id = run_id, .reason = "the run ID is too long for the fallback failed completion" } };
         var fba: std.heap.FixedBufferAllocator = .init(buf[0 .. buf.len / 2]);
         const fa = fba.allocator();
-        const message = std.fmt.allocPrint(fa, "the worker could not process this workflow activation: {s}; see the worker's log", .{err_name}) catch return too_big;
+        const message = fa.print("the worker could not process this workflow activation: {s}; see the worker's log", .{err_name}) catch return too_big;
         const failure = failure_mod.application(fa, .{ .message = message }) catch return too_big;
         const completion: done_pb.WorkflowActivationCompletion = .{ .run_id = run_id, .status = .{ .failed = .{ .failure = failure } } };
         var out: Io.Writer = .fixed(buf[buf.len / 2 ..]);
@@ -2409,7 +2409,7 @@ pub const WorkflowRunner = struct {
             const init = act.jobs.items[index].variant.?.initialize_workflow;
             const entry = r.workflows.get(init.workflow_type) orelse r.dynamic_workflow orelse {
                 const known = try registeredNames(a, r.workflows.*);
-                return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
+                return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try a.print("workflow type \"{s}\" is not registered on this worker; registered: {s}", .{ init.workflow_type, known })) };
             };
             // Before the run exists, so a failure here leaves nothing cached.
             start = r.decodeStartHeader(&act, index, a, io) catch |err| switch (err) {
@@ -2436,11 +2436,11 @@ pub const WorkflowRunner = struct {
                 return .{ .completion = .{ .run_id = act.run_id }, .discarded = true };
             },
         };
-        var completion = activated catch |err| return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "workflow activation failed: {t}", .{err})) };
+        var completion = activated catch |err| return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try a.print("workflow activation failed: {t}", .{err})) };
         if (r.encode_failure_attributes) try encodeCompletionAttributes(&completion, a);
         r.encodeCompletionPayloads(&completion, inst, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try std.fmt.allocPrint(a, "encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
+            error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try a.print("encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
             error.StorageFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "storing the workflow activation completion's payloads in external storage failed: StorageFailed") },
         };
         const closing = if (r.workflow_completion_hook != null) try closingCommand(&completion, inst, a) else null;
@@ -2608,7 +2608,7 @@ pub const WorkflowRunner = struct {
             /// Parses the state byte from a Linux `/proc/self/task/<tid>/stat` record.
             /// `(comm)` may contain spaces and parentheses, so locate the last `')'`.
             fn parseLinuxStat(text: []const u8) ?State {
-                const close_paren = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+                const close_paren = std.mem.findScalarLast(u8, text, ')') orelse return null;
                 if (close_paren + 2 >= text.len or text[close_paren + 1] != ' ') return null;
                 return switch (text[close_paren + 2]) {
                     'R' => .runnable,
@@ -2647,7 +2647,7 @@ pub const WorkflowRunner = struct {
 
                 fn readState(tid: std.os.linux.pid_t) ?State {
                     var path_buf: [64]u8 = undefined;
-                    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/self/task/{d}/stat", .{tid}, 0) catch return null;
+                    const path = std.mem.printSentinel(&path_buf, "/proc/self/task/{d}/stat", .{tid}, 0) catch return null;
                     const fd = open: while (true) {
                         const rc = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
                         if (rc >= 0) break :open rc;
@@ -2779,7 +2779,7 @@ pub const WorkflowRunner = struct {
         const a = arena_state.allocator();
         var fallback_buf: [fallback_buffer_size]u8 = undefined;
         var limit_buf: [64]u8 = undefined;
-        const limit = std.fmt.bufPrint(&limit_buf, "{f}", .{w.limit}) catch unreachable;
+        const limit = std.mem.print(&limit_buf, "{f}", .{w.limit}) catch unreachable;
         const message = deadlockMessage(a, workflow_type, limit) catch deadlock_fallback_message;
         // A dynamic workflow runs whatever type a client names, so the logged text escapes it,
         // and falls back to the constant text, not `message`, which holds the type as it is.
@@ -2810,7 +2810,7 @@ pub const WorkflowRunner = struct {
     /// The deadlock message with `workflow_type` written with `spec`: `{s}` for the failure,
     /// `{f}` with `log_mod.escaped` for the log record.
     fn deadlockText(a: Allocator, comptime spec: []const u8, workflow_type: anytype, limit: []const u8) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(a, "potential deadlock: workflow code of type \"" ++ spec ++ "\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
+        return a.print("potential deadlock: workflow code of type \"" ++ spec ++ "\" ran longer than worker.Options.deadlock_detection_timeout ({s}) without returning to the workflow scheduler; look for a loop that never waits, or a call that blocks outside the workflow's std.Io. The workflow task fails and the run replays from history on its next attempt", .{ workflow_type, limit });
     }
 
     fn deadlockResponse(r: *WorkflowRunner, a: Allocator, run_id: []const u8, message: []const u8) error{OutOfMemory}!Response {
@@ -2897,7 +2897,7 @@ pub const WorkflowRunner = struct {
     }
 
     fn busyFailure(r: *const WorkflowRunner, a: Allocator, run_id: []const u8) !done_pb.WorkflowActivationCompletion {
-        return taskFailure(r.sdkLog(), a, run_id, try std.fmt.allocPrint(a, "workflow run {s} received an activation while another was still being processed; the core must send one at a time", .{run_id}));
+        return taskFailure(r.sdkLog(), a, run_id, try a.print("workflow run {s} received an activation while another was still being processed; the core must send one at a time", .{run_id}));
     }
 
     /// Logs an eviction at a level that fits its reason: error for what needs a code or
@@ -2911,7 +2911,7 @@ pub const WorkflowRunner = struct {
         };
         var reason_buf: [16]u8 = undefined;
         const reason = std.enums.tagName(act_pb.RemoveFromCache.EvictionReason, job.reason) orelse
-            std.fmt.bufPrint(&reason_buf, "{d}", .{@backingInt(job.reason)}) catch unreachable;
+            std.mem.print(&reason_buf, "{d}", .{@backingInt(job.reason)}) catch unreachable;
         var fields: [5]log_mod.Field = .{
             .{ .key = "run_id", .value = run_id },
             .{ .key = "reason", .value = reason },
@@ -3024,7 +3024,7 @@ fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Conte
 /// fails and is retried; the workflow never sees undecoded payloads.
 fn decodeFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, err: converter.StoredPayloadsError) !done_pb.WorkflowActivationCompletion {
     if (err == error.StorageFailed) return taskFailure(sdk_log, a, run_id, "retrieving the workflow activation's payloads from external storage failed: StorageFailed");
-    return taskFailure(sdk_log, a, run_id, try std.fmt.allocPrint(a, "decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err}));
+    return taskFailure(sdk_log, a, run_id, try a.print("decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err}));
 }
 
 fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
@@ -3323,13 +3323,13 @@ fn undecodableNexusError(err: anyerror, task_queue: []const u8, message_buf: []u
     if (err == error.OutOfMemory) return .{
         .type = .internal,
         .retry = .retryable,
-        .message = std.fmt.bufPrint(message_buf, "the worker on task queue {s} ran out of memory decoding the Nexus request", .{task_queue}) catch
+        .message = std.mem.print(message_buf, "the worker on task queue {s} ran out of memory decoding the Nexus request", .{task_queue}) catch
             "the worker ran out of memory decoding the Nexus request",
     };
     return .{
         .type = .bad_request,
         .retry = .non_retryable,
-        .message = std.fmt.bufPrint(message_buf, "the worker on task queue {s} couldn't decode the Nexus request: {t}", .{ task_queue, err }) catch
+        .message = std.mem.print(message_buf, "the worker on task queue {s} couldn't decode the Nexus request: {t}", .{ task_queue, err }) catch
             "the worker couldn't decode the Nexus request",
     };
 }
@@ -3489,8 +3489,8 @@ const NexusCall = struct {
             missing.* = .{
                 .type = .not_found,
                 .message = switch (err) {
-                    error.ServiceNotFound => std.fmt.allocPrint(a, "Nexus service \"{s}\" is not registered on the worker for task queue {s} (looking for its operation \"{s}\")", .{ service, w.task_queue, operation }),
-                    error.OperationNotFound => std.fmt.allocPrint(a, "Nexus service \"{s}\" has no operation \"{s}\" on the worker for task queue {s}", .{ service, operation, w.task_queue }),
+                    error.ServiceNotFound => a.print("Nexus service \"{s}\" is not registered on the worker for task queue {s} (looking for its operation \"{s}\")", .{ service, w.task_queue, operation }),
+                    error.OperationNotFound => a.print("Nexus service \"{s}\" has no operation \"{s}\" on the worker for task queue {s}", .{ service, operation, w.task_queue }),
                 } catch "the Nexus service or operation is not registered on this worker",
                 .retry = .non_retryable,
             };
@@ -3553,7 +3553,7 @@ fn nexusCompletion(w: *Worker, a: Allocator, token: []const u8, ctx: *nexus.Cont
         logger.warn("Preparing the Nexus request's failure (the client's failure converter, encoded attributes and codecs) failed; sending it without its details", .{ .Error = @errorName(err) });
         completion = try wire.failedCompletion(a, token, .{
             .type = .internal,
-            .message = std.fmt.allocPrint(a, "preparing the failure of Nexus operation \"{s}\" of service \"{s}\" with the client's failure converter, encoded attributes and codecs failed: {t}", .{ ctx.info_.operation, ctx.info_.service, err }) catch "preparing the Nexus request's failure with the client's failure converter, encoded attributes and codecs failed",
+            .message = a.print("preparing the failure of Nexus operation \"{s}\" of service \"{s}\" with the client's failure converter, encoded attributes and codecs failed: {t}", .{ ctx.info_.operation, ctx.info_.service, err }) catch "preparing the Nexus request's failure with the client's failure converter, encoded attributes and codecs failed",
         });
     };
     return completion;
@@ -3681,11 +3681,11 @@ const SessionHost = struct {
         var name_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
         const host_name = try w.gpa.dupe(u8, std.posix.gethostname(&name_buf) catch "unknown-host");
         errdefer w.gpa.free(host_name);
-        const creation_queue = try std.fmt.allocPrint(w.gpa, "{s}" ++ Instance.session_queue_suffix, .{w.task_queue});
+        const creation_queue = try w.gpa.print("{s}" ++ Instance.session_queue_suffix, .{w.task_queue});
         errdefer w.gpa.free(creation_queue);
         var scratch: std.heap.ArenaAllocator = .init(w.gpa);
         defer scratch.deinit();
-        const host_queue = try std.fmt.allocPrint(w.gpa, "{s}@{s}@{s}", .{ w.task_queue, host_name, try client_mod.uuid(scratch.allocator(), w.io) });
+        const host_queue = try w.gpa.print("{s}@{s}@{s}", .{ w.task_queue, host_name, try client_mod.uuid(scratch.allocator(), w.io) });
         errdefer w.gpa.free(host_queue);
         const pending: std.ArrayList(SlotReservation) = try .initCapacity(w.gpa, @min(max_pollers, max_preallocated_pending));
         return .{ .gpa = w.gpa, .io = w.io, .max_sessions = max_sessions, .creation_queue = creation_queue, .host_queue = host_queue, .host_name = host_name, .pending = pending };
@@ -3730,7 +3730,7 @@ const SessionHost = struct {
         }}) catch |err| {
             if (err == error.Canceled) return h.canceled(ctx);
             return ctx.fail(.{
-                .message = try std.fmt.allocPrint(ctx.allocator(), "session {s}: telling workflow {s} that the session opened on task queue {s} failed: {t}", .{ input.session_id, info.workflow_id, h.host_queue, err }),
+                .message = try ctx.allocator().print("session {s}: telling workflow {s} that the session opened on task queue {s} failed: {t}", .{ input.session_id, info.workflow_id, h.host_queue, err }),
                 .type = "SessionSignalFailed",
                 .non_retryable = true,
             });
@@ -3751,7 +3751,7 @@ const SessionHost = struct {
     fn canceled(h: *SessionHost, ctx: *activity.Context) anyerror {
         if (ctx.cancelReason() != .worker_shutdown) return error.Canceled;
         // The return type is an error set, not an error union, so `try` doesn't apply.
-        const message = std.fmt.allocPrint(ctx.allocator(), "the session's worker stopped (host task queue {s})", .{h.host_queue}) catch |err| switch (err) {
+        const message = ctx.allocator().print("the session's worker stopped (host task queue {s})", .{h.host_queue}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
         return ctx.fail(.{
@@ -3786,13 +3786,13 @@ const SessionHost = struct {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         if (h.open.count() >= h.max_sessions) return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "session {s}: the worker on host task queue {s} already holds its maximum of {d} sessions (worker.SessionWorkerOptions.max_concurrent_sessions)", .{ session_id, h.host_queue, h.max_sessions }),
+            .message = try ctx.allocator().print("session {s}: the worker on host task queue {s} already holds its maximum of {d} sessions (worker.SessionWorkerOptions.max_concurrent_sessions)", .{ session_id, h.host_queue, h.max_sessions }),
             .type = "SessionWorkerFull",
             .non_retryable = true,
         });
         const gop = try h.open.getOrPut(h.gpa, session_id);
         if (gop.found_existing) return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "session {s} is already open on host task queue {s}", .{ session_id, h.host_queue }),
+            .message = try ctx.allocator().print("session {s} is already open on host task queue {s}", .{ session_id, h.host_queue }),
             .type = "SessionAlreadyOpen",
             .non_retryable = true,
         });
@@ -4068,7 +4068,7 @@ fn undefinedClient() client_mod.Client {
 const HelloTest = struct {
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
         ctx.logger().info("Activity", .{ .name = name });
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = activity.Def("Activity", greet);
 
@@ -4204,7 +4204,7 @@ test "stopping a worker while its client from init makes its first connection re
     var silent = try any.listen(testing.io, .{});
     defer silent.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(20) });
     defer client.close();
     var w = try Worker.init(testing.allocator, testing.io, &client, "lazy-stopped-while-connecting", .{});
@@ -4233,7 +4233,7 @@ test "a worker stopped before run on a client from init returns from run at once
     var silent = try any.listen(testing.io, .{});
     defer silent.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var client = try client_mod.Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(20) });
     defer client.close();
     var w = try Worker.init(testing.allocator, testing.io, &client, "lazy-stopped-before-run", .{});
@@ -4267,7 +4267,7 @@ const NexusTest = struct {
     const Service = nexus.ServiceDef("nexus-test", .{ Echo, Count });
 
     fn echo(ctx: *nexus.Context, input: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}: {s}", .{ ctx.info().service, input });
+        return ctx.allocator().print("{s}: {s}", .{ ctx.info().service, input });
     }
     const Handler = nexus.ServiceHandler(Service, .{
         nexus.OperationHandler(Echo, echo),
@@ -4374,7 +4374,7 @@ test "registerActivities leaves a struct's dynamic method to registerDynamicActi
 
         pub fn fallback(r: *@This(), ctx: *activity.Context, args: converter.EncodedValues) ![]const u8 {
             _ = r;
-            return std.fmt.allocPrint(ctx.allocator(), "{d} arguments", .{args.len()});
+            return ctx.allocator().print("{d} arguments", .{args.len()});
         }
         // zlinter-enable no_inferred_error_unions
     };
@@ -4951,7 +4951,7 @@ const PluginTest = struct {
             h.test_state.trace.appendAssumeCapacity(h.tag);
             if (h.refuse) |err| return err;
             // Each hook sees what the one before it left.
-            options.identity = try std.fmt.allocPrint(arena, "{s}{c}", .{ options.identity, h.tag });
+            options.identity = try arena.print("{s}{c}", .{ options.identity, h.tag });
         }
 
         fn runWorker(ptr: ?*anyopaque, _: *Worker, next: Plugin.Next) Worker.RunError!void {
@@ -5170,7 +5170,7 @@ const LocalOnlyTest = struct {
         _ = most_active.fetchMax(now, .acq_rel);
         defer _ = active.fetchSub(1, .acq_rel);
         try ctx.io().sleep(.fromMilliseconds(300), .awake);
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Track = activity.Def("Track", track);
 
@@ -5178,7 +5178,7 @@ const LocalOnlyTest = struct {
         const options: workflow.LocalActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
         const a = ctx.executeLocalActivity(Track, options, .{"a"});
         const b = ctx.executeLocalActivity(Track, options, .{"b"});
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try a.get(), try b.get() });
+        return ctx.allocator().print("{s} {s}", .{ try a.get(), try b.get() });
     }
     const TwoLocal = workflow.Def("TwoLocal", twoLocal);
 
@@ -5186,7 +5186,7 @@ const LocalOnlyTest = struct {
         const options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
         const a = ctx.executeActivity(Track, options, .{"a"});
         const b = ctx.executeActivity(Track, options, .{"b"});
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try a.get(), try b.get() });
+        return ctx.allocator().print("{s} {s}", .{ try a.get(), try b.get() });
     }
     const TwoRemote = workflow.Def("TwoRemote", twoRemote);
 
@@ -5208,7 +5208,7 @@ const LocalOnlyTest = struct {
             },
             else => |e| return e,
         };
-        return std.fmt.allocPrint(ctx.allocator(), "{s}; remote: {s}", .{ local, outcome });
+        return ctx.allocator().print("{s}; remote: {s}", .{ local, outcome });
     }
     const LocalThenRemote = workflow.Def("LocalThenRemote", localThenRemote);
 
@@ -5331,7 +5331,7 @@ const OneSlotSupplier = struct {
         defer s.mutex.unlock();
         s.canceled += 1;
         for (s.pending[0..s.pending_len], 0..) |p, i| if (p.eql(reservation)) {
-            std.mem.copyForwards(SlotReservation, s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
+            @memmove(s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
             s.pending_len -= 1;
             return;
         };
@@ -5361,7 +5361,7 @@ const OneSlotSupplier = struct {
         s.free = true;
         while (s.free and !s.hold and s.pending_len > 0) {
             const next = s.pending[0];
-            std.mem.copyForwards(SlotReservation, s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
+            @memmove(s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
             s.pending_len -= 1;
             // false: the core canceled it first; its cancelReserve finds it gone.
             if (next.complete(@fromBackingInt(@intCast(s.next_permit)))) _ = s.take();
@@ -5971,7 +5971,7 @@ test "an activity task that runs out of memory anywhere before its completion is
     var sent_from_stack: usize = 0;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        const id = try std.fmt.allocPrint(a, "out-of-memory-{d}", .{fail_index});
+        const id = try a.print("out-of-memory-{d}", .{fail_index});
         var handle = try OutOfMemoryTest.start(&client, id);
         defer handle.deinit();
         const polled = try OutOfMemoryTest.poll(core, &shut_down);
@@ -6115,7 +6115,7 @@ const NoThreadTest = struct {
         const d = try client.describeWorkflow(arena, id, run_id);
         for (d.raw.pending_activities.items) |p| {
             const f = p.last_failure orelse continue;
-            if (std.mem.indexOf(u8, f.message, "no thread") == null) continue;
+            if (std.mem.find(u8, f.message, "no thread") == null) continue;
             const info = f.failure_info orelse continue;
             switch (info) {
                 .application_failure_info => |app| if (std.mem.eql(u8, app.type, no_thread_failure_type) and !app.non_retryable) return true,
@@ -6168,7 +6168,7 @@ test "an activity the worker has no thread for fails its attempt as retryable, f
         NoThreadTest.calls.store(0, .release);
         RefusingConcurrency.refused.store(0, .release);
         flag.store(true, .release);
-        const id = try std.fmt.allocPrint(a, "no-thread-{d}", .{i});
+        const id = try a.print("no-thread-{d}", .{i});
         var run = try client.executeWorkflow(NoThreadTest.Once, .{ .id = id, .task_queue = "no-thread", .execution_timeout = .fromSeconds(60) }, .{});
         defer run.deinit();
 
@@ -6782,7 +6782,7 @@ test "canceling a workflow cancels its heartbeating activity however late the ac
     // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
     // 2 s heartbeat timeout `beat_options` once had: a workflow nobody polls for, with a 3 s
     // execution timeout started after the first heartbeat, times out after any such timer.
-    const nobody_polls = try std.fmt.allocPrint(arena.allocator(), "{s}-unpolled", .{env.task_queue});
+    const nobody_polls = try arena.allocator().print("{s}-unpolled", .{env.task_queue});
     var outlast = try env.startWorkflow(CancelTest.RunFinish, .{ .task_queue = nobody_polls, .execution_timeout = .fromSeconds(3) }, .{});
     defer outlast.deinit();
     try testing.expectError(error.WorkflowTimedOut, env.getResult(CancelTest.RunFinish, &outlast, arena.allocator(), null));
@@ -6862,7 +6862,7 @@ test "a failed activity's completion doesn't wait for std's debug info lock, and
             const charged = ctx.executeActivity(Charge, .{ .start_to_close_timeout = .fromSeconds(60), .retry_policy = .{ .maximum_attempts = 1 } }, .{});
             charged.get() catch |err| switch (err) {
                 error.ActivityFailed => {
-                    trace_resolved = std.mem.indexOf(u8, failure_mod.rootCause(charged.failure().?).stack_trace, "worker.zig:") != null;
+                    trace_resolved = std.mem.find(u8, failure_mod.rootCause(charged.failure().?).stack_trace, "worker.zig:") != null;
                     seen.set(io);
                     return "failed";
                 },
@@ -6879,8 +6879,8 @@ test "a failed activity's completion doesn't wait for std's debug info lock, and
             seen = .unset;
             trace_resolved = false;
             // No stack traces: capturing one takes the lock this test holds.
-            var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
-            defer if (gpa_state.deinit() == .leak) @panic("TraceLockTest leaked");
+            var gpa_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+            defer if (gpa_state.deinit() != 0) @panic("TraceLockTest leaked");
             const gpa = gpa_state.allocator();
             var threaded: Io.Threaded = .init(gpa, .{ .environ = testing.environ });
             defer threaded.deinit();
@@ -6954,7 +6954,7 @@ const FirstReadTest = struct {
     }
 
     fn compose(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+        return ctx.allocator().print("Hello, {s}!", .{name});
     }
     const Compose = activity.Def("FirstReadCompose", compose);
 
@@ -6962,7 +6962,7 @@ const FirstReadTest = struct {
     const Service = nexus.ServiceDef("first-read-service", .{GreetOp});
 
     fn greet(ctx: *nexus.Context, name: []const u8) !nexus.ActivityStart(Compose) {
-        return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "first-read-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(60) }, .args = .{name} };
+        return .{ .options = .{ .id = try ctx.allocator().print("first-read-{s}", .{name}), .task_queue = "", .start_to_close_timeout = .fromSeconds(60) }, .args = .{name} };
     }
     const Handler = nexus.ServiceHandler(Service, .{nexus.OperationHandler(GreetOp, greet)});
 
@@ -7001,7 +7001,7 @@ test "a worker polls for Nexus requests, workflows and activities while the proc
     const a = arena.allocator();
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const endpoint = try std.fmt.allocPrint(a, "first-read-endpoint-{x}", .{suffix});
+    const endpoint = try a.print("first-read-endpoint-{x}", .{suffix});
     try env.createNexusEndpoint(endpoint, .{});
 
     const greeting = try env.executeWorkflow(FirstReadTest.Call, .{ endpoint, "Zig" }, a, null);
@@ -7386,7 +7386,7 @@ fn expectPollFailureReturned(comptime runFn: fn (*Worker) Worker.RunError!void, 
     try w.waitUntilRunning();
     w.recordPollFailure(.activity, w.task_queue, error.PollFailed, "boom");
     try testing.expectError(error.PollFailed, running.await(testing.io));
-    const expected = try std.fmt.allocPrint(testing.allocator, "polling for activity tasks on task queue {s} failed: boom", .{task_queue});
+    const expected = try testing.allocator.print("polling for activity tasks on task queue {s} failed: boom", .{task_queue});
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, w.fatalMessage().?);
     w.stop_mutex.lockUncancelable(testing.io);
@@ -7893,8 +7893,8 @@ const ContextRecordingCodec = struct {
 
     fn record(ptr: *anyopaque, what: []const u8, context: *const converter.Context) !void {
         const r: *ContextRecordingCodec = @ptrCast(@alignCast(ptr));
-        var call = try std.fmt.allocPrint(r.arena, "{s} tenant={s} {s}/{s}/{s}", .{ what, context.values.get(tenant) orelse "-", context.namespace, context.workflow_type, context.workflow_id });
-        if (context.nexus) |n| call = try std.fmt.allocPrint(r.arena, "{s} nexus={s}/{s}/{s}", .{ call, n.endpoint, n.service, n.operation });
+        var call = try r.arena.print("{s} tenant={s} {s}/{s}/{s}", .{ what, context.values.get(tenant) orelse "-", context.namespace, context.workflow_type, context.workflow_id });
+        if (context.nexus) |n| call = try r.arena.print("{s} nexus={s}/{s}/{s}", .{ call, n.endpoint, n.service, n.operation });
         try r.calls.append(r.arena, call);
     }
 };
@@ -8064,7 +8064,7 @@ test "the workflow runner names the closing command of a completion to its compl
         .{ .run_id = "run-3", .workflow_type = "Unknown", .status = .failed },
     };
     for (cases) |c| {
-        var init: act_pb.InitializeWorkflow = .{ .workflow_type = c.workflow_type, .workflow_id = try std.fmt.allocPrint(a, "wf-{s}", .{c.run_id}), .randomness_seed = 7, .attempt = 1 };
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = c.workflow_type, .workflow_id = try a.print("wf-{s}", .{c.run_id}), .randomness_seed = 7, .attempt = 1 };
         if (std.mem.eql(u8, c.workflow_type, "Echo")) init.arguments = try converter.toPayloads(a, .{@as([]const u8, "hi")});
         var act: act_pb.WorkflowActivation = .{ .run_id = c.run_id, .timestamp = .{ .seconds = 1_700_000_000 } };
         try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
@@ -8872,7 +8872,7 @@ const ParallelTest = struct {
 
     /// An activation starting run `run_id` of `workflow_type` with argument `name`.
     fn start(a: Allocator, run_id: []const u8, workflow_type: []const u8, name: []const u8) ![]const u8 {
-        var init: act_pb.InitializeWorkflow = .{ .workflow_type = workflow_type, .workflow_id = try std.fmt.allocPrint(a, "wf-{s}", .{run_id}), .randomness_seed = 7, .attempt = 1 };
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = workflow_type, .workflow_id = try a.print("wf-{s}", .{run_id}), .randomness_seed = 7, .attempt = 1 };
         init.arguments = try converter.toPayloads(a, .{name});
         var act: act_pb.WorkflowActivation = .{ .run_id = run_id, .timestamp = .{ .seconds = 1_700_000_000 } };
         try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
@@ -9433,7 +9433,7 @@ test "evictions are logged by reason unless a callback takes them" {
         .{ .reason = @fromBackingInt(99), .name = "99", .level = .debug, .message = routine },
     };
     for (cases) |c| {
-        const run_id = try std.fmt.allocPrint(a, "run-{s}", .{c.name});
+        const run_id = try a.print("run-{s}", .{c.name});
         _ = try runner.handle(try ParallelTest.start(a, run_id, "Nap", ""), a, testing.io);
         const handled = try runner.handle(try ParallelTest.evict(a, run_id, c.reason), a, testing.io);
         try testing.expect(handled.eviction);
@@ -9443,7 +9443,7 @@ test "evictions are logged by reason unless a callback takes them" {
             .{ .key = "run_id", .value = run_id },
             .{ .key = "reason", .value = c.name },
             .{ .key = "message", .value = "core says why" },
-            .{ .key = "workflow_id", .value = try std.fmt.allocPrint(a, "wf-{s}", .{run_id}) },
+            .{ .key = "workflow_id", .value = try a.print("wf-{s}", .{run_id}) },
             .{ .key = "workflow_type", .value = "Nap" },
         }));
     }
@@ -9689,7 +9689,7 @@ test "a run evicted for nondeterminism is logged with the core's message" {
         const core_message = for (rec.fields) |f| {
             if (std.mem.eql(u8, f.key, "message")) break f.value;
         } else "";
-        try testing.expect(std.mem.indexOf(u8, core_message, "ondeterminism") != null);
+        try testing.expect(std.mem.find(u8, core_message, "ondeterminism") != null);
     }
     try client.terminateWorkflow("nondeterminism-wf", drift.run_id, "test done");
 }
@@ -10015,8 +10015,8 @@ test "workflow code stuck past the deadlock limit fails its task once, and its r
     try testing.expectEqualStrings(deadlock_failure_type, failure_mod.applicationType(failure).?);
     const message = try DeadlockTest.expectedMessage(a, "ParallelHold", "50ms");
     try testing.expectEqualStrings(message, failure.message);
-    try testing.expect(std.mem.indexOf(u8, message, "\"ParallelHold\"") != null);
-    try testing.expect(std.mem.indexOf(u8, message, "(50ms)") != null);
+    try testing.expect(std.mem.find(u8, message, "\"ParallelHold\"") != null);
+    try testing.expect(std.mem.find(u8, message, "(50ms)") != null);
     try testing.expectEqual(1, sink.countAt(.err, message, &.{
         .{ .key = "workflow_id", .value = "wf-A" },
         .{ .key = "run_id", .value = "A" },
@@ -10799,7 +10799,7 @@ const NondeterminismPolicy = struct {
         defer arena.deinit();
         try testing.expectError(error.WorkflowFailed, run.get(arena.allocator()));
         const f = run.failure() orelse return error.TestExpectedFailure;
-        try testing.expect(std.mem.indexOf(u8, f.message, "ondeterminism") != null);
+        try testing.expect(std.mem.find(u8, f.message, "ondeterminism") != null);
     }
 };
 

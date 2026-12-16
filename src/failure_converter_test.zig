@@ -56,22 +56,22 @@ const Stamping = struct {
     const converter_value: converter.FailureConverter = .{ .ptr = undefined, .vtable = &.{ .toFailure = toFailure, .fromFailure = fromFailure } };
 
     fn contextText(arena: Allocator, c: *const converter.Context) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(arena, "{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
+        return arena.print("{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
     }
 
     fn toFailure(_: *anyopaque, arena: Allocator, context: *const converter.Context, err: ?anyerror, f: Failure) error{OutOfMemory}!Failure {
-        const stamp = try std.fmt.allocPrint(arena, "<to {s} {s}>", .{ if (err) |e| @errorName(e) else "null", try contextText(arena, context) });
+        const stamp = try arena.print("<to {s} {s}>", .{ if (err) |e| @errorName(e) else "null", try contextText(arena, context) });
         Recorder.record(stamp);
         var out = f;
-        out.message = try std.fmt.allocPrint(arena, "{s} {s}", .{ stamp, f.message });
+        out.message = try arena.print("{s} {s}", .{ stamp, f.message });
         return out;
     }
 
     fn fromFailure(_: *anyopaque, arena: Allocator, context: *const converter.Context, f: Failure) error{OutOfMemory}!Failure {
-        const stamp = try std.fmt.allocPrint(arena, "<from {s}>", .{try contextText(arena, context)});
+        const stamp = try arena.print("<from {s}>", .{try contextText(arena, context)});
         Recorder.record(stamp);
         var out = f;
-        out.message = try std.fmt.allocPrint(arena, "{s} {s}", .{ stamp, f.message });
+        out.message = try arena.print("{s} {s}", .{ stamp, f.message });
         return out;
     }
 };
@@ -148,7 +148,7 @@ test "a failure converter rewrites an activity's failure, the workflow's that pa
 
     // The client reads the workflow's failure through the converter.
     const read = failure.?;
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "<from default|{s}|||> {s}", .{ pay_id, sent_by_workflow.message }), read.message);
+    try testing.expectEqualStrings(try a.print("<from default|{s}|||> {s}", .{ pay_id, sent_by_workflow.message }), read.message);
     try testing.expectEqualStrings(sent_by_activity, read.cause.?.message);
 
     // Replay converts the workflow's failures with the same contexts it did live.
@@ -272,7 +272,7 @@ const NexusFixtures = struct {
     const Service = nexus.ServiceDef("failure-converter-service", .{Refuse});
 
     fn refuse(ctx: *nexus.Context, input: []const u8) ![]const u8 {
-        return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "out of stock: {s}", .{input}), .type = "OutOfStock" });
+        return ctx.fail(.{ .message = try ctx.allocator().print("out of stock: {s}", .{input}), .type = "OutOfStock" });
     }
     const Handler = nexus.ServiceHandler(Service, .{nexus.OperationHandler(Refuse, refuse)});
 
@@ -297,14 +297,14 @@ test "a failure converter rewrites a Nexus handler's failure and the failure the
     const a = arena.allocator();
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const endpoint = try std.fmt.allocPrint(a, "failure-converter-{x}", .{suffix});
+    const endpoint = try a.print("failure-converter-{x}", .{suffix});
     try env.createNexusEndpoint(endpoint, .{});
 
     var run = try env.startWorkflow(NexusFixtures.Call, .{ .task_queue = "" }, .{endpoint});
     defer run.deinit();
     const result = try env.getResult(NexusFixtures.Call, &run, a, null);
     try testing.expectStringStartsWith(result, "<from default||||> ");
-    if (std.mem.indexOf(u8, result, "<to OperationFailed default||||> out of stock: socks") == null) {
+    if (std.mem.find(u8, result, "<to OperationFailed default||||> out of stock: socks") == null) {
         std.debug.print("the Nexus failure's chain lacks the handler's converted failure: {s}\n", .{result});
         return error.TestUnexpectedResult;
     }
@@ -325,7 +325,7 @@ test "without a failure converter, failures are sent and read as the SDK builds 
     var failure: ?failure_mod.Failure = null;
     try testing.expectError(error.WorkflowFailed, env.getResult(Fixtures.Pay, &run, a, &failure));
     try testing.expectEqualStrings("CardDeclined", failure.?.cause.?.message);
-    try testing.expect(std.mem.indexOf(u8, failure.?.message, "<") == null);
+    try testing.expect(std.mem.find(u8, failure.?.message, "<") == null);
     try testing.expectEqual(0, Recorder.count.load(.monotonic));
 }
 
@@ -369,14 +369,14 @@ test "Client.failActivity and failActivityById send the failure through the conv
         const f: failure_mod.Application = .{ .message = "gave up", .type = "GaveUp", .non_retryable = true };
         const sent = if (by_id) sent: {
             try env.client.failActivityById(.{ .workflow_id = run.id, .run_id = run.run_id, .activity_id = "1" }, f);
-            break :sent try std.fmt.allocPrint(a, "<to null default|{s}|||1> gave up", .{run.id});
+            break :sent try a.print("<to null default|{s}|||1> gave up", .{run.id});
         } else sent: {
             try env.client.failActivity(AsyncFixtures.token_buf[0..AsyncFixtures.token_len.load(.acquire)], f);
             break :sent "<to null default||||> gave up";
         };
         const read = try env.getResult(AsyncFixtures.WaitLater, &run, a, null);
-        try testing.expectStringStartsWith(read, try std.fmt.allocPrint(a, "<from default|{s}|FcWaitLater|FcLater|1> ", .{run.id}));
-        try testing.expectStringEndsWith(read, try std.fmt.allocPrint(a, " <- {s}", .{sent}));
+        try testing.expectStringStartsWith(read, try a.print("<from default|{s}|FcWaitLater|FcLater|1> ", .{run.id}));
+        try testing.expectStringEndsWith(read, try a.print(" <- {s}", .{sent}));
     }
 }
 
