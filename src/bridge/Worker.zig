@@ -702,7 +702,7 @@ test "a workflow started by RPC is polled, completed, and shut down through the 
     defer rt.deinit();
     var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
     defer server.shutdown(testing.io, null) catch {};
-    const url = try std.fmt.allocPrint(a, "http://{s}", .{server.target});
+    const url = try a.print("http://{s}", .{server.target});
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "worker-test@zig" }, null);
     defer conn.deinit();
 
@@ -781,7 +781,7 @@ test "a worker's validate, poll and shutdown completions are handed to core thre
     defer rt.deinit();
     var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
     defer server.shutdown(testing.io, null) catch {};
-    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    const url = try testing.allocator.print("http://{s}", .{server.target});
     defer testing.allocator.free(url);
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "worker-handoff-test@zig" }, null);
     defer conn.deinit();
@@ -807,7 +807,7 @@ test "invalid worker options fail with the core's message" {
     defer rt.deinit();
     var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
     defer server.shutdown(testing.io, null) catch {};
-    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    const url = try testing.allocator.print("http://{s}", .{server.target});
     defer testing.allocator.free(url);
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
     defer conn.deinit();
@@ -829,7 +829,7 @@ test "a worker the core refuses frees its custom slot suppliers' adapters" {
     defer rt.deinit();
     var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
     defer server.shutdown(testing.io, null) catch {};
-    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    const url = try testing.allocator.print("http://{s}", .{server.target});
     defer testing.allocator.free(url);
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
     defer conn.deinit();
@@ -850,7 +850,7 @@ test "a failure slot holding an earlier message gets the core's new one without 
     defer rt.deinit();
     var server = try EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
     defer server.shutdown(testing.io, null) catch {};
-    const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.target});
+    const url = try testing.allocator.print("http://{s}", .{server.target});
     defer testing.allocator.free(url);
     const conn = try Connection.connect(testing.allocator, testing.io, rt, .{ .target_url = url, .identity = "test" }, null);
     defer conn.deinit();

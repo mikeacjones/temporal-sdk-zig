@@ -23,7 +23,7 @@ const Renaming = struct {
         const r: *Renaming = @ptrCast(@alignCast(ptr.?));
         r.calls += 1;
         r.seen_plugins = options.plugins.len;
-        options.identity = try std.fmt.allocPrint(arena, "{s}-plugged", .{options.identity});
+        options.identity = try arena.print("{s}-plugged", .{options.identity});
         // Changing the list has no effect.
         options.plugins = &.{};
     }
@@ -103,7 +103,7 @@ const Watching = struct {
     fn see(wa: *Watching, kind: []const u8, name: []const u8) void {
         wa.mutex.lockUncancelable(wa.io);
         defer wa.mutex.unlock(wa.io);
-        const event = std.fmt.allocPrint(wa.arena.allocator(), "{s} {s}", .{ kind, name }) catch return;
+        const event = wa.arena.allocator().print("{s} {s}", .{ kind, name }) catch return;
         wa.seen.append(wa.arena.allocator(), event) catch {
             // void recorder; missing entries fail test assertions
         };
@@ -149,7 +149,7 @@ const Watching = struct {
 
 const Greeting = struct {
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = activity.Def("PluginGreet", greet);
 

@@ -544,7 +544,7 @@ const ScheduleContextCodec = struct {
 
     fn record(ptr: *anyopaque, what: []const u8, context: *const converter.Context, n: usize) error{OutOfMemory}!void {
         const r: *ScheduleContextCodec = @ptrCast(@alignCast(ptr));
-        for (0..n) |_| try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}/{s}/{s}", .{ what, context.namespace, context.workflow_id, context.workflow_type }));
+        for (0..n) |_| try r.calls.append(r.arena, try r.arena.print("{s} {s}/{s}/{s}", .{ what, context.namespace, context.workflow_id, context.workflow_type }));
     }
 
     /// Checks that every recorded call is `want`, and that there were `count` of them; clears the record.
@@ -650,7 +650,7 @@ const TypeKeyedCodec = struct {
         const out = try arena.dupe(converter.Payload, payloads);
         for (out) |*p| {
             if (!std.mem.eql(u8, converter.encodingOf(p.*) orelse "", encoding)) continue;
-            const nul = std.mem.indexOfScalar(u8, p.data, 0) orelse return error.CodecFailed;
+            const nul = std.mem.findScalar(u8, p.data, 0) orelse return error.CodecFailed;
             if (!std.mem.eql(u8, p.data[0..nul], context.workflow_type)) return error.CodecFailed;
             var reader: std.Io.Reader = .fixed(p.data[nul + 1 ..]);
             p.* = converter.Payload.decode(&reader, arena) catch return error.CodecFailed;
@@ -783,7 +783,7 @@ test "reconnect of a connected client gives up within rpc_timeout and keeps its 
     const any: std.Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .rpc_timeout = .fromMilliseconds(100) });
     defer c.close();
     // Before `close`, on an early return. Otherwise the test closes it itself below.
@@ -1526,14 +1526,14 @@ const ResetFixtures = struct {
     fn twoTasks(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         try ctx.sleep(.fromMilliseconds(1), .{});
         try awaitFinish(ctx);
-        return std.fmt.allocPrint(ctx.allocator(), "done {s}", .{name});
+        return ctx.allocator().print("done {s}", .{name});
     }
     const TwoTasks = workflow.Def("ClientTestResetTwoTasks", twoTasks);
 
     /// The handler workflow of the `hold` operation: waits for `finish`.
     fn held(ctx: *workflow.Context, id: []const u8) ![]const u8 {
         try awaitFinish(ctx);
-        return std.fmt.allocPrint(ctx.allocator(), "released {s}", .{id});
+        return ctx.allocator().print("released {s}", .{id});
     }
     const Held = workflow.Def("ClientTestResetHeld", held);
 
@@ -1549,7 +1549,7 @@ const ResetFixtures = struct {
     fn callHold(ctx: *workflow.Context, endpoint: []const u8, hold_id: []const u8) ![]const u8 {
         const options: workflow.NexusOperationOptions = .{ .endpoint = endpoint, .schedule_to_close_timeout = .fromSeconds(600) };
         const result = try ctx.executeNexusOperation(Service, Hold, options, hold_id).get();
-        return std.fmt.allocPrint(ctx.allocator(), "called: {s}", .{result});
+        return ctx.allocator().print("called: {s}", .{result});
     }
     const CallHold = workflow.Def("ClientTestResetCallHold", callHold);
 
@@ -1560,7 +1560,7 @@ const ResetFixtures = struct {
     fn uniqueName(a: Allocator, prefix: []const u8) ![]const u8 {
         var suffix: [4]u8 = undefined;
         testing.io.random(&suffix);
-        return std.fmt.allocPrint(a, "{s}-{x}", .{ prefix, suffix });
+        return a.print("{s}-{x}", .{ prefix, suffix });
     }
 
     /// Follows the history of run `run_id` until it records an event of `event_type` with an
@@ -1715,7 +1715,7 @@ test "dev server: a reset reapplies a Nexus operation's completion after the res
     const point = try ResetFixtures.awaitEventAfter(c, run.id, run.run_id, .EVENT_TYPE_WORKFLOW_TASK_COMPLETED, started);
     try c.signalWorkflow(ResetFixtures.Finish, hold_id, "", .{});
     _ = try ResetFixtures.awaitEventAfter(c, run.id, run.run_id, .EVENT_TYPE_NEXUS_OPERATION_COMPLETED, point);
-    const expected = try std.fmt.allocPrint(a, "called: released {s}", .{hold_id});
+    const expected = try a.print("called: released {s}", .{hold_id});
     try testing.expectEqualStrings(expected, try run.get(a));
 
     // Reapplied: the new run gets the completion and completes.
@@ -1754,7 +1754,7 @@ const NexusFixtures = struct {
     /// The handler workflow of `hold`: waits for `ResetFixtures.Finish`.
     fn held(ctx: *workflow.Context, id: []const u8) ![]const u8 {
         try ResetFixtures.awaitFinish(ctx);
-        return std.fmt.allocPrint(ctx.allocator(), "released {s}", .{id});
+        return ctx.allocator().print("released {s}", .{id});
     }
     const Held = workflow.Def("ClientTestStandaloneHeld", held);
 
@@ -2253,14 +2253,14 @@ test "dev server: standalone Nexus operations, a synchronous and a workflow-run 
     try c.signalWorkflow(ResetFixtures.Finish, held_id, "", .{});
     var hold_by_id = try c.getNexusOperationHandle([]const u8, hold_id, hold.run_id);
     defer hold_by_id.deinit();
-    const expected = try std.fmt.allocPrint(a, "released {s}", .{held_id});
+    const expected = try a.print("released {s}", .{held_id});
     try testing.expectEqualStrings(expected, try hold_by_id.get(a));
     const hold_description = try hold_by_id.describe(a);
     try testing.expectEqual(client_mod.NexusOperationExecutionStatus.completed, hold_description.status);
     try testing.expect(hold_description.operation_token.len > 0);
 
     // Visibility catches up eventually: wait for both, for at most 30 s.
-    const query = try std.fmt.allocPrint(a, "Endpoint = '{s}'", .{endpoint});
+    const query = try a.print("Endpoint = '{s}'", .{endpoint});
     const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
@@ -2682,9 +2682,9 @@ const NexusEndpointCodec = struct {
 };
 
 fn contextLabel(arena: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
-    if (context.nexus) |n| return std.fmt.allocPrint(arena, "nexus={s}", .{n.endpoint});
-    if (context.activity_id.len > 0) return std.fmt.allocPrint(arena, "act={s}", .{context.activity_id});
-    return std.fmt.allocPrint(arena, "wf={s}", .{context.workflow_id});
+    if (context.nexus) |n| return arena.print("nexus={s}", .{n.endpoint});
+    if (context.activity_id.len > 0) return arena.print("act={s}", .{context.activity_id});
+    return arena.print("wf={s}", .{context.workflow_id});
 }
 
 /// A failure converter that records the context of each failure it is given, as
@@ -3259,7 +3259,7 @@ const NexusStartContextCodec = struct {
     }
 
     fn record(r: *NexusStartContextCodec, direction: []const u8, arena: Allocator, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        for (payloads) |_| try r.seen.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ direction, try nexusContextLabel(r.arena, context) }));
+        for (payloads) |_| try r.seen.append(r.arena, try r.arena.print("{s} {s}", .{ direction, try nexusContextLabel(r.arena, context) }));
         return arena.dupe(converter.Payload, payloads);
     }
 };
@@ -3268,7 +3268,7 @@ const NexusStartContextCodec = struct {
 /// for one without.
 fn nexusContextLabel(arena: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
     const n = context.nexus orelse return "no-nexus";
-    return std.fmt.allocPrint(arena, "nexus={s}/{s}/{s}", .{ n.endpoint, n.service, n.operation });
+    return arena.print("nexus={s}/{s}/{s}", .{ n.endpoint, n.service, n.operation });
 }
 
 /// A value whose payload is the string `nexusContextLabel` gives for the context its hook was
@@ -3469,6 +3469,7 @@ fn expectBuildIdStrings(expected: []const []const u8, actual: []const []const u8
     for (expected, actual) |e, a| try testing.expectEqualStrings(e, a);
 }
 
+// zlinter-disable-next-line no_deprecated - test helper for deprecated legacy build-ID task reachability API
 fn containsReachability(list: []const client_mod.TaskReachability, want: client_mod.TaskReachability) bool {
     for (list) |r| if (r == want) return true;
     return false;
@@ -3534,6 +3535,7 @@ test "build-ID compatibility and task reachability encode requests, lift respons
     // - unreachable build ID with an empty reachability slice
     // - scan-limited task queue with a single .unspecified entry
     // - unversioned "" build ID
+    // zlinter-disable-next-line no_deprecated - tests deprecated legacy build-ID task reachability RPC
     var reach_resp: wfs.GetWorkerTaskReachabilityResponse = .{};
     {
         var tq_ok: tq_pb.TaskQueueReachability = .{ .task_queue = "tq-a" };
@@ -3667,6 +3669,7 @@ test "build-ID compatibility and task reachability encode requests, lift respons
         .task_queues = &.{ "tq-a", "tq-b" },
         .reachability = .open_workflows,
     });
+    // zlinter-disable no_deprecated - verifies deprecated legacy build-ID task reachability request and response
     const r7 = try decodeRequest(wfs.GetWorkerTaskReachabilityRequest, a, server.request(7).?);
     try testing.expectEqualStrings("custom-ns", r7.namespace);
     try expectBuildIdStrings(&.{ "2.1", "1.0", "" }, r7.build_ids.items);
@@ -3681,6 +3684,7 @@ test "build-ID compatibility and task reachability encode requests, lift respons
     try testing.expectEqual(@as(usize, 0), reach.buildId("1.0").?.taskQueue("tq-a").?.reachability.len);
     try testing.expectEqualSlices(client_mod.TaskReachability, &.{.closed_workflows}, reach.buildId("").?.taskQueue("tq-a").?.reachability);
     try testing.expect(reach.buildId("unknown") == null);
+    // zlinter-enable no_deprecated
 
     // Interceptor refusal flows through withRpcOptions.refusal.
     spy.refuse_next = true;
@@ -3737,10 +3741,10 @@ test "build-ID compatibility and task reachability map server refusals cleanly a
     try testing.expectEqual(@as(usize, 3), records.len);
     for (records) |rec| {
         try testing.expectEqual(std.log.Level.warn, rec.level);
-        try testing.expect(std.mem.indexOf(u8, rec.message, "tq-refusal") != null);
-        try testing.expect(std.mem.indexOf(u8, rec.message, "gRPC status 9") != null);
+        try testing.expect(std.mem.find(u8, rec.message, "tq-refusal") != null);
+        try testing.expect(std.mem.find(u8, rec.message, "gRPC status 9") != null);
     }
-    try testing.expect(std.mem.indexOf(u8, records[0].message, "add_new_default_set") != null);
+    try testing.expect(std.mem.find(u8, records[0].message, "add_new_default_set") != null);
 }
 
 test "legacy build-ID compatibility sets and task reachability work against a dev server with legacy versioning enabled" {

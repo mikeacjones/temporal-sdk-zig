@@ -221,7 +221,7 @@ const Traces = struct {
 };
 
 fn expectTrace(trace: []const u8) !void {
-    if (std.mem.indexOf(u8, trace, this_file) == null or std.mem.indexOf(u8, trace, "helper") == null) {
+    if (std.mem.find(u8, trace, this_file) == null or std.mem.find(u8, trace, "helper") == null) {
         std.debug.print("stack trace without {s}'s helper:\n{s}\n", .{ this_file, trace });
         return error.TestUnexpectedResult;
     }
@@ -367,7 +367,7 @@ test "encode_failure_attributes hides failure messages behind the codecs, and a 
 
 fn expectActivityTrace(trace: []const u8) !void {
     // The activity's failure came from ctx.fail in `Encoded.charge`.
-    if (std.mem.indexOf(u8, trace, this_file) == null) {
+    if (std.mem.find(u8, trace, this_file) == null) {
         std.debug.print("stack trace without {s}:\n{s}\n", .{ this_file, trace });
         return error.TestUnexpectedResult;
     }
@@ -389,14 +389,14 @@ const Kinds = struct {
     fn describe(ctx: *workflow.Context, f: *const Failure) ![]const u8 {
         const outer = failure_mod.kind(f).activity;
         return switch (failure_mod.kind(failure_mod.rootCause(f))) {
-            .timeout => |t| std.fmt.allocPrint(ctx.allocator(), "{s} timed out: {t} ({t})", .{ outer.activity_type, t.timeout_type, outer.retry_state }),
-            .application => |app| std.fmt.allocPrint(ctx.allocator(), "{s} failed: {s} {d} {s}", .{
+            .timeout => |t| ctx.allocator().print("{s} timed out: {t} ({t})", .{ outer.activity_type, t.timeout_type, outer.retry_state }),
+            .application => |app| ctx.allocator().print("{s} failed: {s} {d} {s}", .{
                 outer.activity_type,
                 app.type,
                 try app.details.get(u32, ctx.allocator(), 0),
                 try app.details.get([]const u8, ctx.allocator(), 1),
             }),
-            else => |k| std.fmt.allocPrint(ctx.allocator(), "unexpected {t}", .{k}),
+            else => |k| ctx.allocator().print("unexpected {t}", .{k}),
         };
     }
 
@@ -464,7 +464,7 @@ test "a worker without the codec that passes on an encoded failure keeps its enc
     plain_options.encode_failure_attributes = true;
     var plain = try client_mod.Client.connect(testing.allocator, testing.io, plain_options);
     defer plain.close();
-    const queue = try std.fmt.allocPrint(a, "{s}-no-codec", .{env.task_queue});
+    const queue = try a.print("{s}-no-codec", .{env.task_queue});
     var w = try worker_mod.Worker.init(testing.allocator, testing.io, &plain, queue, .{});
     defer w.deinit();
     try w.registerWorkflow(PassOn.Order);
@@ -526,7 +526,7 @@ test "a failed query's failure_message names the handler's error with encode_fai
     defer run.deinit();
     var message: []const u8 = "";
     try testing.expectError(error.QueryFailed, env.client.queryWorkflowWithOptions(Queries.Secret, a, run.id, run.run_id, .{}, .{ .failure_message = &message }));
-    try testing.expect(std.mem.indexOf(u8, message, "SecretQueryFailure") != null);
+    try testing.expect(std.mem.find(u8, message, "SecretQueryFailure") != null);
     try env.client.signalWorkflow(Queries.Done, run.id, run.run_id, .{});
     try env.getResult(Queries.Wait, &run, a, null);
 }
@@ -577,7 +577,7 @@ test "an activity's stack trace holds only its own error's frames, not those of 
     _ = try failure_mod.addressesText(arena.allocator(), &.{@returnAddress()});
     const trace = try env.executeWorkflow(Traces.Ship, .{}, arena.allocator(), null);
     try expectTrace(trace);
-    if (std.mem.indexOf(u8, trace, "in earlierLeaf") != null or std.mem.indexOf(u8, trace, "in earlierTask") != null) {
+    if (std.mem.find(u8, trace, "in earlierLeaf") != null or std.mem.find(u8, trace, "in earlierTask") != null) {
         std.debug.print("the activity's stack trace holds frames of an earlier task on its thread:\n{s}\n", .{trace});
         return error.TestUnexpectedResult;
     }

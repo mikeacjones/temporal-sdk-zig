@@ -214,7 +214,7 @@ test "sortedKeys and sortedEntries sort a HashMap with a custom context" {
 }
 
 test "sortedKeys and sortedEntries sort the array hash maps by key, not insertion order" {
-    var auto: std.AutoArrayHashMapUnmanaged(u16, u8) = .empty;
+    var auto: std.array_hash_map.Auto(u16, u8) = .empty;
     defer auto.deinit(testing.allocator);
     for ([_]u16{ 30, 10, 20 }) |k| try auto.put(testing.allocator, k, @intCast(k / 10));
     const auto_keys = try sortedKeys(testing.allocator, &auto);
@@ -224,7 +224,7 @@ test "sortedKeys and sortedEntries sort the array hash maps by key, not insertio
     defer testing.allocator.free(auto_entries);
     for (auto_entries, [_]u8{ 1, 2, 3 }) |e, v| try testing.expectEqual(v, e.value);
 
-    var strings: std.StringArrayHashMapUnmanaged(u8) = .empty;
+    var strings: std.array_hash_map.String(u8) = .empty;
     defer strings.deinit(testing.allocator);
     try strings.put(testing.allocator, "second", 2);
     try strings.put(testing.allocator, "first", 1);
@@ -233,7 +233,7 @@ test "sortedKeys and sortedEntries sort the array hash maps by key, not insertio
     try testing.expectEqualStrings("first", string_entries[0].key);
     try testing.expectEqualStrings("second", string_entries[1].key);
 
-    var custom: std.ArrayHashMapUnmanaged(Color, void, std.array_hash_map.AutoContext(Color), false) = .empty;
+    var custom: std.array_hash_map.Custom(Color, void, std.array_hash_map.AutoContext(Color), false) = .empty;
     defer custom.deinit(testing.allocator);
     try custom.put(testing.allocator, .red, {});
     try custom.put(testing.allocator, .green, {});
@@ -252,7 +252,7 @@ test "sortedKeys and sortedEntries of an empty map are empty" {
     defer testing.allocator.free(entries);
     try testing.expectEqual(0, entries.len);
 
-    const array: std.AutoArrayHashMapUnmanaged(u8, u8) = .empty;
+    const array: std.array_hash_map.Auto(u8, u8) = .empty;
     const array_keys = try sortedKeys(testing.allocator, array);
     defer testing.allocator.free(array_keys);
     try testing.expectEqual(0, array_keys.len);

@@ -181,7 +181,7 @@ pub const GrpcRequest = struct {
             while (it.i < it.refs.len) {
                 const entry = bytes.slice(it.refs[it.i]);
                 it.i += 1;
-                const nl = std.mem.indexOfScalar(u8, entry, '\n') orelse continue;
+                const nl = std.mem.findScalar(u8, entry, '\n') orelse continue;
                 return .{ .key = entry[0..nl], .value = entry[nl + 1 ..] };
             }
             return null;
@@ -866,7 +866,7 @@ const TestEnv = struct {
         errdefer e.server.shutdown(testing.io, null) catch {
             // best-effort shutdown
         };
-        e.url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{e.server.target});
+        e.url = try testing.allocator.print("http://{s}", .{e.server.target});
         errdefer testing.allocator.free(e.url);
         e.conn = try connect(testing.allocator, testing.io, e.rt, .{ .target_url = e.url, .identity = "test@zig" }, null);
     }
@@ -1268,7 +1268,7 @@ const FakeService = struct {
             const in = wfs.DescribeNamespaceRequest.decode(&r, a) catch
                 return f.respond(req, .{ .status_code = 3, .message = "bad request" });
             if (!std.mem.eql(u8, in.namespace, "fake")) {
-                const message = std.fmt.allocPrint(a, "namespace {s} not found (x-call={s})", .{ in.namespace, req.header("x-call") orelse "" }) catch "oom";
+                const message = a.print("namespace {s} not found (x-call={s})", .{ in.namespace, req.header("x-call") orelse "" }) catch "oom";
                 return f.respond(req, .{ .status_code = 5, .message = message, .details = "\x08\x05" });
             }
             const resp = encode(wfs.DescribeNamespaceResponse{ .namespace_info = .{ .name = "fake" } }, a) catch
@@ -1343,7 +1343,7 @@ test "a gRPC override serves the connection's calls from Zig and answers each on
         defer if (bad) |f| f.deinit(testing.allocator);
         try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, "DeleteWorkflowExecution", "", .{}, &bad));
         try testing.expectEqual(@as(u32, 13), bad.?.status_code);
-        try testing.expect(std.mem.indexOf(u8, bad.?.message, "newline") != null);
+        try testing.expect(std.mem.find(u8, bad.?.message, "newline") != null);
 
         // A request answered after the handler returned, from another thread.
         var signal = try testing.io.concurrent(signalCall, .{ conn, try encode(wfs.SignalWorkflowExecutionRequest{ .namespace = "fake" }, a) });
@@ -1375,7 +1375,7 @@ test "a gRPC override response whose message or header key is not valid UTF-8 fa
             defer if (failure) |f| f.deinit(testing.allocator);
             try testing.expectError(error.RpcFailed, conn.call(testing.allocator, testing.io, .workflow, rpc, "", .{}, &failure));
             try testing.expectEqual(@as(u32, 13), failure.?.status_code);
-            try testing.expect(std.mem.indexOf(u8, failure.?.message, "not valid UTF-8") != null);
+            try testing.expect(std.mem.find(u8, failure.?.message, "not valid UTF-8") != null);
             try testing.expect(std.unicode.utf8ValidateSlice(failure.?.message));
             try testing.expectEqualStrings("", failure.?.details);
         }
@@ -1435,7 +1435,7 @@ const ScriptedService = struct {
         const i = s.calls.fetchAdd(1, .acq_rel);
         const status = if (i < s.statuses.len) s.statuses[i] else 0;
         var buf: [32]u8 = undefined;
-        const message = std.fmt.bufPrint(&buf, "attempt {d}", .{i + 1}) catch unreachable;
+        const message = std.mem.print(&buf, "attempt {d}", .{i + 1}) catch unreachable;
         // Set before responding so `handle` does not touch `s` after the caller can tear it down.
         s.answered.set(testing.io);
         req.respond(testing.allocator, .{ .status_code = status, .message = message, .proto = success });

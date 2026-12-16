@@ -298,7 +298,7 @@ const Rejection = struct {
     message: []const u8 = "",
 
     fn reject(r: *Rejection, comptime fmt: []const u8, args: anytype) error{InvalidOptions} {
-        r.message = std.fmt.bufPrint(&r.buf, fmt, args) catch r.buf[0..];
+        r.message = std.mem.print(&r.buf, fmt, args) catch r.buf[0..];
         return error.InvalidOptions;
     }
 };
@@ -455,7 +455,7 @@ fn connectionBridgeOptions(arena: Allocator, io: Io, identity: []const u8, optio
         .client_private_key = try tlsFile(arena, io, t.client_private_key, t.client_private_key_path, "client_private_key", rejection),
     };
     const scheme = if (options.tls != null) "https" else "http";
-    const url = try std.fmt.allocPrint(arena, "{s}://{s}", .{ scheme, options.host_port });
+    const url = try arena.print("{s}://{s}", .{ scheme, options.host_port });
     var bridge_options = try bridgeConnectionOptions(url, identity, options, tls, rejection);
     const split: SplitHeaders = try .init(arena, options.headers);
     bridge_options.metadata = split.ascii;
@@ -578,7 +578,7 @@ fn coreLogFilter(buf: []u8, level: log_mod.Level) []const u8 {
         .debug => "DEBUG",
     };
     const other = if (@backingInt(level) < @backingInt(log_mod.Level.warn)) core else "WARN";
-    return std.fmt.bufPrint(buf, "{s},temporalio_sdk_core={s},temporalio_client={s},temporalio_common={s},temporalio_sdk_core_c_bridge={s}", .{ other, core, core, core, core }) catch unreachable;
+    return std.mem.print(buf, "{s},temporalio_sdk_core={s},temporalio_client={s},temporalio_common={s},temporalio_sdk_core_c_bridge={s}", .{ other, core, core, core, core }) catch unreachable;
 }
 
 /// Passes a core log record to the client's sink: the message, a `target` field naming the
@@ -1246,7 +1246,7 @@ pub const Client = struct {
         if (invalidUtf8Path(@TypeOf(request), &request, &path)) {
             var shown_buf: [FieldPath.max_shown]u8 = undefined;
             if (failure) |out| {
-                out.* = .{ .code = .invalid_argument, .message = try std.fmt.allocPrint(arena, invalid_utf8_message, .{path}), .details = "" };
+                out.* = .{ .code = .invalid_argument, .message = try arena.print(invalid_utf8_message, .{path}), .details = "" };
             } else c.sdkLog().print(.warn, what ++ " failed: " ++ invalid_utf8_message, .{log_mod.escaped(path.shown(&shown_buf))});
             return error.InvalidArgument;
         }
@@ -1763,11 +1763,11 @@ pub const Client = struct {
         defer if (failure) |f| f.deinit(gpa);
         const bytes = connection.call(gpa, c.io, .workflow, "DescribeNamespace", encoded.written(), c.callOptions(true, null, c.callDeadlineMs()), &failure) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
-            error.InvalidOptions => return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: sdk-core rejected the call's metadata", .{c.namespace}),
+            error.InvalidOptions => return try gpa.print("describing namespace {s} failed: sdk-core rejected the call's metadata", .{c.namespace}),
             error.RpcFailed => {
                 const f = failure.?;
-                if (f.status_code == 0) return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: {s}", .{ c.namespace, f.message });
-                return try std.fmt.allocPrint(gpa, "describing namespace {s} failed: {s} (gRPC status {d})", .{ c.namespace, f.message, f.status_code });
+                if (f.status_code == 0) return try gpa.print("describing namespace {s} failed: {s}", .{ c.namespace, f.message });
+                return try gpa.print("describing namespace {s} failed: {s} (gRPC status {d})", .{ c.namespace, f.message, f.status_code });
             },
         };
         gpa.free(bytes);
@@ -3369,6 +3369,7 @@ pub const Client = struct {
         return .{ .types = types, .versioning_info = types[0].versioning_info };
     }
 
+    // zlinter-disable no_deprecated - implementation of deprecated legacy build-ID compatibility and task reachability APIs
     /// Deprecated: use Worker Deployments (`workerDeployment`).
     /// Updates the legacy build-ID compatibility sets of `task_queue` in the client's
     /// namespace. The server must have legacy build-ID versioning enabled
@@ -3534,6 +3535,7 @@ pub const Client = struct {
         };
         return WorkerTaskReachability.fromProto(arena, response);
     }
+    // zlinter-enable no_deprecated
 
     /// Sends `Query` (a `workflow.QueryDef`) with `args` to a workflow and returns the
     /// handler's result, decoded into `arena`. An empty `run_id` queries the latest run. A
@@ -3585,7 +3587,7 @@ pub const Client = struct {
     fn isQueryDeadline(code: u32, message: []const u8, deadline_ms: u32, elapsed_ms: i64) bool {
         if (code == 4) return true;
         if (code != 1) return false;
-        return std.mem.indexOf(u8, message, "Timeout expired") != null or (deadline_ms > 0 and elapsed_ms >= deadline_ms);
+        return std.mem.find(u8, message, "Timeout expired") != null or (deadline_ms > 0 and elapsed_ms >= deadline_ms);
     }
 
     /// Sends a query and returns its first result payload, or null when there is none.
@@ -4188,7 +4190,7 @@ pub const Client = struct {
         if (invalidUtf8Path(@TypeOf(coded), &coded, &path)) {
             var shown_buf: [FieldPath.max_shown]u8 = undefined;
             if (status) |out| {
-                out.* = .{ .code = 3, .message = try std.fmt.allocPrint(arena, invalid_utf8_message, .{path}), .details = "" };
+                out.* = .{ .code = 3, .message = try arena.print(invalid_utf8_message, .{path}), .details = "" };
             } else c.sdkLog().print(.warn, "{s} failed: " ++ invalid_utf8_message, .{ method, log_mod.escaped(path.shown(&shown_buf)) });
             return error.RpcFailed;
         }
@@ -4415,7 +4417,7 @@ pub const Client = struct {
                 else => |encoding| {
                     var number: [12]u8 = undefined;
                     const name = std.enums.tagName(proto.temporal.api.enums.v1.EncodingType, encoding) orelse
-                        std.fmt.bufPrint(&number, "{d}", .{@backingInt(encoding)}) catch unreachable;
+                        std.mem.print(&number, "{d}", .{@backingInt(encoding)}) catch unreachable;
                     logger.print(.warn, fmt ++ "has encoding {s}", .{ log_mod.escaped(workflow_id), i, name });
                     return error.InvalidResponse;
                 },
@@ -4518,7 +4520,7 @@ fn ServiceDecl(comptime service: Service) type {
 
 /// The signature of `method` on `service` as the generated declaration gives it: the
 /// userdata, the request, and the response in an error union.
-fn serviceMethod(comptime service: Service, comptime method: []const u8) std.builtin.Type.Fn {
+fn serviceMethod(comptime service: Service, comptime method: []const u8) std.lang.Type.Fn {
     comptime {
         const Decl = ServiceDecl(service);
         const what = "the " ++ @tagName(service) ++ " service (" ++ Decl.package ++ "." ++ Decl.service_name ++ ")";
@@ -4603,7 +4605,7 @@ pub const CallServiceError = error{
 fn statusError(code: u32, message: []const u8) CallServiceError {
     return switch (code) {
         0 => error.RpcFailed,
-        1 => if (std.mem.indexOf(u8, message, "Timeout expired") != null) error.DeadlineExceeded else error.RpcCanceled,
+        1 => if (std.mem.find(u8, message, "Timeout expired") != null) error.DeadlineExceeded else error.RpcCanceled,
         3 => error.InvalidArgument,
         4 => error.DeadlineExceeded,
         5 => error.NotFound,
@@ -4664,7 +4666,7 @@ const FieldPath = struct {
     /// The path as `format` writes it, in `buf`; a log line writes it through `log_mod.escaped`,
     /// since a map key in it may hold control characters.
     fn shown(p: *const FieldPath, buf: *[max_shown]u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{f}", .{p.*}) catch unreachable;
+        return std.mem.print(buf, "{f}", .{p.*}) catch unreachable;
     }
 
     pub fn format(p: FieldPath, w: *Io.Writer) Io.Writer.Error!void {
@@ -4725,12 +4727,12 @@ fn invalidUtf8Field(field: anytype, comptime ftype: protobuf.FieldType, comptime
                         path.append("\"]");
                     } else {
                         var buf: [24]u8 = undefined;
-                        path.append(std.fmt.bufPrint(&buf, "[{any}]", .{key}) catch unreachable);
+                        path.append(std.mem.print(&buf, "[{any}]", .{key}) catch unreachable);
                     }
                     if (invalidUtf8Value(element.value, Elem._desc_table.value.ftype, path)) return true;
                 } else {
                     var buf: [24]u8 = undefined;
-                    path.append(std.fmt.bufPrint(&buf, "[{d}]", .{i}) catch unreachable);
+                    path.append(std.mem.print(&buf, "[{d}]", .{i}) catch unreachable);
                     const singular: protobuf.FieldType = switch (repeated) {
                         .scalar => |s| .{ .scalar = s },
                         .@"enum" => .@"enum",
@@ -5929,7 +5931,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .run_id = h.run_id,
                 .identity = c.identity,
                 .reason = reason,
-                .resource_id = try std.fmt.allocPrint(a, "activity:{s}", .{h.id}),
+                .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
             }, a, &status) catch |err| return h.pauseError(err, status, "pausing");
         }
@@ -5950,7 +5952,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .identity = c.identity,
                 .reason = options.reason,
                 .jitter = proto_time.durationToProto(options.jitter),
-                .resource_id = try std.fmt.allocPrint(a, "activity:{s}", .{h.id}),
+                .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
             }, a, &status) catch |err| return h.pauseError(err, status, "unpausing");
         }
@@ -7191,6 +7193,7 @@ pub const GetWorkerBuildIdCompatibilityOptions = struct {
     max_sets: u31 = 0,
 };
 
+// zlinter-disable no_deprecated - types and helpers for deprecated legacy build-ID compatibility and task reachability APIs
 /// Deprecated: use Worker Deployments (`Client.workerDeployment`).
 /// A task queue's legacy build-ID compatibility sets, from
 /// `Client.getWorkerBuildIdCompatibility`. Memory from the call's arena.
@@ -7338,6 +7341,7 @@ pub const WorkerTaskReachability = struct {
         return .{ .build_ids = build_ids, .raw = r };
     }
 };
+// zlinter-enable no_deprecated
 
 /// A Worker Deployment on the server, from `Client.workerDeployment`. Owns its name with the
 /// client's allocator; free with `deinit`. Each method makes its calls to the server in
@@ -7488,7 +7492,7 @@ pub const WorkerDeploymentHandle = struct {
         var versions: [3]?wfs.DescribeWorkflowExecutionResponse = @splat(null);
         if (d.routing_update == .in_progress) {
             for (touched, versions[0..touched.len]) |build_id, *version| {
-                const id = try std.fmt.allocPrint(arena, "temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, build_id });
+                const id = try arena.print("temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, build_id });
                 const described = h.client.describeWorkflow(arena, id, "") catch |err| switch (err) {
                     error.Canceled, error.OutOfMemory => |e| return e,
                     error.NotFound, error.RpcFailed, error.InvalidResponse, error.CodecFailed, error.StorageFailed => continue,
@@ -8747,7 +8751,7 @@ fn envEntries(arena: Allocator, env: ?*const std.process.Environ.Map) error{OutO
     var i: usize = 0;
     while (std.c.environ[i]) |line| : (i += 1) {
         const kv = std.mem.span(line);
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
         try appendEnvEntry(arena, &entries, kv[0..eq], kv[eq + 1 ..]);
     }
     return entries.items;
@@ -8964,7 +8968,7 @@ fn tomlKey(s: []const u8, path: *TomlPath) ?[]const u8 {
         if (rest.len == 0 or path.len == max_toml_path) return null;
         const segment = switch (rest[0]) {
             '"', '\'' => segment: {
-                const end = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse return null;
+                const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return null;
                 defer rest = rest[end + 1 ..];
                 break :segment rest[1..end];
             },
@@ -9167,14 +9171,14 @@ fn metadataError(err: bridge.bytes.EncodeError) error{OutOfMemory} {
 
 fn isHeaderName(key: []const u8) bool {
     if (key.len == 0) return false;
-    for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, header_name_symbols, ch) == null) return false;
+    for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, header_name_symbols, ch) == null) return false;
     return true;
 }
 
 fn defaultIdentity(gpa: Allocator) error{OutOfMemory}![]u8 {
     var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const host = std.posix.gethostname(&host_buf) catch "unknown-host";
-    return std.fmt.allocPrint(gpa, "{d}@{s}", .{ std.c.getpid(), host });
+    return gpa.print("{d}@{s}", .{ std.c.getpid(), host });
 }
 
 /// A random (version 4) UUID string, for example to make unique workflow IDs.
@@ -9184,7 +9188,7 @@ pub fn uuid(arena: Allocator, io: Io) error{OutOfMemory}![]const u8 {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     const hex = std.fmt.bytesToHex(b, .lower);
-    return std.fmt.allocPrint(arena, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] });
+    return arena.print("{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] });
 }
 
 test "uuids are version 4 and well formed" {
@@ -9665,7 +9669,7 @@ test "a profile that sets codec or disable_host_verification loads and logs one 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "temporal.toml", .data = "[profile.prod]\naddress = \"h:1\"\ntls = { disable_host_verification = true }\n" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "temporal.toml" });
+    const path = try std.Io.Dir.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "temporal.toml" });
     try expectUnsupportedWarnings(.{ .config_file = path, .profile = "prod", .disable_env = true }, 0, 1);
     var file_env: std.process.Environ.Map = .init(testing.allocator);
     defer file_env.deinit();
@@ -9733,7 +9737,7 @@ test "TLS PEM is read from the paths when connecting" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "ca.pem", .data = "PEM BYTES" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "ca.pem" });
+    const path = try std.Io.Dir.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "ca.pem" });
     var r: Rejection = .{};
     try testing.expectEqualStrings("PEM BYTES", try tlsFile(arena.allocator(), testing.io, "", path, "server_root_ca_cert", &r));
     try testing.expectEqualStrings("inline", try tlsFile(arena.allocator(), testing.io, "inline", "", "server_root_ca_cert", &r));
@@ -10215,7 +10219,7 @@ test "custom connection options map to the bridge, through connectionOptions too
 
 fn expectRejected(result: anytype, rejection: *const Rejection, comptime option: []const u8) !void {
     try testing.expectError(error.InvalidOptions, result);
-    if (std.mem.indexOf(u8, rejection.message, option) == null) {
+    if (std.mem.find(u8, rejection.message, option) == null) {
         std.debug.print("rejection \"{s}\" doesn't name {s}\n", .{ rejection.message, option });
         return error.TestUnexpectedResult;
     }
@@ -10315,7 +10319,7 @@ test "rpc_timeout cuts short a query the server holds" {
     // sdk-core's gRPC transport reports its own deadline as CANCELLED; the server's would be
     // DEADLINE_EXCEEDED. Either way, well before sdk-core's default deadline of 30 s.
     const s = status.?;
-    if (!(s.code == 1 and std.mem.indexOf(u8, s.message, "Timeout expired") != null) and s.code != 4) {
+    if (!(s.code == 1 and std.mem.find(u8, s.message, "Timeout expired") != null) and s.code != 4) {
         std.debug.print("want a timeout, got gRPC status {d}: {s}\n", .{ s.code, s.message });
         return error.TestUnexpectedResult;
     }
@@ -10502,7 +10506,7 @@ test "a per-call timeout cuts short a query the client's own deadline lets finis
     const waited = start.durationTo(Io.Timestamp.now(testing.io, .awake));
     // sdk-core reports its own deadline as CANCELLED; the server's would be DEADLINE_EXCEEDED.
     const s = status.?;
-    if (!(s.code == 1 and std.mem.indexOf(u8, s.message, "Timeout expired") != null) and s.code != 4) {
+    if (!(s.code == 1 and std.mem.find(u8, s.message, "Timeout expired") != null) and s.code != 4) {
         std.debug.print("want a timeout, got gRPC status {d}: {s}\n", .{ s.code, s.message });
         return error.TestUnexpectedResult;
     }
@@ -10831,7 +10835,7 @@ test "the first call of a client from init gives up within rpc_timeout when the 
     var server = try any.listen(testing.io, .{});
     defer server.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
 
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(1) });
     defer c.close();
@@ -10858,7 +10862,7 @@ test "updates to a client from init don't wait for a first connection in progres
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var server = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
 
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(3) });
     defer c.close();
@@ -10905,7 +10909,7 @@ test "canceling a call while a client from init makes its first connection retur
     var server = try any.listen(testing.io, .{});
     defer server.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
 
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(60) });
     defer c.close();
@@ -10939,7 +10943,7 @@ test "first calls made together on a client from init each give up within rpc_ti
     var server = try any.listen(testing.io, .{});
     defer server.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
 
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromSeconds(1) });
     defer c.close();
@@ -10969,7 +10973,7 @@ test "a reconnect that connects a client from init first hands its connection to
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
     var options = dev.clientOptions();
-    options.host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    options.host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     options.rpc_timeout = .fromSeconds(60);
 
     var c = try Client.init(testing.allocator, testing.io, options);
@@ -10996,7 +11000,7 @@ test "closing a client from init frees a first connection attempt the core is st
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .rpc_timeout = .fromMilliseconds(50) });
     try testing.expectError(error.RpcFailed, c.checkHealth());
     try testing.expectError(error.RpcFailed, c.checkHealth());
@@ -11027,7 +11031,7 @@ test "closing a client from init returns while a first connection it gave up on 
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .tls = .{}, .rpc_timeout = .fromMilliseconds(100) });
     {
         errdefer c.close();
@@ -11062,7 +11066,7 @@ test "connect gives up within rpc_timeout on a server that never answers the TLS
     // Resets the connection the core's abandoned attempt made, which then ends.
     defer silent.deinit(testing.io);
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
 
     // `connect` logs its failure as an error, which would fail the test: capture it.
     var logged: Io.Writer.Allocating = .init(testing.allocator);
@@ -11075,8 +11079,8 @@ test "connect gives up within rpc_timeout on a server that never answers the TLS
     const waited = start.durationTo(Io.Clock.awake.now(testing.io));
     try testing.expect(waited.nanoseconds < 10 * std.time.ns_per_s);
     const line = logged.written();
-    try testing.expect(std.mem.indexOf(u8, line, "didn't answer within Options.rpc_timeout") != null);
-    try testing.expect(std.mem.indexOf(u8, line, host_port) != null);
+    try testing.expect(std.mem.find(u8, line, "didn't answer within Options.rpc_timeout") != null);
+    try testing.expect(std.mem.find(u8, line, host_port) != null);
 }
 
 test "reconnect gives up within rpc_timeout on a server that never answers the TLS handshake" {
@@ -11085,7 +11089,7 @@ test "reconnect gives up within rpc_timeout on a server that never answers the T
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port_for_tests, .core_log_level = null, .rpc_timeout = .fromMilliseconds(100) });
     defer c.close();
     // Before `close`: resets the connection the abandoned attempt made, which then ends.
@@ -11101,8 +11105,8 @@ test "reconnect gives up within rpc_timeout on a server that never answers the T
     const waited = start.durationTo(Io.Clock.awake.now(testing.io));
     try testing.expect(waited.nanoseconds < 10 * std.time.ns_per_s);
     const line = logged.written();
-    try testing.expect(std.mem.indexOf(u8, line, "didn't answer within Options.rpc_timeout") != null);
-    try testing.expect(std.mem.indexOf(u8, line, host_port) != null);
+    try testing.expect(std.mem.find(u8, line, "didn't answer within Options.rpc_timeout") != null);
+    try testing.expect(std.mem.find(u8, line, host_port) != null);
     // The client stays unconnected with its own options, and keeps the attempt for `close`.
     try testing.expect(c.shared.connection == null);
     try testing.expectEqualStrings(closed_port_for_tests, c.shared.pending_connection.?.options.host_port);
@@ -11118,7 +11122,7 @@ test "repeated reconnects keep at most max_connect_attempts_in_flight connection
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port_for_tests, .core_log_level = null, .rpc_timeout = .fromMilliseconds(20) });
     defer c.close();
     // Before `close`: closing the listener resets the connections it never accepted, so the
@@ -11137,19 +11141,19 @@ test "repeated reconnects keep at most max_connect_attempts_in_flight connection
     }
     try testing.expectEqual(@as(u32, 0), c.shared.reconnecting);
     try testing.expectEqual(@as(usize, Client.max_connect_attempts_in_flight), c.shared.abandoned_reconnects.items.len);
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") != null);
 
     // Options wrong whatever the server are still reported as such at the limit.
     logged.clearRetainingCapacity();
     try testing.expectError(error.InvalidOptions, c.reconnect(.{ .host_port = host_port, .headers = &.{.{ .key = "bad header", .value = "v" }} }));
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") == null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") == null);
 
     // A first connection on use, with every slot taken by a reconnect's attempt made with
     // other options, fails at once instead of rejoining one.
     logged.clearRetainingCapacity();
     testing.log_level = .err;
     try testing.expectError(error.ConnectFailed, c.ensureConnected());
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") != null);
     try testing.expect(c.shared.connecting == null);
     try testing.expect(c.shared.attemptsInFlight() <= Client.max_connect_attempts_in_flight);
 }
@@ -11158,7 +11162,7 @@ test "a first connection on use fails at once while reconnects hold every attemp
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .tls = .{}, .rpc_timeout = .fromSeconds(60) });
     defer c.close();
     defer silent.deinit(testing.io);
@@ -11177,7 +11181,7 @@ test "a first connection on use fails at once while reconnects hold every attemp
     const start = Io.Clock.awake.now(testing.io);
     try testing.expectError(error.ConnectFailed, c.ensureConnected());
     try testing.expect(start.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds < 10 * std.time.ns_per_s);
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") != null);
     try testing.expect(c.shared.connecting == null);
     try testing.expectEqual(@as(usize, 0), c.shared.abandoned_attempts.items.len);
     try testing.expectError(error.ConnectFailed, c.reconnect(.{ .host_port = host_port, .tls = .{} }));
@@ -11201,13 +11205,13 @@ test "a reconnect at the in-flight limit reports a connection string that is not
     try testing.expectError(error.InvalidOptions, c.reconnect(.{ .host_port = closed_port_for_tests, .api_key = "key\xff" }));
     // The client has never connected, so the line is the first connection's.
     try testing.expectEqualStrings("connecting to " ++ closed_port_for_tests ++ " failed; the client stays unconnected and its next call tries again: connection option api_key is not valid UTF-8\n", logged.written());
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") == null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") == null);
     try testing.expectEqual(@as(u32, Client.max_connect_attempts_in_flight), c.shared.reconnecting);
 
     // Options that are fine still fail for the attempts in flight.
     logged.clearRetainingCapacity();
     try testing.expectError(error.ConnectFailed, c.reconnect(.{ .host_port = closed_port_for_tests, .api_key = "key" }));
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "still in flight") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "still in flight") != null);
 }
 
 /// Answers every gRPC call on one plaintext HTTP/2 connection with an empty message and
@@ -11273,7 +11277,7 @@ test "a first connection on use doesn't take over an attempt a timed-out reconne
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var server_b = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port_b = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{server_b.socket.address.getPort()});
+    const host_port_b = try std.mem.print(&buf, "127.0.0.1:{d}", .{server_b.socket.address.getPort()});
     // The client's own server, A, refuses every connection.
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port_for_tests, .core_log_level = null, .rpc_timeout = .fromMilliseconds(20) });
     defer c.close();
@@ -11318,7 +11322,7 @@ test "a client from init keeps at most max_connect_attempts_in_flight connection
     const any: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var silent = try any.listen(testing.io, .{});
     var buf: [32]u8 = undefined;
-    const host_port = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const host_port = try std.mem.print(&buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var c = try Client.init(testing.allocator, testing.io, .{ .host_port = host_port, .core_log_level = null, .tls = .{}, .rpc_timeout = .fromMilliseconds(20) });
     defer c.close();
     // Before `close`: closing the listener resets the connections it never accepted, so the
@@ -11507,13 +11511,13 @@ const CompletionContextCodec = struct {
 
     fn encode(ptr: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const r: *CompletionContextCodec = @ptrCast(@alignCast(ptr));
-        for (payloads) |p| try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ try describeContext(r.arena, context), p.data }));
+        for (payloads) |p| try r.calls.append(r.arena, try r.arena.print("{s} {s}", .{ try describeContext(r.arena, context), p.data }));
         return arena.dupe(converter.Payload, payloads);
     }
 
     fn describeContext(a: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
-        const n = context.nexus orelse return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_id });
-        return std.fmt.allocPrint(a, "{s}/{s}/{s} nexus={s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_id, n.endpoint, n.service, n.operation });
+        const n = context.nexus orelse return a.print("{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_id });
+        return a.print("{s}/{s}/{s} nexus={s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_id, n.endpoint, n.service, n.operation });
     }
 };
 
@@ -11604,13 +11608,13 @@ const TypedContextCodec = struct {
 
     fn encode(ptr: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const r: *TypedContextCodec = @ptrCast(@alignCast(ptr));
-        for (payloads) |p| try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ try describeContext(r.arena, context), p.data }));
+        for (payloads) |p| try r.calls.append(r.arena, try r.arena.print("{s} {s}", .{ try describeContext(r.arena, context), p.data }));
         return arena.dupe(converter.Payload, payloads);
     }
 
     fn describeContext(a: Allocator, context: *const converter.Context) error{OutOfMemory}![]const u8 {
-        const n = context.nexus orelse return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id });
-        return std.fmt.allocPrint(a, "{s}/{s}/{s}/{s}/{s} nexus={s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id, n.endpoint, n.service, n.operation });
+        const n = context.nexus orelse return a.print("{s}/{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id });
+        return a.print("{s}/{s}/{s}/{s}/{s} nexus={s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.workflow_type, context.activity_type, context.activity_id, n.endpoint, n.service, n.operation });
     }
 };
 
@@ -11781,7 +11785,7 @@ test "the by-ID activity calls give the converters and the codecs the workflow a
     for (cases) |case| {
         recording.calls.clearRetainingCapacity();
         // Each payload is the value converter's context; the codec's context precedes it.
-        const call = try std.fmt.allocPrint(a, "{s} \"{s}\"", .{ case.want, case.want });
+        const call = try a.print("{s} \"{s}\"", .{ case.want, case.want });
         try testing.expectError(error.RpcFailed, c.completeActivityById(case.id, tagged));
         try testing.expectError(error.RpcFailed, c.reportActivityCancellationById(case.id, tagged));
         try testing.expect(c.recordActivityHeartbeatById(case.id, tagged) == error.RpcFailed);
@@ -11793,7 +11797,7 @@ test "the by-ID activity calls give the converters and the codecs the workflow a
         try testing.expectError(error.RpcFailed, c.failActivityById(case.id, .{ .message = "no", .details = &.{detail} }));
         try testing.expectEqualStrings(case.want, SeenFailure.last[0..SeenFailure.len]);
         try testing.expectEqual(@as(usize, 1), recording.calls.items.len);
-        try testing.expect(std.mem.startsWith(u8, recording.calls.items[0], try std.fmt.allocPrint(a, "{s} ", .{case.want})));
+        try testing.expect(std.mem.startsWith(u8, recording.calls.items[0], try a.print("{s} ", .{case.want})));
     }
 }
 
@@ -11826,8 +11830,8 @@ const HistoryContextCodec = struct {
     fn decode(ptr: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const r: *HistoryContextCodec = @ptrCast(@alignCast(ptr));
         for (payloads) |p| {
-            const label = if (context.nexus) |n| try std.fmt.allocPrint(r.arena, "nexus={s}/{s}/{s}", .{ n.endpoint, n.service, n.operation }) else try std.fmt.allocPrint(r.arena, "wf={s}", .{context.workflow_id});
-            try r.calls.append(r.arena, try std.fmt.allocPrint(r.arena, "{s} {s}", .{ label, p.data }));
+            const label = if (context.nexus) |n| try r.arena.print("nexus={s}/{s}/{s}", .{ n.endpoint, n.service, n.operation }) else try r.arena.print("wf={s}", .{context.workflow_id});
+            try r.calls.append(r.arena, try r.arena.print("{s} {s}", .{ label, p.data }));
         }
         return arena.dupe(converter.Payload, payloads);
     }

@@ -670,7 +670,7 @@ fn parseLogfmtField(line: []const u8, key: []const u8, out: *std.Io.Writer) ![]c
     if (!std.mem.startsWith(u8, rest, key) or rest.len == key.len or rest[key.len] != '=') return error.TestUnexpectedResult;
     const value = rest[key.len + 1 ..];
     if (value.len == 0 or value[0] != '"') {
-        const end = std.mem.indexOfScalar(u8, value, ' ') orelse value.len;
+        const end = std.mem.findScalar(u8, value, ' ') orelse value.len;
         try out.writeAll(value[0..end]);
         return value[end..];
     }
@@ -711,7 +711,7 @@ test "a logfmt value with a quote, a backslash, a newline and ESC renders as one
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{Logfmt{ .fields = &fields }});
     const line = w.buffered();
-    try testing.expect(std.mem.indexOfAny(u8, line, "\r\n\x1b") == null);
+    try testing.expect(std.mem.findAny(u8, line, "\r\n\x1b") == null);
     try testing.expectEqualStrings(" WorkflowID=\"say \\\"hi\\\"\\\\now\\nnext\\x1b[2Jend\" RunID=run-1", line);
 
     var parsed_buf: [128]u8 = undefined;

@@ -284,13 +284,13 @@ pub fn excerpts(out: Allocator, scratch: *std.heap.ArenaAllocator, path: []const
         while (i < sorted.len and (@max(sorted[i], 1 + excerpt_context_lines) - excerpt_context_lines) <= last +| 1) : (i += 1)
             last = @max(last, sorted[i] +| excerpt_context_lines);
         while (line < first) : (line += 1) {
-            pos = (std.mem.indexOfScalarPos(u8, file, pos, '\n') orelse break :windows) + 1;
+            pos = (std.mem.findScalarPos(u8, file, pos, '\n') orelse break :windows) + 1;
         }
         // Past the last line: a file that ends with a line feed has no line after it.
         if (pos == file.len) break;
         const start = pos;
         while (line <= last and pos < file.len) : (line += 1) {
-            pos = if (std.mem.indexOfScalarPos(u8, file, pos, '\n')) |nl| nl + 1 else file.len;
+            pos = if (std.mem.findScalarPos(u8, file, pos, '\n')) |nl| nl + 1 else file.len;
         }
         const bytes = file[start..pos];
         if (bytes.len > budget.*) {
@@ -352,7 +352,13 @@ pub const Text = struct {
 fn sequenceLength(bytes: []const u8, i: usize) usize {
     const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return 0;
     if (i + len > bytes.len) return 0;
-    _ = std.unicode.utf8Decode(bytes[i..][0..len]) catch return 0;
+    switch (len) {
+        1 => {},
+        2 => _ = std.unicode.utf8Decode2(bytes[i..][0..2].*) catch return 0,
+        3 => _ = std.unicode.utf8Decode3(bytes[i..][0..3].*) catch return 0,
+        4 => _ = std.unicode.utf8Decode4(bytes[i..][0..4].*) catch return 0,
+        else => unreachable,
+    }
     return len;
 }
 
@@ -395,7 +401,7 @@ fn numberedFile(a: Allocator, tmp: *std.testing.TmpDir, name: []const u8, n: u32
     var data: std.Io.Writer.Allocating = .init(a);
     for (1..n + 1) |i| try data.writer.print("line {d}{s}", .{ i, if (i == n) "" else "\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data.written() });
-    return std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
+    return std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
 }
 
 /// "line first\n" to "line last\n", without the last line feed when `last` ends the file.
@@ -466,13 +472,13 @@ test "excerpts stop at the byte budget, and a missing or too large file, or one 
     try std.testing.expect(try excerpts(a, &scratch, path, &.{66}, &budget) == null);
     try std.testing.expectEqual(@as(u32, 59), (try excerpts(a, &scratch, path, &.{65}, &budget)).?[0].line_offset);
     budget = max_excerpt_bytes;
-    const missing = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "missing.zig" });
+    const missing = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "missing.zig" });
     try std.testing.expect(try excerpts(a, &scratch, missing, &.{1}, &budget) == null);
 
     const big = try a.alloc(u8, max_source_file_bytes + 1);
     @memset(big, '\n');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.zig", .data = big });
-    const big_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "big.zig" });
+    const big_path = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "big.zig" });
     try std.testing.expect(try excerpts(a, &scratch, big_path, &.{1}, &budget) == null);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.zig", .data = big[1..] });
     try std.testing.expectEqual(@as(usize, 1), (try excerpts(a, &scratch, big_path, &.{1}, &budget)).?.len);
@@ -488,7 +494,7 @@ test "excerpts and validUtf8 replace bytes that aren't UTF-8 and escape nothing"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.zig", .data = "const s = \"\xff订单\";\n\t\"quoted\\\"\n" });
-    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bad.zig" });
+    const path = try std.Io.Dir.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bad.zig" });
     var budget: usize = max_excerpt_bytes;
     const got = (try excerpts(a, &scratch, path, &.{1}, &budget)).?;
     try std.testing.expectEqualStrings("const s = \"\u{fffd}订单\";\n\t\"quoted\\\"\n", got[0].content);

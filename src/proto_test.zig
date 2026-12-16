@@ -172,8 +172,8 @@ test "History ProtoJSON uses flat oneofs and parses back" {
 
     const hist = (try samplePoll(a)).history.?;
     const json = try hist.jsonEncode(.{}, .{ .emit_oneof_field_name = false }, a);
-    try testing.expect(std.mem.indexOf(u8, json, "\"workflowExecutionStartedEventAttributes\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"attributes\"") == null);
+    try testing.expect(std.mem.find(u8, json, "\"workflowExecutionStartedEventAttributes\"") != null);
+    try testing.expect(std.mem.find(u8, json, "\"attributes\"") == null);
 
     const parsed = try history.History.jsonDecode(json, .{}, a);
     const evs = parsed.value.events.items;
