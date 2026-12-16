@@ -74,6 +74,9 @@ const metrics_mod = @import("metrics.zig");
 const workflow = @import("workflow.zig");
 const Allocator = std.mem.Allocator;
 
+/// Metadata for the running activity attempt: its ID, type, task queue, attempt number,
+/// timeouts, and (empty for a standalone activity) its workflow's identity. Borrowed from the
+/// attempt's memory: slices remain valid until the activity's result has been reported.
 pub const Info = struct {
     activity_id: []const u8,
     activity_type: []const u8,
@@ -271,6 +274,8 @@ pub const Context = struct {
         };
     }
 
+    /// Metadata for the current activity attempt. Borrowed from the context and valid until
+    /// the activity's result has been reported.
     pub fn info(ctx: *const Context) *const Info {
         return &ctx.info_;
     }

@@ -29,11 +29,11 @@ const State = struct {
     signaled: ?[]const u8 = null,
 
     fn prefixed(state: *const State, prefix: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(state.ctx.allocator(), "{s}{s}", .{ prefix, state.input });
+        return state.ctx.allocator().print("{s}{s}", .{ prefix, state.input });
     }
 
     fn suffixed(state: *State, suffix: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(state.ctx.allocator(), "{s}{s}", .{ state.input, suffix });
+        return state.ctx.allocator().print("{s}{s}", .{ state.input, suffix });
     }
 
     fn append(state: *State, value: []const u8) void {
@@ -57,7 +57,7 @@ fn runWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
     try ctx.setSignalHandler(Append, state, State.append);
     const side = try ctx.sideEffect([]const u8, {}, State.side);
     try ctx.await(state, State.hasSignal);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}", .{ input, side, state.signaled.? });
+    return ctx.allocator().print("{s}|{s}|{s}", .{ input, side, state.signaled.? });
 }
 
 fn execute(ctx: *harness.Context) !void {

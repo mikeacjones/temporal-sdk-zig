@@ -355,6 +355,9 @@ pub const WorkflowExecution = struct {
     run_id: []const u8,
 };
 
+/// Metadata for the running workflow execution: its ID, run ID, type, task queue, namespace,
+/// timeouts, and parent chain. Borrowed from the run's memory: slices remain valid while the
+/// run is cached.
 pub const Info = struct {
     workflow_id: []const u8,
     run_id: []const u8,
@@ -919,6 +922,8 @@ pub const EventGroupScope = struct {
     }
 };
 
+/// A workflow's execution context: deterministic I/O, run allocator, activity, child workflow,
+/// and Nexus calls, timers, and signal, query, and update handlers.
 pub const Context = struct {
     instance: *Instance,
     /// Set by `fail` or `failWith` in the workflow function (or a coroutine it started) and
@@ -1006,6 +1011,8 @@ pub const Context = struct {
         return ctx.instance.enterEventGroups(groups);
     }
 
+    /// Metadata for the current workflow run. Borrowed from the run and valid while it is
+    /// cached.
     pub fn info(ctx: *const Context) *const Info {
         return &ctx.instance.info;
     }
@@ -1069,6 +1076,8 @@ pub const Context = struct {
         return h;
     }
 
+    /// Whether the workflow is currently replaying recorded history events rather than
+    /// executing new commands.
     pub fn isReplaying(ctx: *const Context) bool {
         return ctx.instance.replaying;
     }
@@ -2994,6 +3003,7 @@ pub const Registered = struct {
     init_run: ?*const fn (ctx: *Context) anyerror!*anyopaque = null,
 };
 
+/// How a workflow run chooses its Worker Deployment version across workflow tasks.
 pub const VersioningBehavior = enum(i32) {
     /// The worker's `default_versioning_behavior` applies. A versioned worker without one
     /// refuses to run a workflow with this behavior.

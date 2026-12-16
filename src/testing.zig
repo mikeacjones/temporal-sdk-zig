@@ -61,7 +61,7 @@ pub const DevServer = struct {
     server: bridge.EphemeralServer,
     namespace: []const u8,
 
-    ///
+    /// Configuration for `DevServer.start`.
     pub const Options = struct {
         namespace: []const u8 = "default",
         search_attributes: []const bridge.EphemeralServer.SearchAttribute = &.{},
@@ -120,6 +120,9 @@ pub const DevServer = struct {
     /// - `OutOfMemory`.
     pub const StartError = error{ OutOfMemory, InvalidOptions, RuntimeInitFailed, TooManyLogForwarders, StartFailed };
 
+    /// Starts a local Temporal dev server process (downloading the CLI if
+    /// `options.existing_path` is empty). Stop and release the server with `stop`; there is
+    /// no separate `deinit`.
     pub fn start(gpa: Allocator, io: Io, options: Options) StartError!DevServer {
         const server_options = try devServerOptions(options);
         var message: ?[]u8 = null;
@@ -143,6 +146,8 @@ pub const DevServer = struct {
         return .{ .host_port = s.server.target, .namespace = s.namespace };
     }
 
+    /// Shuts down the dev server process, frees its runtime, and invalidates `s`. No `deinit`
+    /// follows.
     pub fn stop(s: *DevServer, io: Io) void {
         s.server.shutdown(io, null) catch {
             // best-effort shutdown
@@ -158,6 +163,7 @@ pub const TestServer = struct {
     runtime: bridge.Runtime,
     server: bridge.EphemeralServer,
 
+    /// Configuration for `TestServer.start`.
     pub const Options = struct {
         /// Path to a temporal-test-server binary; empty downloads one (cached).
         existing_path: []const u8 = "",
@@ -183,6 +189,9 @@ pub const TestServer = struct {
     /// `existing_path` is empty), started, or reached within `startup_timeout`.
     pub const StartError = DevServer.StartError;
 
+    /// Starts a local time-skipping test server process (downloading the binary if
+    /// `options.existing_path` is empty). Stop and release the server with `stop`; there is
+    /// no separate `deinit`.
     pub fn start(gpa: Allocator, io: Io, options: Options) StartError!TestServer {
         const server_options = try testServerOptions(options);
         var message: ?[]u8 = null;
@@ -206,6 +215,8 @@ pub const TestServer = struct {
         return .{ .host_port = s.server.target };
     }
 
+    /// Shuts down the test server process, frees its runtime, and invalidates `s`. No `deinit`
+    /// follows.
     pub fn stop(s: *TestServer, io: Io) void {
         s.server.shutdown(io, null) catch {
             // best-effort shutdown
@@ -620,6 +631,8 @@ pub const WorkflowEnvironment = struct {
         if (env.server == .time_skipping) env.worker.workflow_completion_hook = .{ .ctx = env, .before = beforeCompletion };
     }
 
+    /// Stops and frees the worker, closes the client, stops the server if this environment
+    /// started it (`fromClient` leaves the caller's server running), and frees `env`.
     pub fn deinit(env: *WorkflowEnvironment) void {
         if (env.running) |*r| {
             env.worker.stop();
@@ -1859,6 +1872,8 @@ pub const LogRecorder = struct {
         }
     };
 
+    /// Creates an empty recorder backed by `gpa`. Free with `deinit` after every client,
+    /// worker, and environment using `sink()` has closed.
     pub fn init(gpa: Allocator, io: Io) LogRecorder {
         return .{ .io = io, .arena = .init(gpa) };
     }
@@ -1928,6 +1943,8 @@ pub const MetricsRecorder = struct {
     /// `key`, as a `metrics.AttributeValue`, or null.
     pub const Record = bridge.metric.TestRecorder.Record;
 
+    /// Creates an empty recorder backed by `gpa`. Free with `deinit` after every client and
+    /// environment using `handler()` has closed.
     pub fn init(gpa: Allocator) MetricsRecorder {
         return .{ .recorder = .init(gpa) };
     }
@@ -2036,14 +2053,19 @@ pub const WorkflowReplayer = struct {
         metrics: ?metrics_mod.Options = null,
     };
 
+    /// Creates a replayer with default options, using `gpa` for registrations and replay
+    /// state. Free with `deinit`.
     pub fn init(gpa: Allocator, io: Io) WorkflowReplayer {
         return .{ .gpa = gpa, .io = io };
     }
 
+    /// Creates a replayer with `options`. `options`'s borrowed slices and sinks must outlive
+    /// every replay call. Free with `deinit`.
     pub fn initWithOptions(gpa: Allocator, io: Io, options: Options) WorkflowReplayer {
         return .{ .gpa = gpa, .io = io, .options = options };
     }
 
+    /// Frees the replayer's workflow registrations.
     pub fn deinit(r: *WorkflowReplayer) void {
         r.workflows.deinit(r.gpa);
     }

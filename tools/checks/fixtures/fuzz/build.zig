@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("targets.zig"),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
         }),
         .filters = if (target) |name| &.{b.fmt("fuzz {s}", .{name})} else &.{},
         // Only LLVM emits the coverage sections --fuzz reads; Zig's own x86_64 backend,

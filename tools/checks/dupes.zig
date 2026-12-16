@@ -332,7 +332,7 @@ fn findCandidates(arena: Allocator, ids: []const usize, suffixes: []const usize,
             .common_left = if (pos == 0) 0 else ids[pos - 1],
         };
         // A falling LCP closes each longer interval at its full occurrence set.
-        while (active.getLastOrNull()) |last| {
+        while (active.last()) |last| {
             if (last.length <= length) break;
             var interval = active.pop().?;
             interval.extend(tail);

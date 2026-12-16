@@ -150,7 +150,7 @@ const activity = temporal.activity;
 const workflow = temporal.workflow;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 pub const Greet = activity.Def("greet", greet);
@@ -530,7 +530,7 @@ for (description.search_attributes.fields) |field| {
 }
 
 // Visibility lags a moment behind the start: wait until a query sees the run.
-const this_run = try std.fmt.allocPrint(arena, "WorkflowId = '{s}'", .{run.id});
+const this_run = try arena.print("WorkflowId = '{s}'", .{run.id});
 try client.waitForWorkflowCount(this_run, 1, .fromSeconds(10));
 var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
 defer it.deinit();
@@ -864,7 +864,7 @@ A workflow is a function taking `*workflow.Context` first, or a struct whose fie
 const workflow = temporal.workflow;
 const activity = temporal.activity;
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const Greet = activity.Def("greet", greet);
 const greet_options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
@@ -903,7 +903,7 @@ Workflow code runs again on replay and must make the same calls in the same orde
 fn greetChildById(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const id = try ctx.randomUuid(); // the same on replay
     const child = ctx.executeChildWorkflow(Greeting, .{ .id = id, .execution_timeout = .fromSeconds(60) }, .{name});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ try child.get(), id });
+    return ctx.allocator().print("{s} ({s})", .{ try child.get(), id });
 }
 pub const GreetChildById = workflow.Def("greet_child_by_id", greetChildById);
 ```
@@ -926,7 +926,7 @@ fn greetTwice(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         .start_to_close_timeout = .fromSeconds(5),
         .summary = "greet a friend",
     }, .{"local friend"});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try remote.get(), try local.get() });
+    return ctx.allocator().print("{s} {s}", .{ try remote.get(), try local.get() });
 }
 pub const GreetTwice = workflow.Def("greet_twice", greetTwice);
 ```
@@ -1131,7 +1131,7 @@ const Lobby = struct {
         if (!std.mem.eql(u8, name, "welcome")) return error.UnknownQuery;
         const a = l.ctx.allocator();
         const guest = try args.get([]const u8, a, 0);
-        return std.fmt.allocPrint(a, "Welcome, {s}! {d} here so far.", .{ guest, l.guests });
+        return a.print("Welcome, {s}! {d} here so far.", .{ guest, l.guests });
     }
 };
 fn lobby(ctx: *workflow.Context) !usize {
@@ -1177,7 +1177,7 @@ const Limits = struct {
     fn checkLimit(l: *Limits, limit: i64) error{ ApplicationFailure, OutOfMemory }!void {
         if (limit > 0) return;
         return l.ctx.fail(.{
-            .message = try std.fmt.allocPrint(l.ctx.allocator(), "limit must be positive, got {d}", .{limit}),
+            .message = try l.ctx.allocator().print("limit must be positive, got {d}", .{limit}),
             .type = "InvalidLimit",
         });
     }
@@ -1293,7 +1293,7 @@ fn greetFamily(ctx: *workflow.Context, names: []const []const u8) ![]const []con
     const a = ctx.allocator();
     const children = try a.alloc(workflow.ChildWorkflowFuture([]const u8), names.len);
     for (names, children) |name, *child| {
-        const id = try std.fmt.allocPrint(a, "{s}-{s}", .{ ctx.info().workflow_id, name });
+        const id = try a.print("{s}-{s}", .{ ctx.info().workflow_id, name });
         child.* = ctx.executeChildWorkflow(Greeting, .{
             .id = id,
             .execution_timeout = .fromSeconds(60),
@@ -1405,7 +1405,7 @@ fn anyCountdown(ctx: *workflow.Context, args: temporal.converter.EncodedValues) 
     const left = try args.get(u32, ctx.allocator(), 0);
     // Continues under whichever type this run was started as.
     if (left > 0) return ctx.continueAsNewByName(ctx.info().workflow_type, .{}, .{left - 1});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} done", .{ctx.info().workflow_type});
+    return ctx.allocator().print("{s} done", .{ctx.info().workflow_type});
 }
 pub const AnyCountdown = workflow.DynamicDef(anyCountdown);
 ```
@@ -1447,12 +1447,12 @@ fn greetingV2(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const hello = if (ctx.patched("greet-with-activity"))
         try ctx.executeActivity(Greet, greet_options, .{name}).get()
     else
-        try std.fmt.allocPrint(ctx.allocator(), "Hi, {s}.", .{name});
+        try ctx.allocator().print("Hi, {s}.", .{name});
     const sign_off = switch (try ctx.getVersion("sign-off", workflow.default_version, 1)) {
         workflow.default_version => "",
         else => " Have a nice day.",
     };
-    return std.fmt.allocPrint(ctx.allocator(), "{s}{s}", .{ hello, sign_off });
+    return ctx.allocator().print("{s}{s}", .{ hello, sign_off });
 }
 pub const GreetingV2 = workflow.Def("greeting_v2", greetingV2);
 ```
@@ -1479,7 +1479,7 @@ fn trackedGreeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     try ctx.upsertMemo(.{ .last_greeting = hello });
     try ctx.upsertSearchAttributes(&.{greeted_name.set(name)});
     const language = try ctx.memoValue([]const u8, "language") orelse "en";
-    return std.fmt.allocPrint(ctx.allocator(), "#{d} {s} ({s})", .{ ticket, hello, language });
+    return ctx.allocator().print("#{d} {s} ({s})", .{ ticket, hello, language });
 }
 pub const TrackedGreeting = workflow.Def("tracked_greeting", trackedGreeting);
 ```
@@ -1555,7 +1555,7 @@ fn anyGreeting(ctx: *workflow.Context, args: temporal.converter.EncodedValues) !
     ctx.setVersioningBehavior(if (long_lived) .pinned else .auto_upgrade);
     const name = try args.get([]const u8, ctx.allocator(), 0);
     const hello = try ctx.executeActivity(Greet, greet_options, .{name}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ hello, ctx.info().workflow_type });
+    return ctx.allocator().print("{s} ({s})", .{ hello, ctx.info().workflow_type });
 }
 pub const AnyGreeting = workflow.DynamicDef(anyGreeting);
 ```
@@ -1605,7 +1605,7 @@ pub const ActivityCounter = struct {
 fn greetAndCount(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     _ = try ctx.executeActivity(Greet, greet_options, .{name}).get();
     const second = try ctx.executeActivity(Greet, greet_options, .{name}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "{s} after {d} activities", .{ second, activities_scheduled.get(ctx) });
+    return ctx.allocator().print("{s} after {d} activities", .{ second, activities_scheduled.get(ctx) });
 }
 pub const GreetAndCount = workflow.Def("greet_and_count", greetAndCount);
 ```
@@ -1632,7 +1632,7 @@ fn shipOrder(ctx: *workflow.Context, carrier: []const u8) ![]const u8 {
     // A carrier missing from the table is a bug to fix and deploy, not a reason to fail the
     // order: listed, the error fails the workflow task, which is retried until fixed code runs.
     const rate = carrierRate(carrier) orelse return error.UnknownCarrier;
-    return std.fmt.allocPrint(ctx.allocator(), "shipped by {s} for {d}", .{ carrier, rate });
+    return ctx.allocator().print("shipped by {s} for {d}", .{ carrier, rate });
 }
 pub const ShipOrder = workflow.DefWithOptions("ship_order", shipOrder, .{
     .task_failure_errors = &.{error.UnknownCarrier},
@@ -1810,14 +1810,14 @@ An activity is a function `fn (ctx: *activity.Context, args...) !Result` that a 
 const activity = temporal.activity;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const Greet = activity.Def("greet", greet);
 
 pub const Greeter = struct {
     punctuation: []const u8,
     pub fn greetLoudly(g: *Greeter, ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "HELLO, {s}{s}", .{ name, g.punctuation });
+        return ctx.allocator().print("HELLO, {s}{s}", .{ name, g.punctuation });
     }
 };
 pub const greeter = activity.defs(Greeter, .{ .prefix = "Greeter." }); // "Greeter.greetLoudly"
@@ -1986,7 +1986,7 @@ fn greetMember(ctx: *activity.Context, name: []const u8) ![]const u8 {
         .category = .benign, // expected: logged at debug level, not counted as an error
         .next_retry_delay = .fromSeconds(30), // instead of the retry policy's backoff
     });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const GreetMember = activity.Def("greet_member", greetMember);
 ```
@@ -2335,7 +2335,7 @@ const Limited = struct {
         const self = lock(ptr);
         defer self.mutex.unlock();
         for (self.waiting[0..self.waiting_len], 0..) |r, i| if (r.eql(reservation)) {
-            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[i .. self.waiting_len - 1], self.waiting[i + 1 .. self.waiting_len]);
+            @memmove(self.waiting[i .. self.waiting_len - 1], self.waiting[i + 1 .. self.waiting_len]);
             self.waiting_len -= 1;
             return;
         };
@@ -2359,7 +2359,7 @@ const Limited = struct {
         // its cancel.
         while (self.in_use < self.limit and self.waiting_len > 0) {
             const next = self.waiting[0];
-            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[0 .. self.waiting_len - 1], self.waiting[1..self.waiting_len]);
+            @memmove(self.waiting[0 .. self.waiting_len - 1], self.waiting[1..self.waiting_len]);
             self.waiting_len -= 1;
             if (next.complete(self.permit())) self.in_use += 1;
         }
@@ -2530,7 +2530,7 @@ const Ticket = struct {
 
 fn checkIn(ctx: *activity.Context, ticket: Ticket) ![]const u8 {
     // The activity's context names its workflow, its type and its ID.
-    return std.fmt.allocPrint(ctx.allocator(), "{s} for {s}", .{ ticket.seat, ctx.converterContext().workflow_id });
+    return ctx.allocator().print("{s} for {s}", .{ ticket.seat, ctx.converterContext().workflow_id });
 }
 
 fn board(ctx: *workflow.Context, ticket: Ticket) ![]const u8 {
@@ -2673,7 +2673,7 @@ A failed operation returns a Zig error (`error.ActivityFailed`, `error.WorkflowF
 ```zig
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     if (name.len == 0) return ctx.fail(.{ .message = "name is empty", .type = "InvalidName", .non_retryable = true });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 fn greeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
@@ -2740,8 +2740,8 @@ fn fulfill(ctx: *workflow.Context, sku: []const u8) ![]const u8 {
         const f = future.failure() orelse return err;
         // f is the activity failure; its cause is the one the activity raised.
         const reason = switch (temporal.failure.kind(f.cause orelse f)) {
-            .timeout => |t| try std.fmt.allocPrint(ctx.allocator(), "timed out ({t})", .{t.timeout_type}),
-            .application => |app| try std.fmt.allocPrint(ctx.allocator(), "{s} for {s}: {s}", .{
+            .timeout => |t| try ctx.allocator().print("timed out ({t})", .{t.timeout_type}),
+            .application => |app| try ctx.allocator().print("{s} for {s}: {s}", .{
                 app.type,
                 try app.details.get([]const u8, ctx.allocator(), 0),
                 temporal.failure.rootCause(f).message,
@@ -2817,7 +2817,7 @@ const Masking = struct {
 };
 
 fn chargeCardNumber(ctx: *activity.Context, card: []const u8) !void {
-    return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "card {s} declined", .{card}), .type = "Declined", .non_retryable = true });
+    return ctx.fail(.{ .message = try ctx.allocator().print("card {s} declined", .{card}), .type = "Declined", .non_retryable = true });
 }
 
 fn payByCard(ctx: *workflow.Context, card: []const u8) !void {
@@ -2927,7 +2927,7 @@ const ListDriver = struct {
             try d.stored.ensureUnusedCapacity(d.gpa, 1);
             d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes.written()));
             const entry = try arena.create(converter.StorageClaim.Entry);
-            entry.* = .{ .key = "index", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len - 1}) };
+            entry.* = .{ .key = "index", .value = try arena.print("{d}", .{d.stored.items.len - 1}) };
             claim.* = .{ .data = entry[0..1] };
         }
         return claims;
@@ -3026,7 +3026,7 @@ Notes:
 <!-- example: testing-workflow-environment -->
 ```zig
 fn greetDouble(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hi, {s}!", .{name});
+    return ctx.allocator().print("Hi, {s}!", .{name});
 }
 
 test "testing: a workflow with a test double for its activity" {
@@ -3565,7 +3565,7 @@ const propagators = [_]temporal.propagation.ContextPropagator{temporal.propagati
 // TenantGreeting calls this activity, and the tenant goes along in its header.
 fn tenantGreet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     const who = ctx.propagated().get(tenant) orelse "nobody";
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s} of {s}!", .{ name, who });
+    return ctx.allocator().print("Hello, {s} of {s}!", .{ name, who });
 }
 test "observability: a tenant travels from the client to the activity" {
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .propagators = &propagators });
@@ -3620,7 +3620,7 @@ const CountingTracer = struct {
         try t.spans.append(t.arena, .{ .name = try options.spanName(t.arena), .parent = parent });
         // What travels to the span's children: allocated from the arena the call gives.
         const fields = try arena.alloc(tracing.Field, 1);
-        fields[0] = .{ .name = "span-id", .value = try std.fmt.allocPrint(arena, "{d}", .{t.spans.items.len - 1}) };
+        fields[0] = .{ .name = "span-id", .value = try arena.print("{d}", .{t.spans.items.len - 1}) };
         return .{ .context = .{ .fields = fields } };
     }
 
@@ -3752,7 +3752,7 @@ fn echo(ctx: *nexus.Context, message: []const u8) ![]const u8 {
 
 // A workflow-run operation returns the workflow to start, and completes with its result.
 fn greet(ctx: *nexus.Context, name: []const u8) !nexus.WorkflowStart(Greeting) {
-    const id = try std.fmt.allocPrint(ctx.allocator(), "greet-{s}", .{ctx.info().request_id});
+    const id = try ctx.allocator().print("greet-{s}", .{ctx.info().request_id});
     return .{ .options = .{ .id = id }, .args = .{name} };
 }
 
@@ -3789,7 +3789,7 @@ A handler that returns `nexus.ActivityStart(A)` makes an activity-run operation:
 <!-- example: nexus-activity-operation -->
 ```zig
 fn composeGreeting(ctx: *temporal.activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const ComposeGreeting = temporal.activity.Def("compose_greeting", composeGreeting);
 

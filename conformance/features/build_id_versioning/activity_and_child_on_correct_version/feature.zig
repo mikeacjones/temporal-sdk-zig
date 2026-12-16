@@ -62,7 +62,7 @@ fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
         .execution_timeout = .fromSeconds(5),
         .versioning_intent = .default,
     }, .{}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "activity {d}, child {d}, default-version activity {d}, default-version child {d}", .{
+    return ctx.allocator().print("activity {d}, child {d}, default-version activity {d}, default-version child {d}", .{
         by_activity, by_child, by_default_activity, by_default_child,
     });
 }

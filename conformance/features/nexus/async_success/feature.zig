@@ -1,6 +1,5 @@
 //! A workflow calls an asynchronous Nexus operation backed by a workflow run, sees its
 //! operation token once it has started, and then receives the backing workflow's result.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 
@@ -19,12 +18,12 @@ pub const feature = harness.define(.{
 });
 
 fn runHandlerWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 /// Starts `HandlerWorkflow` as "async-success-<name>" on the worker's task queue.
 fn sayHelloAsync(ctx: *nexus.Context, name: []const u8) !nexus.WorkflowStart(HandlerWorkflow) {
-    const id = try std.fmt.allocPrint(ctx.allocator(), "async-success-{s}", .{name});
+    const id = try ctx.allocator().print("async-success-{s}", .{name});
     return .{ .options = .{ .id = id }, .args = .{name} };
 }
 

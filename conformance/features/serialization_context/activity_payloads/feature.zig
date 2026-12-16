@@ -1,4 +1,3 @@
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const sercontext = harness.sercontext;
@@ -34,7 +33,7 @@ fn runActivity(ctx: *activity.Context, input: []const u8) ![]const u8 {
         return ctx.fail(.{ .message = "retrying to read back heartbeat details", .type = "Retry" });
     }
     const details = try ctx.heartbeatDetails([]const u8);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}", .{ input, details });
+    return ctx.allocator().print("{s}|{s}", .{ input, details });
 }
 
 fn execute(ctx: *harness.Context) !void {

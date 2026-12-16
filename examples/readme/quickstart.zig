@@ -9,7 +9,7 @@ const activity = temporal.activity;
 const workflow = temporal.workflow;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 pub const Greet = activity.Def("greet", greet);
