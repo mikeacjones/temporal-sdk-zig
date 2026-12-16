@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(memo.MemoWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "memo_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("memo_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "memo",
         .memo = try temporal.converter.toFields(arena, .{ .description = "Test memo workflow" }),
     }, .{}) catch |err| {

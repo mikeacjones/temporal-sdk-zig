@@ -149,7 +149,7 @@ fn expectInvalid(args: []const []const u8, env: *const Environ.Map, logged: []co
     const line = log.written();
     try testing.expectEqual(1, std.mem.count(u8, line, "\n"));
     for (logged) |text| {
-        if (std.mem.indexOf(u8, line, text) == null) {
+        if (std.mem.find(u8, line, text) == null) {
             std.debug.print("logged \"{s}\", which does not name {s}\n", .{ line, text });
             return error.TestExpectedEqual;
         }

@@ -49,7 +49,7 @@ test "the hello caller workflow returns the greeting of the workflow the say-hel
 }
 
 fn fakeHelloHandlerWorkflow(ctx: *temporal.workflow.Context, input: service.HelloInput) !service.HelloOutput {
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "fake:{t}:{s}", .{ input.language, input.name }) };
+    return .{ .message = try ctx.allocator().print("fake:{t}:{s}", .{ input.language, input.name }) };
 }
 
 test "the hello caller workflow with a test double for the handler workflow" {

@@ -35,7 +35,7 @@ const Recorder = struct {
             const a = arena.allocator();
             try calls.append(a, .{ .name = try a.dupe(u8, name), .input = try std.mem.join(a, " ", input) });
         }
-        return std.fmt.allocPrint(ctx.allocator(), "Result_{s}", .{name});
+        return ctx.allocator().print("Result_{s}", .{name});
     }
 
     fn indexOf(name: []const u8, input: []const u8) ?usize {

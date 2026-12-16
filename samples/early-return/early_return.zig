@@ -7,7 +7,6 @@
 //! initialized transaction or the initialization's failure, while the workflow goes on to
 //! complete or cancel the transaction on its own.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;
@@ -33,7 +32,7 @@ fn initTransaction(ctx: *activity.Context, request: TransactionRequest) !Transac
     if (request.amount <= 0) {
         // Retrying can't fix the amount, so the transaction is canceled at once.
         return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "invalid Amount: {d}", .{request.amount}),
+            .message = try ctx.allocator().print("invalid Amount: {d}", .{request.amount}),
             .type = "InvalidAmount",
             .non_retryable = true,
         });

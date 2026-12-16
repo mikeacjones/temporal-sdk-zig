@@ -18,7 +18,7 @@ const WorkflowEnvironment = temporal.testing.WorkflowEnvironment;
 /// eight operations returns a reply of its own, then hands it to the real handler. The
 /// asynchronous one still completes through the workflow it starts.
 fn tagged(ctx: *nexus.Context, input: service.EchoInput, operation: []const u8) !service.EchoInput {
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "{s}/{s}: {s}", .{ ctx.info().endpoint, operation, input.message }) };
+    return .{ .message = try ctx.allocator().print("{s}/{s}: {s}", .{ ctx.info().endpoint, operation, input.message }) };
 }
 
 fn taggedEcho(ctx: *nexus.Context, input: service.EchoInput) !service.EchoOutput {
@@ -59,8 +59,8 @@ test "the caller workflow gets every operation's reply through every endpoint, e
     try testing.expectEqual(service.endpoints.len, replies.len);
     for (service.endpoints, replies) |endpoint, r| {
         try testing.expectEqualStrings(endpoint, r.endpoint);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/echo: Hello from Nexus", .{endpoint}), r.sync_message);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/echo-async: Hello from Nexus", .{endpoint}), r.async_message);
+        try testing.expectEqualStrings(try a.print("{s}/echo: Hello from Nexus", .{endpoint}), r.sync_message);
+        try testing.expectEqualStrings(try a.print("{s}/echo-async: Hello from Nexus", .{endpoint}), r.async_message);
     }
 
     // As stored, each operation's input and result name its endpoint and that endpoint's key:

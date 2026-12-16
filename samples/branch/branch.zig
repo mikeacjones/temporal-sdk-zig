@@ -8,7 +8,7 @@ const activity = temporal.activity;
 
 fn processBranch(ctx: *activity.Context, input: []const u8) ![]const u8 {
     ctx.logger().info("Processing branch", .{ .input = input });
-    return std.fmt.allocPrint(ctx.allocator(), "processed {s}", .{input});
+    return ctx.allocator().print("processed {s}", .{input});
 }
 
 pub const ProcessBranch = activity.Def("ProcessBranch", processBranch);
@@ -23,7 +23,7 @@ fn branch(ctx: *workflow.Context, total_branches: i64) ![]const []const u8 {
     var futures: std.ArrayList(workflow.ActivityFuture([]const u8)) = .empty;
     var i: i64 = 1;
     while (i <= total_branches) : (i += 1) {
-        const input = try std.fmt.allocPrint(a, "branch {d} of {d}", .{ i, total_branches });
+        const input = try a.print("branch {d} of {d}", .{ i, total_branches });
         try futures.append(a, ctx.executeActivity(ProcessBranch, ao, .{input}));
     }
     logger.info("Activities started", .{});

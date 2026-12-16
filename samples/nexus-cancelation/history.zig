@@ -57,7 +57,7 @@ pub fn operations(arena: std.mem.Allocator, history: History) ![]Operation {
             .nexus_operation_timed_out_event_attributes => |a| .{ a.scheduled_event_id, .timed_out },
             else => continue,
         };
-        const i = std.mem.indexOfScalar(i64, scheduled_ids.items, scheduled_id) orelse continue;
+        const i = std.mem.findScalar(i64, scheduled_ids.items, scheduled_id) orelse continue;
         const op = &list.items[i];
         if (outcome) |o| {
             if (op.outcome == .pending) op.outcome = o;

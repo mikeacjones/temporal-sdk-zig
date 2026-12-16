@@ -36,7 +36,7 @@ test "jobs sent before the cluster starts get nodes of their own, and are delete
     defer for (handles[0..sent]) |*h| h.deinit();
     for (&handles, 0..) |*h, i| {
         h.* = try env.client.updateWorkflow(safe_message_handler.AssignNodesToJobs, run.id, "", .{.{
-            .job_name = try std.fmt.allocPrint(a, "TestJobID-{d}", .{i}),
+            .job_name = try a.print("TestJobID-{d}", .{i}),
             .total_num_nodes = 2,
         }}, .{ .wait_for_stage = .accepted });
         sent += 1;
@@ -55,7 +55,7 @@ test "jobs sent before the cluster starts get nodes of their own, and are delete
 
     for (0..handles.len) |i| {
         try env.updateWorkflow(safe_message_handler.DeleteJob, a, run.id, .{.{
-            .job_name = try std.fmt.allocPrint(a, "TestJobID-{d}", .{i}),
+            .job_name = try a.print("TestJobID-{d}", .{i}),
         }}, null);
     }
     try env.signalWorkflow(safe_message_handler.ShutdownCluster, run.id, .{});

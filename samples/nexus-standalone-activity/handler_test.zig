@@ -54,7 +54,7 @@ test "a standalone activity completes the greet operation using a dev server" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const operation_id = try std.fmt.allocPrint(a, "greeting-{s}", .{try temporal.client.uuid(a, testing.io)});
+    const operation_id = try a.print("greeting-{s}", .{try temporal.client.uuid(a, testing.io)});
     const operation = try caller.startGreet(&client, a, testing.io, endpoint, operation_id, .{ .name = "Test" }, .fromSeconds(10));
     try testing.expectEqualStrings(operation_id, operation.id);
     try testing.expect(operation.run_id.len > 0);

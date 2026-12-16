@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
         };
         defer requester.deinit();
         for (0..request_count) |i| {
-            const input = try std.fmt.allocPrint(arena, "foo{d}", .{i});
+            const input = try arena.print("foo{d}", .{i});
             std.log.info("Requesting \"{s}\" be uppercased", .{input});
             if (requester.requestUppercase(arena, input)) |result| {
                 std.log.info("  Result: \"{s}\"", .{result});

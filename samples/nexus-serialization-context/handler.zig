@@ -31,7 +31,7 @@ pub fn echo(_: *nexus.Context, input: service.EchoInput) !service.EchoOutput {
 pub fn echoAsync(ctx: *nexus.Context, input: service.EchoInput) !nexus.WorkflowStart(EchoWorkflow) {
     const request_id = ctx.info().request_id;
     if (request_id.len == 0) return ctx.handlerError(.{ .type = .bad_request, .message = "the echo-async request has no request ID to derive the workflow ID from" });
-    return .{ .options = .{ .id = try std.fmt.allocPrint(ctx.allocator(), "nexus-echo-{s}", .{request_id}) }, .args = .{input} };
+    return .{ .options = .{ .id = try ctx.allocator().print("nexus-echo-{s}", .{request_id}) }, .args = .{input} };
 }
 
 pub const EchoServiceHandler = nexus.ServiceHandler(service.EchoService, .{

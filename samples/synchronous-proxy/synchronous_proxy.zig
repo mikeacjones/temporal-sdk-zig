@@ -95,7 +95,7 @@ fn registerEmail(ctx: *activity.Context, email: []const u8) !void {
 /// Fails, without retries, unless `value` is one of `allowed`.
 fn validate(ctx: *activity.Context, comptime what: []const u8, comptime failure_type: []const u8, allowed: []const []const u8, value: []const u8) !void {
     for (allowed) |a| if (std.mem.eql(u8, a, value)) return;
-    const message = try std.fmt.allocPrint(ctx.allocator(), what ++ ": {s} is not valid ({s})", .{
+    const message = try ctx.allocator().print(what ++ ": {s} is not valid ({s})", .{
         value,
         try std.mem.join(ctx.allocator(), ", ", allowed),
     });

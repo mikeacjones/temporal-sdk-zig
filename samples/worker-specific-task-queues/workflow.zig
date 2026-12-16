@@ -53,7 +53,7 @@ fn processFile(ctx: *workflow.Context, processing_failure: *?*const temporal.fai
 
     // The UUID comes from the workflow's seeded randomness, so replay builds the same path.
     const a = ctx.allocator();
-    const download_path = try std.fs.path.join(a, &.{ "/tmp", try temporal.client.uuid(a, ctx.io()) });
+    const download_path = try std.Io.Dir.path.join(a, &.{ "/tmp", try temporal.client.uuid(a, ctx.io()) });
     try ctx.executeActivity(activities.DownloadFile, ao, .{ "https://temporal.io", download_path }).get();
 
     // The file is deleted whether or not processing succeeded. If processing failed, the

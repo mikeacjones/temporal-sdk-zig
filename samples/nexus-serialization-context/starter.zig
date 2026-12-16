@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(caller.CallerWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "nexus-encryption-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("nexus-encryption-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = caller.task_queue,
     }, .{"Hello from Nexus"}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

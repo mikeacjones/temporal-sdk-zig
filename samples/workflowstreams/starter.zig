@@ -70,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn startWorkflow(client: *Client, arena: Allocator, io: Io, comptime Workflow: type, prefix: []const u8, input: Workflow.Args) ![]const u8 {
-    const workflow_id = try std.fmt.allocPrint(arena, "workflow-streams-{s}-{s}", .{ prefix, try temporal.client.uuid(arena, io) });
+    const workflow_id = try arena.print("workflow-streams-{s}-{s}", .{ prefix, try temporal.client.uuid(arena, io) });
     var run = client.executeWorkflow(Workflow, .{ .id = workflow_id, .task_queue = streams.task_queue }, input) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
         return err;

@@ -122,7 +122,7 @@ pub const Workflow = workflow.Def("Workflow", helloWorld);
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     ctx.logger().info("Activity", .{ .name = name });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    return ctx.allocator().print("Hello {s}!", .{name});
 }
 
 pub const Activity = activity.Def("Activity", greet);

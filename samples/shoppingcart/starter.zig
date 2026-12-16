@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     // The session ID is the cart's workflow ID: one cart workflow per session.
-    const session_id = try std.fmt.allocPrint(arena, "session-{s}", .{try temporal.client.uuid(arena, io)});
+    const session_id = try arena.print("session-{s}", .{try temporal.client.uuid(arena, io)});
 
     for (script) |action| {
         var handle = client.updateWithStartWorkflow(shoppingcart.CartWorkflow, .{

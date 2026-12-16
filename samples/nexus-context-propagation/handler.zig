@@ -25,7 +25,7 @@ pub const task_queue = "nexus-context-propagation-handler";
 fn helloHandlerWorkflow(ctx: *workflow.Context, input: service.HelloInput) !service.HelloOutput {
     var name = input.name;
     if (ctx.propagated().get(context.propagate_key)) |values| {
-        name = try std.fmt.allocPrint(ctx.allocator(), "{s}, {s}: {s}", .{ name, values.key, values.value });
+        name = try ctx.allocator().print("{s}, {s}: {s}", .{ name, values.key, values.value });
     }
     const greeting = switch (input.language) {
         .en => "Hello",
@@ -34,7 +34,7 @@ fn helloHandlerWorkflow(ctx: *workflow.Context, input: service.HelloInput) !serv
         .es => "¡Hola!",
         .tr => "Merhaba",
     };
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "{s} {s} 👋", .{ greeting, name }) };
+    return .{ .message = try ctx.allocator().print("{s} {s} 👋", .{ greeting, name }) };
 }
 
 pub const HelloHandlerWorkflow = workflow.Def("HelloHandlerWorkflow", helloHandlerWorkflow);

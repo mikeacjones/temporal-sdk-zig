@@ -67,8 +67,8 @@ pub const ExpenseSystem = struct {
     /// Broadcast whenever a callback is registered.
     callback_registered: Io.Condition = .init,
     /// Keys, owners and token values are owned by `gpa`.
-    expenses: std.StringArrayHashMapUnmanaged(Expense) = .empty,
-    tokens: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    expenses: std.array_hash_map.String(Expense) = .empty,
+    tokens: std.array_hash_map.String([]u8) = .empty,
 
     pub fn init(gpa: Allocator, io: Io, client: *temporal.client.Client) ExpenseSystem {
         return .{ .gpa = gpa, .io = io, .client = client };

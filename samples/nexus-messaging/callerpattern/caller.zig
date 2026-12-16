@@ -24,14 +24,14 @@ fn callerWorkflow(ctx: *workflow.Context, user_id: []const u8) ![]const []const 
         .include_unsupported = false,
         .user_id = user_id,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguages returned {d} languages", .{languages.languages.len}));
+    try entries.append(a, try a.print("getLanguages returned {d} languages", .{languages.languages.len}));
 
     // 2. Set the language to Arabic, which the workflow fetches a greeting for.
     const previous = try ctx.executeNexusOperation(Service, service.SetLanguage, options, .{
         .language = .arabic,
         .user_id = user_id,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "setLanguage(Arabic) returned previous language: {s}", .{previous.name()}));
+    try entries.append(a, try a.print("setLanguage(Arabic) returned previous language: {s}", .{previous.name()}));
 
     // 3. The current language, which must now be Arabic.
     const current = try ctx.executeNexusOperation(Service, service.GetLanguage, options, .{ .user_id = user_id }).get();
@@ -39,7 +39,7 @@ fn callerWorkflow(ctx: *workflow.Context, user_id: []const u8) ![]const []const 
         ctx.logger().err("Expected Arabic", .{ .got = current.name() });
         return error.UnexpectedLanguage;
     }
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguage returned: {s} (confirmed Arabic)", .{current.name()}));
+    try entries.append(a, try a.print("getLanguage returned: {s} (confirmed Arabic)", .{current.name()}));
 
     // 4. Approve the workflow, so it completes.
     _ = try ctx.executeNexusOperation(Service, service.Approve, options, .{

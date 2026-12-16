@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(greetingslocal.GreetingSample, .{
-        .id = try std.fmt.allocPrint(arena, "greetings_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("greetings_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "greetings-local",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

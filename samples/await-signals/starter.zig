@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(await_signals.AwaitSignalsWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "await_signals_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("await_signals_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "await_signals",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

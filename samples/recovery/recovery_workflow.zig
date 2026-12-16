@@ -65,11 +65,11 @@ pub const Activities = struct {
         const arena = ctx.allocator();
         const key = try client_mod.uuid(arena, ctx.io());
 
-        if (std.mem.indexOfScalar(u8, workflow_type, '\'') != null) return ctx.fail(.{
-            .message = try std.fmt.allocPrint(arena, "workflow type \"{s}\" can't contain a quote", .{workflow_type}),
+        if (std.mem.findScalar(u8, workflow_type, '\'') != null) return ctx.fail(.{
+            .message = try arena.print("workflow type \"{s}\" can't contain a quote", .{workflow_type}),
             .non_retryable = true,
         });
-        const query = try std.fmt.allocPrint(arena, "WorkflowType = '{s}' AND ExecutionStatus = 'Running'", .{workflow_type});
+        const query = try arena.print("WorkflowType = '{s}' AND ExecutionStatus = 'Running'", .{workflow_type});
         var it = try client.listWorkflows(query, .{ .page_size = 10 });
         defer it.deinit();
 
@@ -104,11 +104,11 @@ pub const Activities = struct {
         const arena = ctx.allocator();
 
         const executions = try a.cache.get(arena, key) orelse return ctx.fail(.{
-            .message = try std.fmt.allocPrint(arena, "no executions cached under key {s} on worker {s}; list them again", .{ key, a.host_id }),
+            .message = try arena.print("no executions cached under key {s} on worker {s}; list them again", .{ key, a.host_id }),
             .non_retryable = true,
         });
         if (start_index < 0 or batch_size < 0) return ctx.fail(.{
-            .message = try std.fmt.allocPrint(arena, "start index {d} and batch size {d} must not be negative", .{ start_index, batch_size }),
+            .message = try arena.print("start index {d} and batch size {d} must not be negative", .{ start_index, batch_size }),
             .non_retryable = true,
         });
 
@@ -285,7 +285,7 @@ fn recoverSingleExecution(ctx: *activity.Context, workflow_id: []const u8, progr
     if (current.replacement_run_id.len == 0) {
         var new_run = client.executeWorkflow(trip_workflow.TripWorkflow, source.options, .{source.state}) catch |err| switch (err) {
             error.WorkflowExecutionAlreadyStarted => return ctx.fail(.{
-                .message = try std.fmt.allocPrint(arena, "workflow {s} is already running again after its run {s} was recovered; recovery can't tell whether that run is the replacement it started, so it leaves it alone", .{ workflow_id, current.source_run_id }),
+                .message = try arena.print("workflow {s} is already running again after its run {s} was recovered; recovery can't tell whether that run is the replacement it started, so it leaves it alone", .{ workflow_id, current.source_run_id }),
                 .non_retryable = true,
             }),
             else => |e| return e,
@@ -344,7 +344,7 @@ fn replacementSuccessor(ctx: *activity.Context, workflow_id: []const u8, current
             return try arena.dupe(u8, continued.new_execution_run_id);
         },
         else => return ctx.fail(.{
-            .message = try std.fmt.allocPrint(arena, "replacement run {s} of workflow {s} closed before it got {d} of the {d} trips of run {s}", .{ current.replacement_run_id, workflow_id, trips - current.signaled, trips, current.source_run_id }),
+            .message = try arena.print("replacement run {s} of workflow {s} closed before it got {d} of the {d} trips of run {s}", .{ current.replacement_run_id, workflow_id, trips - current.signaled, trips, current.source_run_id }),
             .non_retryable = true,
         }),
     }

@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(caller.HelloCallerWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "nexus_cancelation_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("nexus_cancelation_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = caller.task_queue,
     }, .{ "Nexus", timing }) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
@@ -114,7 +114,7 @@ fn showCanceled(gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, ha
 
 const language_names = blk: {
     var names: []const u8 = "";
-    for (std.meta.fieldNames(service.Language), 0..) |name, i| names = names ++ (if (i > 0) ", " else "") ++ name;
+    for (@typeInfo(service.Language).@"enum".field_names, 0..) |name, i| names = names ++ (if (i > 0) ", " else "") ++ name;
     break :blk names;
 };
 
@@ -132,7 +132,7 @@ fn parseArgs(argv: std.process.Args, bad_arg: *[]const u8) !caller.Timing {
             var entries = std.mem.splitScalar(u8, args.next() orelse return error.MissingValue, ',');
             while (entries.next()) |entry| {
                 bad_arg.* = entry;
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.ExpectedLanguageEqualsMilliseconds;
+                const eq = std.mem.findScalar(u8, entry, '=') orelse return error.ExpectedLanguageEqualsMilliseconds;
                 const language = std.meta.stringToEnum(service.Language, entry[0..eq]) orelse return error.UnknownLanguage;
                 const ms = try std.fmt.parseInt(u32, entry[eq + 1 ..], 10);
                 switch (language) {

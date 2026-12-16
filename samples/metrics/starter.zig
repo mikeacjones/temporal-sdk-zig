@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    const url = try std.fmt.allocPrint(arena, "http://{s}/metrics", .{metrics_address});
+    const url = try arena.print("http://{s}/metrics", .{metrics_address});
     var http: std.http.Client = .{ .allocator = gpa, .io = io };
     defer http.deinit();
     var body: std.Io.Writer.Allocating = .init(arena);

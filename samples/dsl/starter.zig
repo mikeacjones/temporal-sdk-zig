@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(dsl.SimpleDslWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "dsl_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("dsl_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "dsl",
     }, .{definition}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

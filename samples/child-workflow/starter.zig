@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
 
     // This workflow ID can be a business identifier supplied by the caller.
     var run = client.executeWorkflow(child_workflow.SampleParentWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "parent-workflow_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("parent-workflow_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "child-workflow",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

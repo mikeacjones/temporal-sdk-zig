@@ -137,7 +137,7 @@ fn greetingWorkflow(ctx: *workflow.Context) ![]const u8 {
         ctx.logger().err("No greeting for the language", .{ .language = g.language.name() });
         return error.NoGreetingForLanguage;
     };
-    return std.fmt.allocPrint(ctx.allocator(), "{s} (approved by {s})", .{ greeting, g.approved_by.? });
+    return ctx.allocator().print("{s} (approved by {s})", .{ greeting, g.approved_by.? });
 }
 
 pub const GreetingWorkflow = workflow.Def("GreetingWorkflow", greetingWorkflow);

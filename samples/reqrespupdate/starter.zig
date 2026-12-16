@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("Started workflow WorkflowID={s} RunID={s}", .{ run.id, run.run_id });
 
     for (0..5) |i| {
-        const input = try std.fmt.allocPrint(arena, "foo{d}", .{i});
+        const input = try arena.print("foo{d}", .{i});
         std.log.info("Requesting \"{s}\" be uppercased", .{input});
         requestUppercase(&client, arena, workflow_id, input) catch |err| switch (err) {
             // Give the workflow an idle moment to continue as new before the next request.

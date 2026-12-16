@@ -13,7 +13,7 @@ pub const task_queue = "nexus-standalone-activity-handler";
 
 fn createGreeting(ctx: *activity.Context, input: service.GreetingInput) !service.GreetingOutput {
     ctx.logger().info("CreateGreeting", .{ .name = input.name });
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{input.name}) };
+    return .{ .message = try ctx.allocator().print("Hello, {s}!", .{input.name}) };
 }
 
 /// Runs as a standalone activity: no workflow stands behind it.
