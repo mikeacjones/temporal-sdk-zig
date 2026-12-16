@@ -28,6 +28,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Worker deployments](#worker-deployments)
     - [Workflow reset and execution options](#workflow-reset-and-execution-options)
     - [Namespaces and raw service access](#namespaces-and-raw-service-access)
+    - [Cloud Operations API](#cloud-operations-api)
   - [Workflows](#workflows)
     - [Definition](#definition)
     - [Determinism](#determinism)
@@ -813,7 +814,45 @@ Notes:
 - A request with a protobuf `string` field, at any depth, that isn't valid UTF-8 isn't sent: the call returns `error.InvalidArgument`, and the failure or warning names the field by its proto path (such as `execution.workflow_id`) and says no call was made. The client's typed calls check their requests the same way and fail as for a server's INVALID_ARGUMENT.
 - The last argument, a `?*?client.RpcFailure`, receives the status of a failed call: `code` (a `client.RpcCode`, null for `error.RpcFailed`), `message`, and the serialized `details`, allocated from the call's arena. `detail(T, arena)` returns the first detail that is a `T`, a generated message type such as those in `temporal.proto.temporal.api.errordetails.v1`, or null. It stays null after a success. With a failure to fill, nothing is logged; without one, a failure other than `error.NotFound` and `error.AlreadyExists` is logged as a warning.
 - A call makes one attempt, within `Options.rpc_timeout` (sdk-core's default without one), long-polls included. A view from `withRpcOptions` gives it its own `timeout`, `retry = true` for retries with the connection's retry policy, and `metadata` and `binary_metadata`.
-- The cloud service is Temporal Cloud's operations API, reached with a client connected to its address with an API key: `.host_port = "saas-api.tmprl.cloud:443"`, `.api_key = api_key`, `.tls = .{}`. A server without it, such as the dev server, answers a cloud call with `error.Unimplemented`.
+- The cloud service is Temporal Cloud's operations API; use `client.CloudOperationsClient` ([Cloud Operations API](#cloud-operations-api)) for its default address, TLS, and `temporal-cloud-api-version` header, or connect a `Client` to `saas-api.tmprl.cloud:443` with TLS and an API key. A server without it, such as the dev server, answers a cloud call with `error.Unimplemented`.
+
+#### Cloud Operations API
+
+Experimental: `client.CloudOperationsClient` is a dedicated client for Temporal Cloud's Operations API (`temporal.api.cloud.cloudservice.v1.CloudService`). It defaults to `saas-api.tmprl.cloud:443` with TLS enabled and sends the `temporal-cloud-api-version` header (`v0.17.0` by default) on every call.
+
+<!-- example: client-cloud-operations -->
+```zig
+// Connects to saas-api.tmprl.cloud:443 with TLS enabled and sends the
+// temporal-cloud-api-version header (default "v0.17.0") on every call.
+var cloud = try temporal.client.CloudOperationsClient.connect(gpa, io, .{
+    .api_key = api_key,
+});
+defer cloud.close();
+
+// Typed calls to temporal.api.cloud.cloudservice.v1.CloudService.
+const list = try cloud.call("GetNamespaces", arena, .{ .page_size = 50 }, null);
+for (list.namespaces.items) |ns| {
+    std.log.info("cloud namespace: {s}", .{ns.namespace});
+}
+
+// Per-call deadline, retries, and metadata come from a borrowed view.
+var quick = try cloud.withRpcOptions(.{ .timeout = .fromSeconds(5), .retry = true });
+var failure: ?temporal.client.RpcFailure = null;
+_ = quick.call("GetNamespace", arena, .{ .namespace = "orders.a1b2c" }, &failure) catch |err| switch (err) {
+    error.NotFound => std.log.info("missing namespace: {s}", .{failure.?.message}),
+    else => return err,
+};
+
+// Rotate the API key or extra headers without dropping temporal-cloud-api-version.
+try cloud.updateApiKey(rotated_key);
+try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops-tool" }});
+```
+Notes:
+- `CloudOperationsClient.Options` defaults `host_port` to `"saas-api.tmprl.cloud:443"`, `tls` to `.{}` (system root certificates), and `version` to `"v0.17.0"`. Set `tls = null` for plaintext endpoints such as a local test server, and set `version = ""` to omit the `temporal-cloud-api-version` header. An explicit `temporal-cloud-api-version` entry in `Options.headers` (in any case) overrides `Options.version`.
+- `CloudOperationsClient.init` creates a lazy client that connects on first use (`ensureConnected` connects explicitly). Both `connect` and `init` validate `version`, `api_key`, `headers`, and transport options and return `error.InvalidOptions`, logged, on bad values.
+- `CloudOperationsClient.call` accepts only methods of `temporal.api.cloud.cloudservice.v1.CloudService` with their generated request and response types (`client.ServiceRequest(.cloud, method)` and `client.ServiceResponse(.cloud, method)`). It shares `Client.callService(.cloud, ...)` semantics: UTF-8 validation on request string fields before connecting or sending (`error.InvalidArgument` with the proto field path in `RpcFailure`), gRPC status mapping to `client.CallServiceError`, and `client.RpcFailure` reporting.
+- `CloudOperationsClient.withRpcOptions` returns a borrowed view (`close` is a no-op) that overrides per-call `timeout`, `retry`, `metadata`, and `binary_metadata` while preserving `temporal-cloud-api-version` unless `RpcOptions.metadata` overrides it.
+- `CloudOperationsClient.updateApiKey` and `CloudOperationsClient.updateHeaders` update credentials and gRPC headers on connected and unconnected clients alike. `updateHeaders` preserves the client's initial `temporal-cloud-api-version` (from `Options.headers` if set there, otherwise `Options.version`) unless `headers` specifies it explicitly or that effective initial version is empty; invalid arguments return `error.InvalidOptions` without changing existing state.
 
 ### Workflows
 #### Definition

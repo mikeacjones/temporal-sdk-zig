@@ -39,3 +39,18 @@ fi
 echo "deps/Cargo.toml and deps/rust-toolchain.toml match sdk-core"
 
 "$root/scripts/list-protos.sh" --check
+
+# CloudOperationsClient.default_version must match the bundled Cloud Operations API proto version.
+want_cloud_version="$(tr -d '[:space:]' < "$root/deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION")"
+have_cloud_version="$(awk '
+  /^pub const CloudOperationsClient = struct [{]$/ { in_client = 1; next }
+  in_client && /^[}];$/ { in_client = 0; next }
+  in_client && /^    pub const default_version: \[\]const u8 = "[^"]*";$/ {
+    sub(/^[^"]*"/, ""); sub(/";$/, ""); print
+  }
+' "$root/src/client.zig")"
+if [ -z "$want_cloud_version" ] || [ "$have_cloud_version" != "$want_cloud_version" ]; then
+  echo "CloudOperationsClient.default_version in src/client.zig is '$have_cloud_version', but deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION is '$want_cloud_version'. Update default_version (and its docs/examples/tests) to match." >&2
+  exit 1
+fi
+echo "CloudOperationsClient.default_version matches api_cloud_upstream/VERSION ($want_cloud_version)"

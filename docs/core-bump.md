@@ -40,6 +40,8 @@ We pin release tags only, never a branch. The .NET SDK uses the same C bridge, s
 
    `list-protos.sh` refreshes `deps/protos.zig`, the list of .proto files to compile. `gen-proto` rewrites `src/proto/` and the `src/proto.zig` index. Review the diff: renamed or removed fields break SDK code that uses them, and the compiler will point at each one.
 
+   `scripts/check-core-version.sh` also checks `CloudOperationsClient.default_version` in `src/client.zig` against `deps/sdk-core/crates/protos/protos/api_cloud_upstream/VERSION`. If `VERSION` moved, update `CloudOperationsClient.default_version` along with its doc comments, `README.md`, `examples/readme/`, and test references, and add an `**Experimental**:` changelog entry per [docs/releasing.md](releasing.md#deprecated-and-experimental-declarations).
+
 4. Update `src/bridge/` for every header change from step 1. Then refresh the struct layout snapshot, which `zig build test` checks against the header:
 
    ```sh
