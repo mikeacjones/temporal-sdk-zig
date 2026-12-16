@@ -17,8 +17,8 @@ const Allocator = std.mem.Allocator;
 /// The keys of `map`, sorted ascending, in a slice allocated from `arena`.
 ///
 /// `map` is a map or a single-item pointer to one: `std.HashMap`, `std.AutoHashMap`,
-/// `std.StringHashMap`, their `Unmanaged` forms, `std.ArrayHashMapUnmanaged`,
-/// `std.AutoArrayHashMapUnmanaged` or `std.StringArrayHashMapUnmanaged`. Integers sort
+/// `std.StringHashMap`, their `Unmanaged` forms, `std.array_hash_map.Custom`,
+/// `std.array_hash_map.Auto` or `std.array_hash_map.String`. Integers sort
 /// numerically, enums by their integer value, and `[]const u8` keys bytewise. Any other key
 /// type is a compile error. The slice is one allocation of `map.count()` keys; nothing is
 /// left allocated when it fails. String keys still point into the memory the map's keys

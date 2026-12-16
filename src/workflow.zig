@@ -46,7 +46,7 @@
 //! hashing and on earlier inserts and removals, and can differ on replay. Loop over
 //! `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries(...)` instead,
 //! which sort by key (integers, enums, or `[]const u8`). The array hash maps
-//! (`std.AutoArrayHashMapUnmanaged` and the others) keep insertion order, so iterating one
+//! (`std.array_hash_map.Auto` and the others) keep insertion order, so iterating one
 //! is deterministic when its inserts and removals are.
 //!
 //! Memory from `ctx.allocator()` lives as long as the workflow run stays cached on the

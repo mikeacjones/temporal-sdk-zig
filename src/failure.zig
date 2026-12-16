@@ -345,19 +345,10 @@ fn validUtf8(arena: Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     var i: usize = 0;
     while (i < s.len) {
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (len > 0 and i + len <= s.len) {
-            const valid = switch (len) {
-                1 => true,
-                2 => if (std.unicode.utf8Decode2(s[i..][0..2].*)) |_| true else |_| false,
-                3 => if (std.unicode.utf8Decode3(s[i..][0..3].*)) |_| true else |_| false,
-                4 => if (std.unicode.utf8Decode4(s[i..][0..4].*)) |_| true else |_| false,
-                else => unreachable,
-            };
-            if (valid) {
-                try out.appendSlice(arena, s[i..][0..len]);
-                i += len;
-                continue;
-            }
+        if (len > 0 and i + len <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..len])) {
+            try out.appendSlice(arena, s[i..][0..len]);
+            i += len;
+            continue;
         }
         try out.appendSlice(arena, "\u{fffd}");
         i += 1;
