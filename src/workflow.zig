@@ -894,7 +894,7 @@ pub const EventGroupScope = struct {
     /// Experimental: may change or be removed without notice.
     instance: ?*Instance = null,
     /// Experimental: may change or be removed without notice.
-    fiber: ?*anyopaque = null,
+    fiber_id: u32 = 0,
     /// Experimental: may change or be removed without notice.
     scope_id: u64 = 0,
     /// Experimental: may change or be removed without notice.
@@ -906,15 +906,16 @@ pub const EventGroupScope = struct {
     /// Calling `exit` from another coroutine logs a warning and leaves both coroutines'
     /// scopes unchanged. Calling `exit` on an active scope in a query handler or update
     /// validator leaves the scope active and fails the query or rejects the update
-    /// (`ReadOnlyViolation`), while calling `exit` on a default-initialized or already-exited
-    /// scope does nothing.
+    /// (`ReadOnlyViolation`); calling `exit` on an active scope inside a `sideEffect` or
+    /// `mutableSideEffect` callback logs a warning and leaves the scope active; calling `exit`
+    /// on a default-initialized or already-exited scope does nothing.
     pub fn exit(s: *EventGroupScope) void {
         if (s.exited) return;
         const inst = s.instance orelse {
             s.exited = true;
             return;
         };
-        if (inst.exitEventGroupScope(s.fiber, s.scope_id)) s.exited = true;
+        if (inst.exitEventGroupScope(s.fiber_id, s.scope_id)) s.exited = true;
     }
 };
 

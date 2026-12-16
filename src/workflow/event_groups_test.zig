@@ -1280,7 +1280,7 @@ const ExitReadOnlyChecks = struct {
         }
 
         fn validateBuffered(s: *State) void {
-            // Runs inline on the registering workflow fiber where cur == active_scope.fiber.
+            // Runs inline on the registering workflow fiber where cur.id == active_scope.fiber_id.
             s.active_scope.exit();
         }
 
@@ -1567,4 +1567,149 @@ test "event group scope: WorkflowReplayer replays pre-existing signal and update
         try changed.registerWorkflow(ReplayFixtures.HandleUpdatesChanged);
         try testing.expectError(error.Nondeterminism, changed.replayHistoryJson(replay_update_history));
     }
+}
+
+// ---------------------------------------------------------------- cross-coroutine exit with stack reuse
+
+const StaleGuardExit = struct {
+    const Begin = workflow.SignalDef("begin", fn () void);
+    const Hold = workflow.SignalDef("hold", fn () void);
+    const End = workflow.SignalDef("end", fn () void);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        guard: workflow.EventGroupScope = .{},
+
+        fn onBegin(s: *State) anyerror!void {
+            s.guard = try s.ctx.enterEventGroup(.{ .id = "span", .label = "Span" });
+        }
+
+        fn onHold(s: *State) anyerror!void {
+            try s.ctx.io().sleep(.fromSeconds(600), .awake);
+        }
+
+        fn onEnd(s: *State) anyerror!void {
+            var own = try s.ctx.enterEventGroup(.{ .id = "end-own", .label = "End Own" });
+            defer own.exit();
+            s.guard.exit();
+            _ = s.ctx.executeActivityByName(void, "AfterStaleExit", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+        }
+    };
+
+    var last_state: ?*State = null;
+
+    fn run(ctx: *workflow.Context) anyerror!void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        last_state = s;
+        try ctx.setSignalHandler(Begin, s, State.onBegin);
+        try ctx.setSignalHandler(Hold, s, State.onHold);
+        try ctx.setSignalHandler(End, s, State.onEnd);
+        try ctx.io().sleep(.fromSeconds(600), .awake);
+    }
+};
+const StaleGuardExitWf = workflow.Def("StaleGuardExit", StaleGuardExit.run);
+
+test "event group scope: exit from another handler coroutine warns even when the entering coroutine's stack is reused" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // `with_hold = true`: a blocked `hold` handler takes the stack released by `begin`.
+    // `with_hold = false`: `end` immediately reuses `begin`'s pooled stack at the same Fiber address.
+    // In both cases `end` is a different coroutine (distinct Fiber.id) and must warn, leave
+    // `guard.exited == false`, and preserve its own implicit + explicit scopes.
+    inline for (.{ true, false }) |with_hold| {
+        var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
+        defer recorder.arena.deinit();
+
+        const inst = try create(testing.allocator, StaleGuardExitWf.registered, .{ .logger = recorder.sink() });
+        defer inst.destroy();
+
+        _ = try inst.activate(&try initActivation(a, "StaleGuardExit", .{}), a);
+        _ = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "begin", .originating_event_id = 5 } }), a);
+        if (with_hold) _ = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "hold", .originating_event_id = 7 } }), a);
+        const end_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .signal_workflow = .{ .signal_name = "end", .originating_event_id = 9 } }), a));
+
+        const s = StaleGuardExit.last_state.?;
+        try testing.expectEqual(@as(usize, 1), recorder.count);
+        try testing.expect(std.mem.find(u8, recorder.last_message, "EventGroupScope.exit: called from another coroutine") != null);
+        try testing.expect(!s.guard.exited);
+
+        var saw_activity = false;
+        for (end_cmds) |cmd| {
+            const v = cmd.variant orelse continue;
+            if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterStaleExit")) {
+                saw_activity = true;
+                try expectMarkers(a, cmd.event_group_markers.items, &.{
+                    .{ .inbound_event = 9 },
+                    .{ .label = .{ .id = "end-own", .label = "End Own" } },
+                });
+            }
+        }
+        try testing.expect(saw_activity);
+    }
+}
+
+// ---------------------------------------------------------------- exit inside sideEffect callback
+
+const ExitInSideEffect = struct {
+    fn compute(scope: *workflow.EventGroupScope) u64 {
+        scope.exit();
+        return 7;
+    }
+
+    fn run(ctx: *workflow.Context) anyerror!void {
+        var scope = try ctx.enterEventGroup(.{ .id = "se-scope", .label = "SE Scope" });
+        defer scope.exit();
+        const v = try ctx.sideEffect(u64, &scope, compute);
+        try testing.expectEqual(@as(u64, 7), v);
+        try testing.expect(!scope.exited);
+        _ = ctx.executeActivityByName(void, "AfterSideEffectExit", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+    }
+};
+const ExitInSideEffectWf = workflow.Def("ExitInSideEffect", ExitInSideEffect.run);
+
+test "event group scope: exit on active scope inside sideEffect callback warns and leaves scope active" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
+    defer recorder.arena.deinit();
+
+    const inst = try create(testing.allocator, ExitInSideEffectWf.registered, .{ .logger = recorder.sink() });
+    defer inst.destroy();
+
+    const c1 = commandsOf(try inst.activate(&try initActivation(a, "ExitInSideEffect", .{}), a));
+    try testing.expectEqual(@as(usize, 1), recorder.count);
+    try testing.expect(std.mem.find(u8, recorder.last_message, "EventGroupScope.exit: called inside a sideEffect") != null);
+
+    var se_seq: ?u32 = null;
+    for (c1) |cmd| {
+        const v = cmd.variant orelse continue;
+        if (v == .schedule_local_activity) {
+            se_seq = v.schedule_local_activity.seq;
+            try expectMarkers(a, cmd.event_group_markers.items, &.{
+                .{ .label = .{ .id = "se-scope", .label = "SE Scope" } },
+            });
+        }
+    }
+    try testing.expect(se_seq != null);
+
+    const c2 = commandsOf(try inst.activate(&try oneJob(a, .{ .resolve_activity = .{
+        .seq = se_seq.?,
+        .result = .{ .status = .{ .completed = .{ .result = try converter.toPayload(a, @as(u64, 7)) } } },
+    } }), a));
+    var saw_after = false;
+    for (c2) |cmd| {
+        const v = cmd.variant orelse continue;
+        if (v == .schedule_activity and std.mem.eql(u8, v.schedule_activity.activity_type, "AfterSideEffectExit")) {
+            saw_after = true;
+            try expectMarkers(a, cmd.event_group_markers.items, &.{
+                .{ .label = .{ .id = "se-scope", .label = "SE Scope" } },
+            });
+        }
+    }
+    try testing.expect(saw_after);
 }

@@ -1642,22 +1642,27 @@ pub fn enterEventGroups(inst: *Instance, groups: []const workflow.EventGroup) wo
     inst.wio.setCurrentEventGroups(node);
     return .{
         .instance = inst,
-        .fiber = fiber,
+        .fiber_id = fiber.id,
         .scope_id = scope_id,
         .exited = false,
     };
 }
 
-/// Removes `scope_id` from `fiber`'s event-group scope stack. Returns true when exited (or
-/// already absent), and false when called from another coroutine or on out-of-memory.
-pub fn exitEventGroupScope(inst: *Instance, fiber: ?*anyopaque, scope_id: u64) bool {
+/// Removes `scope_id` from `fiber_id`'s event-group scope stack. Returns true when exited (or
+/// already absent), and false when called from another coroutine, from a read-only or
+/// side-effect callback, or on out-of-memory.
+pub fn exitEventGroupScope(inst: *Instance, fiber_id: u32, scope_id: u64) bool {
     if (scope_id == 0) return true;
     if (inst.wio.refuse("EventGroupScope.exit")) return false;
     const cur = inst.wio.scheduler.currentFiber();
-    if (cur == null or @as(?*anyopaque, cur) != fiber) {
+    if (cur == null or cur.?.id != fiber_id) {
         inst.logger.warn("EventGroupScope.exit: called from another coroutine; scope left active", .{});
         return false;
     }
+    if (inst.side_effect) |m| if (m.fiber == cur) {
+        inst.logger.warn("EventGroupScope.exit: called inside a sideEffect or mutableSideEffect callback; scope left active", .{});
+        return false;
+    };
     const head = inst.currentEventGroupNode() orelse return true;
     if (head.scope_id == scope_id) {
         inst.wio.setCurrentEventGroups(head.parent);
