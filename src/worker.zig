@@ -2307,7 +2307,7 @@ pub const WorkflowRunner = struct {
 
     fn decodeActivationPayloads(r: *WorkflowRunner, act: *act_pb.WorkflowActivation, inst: *const Instance, start: ?StartJob, a: Allocator, io: Io) converter.StoredPayloadsError!void {
         if (r.pipeline().isEmpty()) return;
-        const s = start orelse return codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.pipeline(), a, io, &runCodecContext(r.namespace, inst), .decode);
+        const s = start orelse return common.codeWithOwnContexts(act_pb.WorkflowActivation, act, &act.jobs, jobCodecContext, noHeaderCodecFields, inst, r.pipeline(), a, io, &runCodecContext(r.namespace, inst), .decode);
         const init = &act.jobs.items[s.index].variant.?.initialize_workflow;
         // The run's info is set by the activation itself, so its identity comes from the job.
         const context: converter.Context = .{ .values = &inst.propagated, .namespace = r.namespace, .workflow_id = init.workflow_id, .workflow_type = init.workflow_type };
@@ -2331,7 +2331,7 @@ pub const WorkflowRunner = struct {
             .failed => null,
         } else null;
         const list = commands orelse return payload_pass.encodeMessage(done_pb.WorkflowActivationCompletion, completion, r.pipeline(), a, io, &run_context, &.{});
-        return codeWithOwnContexts(done_pb.WorkflowActivationCompletion, completion, list, commandCodecContext, Instance.commandHeaderCodecFields, inst, r.pipeline(), a, io, &run_context, .encode);
+        return common.codeWithOwnContexts(done_pb.WorkflowActivationCompletion, completion, list, commandCodecContext, Instance.commandHeaderCodecFields, inst, r.pipeline(), a, io, &run_context, .encode);
     }
 
     /// The runner's codecs and external storage. Points into `r`.
@@ -2928,52 +2928,6 @@ pub const WorkflowRunner = struct {
         r.logger.log(level, message, fields[0..n]);
     }
 };
-
-/// Codes `msg` (`.encode` or `.decode`) with `run_context`, except the items of `list`, a list
-/// inside `msg`, that `contextOf` gives a context of their own or, when encoding, that
-/// `headerFieldsOf` names header fields to encode for: each of those is coded alone, with its
-/// context (or `run_context`) and those names. An encoding pass leaves every other header field
-/// as it is; a decoding pass decodes them all. `list` is replaced by a copy first, so the
-/// caller's items are left as they were.
-fn codeWithOwnContexts(
-    comptime Msg: type,
-    msg: *Msg,
-    list: anytype,
-    comptime contextOf: anytype,
-    comptime headerFieldsOf: anytype,
-    inst: *const Instance,
-    pipeline: payload_pass.Pipeline,
-    a: Allocator,
-    io: Io,
-    run_context: *const converter.Context,
-    comptime direction: enum { encode, decode },
-) converter.StoredPayloadsError!void {
-    const Code = struct {
-        fn code(comptime T: type, m: *T, cs: payload_pass.Pipeline, arena: Allocator, i: Io, context: *const converter.Context, header_fields: []const []const u8) converter.StoredPayloadsError!void {
-            return switch (direction) {
-                .encode => payload_pass.encodeMessage(T, m, cs, arena, i, context, header_fields),
-                .decode => payload_pass.decodeMessage(T, m, cs, arena, i, context),
-            };
-        }
-    };
-    const Item = @typeInfo(@TypeOf(list.items)).pointer.child;
-    const items = try a.dupe(Item, list.items);
-    list.* = .fromOwnedSlice(items);
-    var own: std.ArrayList(struct { index: usize, item: Item }) = .empty;
-    for (items, 0..) |*item, i| {
-        const own_context = contextOf(inst, item);
-        const header_fields: []const []const u8 = if (direction == .encode) headerFieldsOf(inst, item) else &.{};
-        if (own_context == null and header_fields.len == 0) continue;
-        var copy = item.*;
-        try Code.code(Item, &copy, pipeline, a, io, own_context orelse run_context, header_fields);
-        try own.append(a, .{ .index = i, .item = copy });
-        item.* = .{};
-    }
-    try Code.code(Msg, msg, pipeline, a, io, run_context, &.{});
-    // Coding copied the list, keeping its length and order; the items coded alone go back
-    // into the copy.
-    for (own.items) |o| list.items[o.index] = o.item;
-}
 
 /// Activation jobs have no header fields to encode.
 fn noHeaderCodecFields(_: *const Instance, _: *const act_pb.WorkflowActivationJob) []const []const u8 {
