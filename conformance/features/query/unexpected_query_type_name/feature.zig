@@ -41,7 +41,7 @@ fn execute(ctx: *harness.Context) !void {
     if (ctx.client.queryWorkflowByNameWithOptions("nonexistent", ctx.arena, run.id, run.run_id, .{}, .{ .failure_message = &message })) |_| {
         return ctx.fail("query \"nonexistent\" succeeded; expected error.QueryFailed", .{});
     } else |err| try ctx.expect(err == error.QueryFailed, "query \"nonexistent\" returned error.{s}; expected error.QueryFailed", .{@errorName(err)});
-    try ctx.expect(std.mem.indexOf(u8, message, "nonexistent") != null, "query \"nonexistent\" failed with message \"{s}\"; expected it to name the query type", .{message});
+    try ctx.expect(std.mem.find(u8, message, "nonexistent") != null, "query \"nonexistent\" failed with message \"{s}\"; expected it to name the query type", .{message});
 
     try ctx.client.signalWorkflow(Finish, run.id, run.run_id, .{});
     try run.get(ctx.arena);

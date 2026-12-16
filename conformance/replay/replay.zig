@@ -28,32 +28,32 @@ fn check(gpa: Allocator, io: std.Io, arena: Allocator, input: Input, problems: *
     for (input.features, paths) |entry, *path| path.* = entry.path;
 
     // 1. The exclusion list. A malformed entry that names a written feature still exempts it.
-    var excluded: std.StringArrayHashMapUnmanaged(Exclusion) = .empty;
+    var excluded: std.array_hash_map.String(Exclusion) = .empty;
     for (input.exclusions) |exclusion| {
         if (findFeature(input.features, exclusion.feature) == null) {
-            try problems.append(arena, try std.fmt.allocPrint(arena, exclusions_path ++ ": {s} is not a written feature", .{exclusion.feature}));
+            try problems.append(arena, try arena.print(exclusions_path ++ ": {s} is not a written feature", .{exclusion.feature}));
             continue;
         }
         const slot = try excluded.getOrPut(arena, exclusion.feature);
         if (slot.found_existing) {
-            try problems.append(arena, try std.fmt.allocPrint(arena, exclusions_path ++ ": {s} is listed twice", .{exclusion.feature}));
+            try problems.append(arena, try arena.print(exclusions_path ++ ": {s} is listed twice", .{exclusion.feature}));
             continue;
         }
         slot.value_ptr.* = exclusion;
         if (isBlank(exclusion.bead) or isBlank(exclusion.reason))
-            try problems.append(arena, try std.fmt.allocPrint(arena, exclusions_path ++ ": {s} has an empty bead or reason", .{exclusion.feature}));
+            try problems.append(arena, try arena.print(exclusions_path ++ ": {s} has an empty bead or reason", .{exclusion.feature}));
     }
 
     // 2. The store itself, excluded features included.
     const directories = try harness.stored.load(arena, input.files, problems);
 
     // 3. Every file belongs to a written feature; note which features have the current version.
-    var current: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var current: std.array_hash_map.String(void) = .empty;
     for (input.files) |file| {
         // A file outside any directory is already a problem from `load`.
-        const slash = std.mem.lastIndexOfScalar(u8, file.path, '/') orelse continue;
+        const slash = std.mem.findScalarLast(u8, file.path, '/') orelse continue;
         const location = harness.stored.locate(paths, file.path[0..slash]) orelse {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "conformance/histories/{s}: no feature under conformance/features owns this path", .{file.path}));
+            try problems.append(arena, try arena.print("conformance/histories/{s}: no feature under conformance/features owns this path", .{file.path}));
             continue;
         };
         if (std.mem.eql(u8, location.version, input.version) and harness.stored.parseFileName(file.path[slash + 1 ..]) != null)
@@ -69,8 +69,7 @@ fn check(gpa: Allocator, io: std.Io, arena: Allocator, input: Input, problems: *
         const ok = try arena.alloc(bool, directory.histories.len);
         for (directory.histories, ok) |history, *is_declared| {
             is_declared.* = contains(feature.workflow_types, history.workflow_type);
-            if (!is_declared.*) try problems.append(arena, try std.fmt.allocPrint(
-                arena,
+            if (!is_declared.*) try problems.append(arena, try arena.print(
                 "conformance/histories/{s}: workflow type \"{s}\" is not in .workflows of feature {s}",
                 .{ history.path, history.workflow_type, location.feature },
             ));
@@ -81,8 +80,7 @@ fn check(gpa: Allocator, io: std.Io, arena: Allocator, input: Input, problems: *
     // 5. The missing-history rule.
     for (input.features) |entry| {
         if (entry.feature.workflow_types.len == 0 or excluded.contains(entry.path) or current.contains(entry.path)) continue;
-        try problems.append(arena, try std.fmt.allocPrint(
-            arena,
+        try problems.append(arena, try arena.print(
             "feature {s} declares workflows but has no stored history for version {s}; record it with: zig build conformance -Drecord-histories -Dfeature={s}",
             .{ entry.path, input.version, entry.path },
         ));
@@ -124,20 +122,20 @@ fn replayDirectory(
     feature.registerReplayer(&replayer) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "conformance/histories/{s}: registering the workflows of the feature failed with error.{t}", .{ directory.path, err }));
+            try problems.append(arena, try arena.print("conformance/histories/{s}: registering the workflows of the feature failed with error.{t}", .{ directory.path, err }));
             return;
         },
     };
     const results = replayer.replayHistories(arena, batch.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            for (batch_paths.items) |path| try problems.append(arena, try std.fmt.allocPrint(arena, "conformance/histories/{s}: replay failed with error.{t}: the replay worker could not run", .{ path, err }));
+            for (batch_paths.items) |path| try problems.append(arena, try arena.print("conformance/histories/{s}: replay failed with error.{t}: the replay worker could not run", .{ path, err }));
             return;
         },
     };
     for (results, batch_paths.items) |result, path| {
         const err = result.err orelse continue;
-        try problems.append(arena, try std.fmt.allocPrint(arena, "conformance/histories/{s}: replay failed with error.{t}: {s}", .{ path, err, result.message }));
+        try problems.append(arena, try arena.print("conformance/histories/{s}: replay failed with error.{t}: {s}", .{ path, err, result.message }));
     }
 }
 
@@ -193,7 +191,7 @@ test "conformance stored histories replay against their features" {
 
 const Fixture = struct {
     fn greet(ctx: *temporal.activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = temporal.activity.Def("Greet", greet);
 

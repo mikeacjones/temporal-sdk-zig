@@ -1,6 +1,5 @@
 //! A workflow starts a child that waits for a signal, signals it through the child's future,
 //! and returns the child's result: the signal's argument.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const workflow = temporal.workflow;
@@ -16,7 +15,7 @@ pub const feature = harness.define(.{
 });
 
 fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+    const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
     const child = ctx.executeChildWorkflow(ChildWorkflow, .{
         .id = child_id,
         .execution_timeout = .fromSeconds(600),

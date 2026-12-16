@@ -55,14 +55,14 @@ pub fn checkOutput(arena: Allocator, io: Io, dir: Io.Dir, dir_name: []const u8, 
     inline for (.{ "index.html", "sources.tar" }) |name| {
         if (dir.statFile(io, name, .{})) |stat| {
             if (stat.kind != .file) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}: is a {t}, not a regular file; run zig build docs and check that the compiler emits docs", .{ dir_name, name, stat.kind }));
+                try problems.append(arena, try arena.print("{s}/{s}: is a {t}, not a regular file; run zig build docs and check that the compiler emits docs", .{ dir_name, name, stat.kind }));
             } else if (stat.size == 0) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}: is empty; the docs compile emitted no content", .{ dir_name, name }));
+                try problems.append(arena, try arena.print("{s}/{s}: is empty; the docs compile emitted no content", .{ dir_name, name }));
             } else if (std.mem.eql(u8, name, "sources.tar")) {
                 try checkSources(arena, io, dir, dir_name, problems);
             }
         } else |err| {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "{s}/{s}: cannot read it: {t}; the docs compile did not emit it", .{ dir_name, name, err }));
+            try problems.append(arena, try arena.print("{s}/{s}: cannot read it: {t}; the docs compile did not emit it", .{ dir_name, name, err }));
         }
     }
 }
@@ -71,10 +71,10 @@ pub fn checkOutput(arena: Allocator, io: Io, dir: Io.Dir, dir_name: []const u8, 
 /// (the archive holds every source file autodoc shows, std included, some tens of MiB).
 fn checkSources(arena: Allocator, io: Io, dir: Io.Dir, dir_name: []const u8, problems: *Problems) Allocator.Error!void {
     const found = findMember(io, dir, "sources.tar", sources_root) catch |err| {
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}/sources.tar: cannot read it as a tar archive: {t}", .{ dir_name, err }));
+        try problems.append(arena, try arena.print("{s}/sources.tar: cannot read it as a tar archive: {t}", .{ dir_name, err }));
         return;
     };
-    if (!found) try problems.append(arena, try std.fmt.allocPrint(arena, "{s}/sources.tar: has no member {s}; the docs object must be named \"temporal\" and rooted at src/temporal.zig", .{ dir_name, sources_root }));
+    if (!found) try problems.append(arena, try arena.print("{s}/sources.tar: has no member {s}; the docs object must be named \"temporal\" and rooted at src/temporal.zig", .{ dir_name, sources_root }));
 }
 
 fn findMember(io: Io, dir: Io.Dir, tar_name: []const u8, member: []const u8) !bool {
@@ -82,8 +82,8 @@ fn findMember(io: Io, dir: Io.Dir, tar_name: []const u8, member: []const u8) !bo
     defer file.close(io);
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var file_name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var it: std.tar.Iterator = .init(&reader.interface, .{
         .file_name_buffer = &file_name_buffer,
         .link_name_buffer = &link_name_buffer,
@@ -116,13 +116,13 @@ pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Alloca
         const name, const kind_word = std.mem.cutScalar(u8, text, '\t') orelse .{ "", "" };
         const kind = std.meta.stringToEnum(Kind, kind_word);
         if (name.len == 0 or kind == null) {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "api list: line {d}: expected <name>\\t<kind> as api-list --kinds prints it", .{api_line_number}));
+            try problems.append(arena, try arena.print("api list: line {d}: expected <name>\\t<kind> as api-list --kinds prints it", .{api_line_number}));
             continue;
         }
         try names.put(arena, name, kind.?);
     }
 
-    const prefix = try std.fmt.allocPrint(arena, "{s}#", .{in.docs_url});
+    const prefix = try arena.print("{s}#", .{in.docs_url});
     var seen: [sections.len]?usize = @splat(null);
     var linked: [sections.len]bool = @splat(false);
     var current: ?usize = null;
@@ -131,7 +131,7 @@ pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Alloca
     var lines: Lines = .init(in.guide);
     while (lines.next()) |line| {
         if (marksUnchecked(line.text))
-            try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: has the marker {s}; every Zig block in the guide must be compiled, so give it a region in examples/readme/concepts.zig", .{ in.guide_path, line.number, unchecked_marker }));
+            try problems.append(arena, try arena.print("{s}:{d}: has the marker {s}; every Zig block in the guide must be compiled, so give it a region in examples/readme/concepts.zig", .{ in.guide_path, line.number, unchecked_marker }));
         if (line.in_code) continue;
         if (std.mem.startsWith(u8, line.text, "## ")) {
             current = null;
@@ -149,7 +149,7 @@ pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Alloca
             if (current) |i| linked[i] = true;
             const fragment = target[prefix.len..];
             const what: []const u8 = switch (names.get(fragment) orelse {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: links {s}, which is not a public name in zig build api's list; link a declaration it lists (nothing below temporal.proto)", .{ in.guide_path, line.number, fragment }));
+                try problems.append(arena, try arena.print("{s}:{d}: links {s}, which is not a public name in zig build api's list; link a declaration it lists (nothing below temporal.proto)", .{ in.guide_path, line.number, fragment }));
                 continue;
             }) {
                 .decl => continue,
@@ -158,18 +158,18 @@ pub fn checkGuide(arena: Allocator, in: GuideInputs, problems: *Problems) Alloca
                 .error_member => "a member of an error set; the API reference has no page for an error, so link the error set",
                 .generic => "a declaration inside a type that a generic function returns; the API reference cannot open it, so link the declaration that names the type",
             };
-            try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: links {s}, {s}", .{ in.guide_path, line.number, fragment, what }));
+            try problems.append(arena, try arena.print("{s}:{d}: links {s}, {s}", .{ in.guide_path, line.number, fragment, what }));
         }
     }
     for (sections, seen, linked) |heading, maybe_line, has_link| {
         if (maybe_line) |n| {
-            if (!has_link) try problems.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: section \"{s}\" links no declaration; link at least one as [`name`]({s}#temporal.<path>)", .{ in.guide_path, n, heading, in.docs_url }));
+            if (!has_link) try problems.append(arena, try arena.print("{s}:{d}: section \"{s}\" links no declaration; link at least one as [`name`]({s}#temporal.<path>)", .{ in.guide_path, n, heading, in.docs_url }));
         } else {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: has no line \"{s}\"; add that section, at column 0", .{ in.guide_path, heading }));
+            try problems.append(arena, try arena.print("{s}: has no line \"{s}\"; add that section, at column 0", .{ in.guide_path, heading }));
         }
     }
     if (!links_readme)
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: has no link to {s}; link README.md's section for readers who know another Temporal SDK", .{ in.guide_path, guide_to_readme }));
+        try problems.append(arena, try arena.print("{s}: has no link to {s}; link README.md's section for readers who know another Temporal SDK", .{ in.guide_path, guide_to_readme }));
 
     try checkReadme(arena, in.readme_path, in.readme, problems);
 }
@@ -193,11 +193,11 @@ fn checkReadme(arena: Allocator, path: []const u8, readme: []const u8, problems:
         }
     }
     if (!has_section)
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: has no line \"{s}\"; add the section for users of other Temporal SDKs, at column 0", .{ path, readme_section }));
+        try problems.append(arena, try arena.print("{s}: has no line \"{s}\"; add the section for users of other Temporal SDKs, at column 0", .{ path, readme_section }));
     if (!anchor_before_contents)
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: has no link to {s} before its \"{s}\" line; link the section from the introduction", .{ path, readme_anchor, contents_line }));
+        try problems.append(arena, try arena.print("{s}: has no link to {s} before its \"{s}\" line; link the section from the introduction", .{ path, readme_anchor, contents_line }));
     if (!links_guide)
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}: has no link to {s}; link the concepts guide", .{ path, readme_to_guide }));
+        try problems.append(arena, try arena.print("{s}: has no link to {s}; link the concepts guide", .{ path, readme_to_guide }));
 }
 
 /// Whether `line` has a marker that tools/readme_examples.zig reads as `unchecked`, which
@@ -466,7 +466,7 @@ test "guide: a malformed api list line is reported and ignored" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     // The old list format, a name without its kind, and an unknown kind word.
-    const list = try std.fmt.allocPrint(arena.allocator(), "{s}temporal.other\ntemporal.thing\tmethod\n", .{good_list});
+    const list = try arena.allocator().print("{s}temporal.other\ntemporal.thing\tmethod\n", .{good_list});
     const problems = try guideProblemsWithList(&arena, good_guide, good_readme, list);
     if (problems.len != 2) {
         for (problems) |p| std.debug.print("problem: {s}\n", .{p});
@@ -489,7 +489,7 @@ test "guide: a link to a name on a malformed api list line is reported as unknow
 test "guide: the unchecked marker is reported" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const guide = try std.fmt.allocPrint(arena.allocator(), "{s}<!-- example: unchecked -->\n```zig\nconst x = 1;\n```\n", .{good_guide});
+    const guide = try arena.allocator().print("{s}<!-- example: unchecked -->\n```zig\nconst x = 1;\n```\n", .{good_guide});
     try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:16: has the marker <!-- example: unchecked -->");
 }
 
@@ -511,7 +511,7 @@ test "guide: README.md linking the section only after its contents is reported" 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const readme = try replace(&arena, good_readme, "[another SDK](#coming-from-another-temporal-sdk) and ", "");
-    const moved = try std.fmt.allocPrint(arena.allocator(), "{s}[another SDK](#coming-from-another-temporal-sdk)\n", .{readme});
+    const moved = try arena.allocator().print("{s}[another SDK](#coming-from-another-temporal-sdk)\n", .{readme});
     try expectOne(try guideProblems(&arena, good_guide, moved), "README.md: has no link to #coming-from-another-temporal-sdk before its \"## Contents\" line");
 }
 
@@ -616,7 +616,7 @@ test "output: a sources.tar that is not an archive is reported" {
 test "guide: the unchecked marker with extra spaces is reported" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const guide = try std.fmt.allocPrint(arena.allocator(), "{s}<!-- example:  unchecked  -->\n```zig\nconst x = 1;\n```\n", .{good_guide});
+    const guide = try arena.allocator().print("{s}<!-- example:  unchecked  -->\n```zig\nconst x = 1;\n```\n", .{good_guide});
     try expectOne(try guideProblems(&arena, guide, good_readme), "docs/concepts.md:16: has the marker");
 }
 

@@ -38,14 +38,14 @@ fn runWorkflow(ctx: *workflow.Context, endpoint: []const u8) ![]const u8 {
             const top = operation.failure() orelse
                 return ctx.fail(.{ .message = "the failed operation has no failure", .non_retryable = true });
             if (top.failure_info == null or top.failure_info.? != .nexus_operation_execution_failure_info) {
-                const message = try std.fmt.allocPrint(ctx.allocator(), "expected a Nexus operation failure, got: {s}", .{top.message});
+                const message = try ctx.allocator().print("expected a Nexus operation failure, got: {s}", .{top.message});
                 return ctx.fail(.{ .message = message, .non_retryable = true });
             }
             const app = findApplicationFailure(top) orelse {
-                const message = try std.fmt.allocPrint(ctx.allocator(), "expected an application failure of type {s} in the cause chain of: {s}", .{ error_type, top.message });
+                const message = try ctx.allocator().print("expected an application failure of type {s} in the cause chain of: {s}", .{ error_type, top.message });
                 return ctx.fail(.{ .message = message, .non_retryable = true });
             };
-            return std.fmt.allocPrint(ctx.allocator(), "{s}: {s}", .{ error_type, app.message });
+            return ctx.allocator().print("{s}: {s}", .{ error_type, app.message });
         },
         else => return err,
     };

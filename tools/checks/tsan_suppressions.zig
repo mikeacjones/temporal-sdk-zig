@@ -63,12 +63,12 @@ pub fn main(init: std.process.Init) anyerror!void {
 
 /// The caller's options first, so that these win.
 fn tsanOptions(arena: Allocator, inherited: []const u8, suppressions_path: []const u8, symbolizer_path: ?[]const u8) error{ OutOfMemory, QuoteInPath }![]const u8 {
-    if (std.mem.indexOfScalar(u8, suppressions_path, '"') != null) return error.QuoteInPath;
+    if (std.mem.findScalar(u8, suppressions_path, '"') != null) return error.QuoteInPath;
     const sep = if (inherited.len == 0) "" else " ";
-    const options = try std.fmt.allocPrint(arena, "{s}{s}abort_on_error=0 suppressions=\"{s}\"", .{ inherited, sep, suppressions_path });
+    const options = try arena.print("{s}{s}abort_on_error=0 suppressions=\"{s}\"", .{ inherited, sep, suppressions_path });
     const path = symbolizer_path orelse return options;
-    if (std.mem.indexOfScalar(u8, path, '"') != null) return error.QuoteInPath;
-    return std.fmt.allocPrint(arena, "{s} external_symbolizer_path=\"{s}\"", .{ options, path });
+    if (std.mem.findScalar(u8, path, '"') != null) return error.QuoteInPath;
+    return arena.print("{s} external_symbolizer_path=\"{s}\"", .{ options, path });
 }
 
 fn usage() noreturn {
@@ -118,7 +118,7 @@ pub fn render(
         .diagnostics = &diag,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ParseZon => return .{ .invalid = try std.fmt.allocPrint(arena, "{f}", .{diag.fmt(path)}) },
+        error.ParseZon => return .{ .invalid = try arena.print("{f}", .{diag.fmt(path)}) },
     };
     var text: std.Io.Writer.Allocating = .init(arena);
     for (entries, 0..) |entry, i| {
@@ -129,21 +129,21 @@ pub fn render(
             "an empty bead"
         else if (entry.reason.len == 0)
             "an empty reason"
-        else if (std.mem.indexOfAny(u8, entry.site, "\r\n#") != null)
+        else if (std.mem.findAny(u8, entry.site, "\r\n#") != null)
             "a site containing a line break or '#'"
         else
             null;
-        if (problem) |what| return .{ .invalid = try std.fmt.allocPrint(arena, "{s}: entry {d} (site \"{s}\") has {s}", .{ path, i, entry.site, what }) };
+        if (problem) |what| return .{ .invalid = try arena.print("{s}: entry {d} (site \"{s}\") has {s}", .{ path, i, entry.site, what }) };
         text.writer.print("{t}:{s}\n", .{ entry.kind, entry.site }) catch return error.OutOfMemory;
     }
     for (called_from_libs) |lib| {
         const problem: ?[]const u8 = if (std.mem.trim(u8, lib, " \t\r\n").len == 0)
             "an empty library name"
-        else if (std.mem.indexOfAny(u8, lib, "\r\n#") != null)
+        else if (std.mem.findAny(u8, lib, "\r\n#") != null)
             "a library name containing a line break or '#'"
         else
             null;
-        if (problem) |what| return .{ .invalid = try std.fmt.allocPrint(arena, "--called-from-lib \"{s}\" has {s}", .{ lib, what }) };
+        if (problem) |what| return .{ .invalid = try arena.print("--called-from-lib \"{s}\" has {s}", .{ lib, what }) };
         text.writer.print("called_from_lib:{s}\n", .{lib}) catch return error.OutOfMemory;
     }
     return .{ .text = text.written() };
@@ -194,7 +194,7 @@ test "a file that is not a list of entries is rejected with the parser's message
     const unknown_kind = (try renderForTest(&arena, ".{ .{ .site = \"s\", .bead = \"b\", .reason = \"r\", .kind = .leak } }")).invalid;
     try testing.expect(std.mem.startsWith(u8, unknown_kind, "known.zon:1:"));
     const missing_reason = (try renderForTest(&arena, ".{ .{ .site = \"s\", .bead = \"b\" } }")).invalid;
-    try testing.expect(std.mem.indexOf(u8, missing_reason, "reason") != null);
+    try testing.expect(std.mem.find(u8, missing_reason, "reason") != null);
 }
 
 test "exec adds abort_on_error and the quoted suppressions path after the caller's options" {

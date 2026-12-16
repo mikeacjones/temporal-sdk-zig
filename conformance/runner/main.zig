@@ -104,7 +104,7 @@ fn parseOptions(
     if (i != args.len) return error.InvalidArguments;
     var keys = values.iterator();
     while (keys.next()) |entry| {
-        if (entry.value.* == null and std.mem.indexOfScalar(Option, optional, entry.key) == null)
+        if (entry.value.* == null and std.mem.findScalar(Option, optional, entry.key) == null)
             return error.InvalidArguments;
     }
     return values;
@@ -112,7 +112,7 @@ fn parseOptions(
 
 fn runMap(gpa: Allocator, arena: Allocator, io: Io, args: []const [:0]const u8) !void {
     const options = try parseOptions(MapOption, args, arena, null, &.{});
-    const suite_path = try std.fs.path.join(arena, &.{ options.get(.suite).?, "features" });
+    const suite_path = try std.Io.Dir.path.join(arena, &.{ options.get(.suite).?, "features" });
     const na_path = options.get(.@"not-applicable").?;
     const map_path = options.get(.@"parity-map").?;
     const cwd = Io.Dir.cwd();
@@ -315,15 +315,15 @@ fn selectConfigs(
 }
 
 fn readFeatureConfig(arena: Allocator, io: Io, features_dir: Io.Dir, path: []const u8) error{OutOfMemory}!feature_config.Parsed {
-    const config_path = try std.fmt.allocPrint(arena, "{s}/config.json", .{path});
+    const config_path = try arena.print("{s}/config.json", .{path});
     const source = features_dir.readFileAlloc(io, config_path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return .{ .config = .{} },
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .unsupported = try std.fmt.allocPrint(arena, "cannot read {s}: {t}", .{ config_path, err }) },
+        else => return .{ .unsupported = try arena.print("cannot read {s}: {t}", .{ config_path, err }) },
     };
     return switch (try feature_config.parse(arena, source)) {
         .config => |config| .{ .config = config },
-        .unsupported => |message| .{ .unsupported = try std.fmt.allocPrint(arena, "{s}: {s}", .{ config_path, message }) },
+        .unsupported => |message| .{ .unsupported = try arena.print("{s}: {s}", .{ config_path, message }) },
     };
 }
 
@@ -342,7 +342,7 @@ fn runSelected(
     // The build's cache directory can be shared by simultaneous invocations.
     var random: u64 = 0;
     io.random(std.mem.asBytes(&random));
-    const run_path = try std.fmt.allocPrint(arena, "{s}/{x}", .{ work_path, random });
+    const run_path = try arena.print("{s}/{x}", .{ work_path, random });
     const cwd = Io.Dir.cwd();
     cwd.createDir(io, run_path, .default_dir) catch |err| {
         std.log.err("cannot create conformance work directory {s}: {t}", .{ run_path, err });
@@ -408,7 +408,7 @@ fn runSelected(
 /// Why a selected feature is not run, if it isn't.
 fn refusal(arena: Allocator, entry: features.Entry, config: feature_config.Config) error{OutOfMemory}!?[]const u8 {
     if (config.no_workflow and entry.feature.workflow_types.len != 0)
-        return try std.fmt.allocPrint(arena, "{s}/config.json says noWorkflow, but the feature declares workflows", .{entry.path});
+        return try arena.print("{s}/config.json says noWorkflow, but the feature declares workflows", .{entry.path});
     return null;
 }
 
@@ -499,15 +499,15 @@ const Runner = struct {
         const variant_name = if (variant) |v| v.name else null;
         const capabilities = if (variant) |v| v.expect_namespace_capabilities else &.{};
         const task_queue = if (variant_name) |name|
-            try std.fmt.allocPrint(arena, "conformance-{s}-{s}", .{ path, name })
+            try arena.print("conformance-{s}-{s}", .{ path, name })
         else
-            try std.fmt.allocPrint(arena, "conformance-{s}", .{path});
+            try arena.print("conformance-{s}", .{path});
         const stem = if (variant_index) |j|
-            try std.fmt.allocPrint(arena, "{s}/{d}-{d}", .{ runner.work_dir, index, j })
+            try arena.print("{s}/{d}-{d}", .{ runner.work_dir, index, j })
         else
-            try std.fmt.allocPrint(arena, "{s}/{d}", .{ runner.work_dir, index });
-        const log_path = try std.fmt.allocPrint(arena, "{s}.log", .{stem});
-        const label = if (variant_name) |name| try std.fmt.allocPrint(arena, "{s}#{s}", .{ path, name }) else path;
+            try arena.print("{s}/{d}", .{ runner.work_dir, index });
+        const log_path = try arena.print("{s}.log", .{stem});
+        const label = if (variant_name) |name| try arena.print("{s}#{s}", .{ path, name }) else path;
 
         var client: ?temporal.client.Client = null;
         defer if (client) |*c| c.close();
@@ -560,14 +560,14 @@ const Runner = struct {
                 return .{ .outcome = failure(arena, "cannot start HTTP CONNECT proxy: {t}", .{err}) };
             std.log.debug("HTTP CONNECT proxy for {s} at {s}", .{ label, connect_proxy.hostPort(proxy.?) });
         }
-        const result_path = try std.fmt.allocPrint(arena, "{s}.result.json", .{stem});
+        const result_path = try arena.print("{s}.result.json", .{stem});
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ runner.exe, "feature", path, "--address", address, "--namespace", namespace, "--task-queue", task_queue, "--result", result_path });
         if (variant_name) |name| try argv.appendSlice(arena, &.{ "--variant", name });
         if (endpoint_name) |name| try argv.appendSlice(arena, &.{ "--nexus-endpoint", name });
         if (proxy) |p| try argv.appendSlice(arena, &.{ "--http-proxy", connect_proxy.hostPort(p) });
         for (capabilities) |capability| {
-            const arg = try std.fmt.allocPrint(arena, "{s}={}", .{ capability.name, capability.value });
+            const arg = try arena.print("{s}={}", .{ capability.name, capability.value });
             try argv.appendSlice(arena, &.{ "--capability", arg });
         }
         std.log.info("running {s} (log {s})", .{ label, log_path });
@@ -604,12 +604,12 @@ fn checkCapabilities(arena: Allocator, actual: NamespaceCapabilities, expected: 
             if (std.mem.eql(u8, capability.name, comptime capabilityJsonName(field))) {
                 const value = @field(actual, field);
                 if (@TypeOf(value) == bool) {
-                    if (value != capability.value) return try std.fmt.allocPrint(arena, "namespace capability \"{s}\" = {}, expected {}", .{ capability.name, value, capability.value });
+                    if (value != capability.value) return try arena.print("namespace capability \"{s}\" = {}, expected {}", .{ capability.name, value, capability.value });
                     continue :capabilities;
-                } else return try std.fmt.allocPrint(arena, "namespace capability \"{s}\" is not boolean", .{capability.name});
+                } else return try arena.print("namespace capability \"{s}\" is not boolean", .{capability.name});
             }
         }
-        return try std.fmt.allocPrint(arena, "unknown namespace capability \"{s}\"", .{capability.name});
+        return try arena.print("unknown namespace capability \"{s}\"", .{capability.name});
     }
     return null;
 }
@@ -654,16 +654,16 @@ fn childOutcome(arena: Allocator, io: Io, term: ?std.process.Child.Term, result_
     const detail = if (term) |exit| blk: {
         const reason = if (exit.success()) result: {
             const source = Io.Dir.cwd().readFileAlloc(io, result_path, arena, .limited(1024 * 1024)) catch |err|
-                break :result try std.fmt.allocPrint(arena, "cannot read child result: {t}", .{err});
+                break :result try arena.print("cannot read child result: {t}", .{err});
             const result = std.json.parseFromSliceLeaky(ChildResult, arena, source, .{}) catch |err|
-                break :result try std.fmt.allocPrint(arena, "invalid child result: {t}", .{err});
+                break :result try arena.print("invalid child result: {t}", .{err});
             switch (result.status) {
                 .pass => if (result.message == null) return .pass,
                 .fail => if (result.message) |msg| if (msg.len != 0) return .{ .fail = msg },
             }
             break :result "invalid child result status or message";
         } else "child did not finish successfully";
-        break :blk try std.fmt.allocPrint(arena, "child {f}: {s}", .{ exit, reason });
+        break :blk try arena.print("child {f}: {s}", .{ exit, reason });
     } else std.fmt.comptimePrint("did not finish within {d} s", .{timeout_seconds});
 
     var buf: [8000]u8 = undefined;
@@ -672,8 +672,8 @@ fn childOutcome(arena: Allocator, io: Io, term: ?std.process.Child.Term, result_
     const tail = if (std.unicode.utf8ValidateSlice(buf[0..n]))
         buf[0..n]
     else
-        try std.fmt.allocPrint(arena, "{f}", .{std.zig.fmtString(buf[0..n])});
-    return .{ .fail = if (tail.len == 0) detail else try std.fmt.allocPrint(arena, "{s}\n{s}", .{ detail, tail }) };
+        try arena.print("{f}", .{std.zig.fmtString(buf[0..n])});
+    return .{ .fail = if (tail.len == 0) detail else try arena.print("{s}\n{s}", .{ detail, tail }) };
 }
 
 /// The child has no pipes. A successful waitpid reaps it and clears its PID before cleanup.
@@ -776,7 +776,7 @@ fn runChild(gpa: Allocator, io: Io, path: []const u8, args: []const [:0]const u8
             .message = if (std.unicode.utf8ValidateSlice(message))
                 message
             else
-                try std.fmt.allocPrint(arena, "{f}", .{std.zig.fmtString(message)}),
+                try arena.print("{f}", .{std.zig.fmtString(message)}),
         },
     };
     const data = try std.json.Stringify.valueAlloc(arena, result, .{ .emit_null_optional_fields = false });
@@ -786,7 +786,7 @@ fn runChild(gpa: Allocator, io: Io, path: []const u8, args: []const [:0]const u8
 fn parseCapabilities(arena: Allocator, args: []const []const u8) ![]const harness.Context.Capability {
     const capabilities = try arena.alloc(harness.Context.Capability, args.len);
     for (capabilities, args, 0..) |*capability, arg, i| {
-        const separator = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArguments;
+        const separator = std.mem.findScalar(u8, arg, '=') orelse return error.InvalidArguments;
         const name = arg[0..separator];
         if (name.len == 0) return error.InvalidArguments;
         for (capabilities[0..i]) |previous| {
@@ -869,7 +869,7 @@ fn execute(feature: *const harness.Feature, ctx: *harness.Context) report.Outcom
 }
 
 fn failure(arena: Allocator, comptime fmt: []const u8, args: anytype) report.Outcome {
-    return .{ .fail = std.fmt.allocPrint(arena, fmt, args) catch "out of memory formatting feature failure" };
+    return .{ .fail = arena.print(fmt, args) catch "out of memory formatting feature failure" };
 }
 
 fn recordingFailure(arena: Allocator, reason: []const u8) report.Outcome {
@@ -979,7 +979,7 @@ test "conformance parent removes a stale report before validating options" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "report.json", .data = "stale" });
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
-    const path = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/report.json", .{dir}, 0);
+    const path = try arena.allocator().printSentinel("{s}/report.json", .{dir}, 0);
     try std.testing.expectError(error.InvalidArguments, runParent(gpa, arena.allocator(), io, &.{ "--bad-option", "value", "--report", path }, &.{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "report.json", .{}));
 }
@@ -992,7 +992,7 @@ test "conformance parent removes a stale report before rejecting a --stdout-to v
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
-    const path = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/report.json", .{dir}, 0);
+    const path = try arena.allocator().printSentinel("{s}/report.json", .{dir}, 0);
     for ([_][:0]const u8{ "stdout", "STDERR", "stderr2" }) |destination| {
         try tmp.dir.writeFile(io, .{ .sub_path = "report.json", .data = "stale" });
         const args: []const [:0]const u8 = &.{ "--suite", dir, "--suite-commit", "test", "--not-applicable", path, "--report", path, "--work-dir", dir, "--stdout-to", destination };
@@ -1017,8 +1017,8 @@ test "conformance requires the suite dynamic config even with no features to run
     try tmp.dir.writeFile(io, .{ .sub_path = "not-applicable.zon", .data = ".{}" });
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const suite_path = try arena.dupeSentinel(u8, dir, 0);
-    const na_path = try std.fmt.allocPrintSentinel(arena, "{s}/not-applicable.zon", .{dir}, 0);
-    const report_path = try std.fmt.allocPrintSentinel(arena, "{s}/report.json", .{dir}, 0);
+    const na_path = try arena.printSentinel("{s}/not-applicable.zon", .{dir}, 0);
+    const report_path = try arena.printSentinel("{s}/report.json", .{dir}, 0);
     const args: []const [:0]const u8 = &.{ "--suite", suite_path, "--suite-commit", "test", "--not-applicable", na_path, "--report", report_path, "--work-dir", suite_path };
 
     try std.testing.expectError(error.InvalidDynamicConfig, runParent(gpa, arena, io, args, &.{}));

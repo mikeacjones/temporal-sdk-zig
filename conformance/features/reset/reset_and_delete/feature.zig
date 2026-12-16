@@ -158,7 +158,7 @@ fn waitUntilGone(ctx: *harness.Context, workflow_id: []const u8, run_id: []const
 fn waitUntilListedTerminated(ctx: *harness.Context, workflow_id: []const u8, run_id: []const u8) !void {
     const timeout: Io.Duration = .fromSeconds(60);
     const deadline = Io.Timestamp.now(ctx.io, .boot).addDuration(timeout);
-    const query = try std.fmt.allocPrint(ctx.arena, "WorkflowId = '{s}'", .{workflow_id});
+    const query = try ctx.arena.print("WorkflowId = '{s}'", .{workflow_id});
     var scratch: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer scratch.deinit();
     var listed: usize = 0;

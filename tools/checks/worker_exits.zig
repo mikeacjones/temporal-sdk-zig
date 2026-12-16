@@ -80,11 +80,11 @@ fn writeStdout(bytes: []const u8) void {
 
 fn printStdout(comptime format: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
-    writeStdout(std.fmt.bufPrint(&buf, format, args) catch return);
+    writeStdout(std.mem.print(&buf, format, args) catch return);
 }
 
 fn greet(ctx: *temporal.activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    return ctx.allocator().print("Hello {s}!", .{name});
 }
 const Greet = temporal.activity.Def("WorkerExitsGreet", greet);
 
@@ -365,7 +365,7 @@ fn runIteration(c: Context, shape: Shape, sweep: Sweep, index: u64) Done {
         .fail_index = if (sweep == .allocation) index else std.math.maxInt(usize),
     }) };
     var queue_buf: [128]u8 = undefined;
-    const task_queue = std.fmt.bufPrint(&queue_buf, "worker-exits-{t}-{t}-{d}", .{ shape, sweep, index }) catch unreachable;
+    const task_queue = std.mem.print(&queue_buf, "worker-exits-{t}-{t}-{d}", .{ shape, sweep, index }) catch unreachable;
     const options: temporal.worker.Options = if (shape == .@"workflow-activity-sessions") .{ .sessions = .{} } else .{};
     const client = if (sweep == .validation) c.bad_client else c.client;
 

@@ -10,7 +10,7 @@ const testing = std.testing;
 const WorkflowEnvironment = temporal.testing.WorkflowEnvironment;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 const Greet = activity.Def("traced_greet", greet);
 
@@ -41,7 +41,7 @@ const CountingTracer = struct {
         try t.spans.append(t.arena, .{ .name = try options.spanName(t.arena), .parent = parent });
         // What travels to the span's children: allocated from the arena the call gives.
         const fields = try arena.alloc(tracing.Field, 1);
-        fields[0] = .{ .name = "span-id", .value = try std.fmt.allocPrint(arena, "{d}", .{t.spans.items.len - 1}) };
+        fields[0] = .{ .name = "span-id", .value = try arena.print("{d}", .{t.spans.items.len - 1}) };
         return .{ .context = .{ .fields = fields } };
     }
 

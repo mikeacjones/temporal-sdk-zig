@@ -149,31 +149,31 @@ const Collector = struct {
         if (head.method != .POST or !std.mem.eql(u8, head.target, "/v1/traces"))
             return .{ .refused = "only POST /v1/traces is accepted" };
         if (head.transfer_compression != .identity)
-            return .{ .refused = try std.fmt.allocPrint(arena, "the body is compressed ({t}); only uncompressed protobuf is accepted", .{head.transfer_compression}) };
+            return .{ .refused = try arena.print("the body is compressed ({t}); only uncompressed protobuf is accepted", .{head.transfer_compression}) };
         if (head.content_length) |length| if (length > max_body)
-            return .{ .refused = try std.fmt.allocPrint(arena, "the body of {d} bytes is over the limit of {d}", .{ length, max_body }) };
+            return .{ .refused = try arena.print("the body of {d} bytes is over the limit of {d}", .{ length, max_body }) };
 
         var body_buffer: [8192]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buffer) catch |err|
-            return .{ .refused = try std.fmt.allocPrint(arena, "cannot read the body: {t}", .{err}) };
+            return .{ .refused = try arena.print("cannot read the body: {t}", .{err}) };
         const body = body_reader.allocRemaining(arena, .limited(max_body)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.StreamTooLong => .{ .refused = try std.fmt.allocPrint(arena, "the body is over the limit of {d} bytes", .{max_body}) },
+            error.StreamTooLong => .{ .refused = try arena.print("the body is over the limit of {d} bytes", .{max_body}) },
             error.ReadFailed => .{ .refused = "cannot read the body" },
         };
         var body_stream: Io.Reader = .fixed(body);
         const message = proto.collector_trace_v1.ExportTraceServiceRequest.decode(&body_stream, arena) catch |err|
-            return .{ .refused = try std.fmt.allocPrint(arena, "the body is not an ExportTraceServiceRequest: {t}", .{err}) };
+            return .{ .refused = try arena.print("the body is not an ExportTraceServiceRequest: {t}", .{err}) };
 
         var lines: Io.Writer.Allocating = .init(arena);
         for (message.resource_spans.items) |rs| for (rs.scope_spans.items) |ss| for (ss.spans.items) |span| {
             if (span.trace_id.len != 16 or span.span_id.len != 8 or (span.parent_span_id.len != 0 and span.parent_span_id.len != 8))
-                return .{ .refused = try std.fmt.allocPrint(arena, "span \"{s}\" has a trace ID of {d} bytes, a span ID of {d} and a parent span ID of {d}; expected 16, 8, and 8 or none", .{ span.name, span.trace_id.len, span.span_id.len, span.parent_span_id.len }) };
+                return .{ .refused = try arena.print("span \"{s}\" has a trace ID of {d} bytes, a span ID of {d} and a parent span ID of {d}; expected 16, 8, and 8 or none", .{ span.name, span.trace_id.len, span.span_id.len, span.parent_span_id.len }) };
             const line: ReceivedLine = .{
                 .name = span.name,
-                .trace_id = try std.fmt.allocPrint(arena, "{x}", .{span.trace_id}),
-                .span_id = try std.fmt.allocPrint(arena, "{x}", .{span.span_id}),
-                .parent_span_id = try std.fmt.allocPrint(arena, "{x}", .{span.parent_span_id}),
+                .trace_id = try arena.print("{x}", .{span.trace_id}),
+                .span_id = try arena.print("{x}", .{span.span_id}),
+                .parent_span_id = try arena.print("{x}", .{span.parent_span_id}),
             };
             lines.writer.print("{f}\n", .{std.json.fmt(line, .{})}) catch return error.OutOfMemory;
         };
@@ -240,7 +240,7 @@ const TestCollector = struct {
         var http: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
         defer http.deinit();
         var url_buffer: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}{s}", .{ t.collector.port(), path });
+        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}{s}", .{ t.collector.port(), path });
         const response = try http.fetch(.{
             .location = .{ .url = url },
             .method = method,

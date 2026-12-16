@@ -45,7 +45,7 @@ fn execute(ctx: *harness.Context) !void {
 /// argument, so it is only right if the start-carried signal was processed first.
 fn signalProcessedBeforeHandler(ctx: *harness.Context) !void {
     var options = ctx.startOptions();
-    options.id = try std.fmt.allocPrint(ctx.arena, "{s}-new", .{ctx.task_queue});
+    options.id = try ctx.arena.print("{s}-new", .{ctx.task_queue});
     var run = try ctx.client.signalWithStartWorkflow(Workflow, options, .{1}, Add, .{42});
     defer run.deinit();
     const result = try run.get(ctx.arena);
@@ -64,7 +64,7 @@ fn signalProcessedBeforeHandler(ctx: *harness.Context) !void {
 /// start arguments are ignored, and the run is the one already running: -2 + 42.
 fn signalToExistingWorkflow(ctx: *harness.Context) !void {
     var options = ctx.startOptions();
-    options.id = try std.fmt.allocPrint(ctx.arena, "{s}-existing", .{ctx.task_queue});
+    options.id = try ctx.arena.print("{s}-existing", .{ctx.task_queue});
     var existing = try ctx.client.executeWorkflow(Workflow, options, .{-2});
     defer existing.deinit();
     var run = try ctx.client.signalWithStartWorkflow(Workflow, options, .{0}, Add, .{42});

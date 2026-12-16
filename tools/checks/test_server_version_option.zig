@@ -21,10 +21,10 @@ const spellings = [_]struct { arg: []const u8, option: []const u8 }{
 
 fn declaresOption(build_zig: []const u8, name: []const u8) bool {
     var rest = build_zig;
-    while (std.mem.indexOf(u8, rest, "b.option(")) |at| {
+    while (std.mem.find(u8, rest, "b.option(")) |at| {
         rest = rest[at + "b.option(".len ..];
-        const open = std.mem.indexOfScalar(u8, rest, '"') orelse return false;
-        const close = std.mem.indexOfScalarPos(u8, rest, open + 1, '"') orelse return false;
+        const open = std.mem.findScalar(u8, rest, '"') orelse return false;
+        const close = std.mem.findScalarPos(u8, rest, open + 1, '"') orelse return false;
         if (std.mem.eql(u8, rest[open + 1 .. close], name)) return true;
     }
     return false;
@@ -81,7 +81,7 @@ test "every changelog fragment that gives the test server b.dependency argument 
             const text = try cwd.readFileAlloc(io, path, arena, .unlimited);
             var gives_argument = false;
             for (spellings) |s| {
-                if (std.mem.indexOf(u8, text, s.arg) != null) gives_argument = true;
+                if (std.mem.find(u8, text, s.arg) != null) gives_argument = true;
             }
             if (!gives_argument) continue;
             var read = false;

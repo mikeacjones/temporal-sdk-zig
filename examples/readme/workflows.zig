@@ -10,7 +10,7 @@ const testing = std.testing;
 const workflow = temporal.workflow;
 const activity = temporal.activity;
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const Greet = activity.Def("greet", greet);
 const greet_options: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
@@ -46,7 +46,7 @@ test "workflows: function and struct definitions run" {
 fn greetChildById(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const id = try ctx.randomUuid(); // the same on replay
     const child = ctx.executeChildWorkflow(Greeting, .{ .id = id, .execution_timeout = .fromSeconds(60) }, .{name});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ try child.get(), id });
+    return ctx.allocator().print("{s} ({s})", .{ try child.get(), id });
 }
 pub const GreetChildById = workflow.Def("greet_child_by_id", greetChildById);
 // end-example
@@ -82,7 +82,7 @@ fn greetTwice(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         .start_to_close_timeout = .fromSeconds(5),
         .summary = "greet a friend",
     }, .{"local friend"});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try remote.get(), try local.get() });
+    return ctx.allocator().print("{s} {s}", .{ try remote.get(), try local.get() });
 }
 pub const GreetTwice = workflow.Def("greet_twice", greetTwice);
 // end-example
@@ -189,7 +189,7 @@ test "workflows: a Group of coroutines feeds a Queue" {
     const result = try env.executeWorkflow(GreetAll, .{names}, arena.allocator(), null);
     try testing.expectEqual(names.len, result.len);
     for (names) |name| {
-        const want = try std.fmt.allocPrint(arena.allocator(), "Hello, {s}!", .{name});
+        const want = try arena.allocator().print("Hello, {s}!", .{name});
         for (result) |r| {
             if (std.mem.eql(u8, r, want)) break;
         } else return error.TestExpectedGreeting;
@@ -330,7 +330,7 @@ const Limits = struct {
     fn checkLimit(l: *Limits, limit: i64) error{ ApplicationFailure, OutOfMemory }!void {
         if (limit > 0) return;
         return l.ctx.fail(.{
-            .message = try std.fmt.allocPrint(l.ctx.allocator(), "limit must be positive, got {d}", .{limit}),
+            .message = try l.ctx.allocator().print("limit must be positive, got {d}", .{limit}),
             .type = "InvalidLimit",
         });
     }
@@ -381,7 +381,7 @@ const Lobby = struct {
         if (!std.mem.eql(u8, name, "welcome")) return error.UnknownQuery;
         const a = l.ctx.allocator();
         const guest = try args.get([]const u8, a, 0);
-        return std.fmt.allocPrint(a, "Welcome, {s}! {d} here so far.", .{ guest, l.guests });
+        return a.print("Welcome, {s}! {d} here so far.", .{ guest, l.guests });
     }
 };
 fn lobby(ctx: *workflow.Context) !usize {
@@ -521,7 +521,7 @@ fn greetFamily(ctx: *workflow.Context, names: []const []const u8) ![]const []con
     const a = ctx.allocator();
     const children = try a.alloc(workflow.ChildWorkflowFuture([]const u8), names.len);
     for (names, children) |name, *child| {
-        const id = try std.fmt.allocPrint(a, "{s}-{s}", .{ ctx.info().workflow_id, name });
+        const id = try a.print("{s}-{s}", .{ ctx.info().workflow_id, name });
         child.* = ctx.executeChildWorkflow(Greeting, .{
             .id = id,
             .execution_timeout = .fromSeconds(60),
@@ -586,7 +586,7 @@ test "workflows: signal-with-start opens a guest book once, then signs it" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const book_id = try std.fmt.allocPrint(a, "guest-book-{s}", .{env.task_queue});
+    const book_id = try a.print("guest-book-{s}", .{env.task_queue});
     const first = try env.executeWorkflow(SignIn, .{ book_id, "Ann" }, a, null);
     try testing.expect(first.started);
     try testing.expectEqualStrings(book_id, first.workflow_id);
@@ -627,7 +627,7 @@ fn anyCountdown(ctx: *workflow.Context, args: temporal.converter.EncodedValues) 
     const left = try args.get(u32, ctx.allocator(), 0);
     // Continues under whichever type this run was started as.
     if (left > 0) return ctx.continueAsNewByName(ctx.info().workflow_type, .{}, .{left - 1});
-    return std.fmt.allocPrint(ctx.allocator(), "{s} done", .{ctx.info().workflow_type});
+    return ctx.allocator().print("{s} done", .{ctx.info().workflow_type});
 }
 pub const AnyCountdown = workflow.DynamicDef(anyCountdown);
 // end-example
@@ -685,12 +685,12 @@ fn greetingV2(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const hello = if (ctx.patched("greet-with-activity"))
         try ctx.executeActivity(Greet, greet_options, .{name}).get()
     else
-        try std.fmt.allocPrint(ctx.allocator(), "Hi, {s}.", .{name});
+        try ctx.allocator().print("Hi, {s}.", .{name});
     const sign_off = switch (try ctx.getVersion("sign-off", workflow.default_version, 1)) {
         workflow.default_version => "",
         else => " Have a nice day.",
     };
-    return std.fmt.allocPrint(ctx.allocator(), "{s}{s}", .{ hello, sign_off });
+    return ctx.allocator().print("{s}{s}", .{ hello, sign_off });
 }
 pub const GreetingV2 = workflow.Def("greeting_v2", greetingV2);
 // end-example
@@ -719,7 +719,7 @@ fn trackedGreeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     try ctx.upsertMemo(.{ .last_greeting = hello });
     try ctx.upsertSearchAttributes(&.{greeted_name.set(name)});
     const language = try ctx.memoValue([]const u8, "language") orelse "en";
-    return std.fmt.allocPrint(ctx.allocator(), "#{d} {s} ({s})", .{ ticket, hello, language });
+    return ctx.allocator().print("#{d} {s} ({s})", .{ ticket, hello, language });
 }
 pub const TrackedGreeting = workflow.Def("tracked_greeting", trackedGreeting);
 // end-example
@@ -735,7 +735,7 @@ test "workflows: side effects, memo, and search attributes" {
     const a = arena.allocator();
     const memo = try temporal.converter.toFields(a, .{ .language = "fr" });
     const result = try env.executeWorkflowWithOptions(TrackedGreeting, .{ .memo = memo }, .{"Ann"}, a, null);
-    const want = try std.fmt.allocPrint(a, "#{d} Hello, Ann! (fr)", .{tickets.load(.monotonic)});
+    const want = try a.print("#{d} Hello, Ann! (fr)", .{tickets.load(.monotonic)});
     try testing.expectEqualStrings(want, result);
 }
 
@@ -814,7 +814,7 @@ fn anyGreeting(ctx: *workflow.Context, args: temporal.converter.EncodedValues) !
     ctx.setVersioningBehavior(if (long_lived) .pinned else .auto_upgrade);
     const name = try args.get([]const u8, ctx.allocator(), 0);
     const hello = try ctx.executeActivity(Greet, greet_options, .{name}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ hello, ctx.info().workflow_type });
+    return ctx.allocator().print("{s} ({s})", .{ hello, ctx.info().workflow_type });
 }
 pub const AnyGreeting = workflow.DynamicDef(anyGreeting);
 // end-example
@@ -841,7 +841,7 @@ fn shipOrder(ctx: *workflow.Context, carrier: []const u8) ![]const u8 {
     // A carrier missing from the table is a bug to fix and deploy, not a reason to fail the
     // order: listed, the error fails the workflow task, which is retried until fixed code runs.
     const rate = carrierRate(carrier) orelse return error.UnknownCarrier;
-    return std.fmt.allocPrint(ctx.allocator(), "shipped by {s} for {d}", .{ carrier, rate });
+    return ctx.allocator().print("shipped by {s} for {d}", .{ carrier, rate });
 }
 pub const ShipOrder = workflow.DefWithOptions("ship_order", shipOrder, .{
     .task_failure_errors = &.{error.UnknownCarrier},
@@ -998,7 +998,7 @@ pub const ActivityCounter = struct {
 fn greetAndCount(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     _ = try ctx.executeActivity(Greet, greet_options, .{name}).get();
     const second = try ctx.executeActivity(Greet, greet_options, .{name}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "{s} after {d} activities", .{ second, activities_scheduled.get(ctx) });
+    return ctx.allocator().print("{s} after {d} activities", .{ second, activities_scheduled.get(ctx) });
 }
 pub const GreetAndCount = workflow.Def("greet_and_count", greetAndCount);
 // end-example

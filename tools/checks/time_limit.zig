@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     };
     inline for (.{ posix.SIG.INT, posix.SIG.TERM, posix.SIG.HUP }) |sig| posix.sigaction(sig, &act, null);
 
-    const message = try std.fmt.allocPrint(arena, "time-limit: {s}: {s} did not end within {d} s and was killed\n", .{ case, argv[0], seconds });
+    const message = try arena.print("time-limit: {s}: {s} did not end within {d} s and was killed\n", .{ case, argv[0], seconds });
     const watchdog = try std.Thread.spawn(.{}, watch, .{ init.io, seconds, message });
     watchdog.detach();
 
@@ -105,7 +105,7 @@ fn signalLine(gpa: std.mem.Allocator, case: []const u8, term: std.process.Child.
         else => return null,
     };
     const prefix: []const u8, const name: []const u8 = if (std.enums.tagName(posix.SIG, sig)) |n| .{ "SIG", n } else .{ "", "unnamed" };
-    return try std.fmt.allocPrint(gpa, "time-limit: {s}: ended by signal {d} ({s}{s})\n", .{ case, @backingInt(sig), prefix, name });
+    return try gpa.print("time-limit: {s}: ended by signal {d} ({s}{s})\n", .{ case, @backingInt(sig), prefix, name });
 }
 
 /// Ends this process with `timeout_status` after `seconds`, having killed the group. The

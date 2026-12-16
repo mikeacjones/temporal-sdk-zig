@@ -302,7 +302,7 @@ test "conformance SideWorker starts a second legacy build ID on a client of its 
     // On the shared client, sdk-core refuses the second legacy build ID.
     try std.testing.expectError(error.FeatureFailed, start(&ctx, second_options, second_definitions));
     const message = ctx.failure_message_.?;
-    if (std.mem.indexOf(u8, message, "side worker: worker failed to start with error.WorkerInitFailed") == null) {
+    if (std.mem.find(u8, message, "side worker: worker failed to start with error.WorkerInitFailed") == null) {
         std.debug.print("unexpected failure: {s}\n", .{message});
         return error.TestUnexpectedResult;
     }

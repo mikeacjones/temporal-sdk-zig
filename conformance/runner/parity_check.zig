@@ -34,7 +34,7 @@ pub fn compare(arena: Allocator, result: report.Report, entries: []const parity_
 pub fn checkSources(gpa: Allocator, arena: Allocator, sources: Sources) error{OutOfMemory}!Verdict {
     const result = switch (try report.parse(arena, sources.report_json)) {
         .report => |result| result,
-        .problem => |problem| return refuse(arena, try std.fmt.allocPrint(arena, "cannot read report {s}: {s}", .{ sources.report_path, problem })),
+        .problem => |problem| return refuse(arena, try arena.print("cannot read report {s}: {s}", .{ sources.report_path, problem })),
     };
     if (try filteredReportProblem(arena, result)) |problem| return refuse(arena, problem);
     const entries = switch (try parity_map.parse(gpa, arena, sources.map_source, sources.map_path)) {
@@ -57,7 +57,7 @@ fn refuse(arena: Allocator, problem: []const u8) error{OutOfMemory}!Verdict {
 fn filteredReportProblem(arena: Allocator, result: report.Report) error{OutOfMemory}!?[]const u8 {
     if (result.filter.len == 0) return null;
     const patterns = try std.mem.join(arena, ", ", result.filter);
-    return try std.fmt.allocPrint(arena, "the report was made with -Dfeature ({s}); conformance-check compares a report of the whole suite", .{patterns});
+    return try arena.print("the report was made with -Dfeature ({s}); conformance-check compares a report of the whole suite", .{patterns});
 }
 
 fn mappingProblems(arena: Allocator, result: report.Report, entries: []const parity_map.Entry) error{OutOfMemory}![]const []const u8 {

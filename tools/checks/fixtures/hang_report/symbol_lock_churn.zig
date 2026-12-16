@@ -69,7 +69,7 @@ fn threadNamed(name: []const u8) bool {
         var it = dir.iterate();
         while (it.next(io) catch return false) |entry| {
             var path_buf: [64]u8 = undefined;
-            const path = std.fmt.bufPrint(&path_buf, "/proc/self/task/{s}/comm", .{entry.name}) catch continue;
+            const path = std.mem.print(&path_buf, "/proc/self/task/{s}/comm", .{entry.name}) catch continue;
             var text_buf: [64]u8 = undefined;
             const text = std.Io.Dir.cwd().readFile(io, path, &text_buf) catch continue;
             if (std.mem.eql(u8, std.mem.trimEnd(u8, text, "\n"), name)) return true;

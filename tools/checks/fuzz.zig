@@ -72,7 +72,7 @@ fn runAll(
 ) !bool {
     const cwd = Io.Dir.cwd();
     const root = cwd.openDir(io, root_path, .{}) catch |err|
-        fail(try std.fmt.allocPrint(arena, "cannot open {s}", .{root_path}), err);
+        fail(try arena.print("cannot open {s}", .{root_path}), err);
     defer root.close(io);
     const findings = try readFindings(io, arena, root, known);
 
@@ -90,14 +90,14 @@ fn runAll(
         return false;
     }
 
-    const cache_dir = if (std.fs.path.isAbsolute(cache)) cache else try std.fs.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), cache });
-    const lock_path = try std.fs.path.join(arena, &.{ cache_dir, "fuzz.lock" });
+    const cache_dir = if (std.Io.Dir.path.isAbsolute(cache)) cache else try std.Io.Dir.path.join(arena, &.{ try std.process.currentPathAlloc(io, arena), cache });
+    const lock_path = try std.Io.Dir.path.join(arena, &.{ cache_dir, "fuzz.lock" });
     // The lock covers both warm-ups and timed runs, including the copy out of f/crash.
     const lock = takeLock(io, cache_dir, lock_path) catch |err|
-        fail(try std.fmt.allocPrint(arena, "cannot lock {s}", .{lock_path}), err);
+        fail(try arena.print("cannot lock {s}", .{lock_path}), err);
     defer lock.close(io);
     cwd.createDirPath(io, crashes) catch |err|
-        fail(try std.fmt.allocPrint(arena, "cannot create {s}", .{crashes}), err);
+        fail(try arena.print("cannot create {s}", .{crashes}), err);
 
     const run: Run = .{
         .root = root,
@@ -121,7 +121,7 @@ fn runAll(
 
 fn readFindings(io: Io, arena: Allocator, root: Io.Dir, path: []const u8) ![]const Finding {
     const source = root.readFileAllocOptions(io, path, arena, .limited(std.zig.max_src_size), .@"1", 0) catch |err|
-        fail(try std.fmt.allocPrint(arena, "cannot read {s}", .{path}), err);
+        fail(try arena.print("cannot read {s}", .{path}), err);
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const findings = std.zon.parse.fromSlice([]const Finding, .{
         .gpa = arena,
@@ -164,10 +164,10 @@ fn takeLock(io: Io, cache_dir: []const u8, lock_path: []const u8) !Io.File {
 fn runTarget(io: Io, arena: Allocator, run: Run, target: []const u8, out: *Io.Writer) !bool {
     const fixed = 9;
     const args = try arena.alloc([]const u8, fixed + run.extra_args.len);
-    const filter = try std.fmt.allocPrint(arena, "-Dfuzz-target={s}", .{target});
+    const filter = try arena.print("-Dfuzz-target={s}", .{target});
     // The build runner runs the target's corpus as a plain test before it starts the
     // fuzzer, and only its test timeout can stop a hang there: no input file exists yet.
-    const test_timeout = try std.fmt.allocPrint(arena, "{d}s", .{run.hang_seconds});
+    const test_timeout = try arena.print("{d}s", .{run.hang_seconds});
     args[0..fixed].* = .{ run.zig, "build", "fuzz", filter, "--fuzz=1", "--cache-dir", run.cache_dir, "--test-timeout", test_timeout };
     @memcpy(args[fixed..], run.extra_args);
 
@@ -323,24 +323,24 @@ fn runBuild(io: Io, arena: Allocator, run: Run, target: []const u8, args: []cons
     const problem: ?[]const u8 = problem: {
         stop_result catch |err| switch (err) {
             error.ProcessNotFound, error.PermissionDenied => {},
-            else => break :problem try std.fmt.allocPrint(arena, "cannot stop process group {d}: {t}", .{ group, err }),
+            else => break :problem try arena.print("cannot stop process group {d}: {t}", .{ group, err }),
         };
         const term = child.wait(io) catch |err|
-            break :problem try std.fmt.allocPrint(arena, "cannot wait for nested build: {t}", .{err});
+            break :problem try arena.print("cannot wait for nested build: {t}", .{err});
         watchdog_result catch |err| break :problem @errorName(err);
         const outcome = watched catch |err|
-            break :problem try std.fmt.allocPrint(arena, "cannot read nested build output: {t}", .{err});
+            break :problem try arena.print("cannot read nested build output: {t}", .{err});
         // Stopped on purpose: at the deadline, or for a hang.
         if (outcome != .ended) break :problem null;
-        if (timed) break :problem try std.fmt.allocPrint(arena, "nested build ended before the deadline: {f}", .{term});
-        if (!term.success()) break :problem try std.fmt.allocPrint(arena, "warm-up {f}", .{term});
+        if (timed) break :problem try arena.print("nested build ended before the deadline: {f}", .{term});
+        if (!term.success()) break :problem try arena.print("warm-up {f}", .{term});
         break :problem null;
     };
     const exit_timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(exit_seconds), .clock = .awake } };
     exits.wait(io, arena, exit_timeout.toDeadline(io)) catch |err| if (problem == null) {
         return .{
             .output = .{ try reader.toOwnedSlice(0), try reader.toOwnedSlice(1) },
-            .problem = try std.fmt.allocPrint(arena, "a process of group {d} did not exit within {d} s of SIGKILL: {t}", .{ group, exit_seconds, err }),
+            .problem = try arena.print("a process of group {d} did not exit within {d} s of SIGKILL: {t}", .{ group, exit_seconds, err }),
             .hang = null,
             .not_started = false,
         };
@@ -460,7 +460,7 @@ const Progress = struct {
     /// Removes every input file no live fuzzer holds, so that an input file existing
     /// means this nested build's fuzzer has started.
     fn init(io: Io, arena: Allocator, cache_dir: []const u8) !Progress {
-        const f_path = try std.fs.path.join(arena, &.{ cache_dir, "f" });
+        const f_path = try std.Io.Dir.path.join(arena, &.{ cache_dir, "f" });
         var dir = Io.Dir.cwd().openDir(io, f_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return .{ .cache_dir = cache_dir, .inputs = .empty, .runs = 0, .arena = arena },
             else => return err,
@@ -493,8 +493,8 @@ const Progress = struct {
         const runs_changed = runs != p.runs;
         p.runs = runs;
 
-        var f_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const f_path = std.fmt.bufPrint(&f_buf, "{s}/f", .{p.cache_dir}) catch return error.NameTooLong;
+        var f_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const f_path = std.mem.print(&f_buf, "{s}/f", .{p.cache_dir}) catch return error.NameTooLong;
         var dir = Io.Dir.cwd().openDir(io, f_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
@@ -554,14 +554,14 @@ const Progress = struct {
     fn input(p: *Progress, io: Io, arena: Allocator) anyerror![]const u8 {
         if (p.inputs.items.len == 0) return error.NoInputFile;
         const name = p.inputs.items[p.mostStalled()].nameSlice();
-        const path = try std.fmt.allocPrint(arena, "{s}/f/{s}", .{ p.cache_dir, name });
+        const path = try arena.print("{s}/f/{s}", .{ p.cache_dir, name });
         const bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(@sizeOf(InputHeader) + max_sampled_input));
         return inputOf(bytes) orelse error.TruncatedInputFile;
     }
 
     fn sampleRuns(p: *const Progress, io: Io) !u64 {
-        var v_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const v_path = std.fmt.bufPrint(&v_buf, "{s}/v", .{p.cache_dir}) catch return error.NameTooLong;
+        var v_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const v_path = std.mem.print(&v_buf, "{s}/v", .{p.cache_dir}) catch return error.NameTooLong;
         var dir = Io.Dir.cwd().openDir(io, v_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return 0,
             else => return err,
@@ -729,10 +729,10 @@ fn findCrash(output: []const u8) ?Crash {
 
 /// Saves an input under `<crash dir>/<target>/<kind>-<CRC-32>`.
 fn saveCrash(io: Io, arena: Allocator, run: Run, target: []const u8, kind: []const u8, input: []const u8) ![]const u8 {
-    const target_dir = try std.fs.path.join(arena, &.{ run.crash_dir, target });
+    const target_dir = try std.Io.Dir.path.join(arena, &.{ run.crash_dir, target });
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, target_dir);
-    const dest = try std.fmt.allocPrint(arena, "{s}/{s}-{x:0>8}", .{ target_dir, kind, std.hash.Crc32.hash(input) });
+    const dest = try arena.print("{s}/{s}-{x:0>8}", .{ target_dir, kind, std.hash.Crc32.hash(input) });
     try cwd.writeFile(io, .{ .sub_path = dest, .data = input });
     return dest;
 }
@@ -895,7 +895,7 @@ test "isInputName matches only a fuzzer's input files" {
 
 /// A cache directory under a fresh temporary directory, as a path from the working directory.
 fn testCache(arena: Allocator, tmp: *const std.testing.TmpDir) ![]const u8 {
-    return std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    return arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
 }
 
 fn writeInputFile(io: Io, dir: Io.Dir, name: []const u8, input: []const u8) !void {
