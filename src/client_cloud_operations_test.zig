@@ -80,7 +80,7 @@ const MockCloudServer = struct {
             defer arena_state.deinit();
             const out = respond_fn(arena_state.allocator(), req.rpc(), req.proto()) catch |err| {
                 var buf: [128]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "responder failed: {t}", .{err}) catch "responder failed";
+                const msg = std.mem.print(&buf, "responder failed: {t}", .{err}) catch "responder failed";
                 return req.respond(testing.allocator, .{ .status_code = 13, .message = msg });
             };
             return req.respond(testing.allocator, .{ .proto = out });
@@ -246,7 +246,7 @@ test "CloudOperationsClient.Options defaults and overrides" {
     const records = try recorder.records(log_arena.allocator());
     try testing.expectEqual(invalid_cases.len * 2, records.len);
     for (records) |rec| {
-        try testing.expect(std.mem.indexOf(u8, rec.message, "cloud-secret") == null);
+        try testing.expect(std.mem.find(u8, rec.message, "cloud-secret") == null);
     }
 }
 
@@ -568,7 +568,7 @@ test "CloudOperationsClient.updateApiKey and updateHeaders work connected and un
     try testing.expect((try server.value(arena, "authorization")) == null);
     const update_records = try recorder.records(arena);
     for (update_records) |rec| {
-        try testing.expect(std.mem.indexOf(u8, rec.message, "secret-newline") == null);
+        try testing.expect(std.mem.find(u8, rec.message, "secret-newline") == null);
     }
 
     // Live updateHeaders preserves version header, adds binary header; invalid update leaves state untouched.
@@ -701,7 +701,7 @@ test "CloudOperationsClient against a throwaway Temporal dev server" {
     var listening = true;
     defer if (listening) silent.deinit(testing.io);
     var host_buf: [32]u8 = undefined;
-    const silent_host = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
+    const silent_host = try std.mem.print(&host_buf, "127.0.0.1:{d}", .{silent.socket.address.getPort()});
     var timed_recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
     defer timed_recorder.deinit();
     var timed = try CloudOperationsClient.init(testing.allocator, testing.io, .{
