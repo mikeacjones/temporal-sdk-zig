@@ -5331,7 +5331,7 @@ const OneSlotSupplier = struct {
         defer s.mutex.unlock();
         s.canceled += 1;
         for (s.pending[0..s.pending_len], 0..) |p, i| if (p.eql(reservation)) {
-            std.mem.copyForwards(SlotReservation, s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
+            @memmove(s.pending[i .. s.pending_len - 1], s.pending[i + 1 .. s.pending_len]);
             s.pending_len -= 1;
             return;
         };
@@ -5361,7 +5361,7 @@ const OneSlotSupplier = struct {
         s.free = true;
         while (s.free and !s.hold and s.pending_len > 0) {
             const next = s.pending[0];
-            std.mem.copyForwards(SlotReservation, s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
+            @memmove(s.pending[0 .. s.pending_len - 1], s.pending[1..s.pending_len]);
             s.pending_len -= 1;
             // false: the core canceled it first; its cancelReserve finds it gone.
             if (next.complete(@fromBackingInt(@intCast(s.next_permit)))) _ = s.take();
