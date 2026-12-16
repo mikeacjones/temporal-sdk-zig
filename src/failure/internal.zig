@@ -47,7 +47,7 @@ pub fn copyChain(arena: Allocator, cause: ?*const Failure) error{OutOfMemory}!?*
 
 /// `failure.addressesText` for the frames of the error return trace `trace`: empty when
 /// `trace` is null, in a build without error return tracing.
-pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{OutOfMemory}![]const u8 {
+pub fn traceText(arena: Allocator, trace: ?*const std.lang.StackTrace) error{OutOfMemory}![]const u8 {
     const t = trace orelse return "";
     return failure.addressesText(arena, t.instruction_addresses[0..@min(t.instruction_addresses.len, t.index)]);
 }
@@ -59,13 +59,13 @@ pub fn traceText(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{
 /// dropped). `end` puts the thread's trace back as it was. A no-op without error return
 /// tracing.
 pub const TraceScope = struct {
-    trace: ?*std.builtin.StackTrace,
+    trace: ?*std.lang.StackTrace,
     index: usize = 0,
     saved: [max_saved]usize = undefined,
 
     const max_saved = 64;
 
-    pub fn begin(trace: ?*std.builtin.StackTrace) TraceScope {
+    pub fn begin(trace: ?*std.lang.StackTrace) TraceScope {
         var s: TraceScope = .{ .trace = trace };
         const t = trace orelse return s;
         s.index = t.index;
@@ -86,7 +86,7 @@ pub const TraceScope = struct {
 /// The return addresses of the current error return trace, copied into `arena`, or empty
 /// when the build has no error return tracing. Call it where the error is caught, before
 /// anything else returns an error.
-pub fn captureTrace(arena: Allocator, trace: ?*const std.builtin.StackTrace) error{OutOfMemory}![]const usize {
+pub fn captureTrace(arena: Allocator, trace: ?*const std.lang.StackTrace) error{OutOfMemory}![]const usize {
     const t = trace orelse return &.{};
     return arena.dupe(usize, t.instruction_addresses[0..@min(t.instruction_addresses.len, t.index)]);
 }
@@ -123,8 +123,8 @@ test "traceText names the source of each frame of an error return trace, or is e
         if (@errorReturnTrace() == null) {
             try testing.expectEqualStrings("", text);
         } else {
-            try testing.expect(std.mem.indexOf(u8, text, "internal.zig:") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "traceLeaf") != null);
+            try testing.expect(std.mem.find(u8, text, "internal.zig:") != null);
+            try testing.expect(std.mem.find(u8, text, "traceLeaf") != null);
             try testing.expect(isSourceFrameLines(text));
         }
     };
@@ -141,14 +141,14 @@ fn isSourceFrameLines(text: []const u8) bool {
     if (text[text.len - 1] != '\n') return false;
     var lines = std.mem.splitScalar(u8, text[0 .. text.len - 1], '\n');
     while (lines.next()) |line| {
-        const sep = std.mem.lastIndexOf(u8, line, ": in ") orelse return false;
+        const sep = std.mem.findLast(u8, line, ": in ") orelse return false;
         const name = line[sep + ": in ".len ..];
         // A symbol name never looks like an address; std prints an unknown one as "???".
         if (name.len == 0 or std.mem.startsWith(u8, name, "0x")) return false;
         const loc = line[0..sep];
-        const col_colon = std.mem.lastIndexOfScalar(u8, loc, ':') orelse return false;
+        const col_colon = std.mem.findScalarLast(u8, loc, ':') orelse return false;
         if (!isDecimal(loc[col_colon + 1 ..])) return false;
-        const line_colon = std.mem.lastIndexOfScalar(u8, loc[0..col_colon], ':') orelse return false;
+        const line_colon = std.mem.findScalarLast(u8, loc[0..col_colon], ':') orelse return false;
         if (line_colon == 0 or !isDecimal(loc[line_colon + 1 .. col_colon])) return false;
     }
     return true;
@@ -198,7 +198,7 @@ test "TraceScope gives a call an empty trace, even after the thread's trace fill
         _ = scopeLeaf(5) catch {
             const text = try traceText(testing.allocator, t);
             defer testing.allocator.free(text);
-            try testing.expect(std.mem.indexOf(u8, text, "scopeLeaf") != null);
+            try testing.expect(std.mem.find(u8, text, "scopeLeaf") != null);
             try testing.expect(t.index <= 2);
         };
     }

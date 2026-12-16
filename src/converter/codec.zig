@@ -1525,18 +1525,18 @@ const IdentityCodec = struct {
     fn decode(ptr: *anyopaque, arena: Allocator, _: Io, payloads: []const Payload) CodecError![]Payload {
         const out = try untagged(ptr, arena, payloads);
         const t: *IdentityCodec = @ptrCast(@alignCast(ptr));
-        t.seen = try std.fmt.allocPrint(arena, "plain decode of {s}", .{t.seen});
+        t.seen = try arena.print("plain decode of {s}", .{t.seen});
         return out;
     }
 
     fn encodeWithContext(_: *anyopaque, arena: Allocator, _: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
-        return tagged(arena, payloads, try std.fmt.allocPrint(arena, "context '{s}'", .{context.workflow_id}));
+        return tagged(arena, payloads, try arena.print("context '{s}'", .{context.workflow_id}));
     }
 
     fn decodeWithContext(ptr: *anyopaque, arena: Allocator, _: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
         const out = try untagged(ptr, arena, payloads);
         const t: *IdentityCodec = @ptrCast(@alignCast(ptr));
-        t.seen = try std.fmt.allocPrint(arena, "{s} decoded in context '{s}'", .{ t.seen, context.workflow_id });
+        t.seen = try arena.print("{s} decoded in context '{s}'", .{ t.seen, context.workflow_id });
         return out;
     }
 

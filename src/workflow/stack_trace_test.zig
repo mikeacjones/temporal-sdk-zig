@@ -91,7 +91,7 @@ fn expectCallSite(e: []const u8, line: u32) !void {
     const site = lines.next() orelse return error.TestExpectedCallSite;
     if (builtin.mode != .debug and std.mem.eql(u8, site, "  " ++ call_sites.unknown_location)) return;
     var buf: [64]u8 = undefined;
-    const want = try std.fmt.bufPrint(&buf, "stack_trace_test.zig:{d}:", .{line});
+    const want = try std.mem.print(&buf, "stack_trace_test.zig:{d}:", .{line});
     if (!std.mem.startsWith(u8, site, "  at ") or std.mem.find(u8, site, want) == null) {
         std.debug.print("expected a call site at {s} in:\n{s}\n", .{ want, e });
         return error.TestExpectedCallSite;
@@ -287,7 +287,7 @@ test "__stack_trace is answered for struct and dynamic workflows with no registr
         defer inst.destroy();
         _ = try inst.activate(&try initActivation(a, case[1]), a);
         const text = try stackTrace(inst, a);
-        try testing.expect(std.mem.startsWith(u8, text, try std.fmt.allocPrint(a, "workflow \"{s}\": 1 coroutine\n", .{case[1]})));
+        try testing.expect(std.mem.startsWith(u8, text, try a.print("workflow \"{s}\": 1 coroutine\n", .{case[1]})));
         _ = try entry(text, "coroutine 1 \"workflow\", the workflow function, waits on a timer (5s)");
     }
 }
@@ -377,7 +377,7 @@ test "__stack_trace: the answer is cut at stack_trace_limit, and its last line s
     // The entries shown are the first ones of the full answer, whole and in order.
     const shown = std.mem.count(u8, cut, "\ncoroutine ");
     try testing.expect(shown > 0 and shown < fan_out + 1);
-    const closing = try std.fmt.allocPrint(a, "\n{d} more coroutines not shown: the answer is limited to 2048 bytes\n", .{fan_out + 1 - shown});
+    const closing = try a.print("\n{d} more coroutines not shown: the answer is limited to 2048 bytes\n", .{fan_out + 1 - shown});
     try testing.expect(std.mem.endsWith(u8, cut, closing));
     try testing.expect(std.mem.startsWith(u8, full, cut[0 .. cut.len - closing.len]));
     try testing.expectEqual(@as(u8, '\n'), full[cut.len - closing.len]);
@@ -946,7 +946,7 @@ const Described = struct {
     pub fn run(d: *Described, ctx: *workflow.Context) !void {
         try ctx.setQueryHandlerWithOptions(OwnStackTrace, &own_context, ownTrace, .{ .description = "The workflow's own trace" });
         _ = try ctx.signalChannel(Note);
-        const name = try std.fmt.allocPrint(ctx.allocator(), "by-name-{d}", .{d.total});
+        const name = try ctx.allocator().print("by-name-{d}", .{d.total});
         try ctx.setSignalHandlerByNameWithOptions(name, @Tuple(&.{}), d, byName, .{ .description = "A signal named at run time \xff" });
         try ctx.setDynamicQueryHandler(&own_context, AnyQuery.answer);
         try ctx.io().sleep(.fromSeconds(60), .awake);
@@ -1262,9 +1262,9 @@ const LoadingQuery = struct {
     }
 
     fn run() !void {
-        var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+        var gpa_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
         // zlinter-disable-next-line no_panic - defer leak check cannot return an error
-        defer if (gpa_state.deinit() == .leak) @panic("LoadingQuery leaked");
+        defer if (gpa_state.deinit() != 0) @panic("LoadingQuery leaked");
         const gpa = gpa_state.allocator();
         var threaded: std.Io.Threaded = .init(gpa, .{ .environ = testing.environ });
         defer threaded.deinit();
@@ -1304,7 +1304,7 @@ const LoadingQuery = struct {
                 return error.TestUnexpectedResult;
             }
         }
-        const want = try std.fmt.allocPrint(a, "workflow \"LoadingQueryIdle\": 1 coroutine\n\ncoroutine 1 \"workflow\", the workflow function, waits on a timer ({f})\n  {s}\n", .{ nap, call_sites.debug_info_loading });
+        const want = try a.print("workflow \"LoadingQueryIdle\": 1 coroutine\n\ncoroutine 1 \"workflow\", the workflow function, waits on a timer ({f})\n  {s}\n", .{ nap, call_sites.debug_info_loading });
         try testing.expectEqualStrings(want, loading.text);
         try testing.expectEqualStrings("temporal-zig", loading.trace.sdk.name);
         try testing.expectEqual(@as(usize, 1), loading.trace.stacks.len);
@@ -1315,7 +1315,7 @@ const LoadingQuery = struct {
         const after = try query(env, a, started.id);
         if (builtin.mode == .debug) {
             var buf: [64]u8 = undefined;
-            const site = try std.fmt.bufPrint(&buf, "stack_trace_test.zig:{d}:", .{wait_line});
+            const site = try std.mem.print(&buf, "stack_trace_test.zig:{d}:", .{wait_line});
             if (std.mem.find(u8, after.text, site) == null) {
                 std.debug.print("expected a call site at {s} in:\n{s}\n", .{ site, after.text });
                 return error.TestExpectedCallSite;

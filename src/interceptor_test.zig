@@ -31,7 +31,7 @@ const Observed = struct {
     fn add(o: *Observed, comptime fmt: []const u8, args: anytype) void {
         o.mutex.lockUncancelable(o.io);
         defer o.mutex.unlock(o.io);
-        const event = std.fmt.allocPrint(o.arena.allocator(), fmt, args) catch return;
+        const event = o.arena.allocator().print(fmt, args) catch return;
         o.events.append(o.arena.allocator(), event) catch {
             // void recorder; missing entries fail test assertions
         };
@@ -61,7 +61,7 @@ const Records = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         for (fields) |f| if (std.mem.endsWith(u8, f.key, "Tagged")) {
-            const line = std.fmt.allocPrint(r.arena.allocator(), "{s} {s}={s}", .{ message, f.key, f.value }) catch return;
+            const line = r.arena.allocator().print("{s} {s}={s}", .{ message, f.key, f.value }) catch return;
             r.lines.append(r.arena.allocator(), line) catch {
                 // void recorder; missing entries fail test assertions
             };
@@ -198,7 +198,7 @@ const Fixtures = struct {
         ctx.heartbeat({});
         ctx.logger().info("echo", .{});
         const via = (try ctx.headers().value([]const u8, ctx.allocator(), "via")) orelse "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s}:{s}", .{ name, via });
+        return ctx.allocator().print("{s}:{s}", .{ name, via });
     }
     const Echo = activity.Def("Echo", echo);
 
@@ -246,7 +246,7 @@ const Fixtures = struct {
             else => return err,
         };
         try ctx.await(s, State.ready);
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}|{s}|{s}|{s}", .{ name, echoed, from_kid, why, s.approver.?, s.value.? });
+        return ctx.allocator().print("{s}|{s}|{s}|{s}|{s}|{s}", .{ name, echoed, from_kid, why, s.approver.?, s.value.? });
     }
     const Guarded = workflow.Def("Guarded", guarded);
 };
@@ -321,7 +321,7 @@ const Recording = struct {
         }
         if (std.mem.eql(u8, input.method, "TerminateWorkflowExecution")) return error.RpcFailed;
         if (input.request(proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest)) |request|
-            try input.header.?.set("client-tag", try std.fmt.allocPrint(input.arena, "for {s}", .{request.workflow_id}));
+            try input.header.?.set("client-tag", try input.arena.print("for {s}", .{request.workflow_id}));
         try next.call(input);
         if (input.response(proto.temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse)) |response| response.count += 1000;
     }
@@ -470,7 +470,7 @@ const RefusingWithCause = struct {
         _ = kid.get() catch {
             // expected to fail; inspected via kid.failure() below
         };
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}", .{ failure_mod.rootCause(act.failure().?).message, failure_mod.rootCause(kid.failure().?).message });
+        return ctx.allocator().print("{s}|{s}", .{ failure_mod.rootCause(act.failure().?).message, failure_mod.rootCause(kid.failure().?).message });
     }
     const Refused = workflow.Def("RefusedWithCause", refused);
 };
@@ -508,7 +508,7 @@ const MessageNames = struct {
         if (name) |n| {
             r.mutex.lockUncancelable(r.io);
             defer r.mutex.unlock(r.io);
-            try r.calls.append(r.arena.allocator(), try std.fmt.allocPrint(r.arena.allocator(), "{s} {s}", .{ input.method, n }));
+            try r.calls.append(r.arena.allocator(), try r.arena.allocator().print("{s} {s}", .{ input.method, n }));
         }
         try next.call(input);
     }
@@ -809,11 +809,11 @@ test "WorkflowReplayer replays a Nexus call shaped by a workflow outbound interc
 
 const PatchReplay = struct {
     fn farewell(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Goodbye {s}!", .{name});
+        return ctx.allocator().print("Goodbye {s}!", .{name});
     }
     const Farewell = activity.Def("Farewell", farewell);
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = activity.Def("Greet", greet);
 
@@ -884,7 +884,7 @@ const RefusingNexus = struct {
         if (f.get()) |_| return error.TestExpectedRefusal else |err| if (err != error.NexusOperationFailed) return err;
         const top = f.failure().?;
         const info = top.failure_info.?.nexus_operation_execution_failure_info;
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}/{s}/{s}|{s}|{s}", .{ top.message, info.endpoint, info.service, info.operation, top.cause.?.message, failure_mod.rootCause(top).message });
+        return ctx.allocator().print("{s}|{s}/{s}/{s}|{s}|{s}", .{ top.message, info.endpoint, info.service, info.operation, top.cause.?.message, failure_mod.rootCause(top).message });
     }
     const Refused = workflow.Def("RefusedNexus", refused);
 };
@@ -924,14 +924,14 @@ const SignalWithStartFixtures = struct {
     fn target(ctx: *workflow.Context, start: []const u8) ![]const u8 {
         const signal = try (try ctx.signalChannel(Add)).receive();
         const via = (try ctx.headers().value([]const u8, ctx.allocator(), "via")) orelse "none";
-        return std.fmt.allocPrint(ctx.allocator(), "start={s} signal={s} via={s} tenant={s}", .{ start, signal, via, ctx.propagated().get(tenant) orelse "none" });
+        return ctx.allocator().print("start={s} signal={s} via={s} tenant={s}", .{ start, signal, via, ctx.propagated().get(tenant) orelse "none" });
     }
     const Target = workflow.Def("sws_icpt_target", target);
 
     /// Signals-with-start `Target` as `id` once; returns "<workflow id> <run id> <started>".
     fn caller(ctx: *workflow.Context, id: []const u8) ![]const u8 {
         const r = try ctx.signalWithStartWorkflow(Target, .{ .id = id, .execution_timeout = .fromSeconds(60) }, .{"go"}, Add, .{"one"}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
+        return ctx.allocator().print("{s} {s} {}", .{ r.workflow_id, r.run_id, r.started });
     }
     const Caller = workflow.Def("sws_icpt_caller", caller);
 
@@ -1001,7 +1001,7 @@ const SignalWithStartFixtures = struct {
     /// Runs `Caller` as "<id>-caller" for target `id` with `values` propagated, and returns
     /// the target's result after checking the caller's answer names `want_id` as a new run.
     fn runCaller(env: *WorkflowEnvironment, a: std.mem.Allocator, id: []const u8, want_id: []const u8, values: ?*const propagation.Values) ![]const u8 {
-        const caller_id = try std.fmt.allocPrint(a, "{s}-caller", .{id});
+        const caller_id = try a.print("{s}-caller", .{id});
         const result = try env.executeWorkflowWithOptions(Caller, .{ .id = caller_id, .context = values, .execution_timeout = .fromSeconds(60) }, .{id}, a, null);
         var parts = std.mem.splitScalar(u8, result, ' ');
         try testing.expectEqualStrings(want_id, parts.next().?);
@@ -1027,11 +1027,11 @@ test "a workflow outbound interceptor sees a signal-with-start's args and header
 
     var values: propagation.Values = .init(a);
     try values.put(SignalWithStartFixtures.tenant, "acme");
-    const id = try std.fmt.allocPrint(a, "sws-icpt-{s}", .{env.task_queue});
-    const changed_id = try std.fmt.allocPrint(a, "{s}-changed", .{id});
+    const id = try a.print("sws-icpt-{s}", .{env.task_queue});
+    const changed_id = try a.print("{s}-changed", .{id});
     const result = try SignalWithStartFixtures.runCaller(env, a, id, changed_id, &values);
     try testing.expectEqualStrings("start=go+in signal=one+sig via=interceptor tenant=acme", result);
-    const seen = try std.fmt.allocPrint(a, "sws:sws_icpt_target/add id={s} args=go signal=one tenant=yes", .{id});
+    const seen = try a.print("sws:sws_icpt_target/add id={s} args=go signal=one tenant=yes", .{id});
     if (!observed.has(seen)) {
         std.debug.print("the interceptor never saw {s}; saw {any}\n", .{ seen, observed.events.items });
         return error.TestExpectedEvent;
@@ -1047,7 +1047,7 @@ test "a propagated value reaches a signal-with-start's target in its header, not
 
     var values: propagation.Values = .init(a);
     try values.put(SignalWithStartFixtures.tenant, "acme");
-    const id = try std.fmt.allocPrint(a, "sws-propagated-{s}", .{env.task_queue});
+    const id = try a.print("sws-propagated-{s}", .{env.task_queue});
     try testing.expectEqualStrings("start=go signal=one via=none tenant=acme", try SignalWithStartFixtures.runCaller(env, a, id, id, &values));
 
     // The target's start carries the value in its header; the caller's Nexus command carries
@@ -1057,7 +1057,7 @@ test "a propagated value reaches a signal-with-start's target in its header, not
     var found = false;
     for (started.header.?.fields.items) |f| found = found or std.mem.eql(u8, f.key, "tenant");
     try testing.expect(found);
-    const caller_history = try env.client.fetchHistory(a, try std.fmt.allocPrint(a, "{s}-caller", .{id}), "");
+    const caller_history = try env.client.fetchHistory(a, try a.print("{s}-caller", .{id}), "");
     var scheduled: usize = 0;
     for (caller_history.events.items) |event| switch (event.attributes.?) {
         .nexus_operation_scheduled_event_attributes => |attrs| {
@@ -1081,8 +1081,8 @@ test "an interceptor implementing executeNexusOperation and signalWithStartWorkf
     defer arena.deinit();
     const a = arena.allocator();
 
-    const id = try std.fmt.allocPrint(a, "sws-once-{s}", .{env.task_queue});
-    _ = try SignalWithStartFixtures.runCaller(env, a, id, try std.fmt.allocPrint(a, "{s}-changed", .{id}), null);
+    const id = try a.print("sws-once-{s}", .{env.task_queue});
+    _ = try SignalWithStartFixtures.runCaller(env, a, id, try a.print("{s}-changed", .{id}), null);
     // Both entries are declared, so a call on executeNexusOperation would be recorded.
     var signal_with_start: usize = 0;
     var nexus_calls: usize = 0;

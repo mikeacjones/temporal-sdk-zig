@@ -1396,8 +1396,8 @@ var case_len: usize = 0;
 /// properties. Returns the activations done.
 fn runCase(program: *const Program, k: ?u32) !u32 {
     var k_text: [12]u8 = undefined;
-    const k_str = if (k) |n| std.fmt.bufPrint(&k_text, "{d}", .{n}) catch unreachable else "end";
-    case_len = (std.fmt.bufPrint(&case_line, "eviction_property_test: seed={d} k={s} strict={}\n", .{ program.seed, k_str, strict }) catch unreachable).len;
+    const k_str = if (k) |n| std.mem.print(&k_text, "{d}", .{n}) catch unreachable else "end";
+    case_len = (std.mem.print(&case_line, "eviction_property_test: seed={d} k={s} strict={}\n", .{ program.seed, k_str, strict }) catch unreachable).len;
     current = program;
     fault = null;
 
@@ -1441,7 +1441,7 @@ fn runCase(program: *const Program, k: ?u32) !u32 {
     } else {
         var expected: [24]u8 = undefined;
         if (recorder.warnings != 1) return failCase(program, error.LeakWarningNotLoggedOnce);
-        if (!std.mem.eql(u8, recorder.count(), std.fmt.bufPrint(&expected, "{d}", .{stuck}) catch unreachable))
+        if (!std.mem.eql(u8, recorder.count(), std.mem.print(&expected, "{d}", .{stuck}) catch unreachable))
             return failCase(program, error.LeakWarningCountIsNotStuck);
     }
     if (k == null and done.completed) seen.completed_runs += 1;

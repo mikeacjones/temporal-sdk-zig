@@ -261,7 +261,7 @@ fn expectCompleted(c: Completion, token: []const u8, result: []const u8) !void {
     try testing.expectEqualStrings(token, c.task_token);
     try testing.expect(c.result.?.status.? == .completed);
     const payload = c.result.?.status.?.completed.result.?;
-    try testing.expect(std.mem.indexOf(u8, payload.data, result) != null);
+    try testing.expect(std.mem.find(u8, payload.data, result) != null);
 }
 
 fn expectFailed(c: Completion, token: []const u8, failure_type: []const u8, non_retryable: bool) !Failure {
@@ -508,7 +508,7 @@ test "a paused or reset attempt ends as ActivityPause or ActivityReset unless th
             const f = try expectFailed(c, "token-1", t, false);
             const what = if (case.reason == .PAUSED) "paused" else "reset";
             var buf: [64]u8 = undefined;
-            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "activity attempt ended because the activity was {s}", .{what}), f.message);
+            try testing.expectEqualStrings(try std.mem.print(&buf, "activity attempt ended because the activity was {s}", .{what}), f.message);
         } else try expectCanceled(c, "token-1", "activity canceled: canceled");
         // Asked once, about this attempt.
         try testing.expectEqual(1, h.recorder.questions.items.len);
@@ -861,9 +861,9 @@ test "heartbeats reach the link for an activity, not for a local one, and a paus
     _ = try expectFailed(try h.recorder.completion(2), "token-2", "ActivityPause", false);
     try testing.expectEqual(2, h.recorder.heartbeats.items.len);
     for (h.recorder.heartbeats.items) |hb| try testing.expectEqualStrings("token-2", hb.task_token);
-    try testing.expect(std.mem.indexOf(u8, h.recorder.heartbeats.items[1].details.items[0].data, "latest") != null);
+    try testing.expect(std.mem.find(u8, h.recorder.heartbeats.items[1].details.items[0].data, "latest") != null);
     // Asked with the latest details, so asking doesn't clear them.
-    try testing.expect(std.mem.indexOf(u8, details.asked_with.?, "latest") != null);
+    try testing.expect(std.mem.find(u8, details.asked_with.?, "latest") != null);
 }
 
 const Failing = struct {
@@ -908,7 +908,7 @@ test "an activity type the runner doesn't know fails as ActivityNotRegistered, n
     h.queue.drain();
     const f = try expectFailed(try h.recorder.completion(1), "token-1", "ActivityNotRegistered", false);
     try testing.expect(std.mem.startsWith(u8, f.message, "activity type \"Unknown\" is not registered on this worker; registered: "));
-    try testing.expect(std.mem.indexOf(u8, f.message, "WaitCancel") != null);
+    try testing.expect(std.mem.find(u8, f.message, "WaitCancel") != null);
 }
 
 /// A codec that fails one direction and passes the other through.
@@ -977,7 +977,7 @@ test "a Start whose token is too long to fail without memory is logged, released
     try testing.expectEqual(0, h.recorder.count());
     try testing.expectEqual(1, h.sink.countAt(.err, "Out of memory receiving an activity task; failing it as retryable so the server retries it", &.{}));
     var len_buf: [16]u8 = undefined;
-    const len_text = try std.fmt.bufPrint(&len_buf, "{d}", .{token.len});
+    const len_text = try std.mem.print(&len_buf, "{d}", .{token.len});
     try testing.expectEqual(1, h.sink.countAt(.err, "Activity task token is too long to fail without memory; its slot stays held until the worker stops", &.{.{ .key = "TaskTokenLength", .value = len_text }}));
     try testing.expectEqual(1, start.releases());
 }
@@ -1020,7 +1020,7 @@ test "attempts on three queues at once, with cancels and notifyStop from another
     const a = h.arena.allocator();
     const reasons = [_]task_pb.ActivityCancelReason{ .CANCELLED, .TIMED_OUT, .WORKER_SHUTDOWN, .NOT_FOUND, .PAUSED, .RESET };
     for (0..queue_count) |qi| for (0..per_queue) |i| {
-        const token = try std.fmt.allocPrint(a, "q{d}-t{d}", .{ qi, i });
+        const token = try a.print("q{d}-t{d}", .{ qi, i });
         try tasks[qi].append(testing.allocator, try h.start(token, Stress.Brief));
         if (i % 2 == 0) try tasks[qi].append(testing.allocator, try h.cancel(token, reasons[i % reasons.len]));
         if (i % 7 == 0) try tasks[qi].append(testing.allocator, try h.cancel(token, .CANCELLED));
@@ -1370,10 +1370,10 @@ const NoThreadContextCodec = struct {
 
     fn encode(ptr: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         const r: *NoThreadContextCodec = @ptrCast(@alignCast(ptr));
-        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "no thread") != null) {
+        for (payloads) |p| if (std.mem.find(u8, p.data, "no thread") != null) {
             r.mutex.lockUncancelable(testing.io);
             defer r.mutex.unlock(testing.io);
-            if (r.recorded == null) r.recorded = std.fmt.bufPrint(&r.buffer, "{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_type, context.activity_id }) catch "too long";
+            if (r.recorded == null) r.recorded = std.mem.print(&r.buffer, "{s}/{s}/{s}/{s}", .{ context.namespace, context.workflow_id, context.activity_type, context.activity_id }) catch "too long";
         };
         return arena.dupe(converter.Payload, payloads);
     }
@@ -1570,7 +1570,7 @@ const Bursts = struct {
 
     fn burst(c: *activity.Context) void {
         var buf: [16]u8 = undefined;
-        for (0..beat_count) |i| c.heartbeat(std.fmt.bufPrint(&buf, "beat-{d}", .{i}) catch unreachable);
+        for (0..beat_count) |i| c.heartbeat(std.mem.print(&buf, "beat-{d}", .{i}) catch unreachable);
     }
 
     fn thenFail(c: *activity.Context) ![]const u8 {
@@ -1617,7 +1617,7 @@ const Bursts = struct {
         defer arena.deinit();
         try testing.expectEqual(1, hb.details.items.len);
         const details = if (storage) |s| try converter.retrievePayloads(s, arena.allocator(), testing.io, hb.details.items) else hb.details.items;
-        try testing.expect(std.mem.indexOf(u8, details[0].data, want) != null);
+        try testing.expect(std.mem.find(u8, details[0].data, want) != null);
     }
 };
 
@@ -1732,7 +1732,7 @@ const BeatCountingCodec = struct {
     }
 
     fn encode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "beat-") != null) {
+        for (payloads) |p| if (std.mem.find(u8, p.data, "beat-") != null) {
             _ = encodes.fetchAdd(1, .acq_rel);
             break;
         };
@@ -1877,7 +1877,7 @@ const ResultRefusingCodec = struct {
     }
 
     fn encode(_: *anyopaque, arena: Allocator, _: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
-        for (payloads) |p| if (std.mem.indexOf(u8, p.data, "unencodable") != null) return error.CodecFailed;
+        for (payloads) |p| if (std.mem.find(u8, p.data, "unencodable") != null) return error.CodecFailed;
         return arena.dupe(converter.Payload, payloads);
     }
 

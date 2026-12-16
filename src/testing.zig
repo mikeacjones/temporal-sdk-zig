@@ -614,7 +614,7 @@ pub const WorkflowEnvironment = struct {
     fn initWorker(env: *WorkflowEnvironment) !void {
         var suffix: [8]u8 = undefined;
         env.io.random(&suffix);
-        env.task_queue = try std.fmt.allocPrint(env.gpa, "test-{x}", .{suffix});
+        env.task_queue = try env.gpa.print("test-{x}", .{suffix});
         errdefer env.gpa.free(env.task_queue);
         env.worker = try worker_mod.Worker.init(env.gpa, env.io, &env.client, env.task_queue, .{});
         if (env.server == .time_skipping) env.worker.workflow_completion_hook = .{ .ctx = env, .before = beforeCompletion };
@@ -955,7 +955,7 @@ pub const WorkflowEnvironment = struct {
         env.next_id += 1;
         var opts = options;
         if (opts.id.len == 0) {
-            generated_id.* = try std.fmt.allocPrint(env.gpa, "{s}-{s}-{d}", .{ workflow_type, env.task_queue, env.next_id });
+            generated_id.* = try env.gpa.print("{s}-{s}-{d}", .{ workflow_type, env.task_queue, env.next_id });
             opts.id = generated_id.*.?;
         }
         if (opts.task_queue.len == 0) opts.task_queue = env.task_queue;
@@ -1592,7 +1592,7 @@ pub const ActivityEnvironment = struct {
         const context: [6]log_mod.Field = .{
             .{ .key = "ActivityID", .value = info.activity_id },
             .{ .key = "ActivityType", .value = info.activity_type },
-            .{ .key = "Attempt", .value = std.fmt.bufPrint(&attempt_text, "{d}", .{info.attempt}) catch unreachable },
+            .{ .key = "Attempt", .value = std.mem.print(&attempt_text, "{d}", .{info.attempt}) catch unreachable },
             .{ .key = "WorkflowType", .value = info.workflow_type },
             .{ .key = "WorkflowID", .value = info.workflow_id },
             .{ .key = "RunID", .value = info.workflow_run_id },
@@ -1791,7 +1791,7 @@ pub const MemoryStorageDriver = struct {
             d.stored.shrinkRetainingCapacity(first);
         }
         for (encoded, claims, entries) |bytes, *c, *e| {
-            e.* = .{ .key = "key", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len}) };
+            e.* = .{ .key = "key", .value = try arena.print("{d}", .{d.stored.items.len}) };
             d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes));
             c.* = .{ .data = @as(*const [1]converter.StorageClaim.Entry, e) };
         }
@@ -2429,7 +2429,7 @@ pub const WorkflowReplayer = struct {
             defer if (message) |m| gpa.free(m);
             s.replayer.push(gpa, workflow_id, encoded.written(), &message) catch {
                 result.err = error.ReplayFailed;
-                result.message = try std.fmt.allocPrint(arena, "pushing the history for replay failed: {s}", .{message orelse "unknown error"});
+                result.message = try arena.print("pushing the history for replay failed: {s}", .{message orelse "unknown error"});
                 return result;
             };
             // The core evicts the run when replay reaches the end of the history (or fails).
@@ -2437,7 +2437,7 @@ pub const WorkflowReplayer = struct {
                 const polled = s.replayer.worker.pollWorkflowActivation(gpa, s.r.io, &message) catch {
                     s.stopped = true;
                     result.err = error.ReplayFailed;
-                    result.message = try std.fmt.allocPrint(arena, "polling the replay worker failed: {s}", .{message orelse "unknown error"});
+                    result.message = try arena.print("polling the replay worker failed: {s}", .{message orelse "unknown error"});
                     return result;
                 } orelse {
                     s.stopped = true;
@@ -2493,7 +2493,7 @@ pub const WorkflowReplayer = struct {
             return "the history's first event must be a WorkflowExecutionStarted event";
         if (started.workflow_type == null) return "the history's WorkflowExecutionStarted event names no workflow type";
         if (started.task_queue == null) return "the history's WorkflowExecutionStarted event names no task queue";
-        if (events[0].event_id > 1) return try std.fmt.allocPrint(arena, "the history's first event has event ID {d}; a full history starts at event 1", .{events[0].event_id});
+        if (events[0].event_id > 1) return try arena.print("the history's first event has event ID {d}; a full history starts at event 1", .{events[0].event_id});
 
         var previous_started: i64 = 0;
         for (events, 0..) |event, i| {
@@ -2501,8 +2501,8 @@ pub const WorkflowReplayer = struct {
             const next: ?EventType = if (i + 1 < events.len) events[i + 1].event_type else null;
             if (next == null or next.? == .EVENT_TYPE_WORKFLOW_TASK_COMPLETED) {
                 if (event.event_id == previous_started) {
-                    if (previous_started == 0) return try std.fmt.allocPrint(arena, "the workflow task started event at position {d} has event ID 0", .{i + 1});
-                    return try std.fmt.allocPrint(arena, "two workflow task started events have event ID {d}", .{event.event_id});
+                    if (previous_started == 0) return try arena.print("the workflow task started event at position {d} has event ID 0", .{i + 1});
+                    return try arena.print("two workflow task started events have event ID {d}", .{event.event_id});
                 }
                 previous_started = event.event_id;
             } else switch (next.?) {
@@ -2515,14 +2515,14 @@ pub const WorkflowReplayer = struct {
                     const following = events[i + 1];
                     var unknown: [32]u8 = undefined;
                     const type_name = std.enums.tagName(EventType, following.event_type) orelse
-                        std.fmt.bufPrint(&unknown, "event type {d}", .{@backingInt(following.event_type)}) catch unreachable;
-                    return try std.fmt.allocPrint(arena, "workflow task started event {d} is followed by event {d} ({s}), not the task's completion, failure or timeout or the run's termination or timeout", .{ event.event_id, following.event_id, type_name });
+                        std.mem.print(&unknown, "event type {d}", .{@backingInt(following.event_type)}) catch unreachable;
+                    return try arena.print("workflow task started event {d} is followed by event {d} ({s}), not the task's completion, failure or timeout or the run's termination or timeout", .{ event.event_id, following.event_id, type_name });
                 },
             }
         }
         // The core's task asks for events up to the last such started event.
         const last = events[events.len - 1].event_id;
-        if (last < previous_started) return try std.fmt.allocPrint(arena, "the history ends at event ID {d}, before its last workflow task started event, {d}", .{ last, previous_started });
+        if (last < previous_started) return try arena.print("the history ends at event ID {d}, before its last workflow task started event, {d}", .{ last, previous_started });
         return null;
     }
 
@@ -2543,7 +2543,7 @@ pub const WorkflowReplayer = struct {
                 else => {
                     o.failed = true;
                     o.nondeterminism = reason == .NONDETERMINISM;
-                    o.message = std.fmt.allocPrint(o.gpa, "{t}: {s}", .{ reason, message }) catch null;
+                    o.message = o.gpa.print("{t}: {s}", .{ reason, message }) catch null;
                 },
             }
         }
@@ -2565,7 +2565,7 @@ const testing = std.testing;
 
 const Fixtures = struct {
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+        return ctx.allocator().print("Hello {s}!", .{name});
     }
     const Greet = activity.Def("Greet", greet);
 
@@ -2680,7 +2680,7 @@ const Fixtures = struct {
         try ctx.upsertMemo(.{ .owner = @as(?[]const u8, null), .tags = @as([]const []const u8, &.{}), .done = true });
         var keys: std.ArrayList([]const u8) = .empty;
         for (ctx.memo()) |f| try keys.append(a, f.name);
-        return std.fmt.allocPrint(a, "{s}: {s}", .{ before, try std.mem.join(a, ",", keys.items) });
+        return a.print("{s}: {s}", .{ before, try std.mem.join(a, ",", keys.items) });
     }
     const MemoUpdates = workflow.Def("MemoUpdates", memoUpdates);
 
@@ -2718,7 +2718,7 @@ const Fixtures = struct {
         try ctx.upsertSearchAttributes(&.{ order_id.unset(), priority.set(p + 2), notes.set("all done") });
         var names: std.ArrayList([]const u8) = .empty;
         for (ctx.searchAttributes().fields) |f| try names.append(a, f.name);
-        return std.fmt.allocPrint(a, "{s} {d}: {s}", .{ id, p, try std.mem.join(a, ",", names.items) });
+        return a.print("{s} {d}: {s}", .{ id, p, try std.mem.join(a, ",", names.items) });
     }
     const SearchAttributeUpdates = workflow.Def("SearchAttributeUpdates", searchAttributeUpdates);
 
@@ -2782,7 +2782,7 @@ const Fixtures = struct {
     /// Fails its first two attempts, then greets.
     fn flakyGreet(ctx: *activity.Context, name: []const u8) ![]const u8 {
         if (ctx.info().attempt < 3) return error.NotYet;
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s} on attempt {d}!", .{ name, ctx.info().attempt });
+        return ctx.allocator().print("Hello {s} on attempt {d}!", .{ name, ctx.info().attempt });
     }
     const FlakyGreet = activity.Def("FlakyGreet", flakyGreet);
 
@@ -2795,14 +2795,14 @@ const Fixtures = struct {
             .retry_policy = .{ .initial_interval = .fromSeconds(1), .backoff_coefficient = 1 },
             .local_retry_threshold = .fromMilliseconds(500),
         }, .{name}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ first, second });
+        return ctx.allocator().print("{s} {s}", .{ first, second });
     }
     const LocalGreetings = workflow.Def("LocalGreetings", localGreetings);
 
     fn remoteGreetings(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         const first = try ctx.executeLocalActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
         const second = try ctx.executeActivity(FlakyGreet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{name}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ first, second });
+        return ctx.allocator().print("{s} {s}", .{ first, second });
     }
     const LocalGreetingsChanged = workflow.Def("LocalGreetings", remoteGreetings);
 
@@ -2829,7 +2829,7 @@ const Fixtures = struct {
             .local_retry_threshold = .fromMilliseconds(500),
             .summary = "greet, eventually",
         }, .{name}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ first, second });
+        return ctx.allocator().print("{s} {s}", .{ first, second });
     }
     const LocalGreetingsDescribed = workflow.Def("LocalGreetings", localGreetingsDescribed);
 
@@ -2843,7 +2843,7 @@ const Fixtures = struct {
             .versioning_intent = .default,
         }, .{name}).get();
         const local = try ctx.executeLocalActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10), .summary = "greet locally" }, .{name}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ remote, local });
+        return ctx.allocator().print("{s} {s}", .{ remote, local });
     }
     const DescribedGreetings = workflow.Def("DescribedGreetings", describedGreetings);
 
@@ -2961,7 +2961,7 @@ const Fixtures = struct {
         const outcomes = [_]std.Io.Condition.WaitTimeoutError!void{ b.cancel(io), d.await(io), c.await(io) };
         var names: [3][]const u8 = undefined;
         for (outcomes, &names) |o, *n| n.* = if (o) |_| "signaled" else |err| @errorName(err);
-        return std.fmt.allocPrint(ctx.allocator(), "b {s}, d {s}, c {s}", .{ names[0], names[1], names[2] });
+        return ctx.allocator().print("b {s}, d {s}, c {s}", .{ names[0], names[1], names[2] });
     }
     const CancelSignaledCondWaiter = workflow.Def("CancelSignaledCondWaiter", cancelSignaledCondWaiter);
 };
@@ -2982,14 +2982,14 @@ const SideEffectFixtures = struct {
     fn takeTicket(ctx: *workflow.Context, base: u32) ![]const u8 {
         const ticket = try ctx.sideEffect(Ticket, base, issue);
         try ctx.io().sleep(.fromMilliseconds(10), .awake);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {d}", .{ ticket.label, ticket.number });
+        return ctx.allocator().print("{s} {d}", .{ ticket.label, ticket.number });
     }
     const TakeTicket = workflow.Def("TakeTicket", takeTicket);
 
     fn takeTicketDirectly(ctx: *workflow.Context, base: u32) ![]const u8 {
         const ticket = issue(base);
         try ctx.io().sleep(.fromMilliseconds(10), .awake);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {d}", .{ ticket.label, ticket.number });
+        return ctx.allocator().print("{s} {d}", .{ ticket.label, ticket.number });
     }
     const TakeTicketChanged = workflow.Def("TakeTicket", takeTicketDirectly);
 };
@@ -3195,7 +3195,7 @@ const UpdateFixtures = struct {
         try ctx.setSignalHandler(Done, s, State.finish);
         try ctx.await(s, State.finished);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
+        return ctx.allocator().print("{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
     }
     fn handleUpdates(ctx: *workflow.Context) ![]const u8 {
         return handle(ctx, State.greet);
@@ -3236,7 +3236,7 @@ const UpdateFixtures = struct {
         try ctx.await(s, State.finished);
         if (ctx.currentUpdate() != null) return error.WrongUpdate;
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
+        return ctx.allocator().print("{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
     }
     const HandleUpdatesChecked = workflow.Def("HandleUpdates", handleUpdatesChecked);
 
@@ -3261,7 +3261,7 @@ const UpdateFixtures = struct {
         try ctx.setSignalHandler(Done, s, State.finish);
         try ctx.await(s, State.finished);
         try ctx.await(ctx, workflow.Context.allHandlersFinished);
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
+        return ctx.allocator().print("{d} {s}", .{ s.value, try std.mem.join(ctx.allocator(), " ", s.greetings.items) });
     }
     fn handleDynamicUpdates(ctx: *workflow.Context) ![]const u8 {
         return handleDynamic(ctx, State.greet);
@@ -3362,7 +3362,7 @@ const GateFixtures = struct {
     fn endWaitEarly(env: *WorkflowEnvironment, call: Call, bounded: bool) !void {
         const c = &env.client;
         var id_buf: [64]u8 = undefined;
-        const id = try std.fmt.bufPrint(&id_buf, "gate-{t}-{s}-{s}", .{ call, if (bounded) "bounded" else "canceled", env.task_queue });
+        const id = try std.mem.print(&id_buf, "gate-{t}-{s}-{s}", .{ call, if (bounded) "bounded" else "canceled", env.task_queue });
         const update_id = "pass-ann";
         try env.startWorker();
         if (call != .update_with_start) {
@@ -3440,7 +3440,7 @@ const StructFixtures = struct {
             h.ctx = ctx;
             try ctx.await(h, finished);
             try ctx.await(ctx, workflow.Context.allHandlersFinished);
-            return std.fmt.allocPrint(ctx.allocator(), "{d} {s}", .{ h.value, try std.mem.join(ctx.allocator(), " ", h.greetings.items) });
+            return ctx.allocator().print("{d} {s}", .{ h.value, try std.mem.join(ctx.allocator(), " ", h.greetings.items) });
         }
         /// Returns the previous value.
         pub fn set(h: *HandleUpdates, value: i64) i64 {
@@ -3491,7 +3491,7 @@ const StructFixtures = struct {
                 try ctx.await(l, isClosed);
                 try ctx.await(ctx, workflow.Context.allHandlersFinished);
                 const entries = try std.mem.join(ctx.allocator(), ", ", l.entries.items);
-                return std.fmt.allocPrint(ctx.allocator(), "{s}: {s} (limit {d})", .{ owner, entries, l.limit });
+                return ctx.allocator().print("{s}: {s} (limit {d})", .{ owner, entries, l.limit });
             }
             pub fn record(l: *State, name: []const u8) !void {
                 const entry = if (greet_with_activity)
@@ -3693,7 +3693,7 @@ const FailWithFixtures = struct {
 
 const ChildFixtures = struct {
     fn greetChild(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Hello {s} from a child!", .{name});
+        return ctx.allocator().print("Hello {s} from a child!", .{name});
     }
     const GreetChild = workflow.Def("GreetChild", greetChild);
 
@@ -3714,7 +3714,7 @@ const ChildFixtures = struct {
 
     /// Runs `GreetChild` under an ID derived from its own, so replay needs the real ID.
     fn parentOfNamed(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-        const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+        const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
         return ctx.executeChildWorkflow(GreetChild, .{ .id = child_id }, .{name}).get();
     }
     const ParentOfNamed = workflow.Def("ParentOfNamed", parentOfNamed);
@@ -3755,7 +3755,7 @@ const ChildFixtures = struct {
             error.ChildWorkflowFailed => if (handle) {
                 const f = child.failure().?;
                 const root = failure_mod.rootCause(f);
-                return std.fmt.allocPrint(ctx.allocator(), "{t}: {s} ({s}) caused \"{s}\"", .{ err, f.message, failure_mod.applicationType(root.*).?, root.message });
+                return ctx.allocator().print("{t}: {s} ({s}) caused \"{s}\"", .{ err, f.message, failure_mod.applicationType(root.*).?, root.message });
             } else return err,
             else => return err,
         };
@@ -3788,14 +3788,14 @@ const LineageFixtures = struct {
         for ([_]?workflow.WorkflowExecution{ info.parent, info.root }) |maybe| if (maybe) |e| {
             if (!std.mem.eql(u8, e.namespace, info.namespace) or e.run_id.len == 0) return error.IncompleteExecution;
         };
-        const own = try std.fmt.allocPrint(a, "{s}/{s}", .{
+        const own = try a.print("{s}/{s}", .{
             if (info.parent) |p| p.workflow_id else "-",
             if (info.root) |r| r.workflow_id else "-",
         });
         if (depth == 0) return own;
-        const child_id = try std.fmt.allocPrint(a, "{s}-c", .{info.workflow_id});
+        const child_id = try a.print("{s}-c", .{info.workflow_id});
         const child = try ctx.executeChildWorkflow(Describe, .{ .id = child_id }, .{depth - 1}).get();
-        return std.fmt.allocPrint(a, "{s};{s}", .{ own, child });
+        return a.print("{s};{s}", .{ own, child });
     }
     const Describe = workflow.Def("DescribeLineage", describe);
 };
@@ -3828,7 +3828,7 @@ const ExternalFixtures = struct {
     fn approveOther(ctx: *workflow.Context, workflow_id: []const u8) ![]const u8 {
         const f = ctx.signalExternalWorkflow(Approve, workflow_id, "", .{"ann"});
         f.get() catch |err| switch (err) {
-            error.ExternalWorkflowNotFound => return std.fmt.allocPrint(ctx.allocator(), "{t}: {s}", .{ err, f.failure().?.message }),
+            error.ExternalWorkflowNotFound => return ctx.allocator().print("{t}: {s}", .{ err, f.failure().?.message }),
             else => return err,
         };
         return "delivered";
@@ -3839,7 +3839,7 @@ const ExternalFixtures = struct {
     fn echoChild(ctx: *workflow.Context) !void {
         const approver = try waitForApproval(ctx);
         const parent = ctx.info().parent orelse return error.NoParent;
-        const echoed = try std.fmt.allocPrint(ctx.allocator(), "{s} via the child", .{approver});
+        const echoed = try ctx.allocator().print("{s} via the child", .{approver});
         try ctx.signalExternalWorkflow(Approve, parent.workflow_id, parent.run_id, .{echoed}).get();
     }
     const EchoChild = workflow.Def("EchoChild", echoChild);
@@ -3875,7 +3875,7 @@ const ExternalFixtures = struct {
     fn cancelOther(ctx: *workflow.Context, workflow_id: []const u8) ![]const u8 {
         const f = ctx.cancelExternalWorkflow(workflow_id, "");
         f.get() catch |err| switch (err) {
-            error.ExternalWorkflowNotFound => return std.fmt.allocPrint(ctx.allocator(), "{t}: {s}", .{ err, f.failure().?.message }),
+            error.ExternalWorkflowNotFound => return ctx.allocator().print("{t}: {s}", .{ err, f.failure().?.message }),
             else => return err,
         };
         return "requested";
@@ -3914,7 +3914,7 @@ const NexusFixtures = struct {
                     .timeout_failure_info => |t| t.timeout_type,
                     else => return error.NotATimeout,
                 };
-                return std.fmt.allocPrint(ctx.allocator(), "{t}: {s} <- {s} ({t})", .{ err, fl.message, root.message, timeout });
+                return ctx.allocator().print("{t}: {s} <- {s} ({t})", .{ err, fl.message, root.message, timeout });
             },
             else => return err,
         };
@@ -3948,7 +3948,7 @@ const ContinueFixtures = struct {
                 return if (d) |v| @intCast(@divFloor(v.nanoseconds, std.time.ns_per_s)) else -1;
             }
         }.of;
-        return std.fmt.allocPrint(ctx.allocator(), "{d} round={?d} run_timeout={d} task_timeout={d}", .{ count, round, seconds(ctx.info().run_timeout), seconds(ctx.info().task_timeout) });
+        return ctx.allocator().print("{d} round={?d} run_timeout={d} task_timeout={d}", .{ count, round, seconds(ctx.info().run_timeout), seconds(ctx.info().task_timeout) });
     }
     const CountUp = workflow.Def("CountUp", countUp);
 
@@ -3969,7 +3969,7 @@ const PatchFixtures = struct {
     const opts: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
 
     fn farewell(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "Goodbye {s}!", .{name});
+        return ctx.allocator().print("Goodbye {s}!", .{name});
     }
     const Farewell = activity.Def("Farewell", farewell);
 
@@ -4007,7 +4007,7 @@ const PatchFixtures = struct {
         return switch (try ctx.getVersion("farewell", workflow.default_version, 2)) {
             workflow.default_version => greet(ctx, name),
             1 => bid(ctx, name),
-            else => std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try bid(ctx, name), try bid(ctx, name) }),
+            else => ctx.allocator().print("{s} {s}", .{ try bid(ctx, name), try bid(ctx, name) }),
         };
     }
     const VersionedTwo = workflow.Def("Versioned", versionedTwo);
@@ -4015,7 +4015,7 @@ const PatchFixtures = struct {
     /// `versionedTwo` once no run uses an older version.
     fn versionedTwoOnly(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         _ = try ctx.getVersion("farewell", 2, 2);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ try bid(ctx, name), try bid(ctx, name) });
+        return ctx.allocator().print("{s} {s}", .{ try bid(ctx, name), try bid(ctx, name) });
     }
     const VersionedTwoOnly = workflow.Def("Versioned", versionedTwoOnly);
 };
@@ -4040,7 +4040,7 @@ const LocalFixtures = struct {
     fn localAndRemote(ctx: *workflow.Context) ![]const u8 {
         const local = try ctx.executeLocalActivity(IsLocal, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
         const remote = try ctx.executeActivity(IsLocal, .{ .start_to_close_timeout = .fromSeconds(10) }, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "local={} remote={}", .{ local, remote });
+        return ctx.allocator().print("local={} remote={}", .{ local, remote });
     }
     const LocalAndRemote = workflow.Def("LocalAndRemote", localAndRemote);
 
@@ -4065,8 +4065,8 @@ const LocalFixtures = struct {
         const root = failure_mod.rootCause(f);
         return switch (root.failure_info orelse return "no failure info") {
             .canceled_failure_info => "canceled",
-            .timeout_failure_info => |t| std.fmt.allocPrint(ctx.allocator(), "timeout {t}", .{t.timeout_type}),
-            else => std.fmt.allocPrint(ctx.allocator(), "unexpected failure: {s}", .{root.message}),
+            .timeout_failure_info => |t| ctx.allocator().print("timeout {t}", .{t.timeout_type}),
+            else => ctx.allocator().print("unexpected failure: {s}", .{root.message}),
         };
     }
 
@@ -4146,7 +4146,7 @@ const SecondQueueFixtures = struct {
 
     /// Answers with the task queue it ran on, so the test sees which worker ran it.
     fn greetDouble(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "double for {s} on {s}", .{ name, ctx.info().task_queue });
+        return ctx.allocator().print("double for {s} on {s}", .{ name, ctx.info().task_queue });
     }
 };
 
@@ -4259,7 +4259,7 @@ const StructActivities = struct {
         const remote = try ctx.executeActivity(acts.charge, ao, .{amount}).get();
         const local = try ctx.executeLocalActivity(acts.charge, lao, .{remote}).get();
         const ran_local = try ctx.executeLocalActivity(acts.isLocal, lao, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{d} {d} local={}", .{ remote, local, ran_local });
+        return ctx.allocator().print("{d} {d} local={}", .{ remote, local, ran_local });
     }
     const Order = workflow.Def("Order", order);
 };
@@ -4372,7 +4372,7 @@ const EnvironmentStopFixtures = struct {
 
     fn info(ctx: *activity.Context) ![]const u8 {
         const i = ctx.info();
-        return std.fmt.allocPrint(ctx.allocator(), "{?f}|{?f}|{?f}|{d}|{d}|{s}|{d}|{}", .{
+        return ctx.allocator().print("{?f}|{?f}|{?f}|{d}|{d}|{s}|{d}|{}", .{
             i.schedule_to_close_timeout,
             i.start_to_close_timeout,
             i.heartbeat_timeout,
@@ -4592,7 +4592,7 @@ const EnvironmentDynamicFixtures = struct {
         if (args.context != ctx.converterContext()) return error.WrongContext;
         const name, const count = try args.decode(struct { []const u8, u32 }, ctx.allocator());
         if (name.len == 0) return error.NoName;
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}|{d}|{d}", .{ ctx.info().activity_type, args.context.activity_type, name, count, args.len() });
+        return ctx.allocator().print("{s}|{s}|{s}|{d}|{d}", .{ ctx.info().activity_type, args.context.activity_type, name, count, args.len() });
     }
     const Any = activity.DynamicDef(any);
 
@@ -5337,7 +5337,7 @@ const VersionFixtures = struct {
     /// Reports the deployment version running its first workflow task.
     fn whoRuns(ctx: *workflow.Context) ![]const u8 {
         const v = ctx.currentDeploymentVersion() orelse return "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s}.{s}", .{ v.deployment_name, v.build_id });
+        return ctx.allocator().print("{s}.{s}", .{ v.deployment_name, v.build_id });
     }
     const WhoRuns = workflow.DefWithOptions("WhoRuns", whoRuns, .{ .versioning_behavior = .pinned });
 
@@ -5364,7 +5364,7 @@ const VersionFixtures = struct {
         try ctx.setQueryHandler(StartedOn, state, State.startedOn);
         try ctx.await(state, State.isReleased);
         const finished_on = if (ctx.currentDeploymentVersion()) |v| v.build_id else "none";
-        return std.fmt.allocPrint(ctx.allocator(), "{s}->{s}", .{ state.started_on, finished_on });
+        return ctx.allocator().print("{s}->{s}", .{ state.started_on, finished_on });
     }
     const PinnedRollout = workflow.DefWithOptions("PinnedRollout", waitThenReport, .{ .versioning_behavior = .pinned });
     const AutoRollout = workflow.DefWithOptions("AutoRollout", waitThenReport, .{ .versioning_behavior = .auto_upgrade });
@@ -5374,7 +5374,7 @@ const VersionFixtures = struct {
     /// run returns "<previous>-><the build ID running its first workflow task>".
     fn continueUpgrade(ctx: *workflow.Context, previous: []const u8, upgrade: bool) ![]const u8 {
         const on = if (ctx.currentDeploymentVersion()) |v| v.build_id else "none";
-        if (previous.len > 0) return std.fmt.allocPrint(ctx.allocator(), "{s}->{s}", .{ previous, on });
+        if (previous.len > 0) return ctx.allocator().print("{s}->{s}", .{ previous, on });
         const state = try ctx.allocator().create(State);
         state.* = .{ .started_on = on };
         try ctx.setSignalHandler(Release, state, State.release);
@@ -5391,7 +5391,7 @@ const VersionFixtures = struct {
     fn overrideParent(ctx: *workflow.Context, override: ?deployment_mod.VersioningOverride) ![]const u8 {
         const on = if (ctx.currentDeploymentVersion()) |v| v.build_id else "none";
         const child = try ctx.executeChildWorkflow(WhoRuns, .{ .versioning_override = override }, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s}:{s}", .{ on, child });
+        return ctx.allocator().print("{s}:{s}", .{ on, child });
     }
     const OverrideParent = workflow.DefWithOptions("OverrideParent", overrideParent, .{ .versioning_behavior = .pinned });
 
@@ -5480,7 +5480,7 @@ const VersionFixtures = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var ids: std.ArrayList([]const u8) = .empty;
-        const deployment_id = std.fmt.allocPrint(arena, "temporal-sys-worker-deployment:{s}", .{h.name}) catch |err| {
+        const deployment_id = arena.print("temporal-sys-worker-deployment:{s}", .{h.name}) catch |err| {
             log.err("logPropagation: {t}", .{err});
             return;
         };
@@ -5490,7 +5490,7 @@ const VersionFixtures = struct {
         };
         if (h.describe(arena)) |d| {
             for (d.versions) |v| {
-                const id = std.fmt.allocPrint(arena, "temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, v.version.build_id }) catch |err| {
+                const id = arena.print("temporal-sys-worker-deployment-version:{s}:{s}", .{ h.name, v.version.build_id }) catch |err| {
                     log.err("logPropagation: {t}", .{err});
                     return;
                 };
@@ -5563,7 +5563,7 @@ const VersionFixtures = struct {
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            const workflow_id = try std.fmt.allocPrint(arena, "pinnable-probe-{s}", .{try client_mod.uuid(arena, testing.io)});
+            const workflow_id = try arena.print("pinnable-probe-{s}", .{try client_mod.uuid(arena, testing.io)});
             var failure: ?client_mod.RpcFailure = null;
             const started = c.callService(.workflow, "StartWorkflowExecution", arena, .{
                 .namespace = c.namespace,
@@ -5579,7 +5579,7 @@ const VersionFixtures = struct {
                 } } },
             }, &failure) catch |err| switch (err) {
                 // The server's own key for this refusal (ErrPinnedVersionNotInTaskQueueSubstring).
-                error.FailedPrecondition => if (std.mem.indexOf(u8, failure.?.message, "is not present in task queue") != null) {
+                error.FailedPrecondition => if (std.mem.find(u8, failure.?.message, "is not present in task queue") != null) {
                     try wait.again("task queue {s} to accept a workflow pinned to version {s} of deployment {s}", .{ task_queue, version.build_id, version.deployment_name });
                     continue;
                 } else return err,
@@ -6271,7 +6271,7 @@ test "WorkflowReplayer replays every run a visibility query lists and reports ea
     const runs = 3;
     var run_ids: [runs][]const u8 = undefined;
     for (&run_ids, 0..) |*run_id, i| {
-        const id = try std.fmt.allocPrint(a, "listed-hello-{d}", .{i});
+        const id = try a.print("listed-hello-{d}", .{i});
         var run = try env.startWorkflow(Fixtures.Hello, .{ .id = id, .task_queue = "" }, .{"Temporal"});
         defer run.deinit();
         try testing.expectEqualStrings("Hello Temporal!", try env.getResult(Fixtures.Hello, &run, a, null));
@@ -6282,9 +6282,9 @@ test "WorkflowReplayer replays every run a visibility query lists and reports ea
         defer run.deinit();
         try testing.expectEqualStrings("timer", try env.getResult(Fixtures.QueueDependent, &run, a, null));
     }
-    const query = try std.fmt.allocPrint(a, "TaskQueue='{s}' AND WorkflowType='HelloWorld'", .{env.task_queue});
-    try waitForCount(&env.client, try std.fmt.allocPrint(a, "{s} AND ExecutionStatus='Completed'", .{query}), runs);
-    try waitForCount(&env.client, try std.fmt.allocPrint(a, "TaskQueue='{s}' AND WorkflowType='QueueDependent' AND ExecutionStatus='Completed'", .{env.task_queue}), 2);
+    const query = try a.print("TaskQueue='{s}' AND WorkflowType='HelloWorld'", .{env.task_queue});
+    try waitForCount(&env.client, try a.print("{s} AND ExecutionStatus='Completed'", .{query}), runs);
+    try waitForCount(&env.client, try a.print("TaskQueue='{s}' AND WorkflowType='QueueDependent' AND ExecutionStatus='Completed'", .{env.task_queue}), 2);
 
     // Only Hello is registered: listing QueueDependent's runs too would fail them.
     var r: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .task_queue = env.task_queue });
@@ -7027,7 +7027,7 @@ const StartOptionFixtures = struct {
         const info = ctx.info();
         if (info.attempt == 1) return ctx.fail(.{ .message = "first attempt", .type = "Flaky" });
         const previous = ctx.previousRunFailure() orelse return error.NoPreviousFailure;
-        return std.fmt.allocPrint(ctx.allocator(), "{s}/{s}|{d}|{d}", .{
+        return ctx.allocator().print("{s}/{s}|{d}|{d}", .{
             previous.message,
             failure_mod.applicationType(previous.*) orelse "",
             info.retry_policy.?.maximum_attempts,
@@ -7556,7 +7556,7 @@ test "client: terminate details pass through the client's codecs" {
     const event = try ResetFixtures.lastEvent(&plain, a, run.id, run.run_id);
     var bytes: Io.Writer.Allocating = .init(a);
     try event.encode(&bytes.writer, a);
-    try testing.expect(std.mem.indexOf(u8, bytes.written(), "secret-detail") == null);
+    try testing.expect(std.mem.find(u8, bytes.written(), "secret-detail") == null);
 }
 
 /// Fails every payload it is asked to encode, and decodes nothing.
@@ -7901,7 +7901,7 @@ test "client: reset with reapply exclusions: a reset completed workflow gets no 
         .RESET_REAPPLY_EXCLUDE_TYPE_UPDATE,
         .RESET_REAPPLY_EXCLUDE_TYPE_NEXUS,
     }) |want| {
-        try testing.expect(std.mem.indexOfScalar(proto.temporal.api.enums.v1.ResetReapplyExcludeType, excluded, want) != null);
+        try testing.expect(std.mem.findScalar(proto.temporal.api.enums.v1.ResetReapplyExcludeType, excluded, want) != null);
     }
 
     // Updates accepted after the reset point are reapplied to the new run and run again
@@ -8318,7 +8318,7 @@ test "client: error_when_already_started = false returns the run holding the wor
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "already-started-{s}", .{env.task_queue});
+    const id = try a.print("already-started-{s}", .{env.task_queue});
     const queue = "nobody-polls-this";
 
     var first = try env.client.executeWorkflow(Fixtures.Hello, .{ .id = id, .task_queue = queue }, .{"first"});
@@ -8458,10 +8458,10 @@ test "client: query a running, a canceled and a completed workflow" {
     var message: []const u8 = "";
     const Missing = workflow.QueryDef("missing", fn () u32);
     try testing.expectError(error.QueryFailed, env.client.queryWorkflowWithOptions(Missing, a, run.id, "", .{}, .{ .failure_message = &message }));
-    try testing.expect(std.mem.indexOf(u8, message, "query type \"missing\" is not registered on workflow \"Queryable\"; registered query types: [status, add, fails]") != null);
+    try testing.expect(std.mem.find(u8, message, "query type \"missing\" is not registered on workflow \"Queryable\"; registered query types: [status, add, fails]") != null);
     message = "";
     try testing.expectError(error.QueryFailed, env.client.queryWorkflowWithOptions(Fixtures.FailingQuery, a, run.id, "", .{}, .{ .failure_message = &message }));
-    try testing.expect(std.mem.indexOf(u8, message, "NotReady") != null);
+    try testing.expect(std.mem.find(u8, message, "NotReady") != null);
     try testing.expectError(error.QueryFailed, env.client.queryWorkflow(Fixtures.FailingQuery, a, run.id, "", .{}));
 
     // A canceled run still answers unless the reject condition excludes it.
@@ -8540,7 +8540,7 @@ const ConnectProxy = struct {
     }
 
     fn hostPort(p: *ConnectProxy) []const u8 {
-        return std.fmt.bufPrint(&p.host_port_buf, "127.0.0.1:{d}", .{p.listener.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(&p.host_port_buf, "127.0.0.1:{d}", .{p.listener.socket.address.getPort()}) catch unreachable;
     }
 
     /// The tunnels opened so far and the first one's target and Proxy-Authorization, copied.
@@ -8569,7 +8569,7 @@ const ConnectProxy = struct {
         var head_buf: [2048]u8 = undefined;
         var len: usize = 0;
         const head_end = while (true) {
-            if (std.mem.indexOf(u8, head_buf[0..len], "\r\n\r\n")) |i| break i + 4;
+            if (std.mem.find(u8, head_buf[0..len], "\r\n\r\n")) |i| break i + 4;
             if (len == head_buf.len) return;
             var bufs = [_][]u8{head_buf[len..]};
             const n = client.read(p.io, &bufs) catch |err| switch (err) {
@@ -8585,7 +8585,7 @@ const ConnectProxy = struct {
         const target = request.next() orelse return;
         var authorization: []const u8 = "";
         while (lines.next()) |line| {
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
             if (std.ascii.eqlIgnoreCase(line[0..colon], "proxy-authorization"))
                 authorization = std.mem.trim(u8, line[colon + 1 ..], " \t");
         }
@@ -8600,7 +8600,7 @@ const ConnectProxy = struct {
                 p.authorization = p.authorization_buf[0..authorization.len];
             }
         }
-        const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return;
+        const colon = std.mem.findScalarLast(u8, target, ':') orelse return;
         const port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return;
         const host = target[0..colon];
         const address = Io.net.IpAddress.parse(if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host, port) catch return;
@@ -8707,7 +8707,7 @@ test "client: query a workflow by a name known only at run time" {
 
     var message: []const u8 = "";
     try testing.expectError(error.QueryFailed, env.client.queryWorkflowByNameWithOptions("missing", a, run.id, "", .{}, .{ .failure_message = &message }));
-    try testing.expect(std.mem.indexOf(u8, message, "query type \"missing\" is not registered") != null);
+    try testing.expect(std.mem.find(u8, message, "query type \"missing\" is not registered") != null);
     try testing.expectError(error.QueryFailed, env.client.queryWorkflowByName("missing", a, run.id, "", .{}));
     try env.client.cancelWorkflow(run.id, run.run_id, "");
 }
@@ -9279,9 +9279,9 @@ test "client: list, count and group-count workflows by a visibility query on sea
     defer run.deinit();
     _ = try env.getResult(Fixtures.SearchAttributeUpdates, &run, a, null);
 
-    const tagged = try std.fmt.allocPrint(a, "CustomKeywordListField = '{s}'", .{env.task_queue});
+    const tagged = try a.print("CustomKeywordListField = '{s}'", .{env.task_queue});
     try waitForCount(&env.client, tagged, 3);
-    const upserted = try std.fmt.allocPrint(a, "{s} AND CustomIntField = 2 AND ExecutionStatus = 'Completed'", .{tagged});
+    const upserted = try a.print("{s} AND CustomIntField = 2 AND ExecutionStatus = 'Completed'", .{tagged});
     try waitForCount(&env.client, upserted, 1);
 
     var it = try env.client.listWorkflows(tagged, .{ .page_size = 2 });
@@ -9323,7 +9323,7 @@ test "client: list, count and group-count workflows by a visibility query on sea
     try testing.expectEqualStrings("upserts-tag", full_item.raw.?.execution.?.workflow_id);
     try testing.expectEqualStrings(full_item.workflow_id, lean_item.workflow_id);
 
-    const grouped_query = try std.fmt.allocPrint(a, "{s} GROUP BY ExecutionStatus", .{tagged});
+    const grouped_query = try a.print("{s} GROUP BY ExecutionStatus", .{tagged});
     const grouped = try env.client.countWorkflowsGrouped(a, grouped_query);
     try testing.expectEqual(@as(u64, 3), grouped.count);
     try testing.expectEqual(@as(usize, 2), grouped.groups.len);
@@ -9354,7 +9354,7 @@ test "client: waitForWorkflowCount waits for visibility, times out on a count th
     const a = arena.allocator();
     const c = &env.client;
 
-    const tagged = try std.fmt.allocPrint(a, "CustomKeywordListField = '{s}'", .{env.task_queue});
+    const tagged = try a.print("CustomKeywordListField = '{s}'", .{env.task_queue});
     // Already true: one count, no wait, even with no time at all.
     try c.waitForWorkflowCount(tagged, 0, .zero);
     try testing.expectError(error.Timeout, c.waitForWorkflowCount(tagged, 1, .zero));
@@ -9402,7 +9402,7 @@ const ScheduleFixtures = struct {
         const sa = ctx.searchAttributes();
         const by = try sa.get(ctx.allocator(), schedule.scheduled_by_id) orelse "nobody";
         const at = try sa.get(ctx.allocator(), schedule.scheduled_start_time);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} from {s}, scheduled time known: {}", .{ greeting, by, at != null });
+        return ctx.allocator().print("{s} from {s}, scheduled time known: {}", .{ greeting, by, at != null });
     }
     const ScheduledBy = workflow.Def("ScheduledBy", scheduledBy);
 
@@ -9441,7 +9441,7 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "schedule-{s}", .{env.task_queue});
+    const id = try a.print("schedule-{s}", .{env.task_queue});
 
     var handle = try env.client.createSchedule(id, .{
         .schedule = .{
@@ -9470,7 +9470,7 @@ test "client: create, describe, update, pause, trigger, backfill, list and delet
     try testing.expect(first.scheduled_at != null and first.taken_at != null);
     var run = try env.client.getWorkflow([]const u8, first.workflow.workflow_id, first.workflow.run_id);
     defer run.deinit();
-    const want = try std.fmt.allocPrint(a, "hello from {s}, scheduled time known: true", .{id});
+    const want = try a.print("hello from {s}, scheduled time known: true", .{id});
     try testing.expectEqualStrings(want, try env.getResult(ScheduleFixtures.ScheduledBy, &run, a, null));
 
     const action = d.schedule.action.start_workflow;
@@ -9557,7 +9557,7 @@ test "client: a schedule's start action keeps its retry policy, priority and hea
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "schedule-options-{s}", .{env.task_queue});
+    const id = try a.print("schedule-options-{s}", .{env.task_queue});
 
     var header: converter.HeaderWriter = .init(a);
     try header.put("tenant", try converter.toPayload(a, @as([]const u8, "acme")));
@@ -9627,7 +9627,7 @@ test "client: a schedule update whose describe another update has overtaken retu
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "schedule-conflict-{s}", .{env.task_queue});
+    const id = try a.print("schedule-conflict-{s}", .{env.task_queue});
     var handle = try env.client.createSchedule(id, .{ .schedule = .{
         .action = try schedule.startWorkflowByName(a, "Scheduled", .{}, .{ .id = "scheduled-conflict", .task_queue = env.task_queue }),
         .spec = .{},
@@ -9671,7 +9671,7 @@ test "WorkflowEnvironment.startWorker serves a run a schedule starts on env.task
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = try std.fmt.allocPrint(a, "start-worker-{s}", .{env.task_queue});
+    const id = try a.print("start-worker-{s}", .{env.task_queue});
 
     // No spec: the schedule only takes the action it is triggered for.
     var handle = try env.client.createSchedule(id, .{ .schedule = .{
@@ -9692,7 +9692,7 @@ test "WorkflowEnvironment.startWorker serves a run a schedule starts on env.task
     const started = d.info.recent_actions[0].workflow;
     var run = try env.client.getWorkflow([]const u8, started.workflow_id, started.run_id);
     defer run.deinit();
-    const want = try std.fmt.allocPrint(a, "triggered from {s}, scheduled time known: true", .{id});
+    const want = try a.print("triggered from {s}, scheduled time known: true", .{id});
     try testing.expectEqualStrings(want, try env.getResultByName([]const u8, &run, a, null));
 }
 
@@ -9894,7 +9894,7 @@ test "sideEffect records its value once, on a worker with no activities, and rep
     // getResult also replays the run, which must not issue another ticket.
     const result = try env.getResult(SideEffectFixtures.TakeTicket, &run, a, null);
     try testing.expectEqual(before + 1, SideEffectFixtures.issued);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "ticket {d}", .{100 + before + 1}), result);
+    try testing.expectEqualStrings(try a.print("ticket {d}", .{100 + before + 1}), result);
 
     const history = try env.client.fetchHistory(a, run.id, run.run_id);
     var markers: usize = 0;
@@ -9998,7 +9998,7 @@ test "client: an eager start hands the first workflow task to the worker on the 
 const StandaloneFixtures = struct {
     fn charge(ctx: *activity.Context, customer: []const u8, cents: u32) ![]const u8 {
         if (cents == 0) return ctx.fail(.{ .message = "nothing to charge", .type = "EmptyCharge", .non_retryable = true });
-        return std.fmt.allocPrint(ctx.allocator(), "charged {s} {d}", .{ customer, cents });
+        return ctx.allocator().print("charged {s} {d}", .{ customer, cents });
     }
     const Charge = activity.Def("Charge", charge);
 
@@ -10124,10 +10124,10 @@ test "client: standalone activities run without a workflow; get, describe, cance
     defer missing.deinit();
     try testing.expectError(error.NotFound, missing.describe(a));
 
-    const query = try std.fmt.allocPrint(a, "TaskQueue = '{s}'", .{env.task_queue});
+    const query = try a.print("TaskQueue = '{s}'", .{env.task_queue});
     try StandaloneFixtures.waitForCount(c, query, 4);
     try testing.expectError(error.Timeout, c.waitForActivityCount(query, 5, .fromMilliseconds(200)));
-    const charges = try std.fmt.allocPrint(a, "{s} AND ActivityType = 'Charge' AND ExecutionStatus = 'Completed'", .{query});
+    const charges = try a.print("{s} AND ActivityType = 'Charge' AND ExecutionStatus = 'Completed'", .{query});
     try testing.expectEqual(@as(u64, 1), try c.countActivities(charges));
     var it = try c.listActivities(query, .{ .page_size = 3 });
     defer it.deinit();
@@ -10201,7 +10201,7 @@ const StandaloneFollowUpFixtures = struct {
 /// was decoded with as "namespace|workflow ID|workflow type|activity type|activity ID".
 const StandaloneContextFixtures = struct {
     fn contextText(arena: Allocator, c: *const converter.Context) error{OutOfMemory}![]const u8 {
-        return std.fmt.allocPrint(arena, "{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
+        return arena.print("{s}|{s}|{s}|{s}|{s}", .{ c.namespace, c.workflow_id, c.workflow_type, c.activity_type, c.activity_id });
     }
 
     /// Its encoding is plain text; decoding records the context it was decoded with.
@@ -10237,7 +10237,7 @@ const StandaloneContextFixtures = struct {
 
     fn fromFailure(_: *anyopaque, arena: Allocator, context: *const converter.Context, f: converter.Failure) error{OutOfMemory}!converter.Failure {
         var out = f;
-        out.message = try std.fmt.allocPrint(arena, "<{s}> {s}", .{ try contextText(arena, context), f.message });
+        out.message = try arena.print("<{s}> {s}", .{ try contextText(arena, context), f.message });
         return out;
     }
 };
@@ -10452,7 +10452,7 @@ test "client: a paused standalone activity's attempt ends as a pause however lat
     // The attempt sends no heartbeat until `held` is set. Let the server's clock pass the
     // 2 s heartbeat timeout the activity once had: an activity nobody polls for, with a 3 s
     // schedule-to-close started after that heartbeat, times out after any such timer.
-    const nobody_polls = try std.fmt.allocPrint(a, "{s}-unpolled", .{env.task_queue});
+    const nobody_polls = try a.print("{s}-unpolled", .{env.task_queue});
     var outlast = try c.executeActivity(StandaloneFixtures.Charge, .{ .id = "outlast-heartbeat-timeout", .task_queue = nobody_polls, .schedule_to_close_timeout = .fromSeconds(3) }, .{ "c-0", 1 });
     defer outlast.deinit();
     _ = try StandaloneFollowUpFixtures.waitForStatus(&outlast, a, .timed_out, "the unpolled activity to time out");
@@ -10820,7 +10820,7 @@ test "signalExternalWorkflow: one workflow signals another by ID and waits for t
     for ([_][]const u8{ receiver.id, "no-such-workflow" }) |id| {
         const result = try env.executeWorkflow(ExternalFixtures.ApproveOther, .{id}, a, null);
         try testing.expect(std.mem.startsWith(u8, result, "ExternalWorkflowNotFound: Unable to signal external workflow because it was not found"));
-        try testing.expect(std.mem.indexOf(u8, result, id) != null);
+        try testing.expect(std.mem.find(u8, result, id) != null);
     }
 }
 
@@ -10984,8 +10984,8 @@ test "nexus: a workflow schedules an operation through an endpoint, and it times
 
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const endpoint = try std.fmt.allocPrint(a, "test-endpoint-{x}", .{suffix});
-    const unpolled = try std.fmt.allocPrint(a, "{s}-unpolled", .{env.task_queue});
+    const endpoint = try a.print("test-endpoint-{x}", .{suffix});
+    const unpolled = try a.print("{s}-unpolled", .{env.task_queue});
     try env.createNexusEndpoint(endpoint, .{ .task_queue = unpolled });
     try testing.expectError(error.AlreadyExists, env.createNexusEndpoint(endpoint, .{}));
 
@@ -11201,7 +11201,7 @@ const AsyncFixtures = struct {
             error.ActivityFailed => {
                 const root = failure_mod.rootCause(approval.failure().?);
                 if (root.failure_info != null and root.failure_info.? == .canceled_failure_info) return error.Canceled;
-                return std.fmt.allocPrint(ctx.allocator(), "failed: {s} {s}", .{ failure_mod.applicationType(root.*) orelse "", root.message });
+                return ctx.allocator().print("failed: {s} {s}", .{ failure_mod.applicationType(root.*) orelse "", root.message });
             },
             else => err,
         };
@@ -11473,9 +11473,9 @@ const DynamicFixtures = struct {
         const a = ctx.allocator();
         const name = try args.get([]const u8, a, 0);
         const count = try args.get(u32, a, 1);
-        const activity_type = try std.fmt.allocPrint(a, "{s}.greet", .{ctx.info().workflow_type});
+        const activity_type = try a.print("{s}.greet", .{ctx.info().workflow_type});
         const greeting = try ctx.executeActivityByName([]const u8, activity_type, .{ .start_to_close_timeout = .fromSeconds(10) }, .{ name, count }).get();
-        return std.fmt.allocPrint(a, "workflow {s} ran {s}", .{ ctx.info().workflow_type, greeting });
+        return a.print("workflow {s} ran {s}", .{ ctx.info().workflow_type, greeting });
     }
     const AnyWorkflow = workflow.DynamicDef(anyWorkflow);
 
@@ -11490,7 +11490,7 @@ const DynamicFixtures = struct {
         /// Runs any activity type with a name and a count, and names the type it ran as.
         fn anyActivity(g: *Greeter, ctx: *activity.Context, args: converter.EncodedValues) ![]const u8 {
             const name, const count = try args.decode(struct { []const u8, u32 }, ctx.allocator());
-            return std.fmt.allocPrint(ctx.allocator(), "activity {s} greeting {s} x{d}{s}", .{ ctx.info().activity_type, name, count, g.punctuation });
+            return ctx.allocator().print("activity {s} greeting {s} x{d}{s}", .{ ctx.info().activity_type, name, count, g.punctuation });
         }
     };
     const AnyActivity = activity.DynamicDef(Greeter.anyActivity);
@@ -11575,16 +11575,16 @@ const RuntimeSignalFixtures = struct {
         };
         const lock = try ctx.allocator().create(Lock);
         lock.* = .{};
-        const name = try std.fmt.allocPrint(ctx.allocator(), "unlock-event-{s}", .{ctx.info().workflow_id});
+        const name = try ctx.allocator().print("unlock-event-{s}", .{ctx.info().workflow_id});
         try ctx.setSignalHandlerByName(name, struct { []const u8 }, lock, Lock.release);
         try ctx.await(lock, Lock.released);
-        return std.fmt.allocPrint(ctx.allocator(), "released by {s}", .{lock.releaser.?});
+        return ctx.allocator().print("released by {s}", .{lock.releaser.?});
     }
     const HoldLock = workflow.Def("HoldLock", holdLock);
 
     /// Releases the lock `holder_id` holds with a signal named after it.
     fn releaseLock(ctx: *workflow.Context, holder_id: []const u8) !void {
-        const name = try std.fmt.allocPrint(ctx.allocator(), "unlock-event-{s}", .{holder_id});
+        const name = try ctx.allocator().print("unlock-event-{s}", .{holder_id});
         try ctx.signalExternalWorkflowByName(name, holder_id, "", .{"releaser"}).get();
     }
     const ReleaseLock = workflow.Def("ReleaseLock", releaseLock);
@@ -11596,11 +11596,11 @@ const RuntimeSignalFixtures = struct {
         entries: std.ArrayList([]const u8) = .empty,
 
         fn approve(s: *Inbox, approver: []const u8) !void {
-            try s.entries.append(s.ctx.allocator(), try std.fmt.allocPrint(s.ctx.allocator(), "approved by {s}", .{approver}));
+            try s.entries.append(s.ctx.allocator(), try s.ctx.allocator().print("approved by {s}", .{approver}));
         }
         fn other(s: *Inbox, name: []const u8, args: converter.EncodedValues) !void {
             const value = try args.get([]const u8, s.ctx.allocator(), 0);
-            try s.entries.append(s.ctx.allocator(), try std.fmt.allocPrint(s.ctx.allocator(), "{s}={s}", .{ name, value }));
+            try s.entries.append(s.ctx.allocator(), try s.ctx.allocator().print("{s}={s}", .{ name, value }));
         }
         fn full(s: *Inbox) bool {
             return s.entries.items.len >= 3;
@@ -11751,7 +11751,7 @@ test "client: signal-with-start and update-with-start by name start a workflow a
     try env.client.signalWorkflowByName("size", inbox.id, "", .{"large"});
     const entries = try inbox.get(a);
     for ([_][]const u8{ "color=red", "approved by ann", "size=large" }) |entry| {
-        if (std.mem.indexOf(u8, entries, entry) == null) {
+        if (std.mem.find(u8, entries, entry) == null) {
             std.debug.print("inbox result {s} lacks {s}\n", .{ entries, entry });
             return error.TestUnexpectedResult;
         }
@@ -11981,7 +11981,7 @@ const CodecFixtures = struct {
     const Refuse = activity.Def("CodecRefuse", refuse);
 
     fn child(ctx: *workflow.Context, text: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "child got {s}", .{text});
+        return ctx.allocator().print("child got {s}", .{text});
     }
     const Child = workflow.Def("CodecChild", child);
 
@@ -12057,8 +12057,8 @@ test "codecs encode every payload the client and worker send and decode what the
     const raw = try plain.fetchHistory(a, run.id, run.run_id);
     var raw_bytes: Io.Writer.Allocating = .init(a);
     try raw.encode(&raw_bytes.writer, a);
-    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "secret") == null);
-    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), ReversingCodec.encoding) != null);
+    try testing.expect(std.mem.find(u8, raw_bytes.written(), "secret") == null);
+    try testing.expect(std.mem.find(u8, raw_bytes.written(), ReversingCodec.encoding) != null);
     try testing.expectEqualStrings(ReversingCodec.encoding, converter.encodingOf(raw.events.items[0].attributes.?.workflow_execution_started_event_attributes.input.?.payloads.items[0]).?);
 
     // The encoded history replays with the codecs.
@@ -12078,7 +12078,7 @@ const StorageFixtures = struct {
     /// Returns the activity's result for `text`, and `text`'s length as the workflow saw it.
     fn echo(ctx: *workflow.Context, text: []const u8) ![]const u8 {
         const loud = try ctx.executeActivity(Shout, .{ .start_to_close_timeout = .fromSeconds(10) }, .{text}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{d}", .{ loud, text.len });
+        return ctx.allocator().print("{s}|{d}", .{ loud, text.len });
     }
     const Echo = workflow.Def("StorageEcho", echo);
 
@@ -12120,7 +12120,7 @@ test "external storage keeps large inputs and results out of history and gives t
     defer run.deinit();
     // Waiting for the result also replays the history with the storage.
     const result = try env.getResult(StorageFixtures.Echo, &run, a, null);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}|{d}", .{ try std.ascii.allocUpperString(a, big), big.len }), result);
+    try testing.expectEqualStrings(try a.print("{s}|{d}", .{ try std.ascii.allocUpperString(a, big), big.len }), result);
     // The first client reads the original value too.
     var again = try env.client.getWorkflow(StorageFixtures.Echo.Result, run.id, run.run_id);
     defer again.deinit();
@@ -12138,8 +12138,8 @@ test "external storage keeps large inputs and results out of history and gives t
     }
     var raw_bytes: Io.Writer.Allocating = .init(a);
     try raw.encode(&raw_bytes.writer, a);
-    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "qqqqqqqq") == null);
-    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "QQQQQQQQ") == null);
+    try testing.expect(std.mem.find(u8, raw_bytes.written(), "qqqqqqqq") == null);
+    try testing.expect(std.mem.find(u8, raw_bytes.written(), "QQQQQQQQ") == null);
     try testing.expect(memory.count(testing.io) >= 4);
 
     // The history with references replays with the storage.
@@ -12220,7 +12220,7 @@ test "external storage leaves a schedule's own memo inline, so the server's sche
     const a = arena.allocator();
     const owner = try a.alloc(u8, 2 * StorageFixtures.threshold);
     @memset(owner, 'm');
-    const id = try std.fmt.allocPrint(a, "storage-schedule-memo-{s}", .{env.task_queue});
+    const id = try a.print("storage-schedule-memo-{s}", .{env.task_queue});
 
     var handle = try env.client.createSchedule(id, .{
         .schedule = .{
@@ -12245,7 +12245,7 @@ test "external storage leaves a schedule's own memo inline, so the server's sche
 const TimeSkippingFixtures = struct {
     fn dayLater(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         try ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake);
-        return std.fmt.allocPrint(ctx.allocator(), "a day later, {s}", .{name});
+        return ctx.allocator().print("a day later, {s}", .{name});
     }
     const DayLater = workflow.Def("DayLater", dayLater);
 };
@@ -12284,7 +12284,7 @@ test "time-skipping WorkflowEnvironment with options: a codec and a worker inter
     const raw = try plain.fetchHistory(a, run.id, run.run_id);
     var raw_bytes: Io.Writer.Allocating = .init(a);
     try raw.encode(&raw_bytes.writer, a);
-    try testing.expect(std.mem.indexOf(u8, raw_bytes.written(), "secret") == null);
+    try testing.expect(std.mem.find(u8, raw_bytes.written(), "secret") == null);
     const input = raw.events.items[0].attributes.?.workflow_execution_started_event_attributes.input.?.payloads.items[0];
     try testing.expectEqualStrings(ReversingCodec.encoding, converter.encodingOf(input).?);
 
@@ -12321,7 +12321,7 @@ test "WorkflowEnvironment marks itself unusable when getResult cannot re-lock ti
     try testing.expectEqual(@as(u32, 0), test_relock_failures.load(.monotonic));
     try testing.expect(env.time_lock_lost);
     try testing.expect(why == null);
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "LockTimeSkipping failed (RpcFailed)") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "LockTimeSkipping failed (RpcFailed)") != null);
 
     // Every time-dependent call now fails before reaching the server, though the hook is
     // spent and the server would answer.
@@ -12406,7 +12406,7 @@ test "WorkflowEnvironment.getResult re-arms a cancel it consumed when it loses t
     try testing.expectError(error.TimeLockLost, seen.result);
     try testing.expect(env.time_lock_lost);
     try testing.expectEqual(@as(u32, 0), test_relock_failures.load(.monotonic));
-    try testing.expect(std.mem.indexOf(u8, logged.written(), "LockTimeSkipping failed (RpcFailed)") != null);
+    try testing.expect(std.mem.find(u8, logged.written(), "LockTimeSkipping failed (RpcFailed)") != null);
     // The wait consumed the cancel and TimeLockLost replaced it, so it was re-armed.
     try testing.expectError(error.Canceled, seen.after);
 }
@@ -13030,7 +13030,7 @@ const RejectedCloseGate = struct {
     }
 
     fn holds(payloads: []const converter.Payload, marker: []const u8) bool {
-        for (payloads) |p| if (std.mem.indexOf(u8, p.data, marker) != null) return true;
+        for (payloads) |p| if (std.mem.find(u8, p.data, marker) != null) return true;
         return false;
     }
 
@@ -13634,7 +13634,7 @@ const SessionFixtures = struct {
 
     /// The session and task queue the activity ran in.
     fn whereAmI(ctx: *activity.Context) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}", .{ ctx.info().session_id, ctx.info().task_queue });
+        return ctx.allocator().print("{s}|{s}", .{ ctx.info().session_id, ctx.info().task_queue });
     }
     const WhereAmI = activity.Def("WhereAmI", whereAmI);
 
@@ -13652,7 +13652,7 @@ const SessionFixtures = struct {
     }
 
     fn whereSessionIs(ctx: *workflow.Context, s: *const workflow.Session) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}", .{ s.id, s.task_queue });
+        return ctx.allocator().print("{s}|{s}", .{ s.id, s.task_queue });
     }
 
     /// What the last failed call's failure was, by its root cause.
@@ -13660,7 +13660,7 @@ const SessionFixtures = struct {
         const root = failure_mod.rootCause(ctx.last_failure orelse return "no failure");
         if (failure_mod.applicationType(root.*)) |t| return t;
         return switch (root.failure_info orelse return root.message) {
-            .timeout_failure_info => |t| std.fmt.allocPrint(ctx.allocator(), "timeout {t}", .{t.timeout_type}),
+            .timeout_failure_info => |t| ctx.allocator().print("timeout {t}", .{t.timeout_type}),
             else => root.message,
         };
     }
@@ -13709,7 +13709,7 @@ const SessionFixtures = struct {
         const c = try ctx.createSession(options);
         const same_host = std.mem.eql(u8, a.task_queue, c.task_queue);
         try ctx.completeSession(c);
-        return std.fmt.allocPrint(ctx.allocator(), "{s} ({s}); {s} ({s}); after complete same_host={}", .{ queued, queued_failure, recreated, recreated_failure, same_host });
+        return ctx.allocator().print("{s} ({s}); {s} ({s}); after complete same_host={}", .{ queued, queued_failure, recreated, recreated_failure, same_host });
     }
     const Cap = workflow.Def("SessionCap", cap);
 
@@ -13721,7 +13721,7 @@ const SessionFixtures = struct {
         const seen = try ctx.executeActivity(WhereAmI, in(second), .{}).get();
         const expected = try whereSessionIs(ctx, second);
         try ctx.completeSession(second);
-        return std.fmt.allocPrint(ctx.allocator(), "new_id={} same_host={} seen={}", .{ !std.mem.eql(u8, first.id, second.id), std.mem.eql(u8, host, second.task_queue), std.mem.eql(u8, seen, expected) });
+        return ctx.allocator().print("new_id={} same_host={} seen={}", .{ !std.mem.eql(u8, first.id, second.id), std.mem.eql(u8, host, second.task_queue), std.mem.eql(u8, seen, expected) });
     }
     const Recreate = workflow.Def("SessionRecreate", recreate);
 
@@ -13736,7 +13736,7 @@ const SessionFixtures = struct {
         try ctx.await(@as(*const workflow.Session, s), isFailed);
         const after: []const u8 = if (ctx.executeActivity(WhereAmI, in(s), .{}).get()) |_| "ran" else |err| @errorName(err);
         const f = s.failure() orelse return "no failure";
-        return std.fmt.allocPrint(ctx.allocator(), "{t} {s} {s}", .{ s.state(), after, failure_mod.applicationType(failure_mod.rootCause(f).*) orelse "?" });
+        return ctx.allocator().print("{t} {s} {s}", .{ s.state(), after, failure_mod.applicationType(failure_mod.rootCause(f).*) orelse "?" });
     }
     const LostHost = workflow.Def("SessionLostHost", lostHost);
 
@@ -13777,7 +13777,7 @@ const SessionFixtures = struct {
     /// Opens a session and completes it: returns its host queue, or why it didn't open.
     fn createOne(ctx: *workflow.Context, creation_timeout_s: i64) ![]const u8 {
         const s = ctx.createSession(.{ .creation_timeout = .fromSeconds(creation_timeout_s), .execution_timeout = .fromSeconds(60) }) catch |err|
-            return std.fmt.allocPrint(ctx.allocator(), "{s} ({s})", .{ @errorName(err), try lastFailure(ctx) });
+            return ctx.allocator().print("{s} ({s})", .{ @errorName(err), try lastFailure(ctx) });
         try ctx.completeSession(s);
         return s.task_queue;
     }
@@ -13806,7 +13806,7 @@ test "sessions: activities run on the session's host and see its ID, until the s
     defer run.deinit();
     const report = try env.getResult(SessionFixtures.Happy, &run, a, null);
     try testing.expectEqual(36, report.session_id.len);
-    try testing.expect(std.mem.startsWith(u8, report.task_queue, try std.fmt.allocPrint(a, "{s}@{s}@", .{ env.task_queue, report.host_name })));
+    try testing.expect(std.mem.startsWith(u8, report.task_queue, try a.print("{s}@{s}@", .{ env.task_queue, report.host_name })));
     try testing.expect(report.host_name.len > 0);
     try testing.expectEqualStrings("open", report.opened);
     try testing.expect(report.activities_in_session);
@@ -13820,7 +13820,7 @@ test "sessions: activities run on the session's host and see its ID, until the s
     for (history.events.items) |event| switch (event.attributes orelse continue) {
         .activity_task_scheduled_event_attributes => |s| if (std.mem.eql(u8, s.activity_type.?.name, "__temporal_session_create")) {
             found = true;
-            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}__temporal_sessions", .{env.task_queue}), s.task_queue.?.name);
+            try testing.expectEqualStrings(try a.print("{s}__temporal_sessions", .{env.task_queue}), s.task_queue.?.name);
             try testing.expectEqual(10, s.schedule_to_start_timeout.?.seconds);
             try testing.expectEqual(60, s.start_to_close_timeout.?.seconds);
             try testing.expectEqual(20, s.heartbeat_timeout.?.seconds);
@@ -13917,7 +13917,7 @@ test "sessions: a host full of recreated sessions stops taking new ones, so they
         host_b.stop();
         b_running.await(testing.io) catch {};
     }
-    const host_prefix = try std.fmt.allocPrint(a, "{s}@", .{env.task_queue});
+    const host_prefix = try a.print("{s}@", .{env.task_queue});
     var b_queue: ?[]const u8 = null;
     for (0..6) |_| {
         const queue = try env.executeWorkflow(SessionFixtures.CreateOne, .{10}, a, null);
@@ -13997,7 +13997,7 @@ test "failure policy: a listed error fails the workflow task, the workflow compl
     defer run.deinit();
     try testing.expectEqualStrings("configured", try env.getResult(PolicyFixtures.Flaky, &run, a, null));
     const message = (try PolicyFixtures.taskFailureMessage(env, a, run.id, run.run_id)) orelse return error.TestExpectedTaskFailure;
-    try testing.expect(std.mem.indexOf(u8, message, "the workflow function of workflow \"PolicyFlaky\" returned error.ConfigMissing") != null);
+    try testing.expect(std.mem.find(u8, message, "the workflow function of workflow \"PolicyFlaky\" returned error.ConfigMissing") != null);
 
     // The failed task isn't replayed: code that no longer returns the error matches.
     var r: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{ .task_queue = env.task_queue, .workflow_task_failure_errors = &.{error.ConfigMissing} });
@@ -14030,8 +14030,8 @@ test "failure policy: a listed error from an update handler fails the task, and 
     try testing.expectEqual(@as(u32, 7), try update.get(a));
     try testing.expectEqualStrings("poked", try env.getResult(PolicyFixtures.WaitForPoke, &run, a, null));
     const message = (try PolicyFixtures.taskFailureMessage(env, a, run.id, run.run_id)) orelse return error.TestExpectedTaskFailure;
-    try testing.expect(std.mem.indexOf(u8, message, "update handler \"poke\"") != null);
-    try testing.expect(std.mem.indexOf(u8, message, "returned error.ConfigMissing") != null);
+    try testing.expect(std.mem.find(u8, message, "update handler \"poke\"") != null);
+    try testing.expect(std.mem.find(u8, message, "returned error.ConfigMissing") != null);
 }
 
 const CronContinueFixtures = struct {

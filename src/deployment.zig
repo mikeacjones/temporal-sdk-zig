@@ -407,6 +407,7 @@ test "versioning overrides survive a round trip through the server's message, wh
     for (cases) |o| {
         const p = o.toProto();
         try std.testing.expectEqual(proto.temporal.api.enums.v1.VersioningBehavior.VERSIONING_BEHAVIOR_UNSPECIFIED, p.behavior);
+        // zlinter-disable-next-line no_deprecated - checks that the deprecated protobuf field stays null
         try std.testing.expectEqual(@as(?pb.Deployment, null), p.deployment);
         try std.testing.expectEqualStrings("", p.pinned_version);
         try std.testing.expectEqualDeep(@as(?VersioningOverride, o), VersioningOverride.fromProto(p));

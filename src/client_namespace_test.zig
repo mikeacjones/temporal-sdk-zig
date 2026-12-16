@@ -452,7 +452,7 @@ test "core logs still reach the client's logger after a worker that ran, or a fi
         options.core_log_level = .debug;
         var c = try Client.connect(testing.allocator, testing.io, options);
         defer c.close();
-        const url = try std.fmt.allocPrint(testing.allocator, "http://{s}", .{server.server.target});
+        const url = try testing.allocator.print("http://{s}", .{server.server.target});
         defer testing.allocator.free(url);
         const connecting = try bridge.Connection.Connecting.start(testing.allocator, testing.io, c.shared.runtime, .{
             .target_url = url,

@@ -59,11 +59,11 @@ pub fn fromNexusLink(a: Allocator, link: nexus_pb.Link, why: *[]const u8) LinkEr
         return invalid(why, "its type is not " ++ workflow_event_link_type ++ ", " ++ activity_link_type ++ " or " ++ nexus_operation_link_type);
     if (!std.mem.startsWith(u8, link.url, scheme)) return invalid(why, "its URL doesn't start with " ++ scheme);
     const rest = link.url[scheme.len..];
-    const path_start = std.mem.indexOfScalar(u8, rest, '/') orelse return invalid(why, "its URL has no path");
+    const path_start = std.mem.findScalar(u8, rest, '/') orelse return invalid(why, "its URL has no path");
     const after_host = rest[path_start..];
-    const fragment_start = std.mem.indexOfScalar(u8, after_host, '#') orelse after_host.len;
+    const fragment_start = std.mem.findScalar(u8, after_host, '#') orelse after_host.len;
     const no_fragment = after_host[0..fragment_start];
-    const query_start = std.mem.indexOfScalar(u8, no_fragment, '?');
+    const query_start = std.mem.findScalar(u8, no_fragment, '?');
     const path = no_fragment[0 .. query_start orelse no_fragment.len];
     const query = if (query_start) |q| no_fragment[q + 1 ..] else "";
 
@@ -109,7 +109,7 @@ pub fn fromNexusLink(a: Allocator, link: nexus_pb.Link, why: *[]const u8) LinkEr
     var params = std.mem.splitScalar(u8, query, '&');
     while (params.next()) |param| {
         if (param.len == 0) continue;
-        const eq = std.mem.indexOfScalar(u8, param, '=') orelse param.len;
+        const eq = std.mem.findScalar(u8, param, '=') orelse param.len;
         const key = try decodeComponent(a, param[0..eq], true, "query parameter name", why);
         const value = try decodeComponent(a, if (eq < param.len) param[eq + 1 ..] else "", true, key, why);
         const slot: *?[]const u8 = if (std.mem.eql(u8, key, "referenceType"))
@@ -123,7 +123,7 @@ pub fn fromNexusLink(a: Allocator, link: nexus_pb.Link, why: *[]const u8) LinkEr
         else
             continue;
         if (slot.* != null) {
-            why.* = try std.fmt.allocPrint(a, "its query names {s} more than once", .{key});
+            why.* = try a.print("its query names {s} more than once", .{key});
             return error.InvalidLink;
         }
         slot.* = value;
@@ -139,14 +139,14 @@ pub fn fromNexusLink(a: Allocator, link: nexus_pb.Link, why: *[]const u8) LinkEr
     const parsed_type = try parseEventType(a, type_name, why);
     if (std.mem.eql(u8, ref, "EventReference")) {
         const id = if (event_id) |text| parseEventId(text) orelse {
-            why.* = try std.fmt.allocPrint(a, "its eventID \"{s}\" is not an integer", .{text});
+            why.* = try a.print("its eventID \"{s}\" is not an integer", .{text});
             return error.InvalidLink;
         } else 0;
         event.reference = .{ .event_ref = .{ .event_id = id, .event_type = parsed_type } };
     } else if (std.mem.eql(u8, ref, "RequestIdReference")) {
         event.reference = .{ .request_id_ref = .{ .request_id = request_id orelse "", .event_type = parsed_type } };
     } else {
-        why.* = try std.fmt.allocPrint(a, "its referenceType \"{s}\" is neither EventReference nor RequestIdReference", .{ref});
+        why.* = try a.print("its referenceType \"{s}\" is neither EventReference nor RequestIdReference", .{ref});
         return error.InvalidLink;
     }
     return .{ .variant = .{ .workflow_event = event } };
@@ -165,7 +165,7 @@ pub fn toNexusLink(a: Allocator, link: common.Link, why: *[]const u8) LinkError!
         .activity => |l| return detailsLink(a, activity_link_type, "/activities/", l.namespace, l.activity_id, l.run_id),
         .nexus_operation => |l| return detailsLink(a, nexus_operation_link_type, "/nexus-operations/", l.namespace, l.operation_id, l.run_id),
         else => |v| {
-            why.* = try std.fmt.allocPrint(a, "it is a {t} link; only workflow-event, activity and Nexus-operation links are sent", .{v});
+            why.* = try a.print("it is a {t} link; only workflow-event, activity and Nexus-operation links are sent", .{v});
             return error.InvalidLink;
         },
     };
@@ -252,7 +252,7 @@ fn encodeComponent(w: *std.Io.Writer, text: []const u8, query: bool) std.Io.Writ
 /// Percent-decodes `text`; in a query, `+` is a space. The result must be UTF-8, whether it
 /// was percent-encoded or not; otherwise `why` names `component`.
 fn decodeComponent(a: Allocator, text: []const u8, query: bool, component: []const u8, why: *[]const u8) LinkError![]const u8 {
-    const result = if (std.mem.indexOfAny(u8, text, if (query) "%+" else "%") == null) text else decoded: {
+    const result = if (std.mem.findAny(u8, text, if (query) "%+" else "%") == null) text else decoded: {
         const out = try a.alloc(u8, text.len);
         var n: usize = 0;
         var i: usize = 0;
@@ -272,7 +272,7 @@ fn decodeComponent(a: Allocator, text: []const u8, query: bool, component: []con
         break :decoded out[0..n];
     };
     if (!std.unicode.utf8ValidateSlice(result)) {
-        why.* = try std.fmt.allocPrint(a, "its {s} is not valid UTF-8 once percent-decoded", .{component});
+        why.* = try a.print("its {s} is not valid UTF-8 once percent-decoded", .{component});
         return error.InvalidLink;
     }
     return result;
@@ -281,7 +281,7 @@ fn decodeComponent(a: Allocator, text: []const u8, query: bool, component: []con
 /// `t` as a link names it: `EVENT_TYPE_NEXUS_OPERATION_SCHEDULED` is `NexusOperationScheduled`.
 fn eventTypeParam(a: Allocator, t: EventType, why: *[]const u8) LinkError![]const u8 {
     const name = std.enums.tagName(EventType, t) orelse {
-        why.* = try std.fmt.allocPrint(a, "its event type {d} is not one this SDK knows", .{@backingInt(t)});
+        why.* = try a.print("its event type {d} is not one this SDK knows", .{@backingInt(t)});
         return error.InvalidLink;
     };
     const words = if (std.mem.startsWith(u8, name, event_type_prefix)) name[event_type_prefix.len..] else name;
@@ -313,7 +313,7 @@ fn parseEventType(a: Allocator, name: []const u8, why: *[]const u8) LinkError!Ev
         break :constant out.items;
     };
     if (constant) |c| if (std.meta.stringToEnum(EventType, c)) |t| return t;
-    why.* = try std.fmt.allocPrint(a, "its eventType \"{s}\" is not an event type", .{name});
+    why.* = try a.print("its eventType \"{s}\" is not an event type", .{name});
     return error.InvalidLink;
 }
 
@@ -624,7 +624,7 @@ test "Nexus links in other spellings parse, and malformed ones are rejected with
     // Only workflow-event, activity and Nexus-operation links are sent.
     why = "";
     try testing.expectError(error.InvalidLink, toNexusLink(a, .{ .variant = .{ .workflow = .{ .namespace = "ns", .workflow_id = "w" } } }, &why));
-    try testing.expect(std.mem.indexOf(u8, why, "workflow link") != null);
+    try testing.expect(std.mem.find(u8, why, "workflow link") != null);
     try testing.expectError(error.InvalidLink, toNexusLink(a, .{}, &why));
     try testing.expectError(error.InvalidLink, toNexusLink(a, eventLink("ns", "w", "r", .{ .event_ref = .{ .event_type = @fromBackingInt(@intCast(9999)) } }), &why));
 }
@@ -651,7 +651,7 @@ test "a Nexus link whose components aren't UTF-8 once percent-decoded is rejecte
     for (cases) |case| {
         var why: []const u8 = "";
         try testing.expectError(error.InvalidLink, fromNexusLink(a, .{ .url = case.url, .type = workflow_event_link_type }, &why));
-        const want = try std.fmt.allocPrint(a, "its {s} is not valid UTF-8 once percent-decoded", .{case.component});
+        const want = try a.print("its {s} is not valid UTF-8 once percent-decoded", .{case.component});
         try testing.expectEqualStrings(want, why);
     }
 

@@ -46,7 +46,7 @@
 //! hashing and on earlier inserts and removals, and can differ on replay. Loop over
 //! `workflow.sortedKeys(ctx.allocator(), &map)` or `workflow.sortedEntries(...)` instead,
 //! which sort by key (integers, enums, or `[]const u8`). The array hash maps
-//! (`std.AutoArrayHashMapUnmanaged` and the others) keep insertion order, so iterating one
+//! (`std.array_hash_map.Auto` and the others) keep insertion order, so iterating one
 //! is deterministic when its inserts and removals are.
 //!
 //! Memory from `ctx.allocator()` lives as long as the workflow run stays cached on the
@@ -177,7 +177,7 @@
 //! `ctx.setDynamicSignalHandler` receives every signal with no handler of its own, with its
 //! name and its arguments still encoded (`converter.EncodedValues`):
 //!
-//!     const name = try std.fmt.allocPrint(ctx.allocator(), "release-{s}", .{ctx.info().workflow_id});
+//!     const name = try ctx.allocator().print("release-{s}", .{ctx.info().workflow_id});
 //!     try ctx.setSignalHandlerByName(name, struct { []const u8 }, state, State.approve);
 //!     try ctx.setDynamicSignalHandler(state, State.other); // fn (*State, []const u8, EncodedValues) void
 //!
@@ -317,7 +317,7 @@
 //!
 //!     fn anyWorkflow(ctx: *temporal.workflow.Context, args: temporal.converter.EncodedValues) ![]const u8 {
 //!         const name = try args.get([]const u8, ctx.allocator(), 0);
-//!         return std.fmt.allocPrint(ctx.allocator(), "{s} greets {s}", .{ ctx.info().workflow_type, name });
+//!         return ctx.allocator().print("{s} greets {s}", .{ ctx.info().workflow_type, name });
 //!     }
 //!     pub const AnyWorkflow = temporal.workflow.DynamicDef(anyWorkflow);
 //!     // worker: try w.registerDynamicWorkflow(AnyWorkflow);
@@ -1418,7 +1418,7 @@ pub const Context = struct {
     ///     try ctx.executeActivity(Process, .{ .start_to_close_timeout = .fromSeconds(60), .session = session }, .{path}).get();
     pub fn createSession(ctx: *Context, options: SessionOptions) SessionError!*Session {
         const task_queue = if (options.task_queue.len > 0) options.task_queue else ctx.info().task_queue;
-        const queue = try std.fmt.allocPrint(ctx.allocator(), "{s}" ++ Instance.session_queue_suffix, .{task_queue});
+        const queue = try ctx.allocator().print("{s}" ++ Instance.session_queue_suffix, .{task_queue});
         return ctx.openSession(queue, options, "createSession");
     }
 
@@ -1841,7 +1841,7 @@ pub const Context = struct {
     /// with `handler(context, args...)`. `name` is copied into `ctx.allocator()`. Buffering,
     /// replacement, and errors work as in `setSignalHandler`.
     ///
-    ///     const name = try std.fmt.allocPrint(ctx.allocator(), "unlock-{s}", .{holder_id});
+    ///     const name = try ctx.allocator().print("unlock-{s}", .{holder_id});
     ///     try ctx.setSignalHandlerByName(name, struct { []const u8 }, state, State.unlock);
     pub fn setSignalHandlerByName(ctx: *Context, name: []const u8, comptime Args: type, context: anytype, comptime handler: anytype) SetSignalHandlerError!void {
         return ctx.setSignalHandlerByNameWithOptions(name, Args, context, handler, .{});
@@ -3623,7 +3623,7 @@ const StructDefTests = struct {
 
     fn expectMessage(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
         const m = message orelse return error.TestExpectedCompileError;
-        inline for (parts) |part| if (std.mem.indexOf(u8, m, part) == null) {
+        inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
             std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
             return error.TestUnexpectedMessage;
         };

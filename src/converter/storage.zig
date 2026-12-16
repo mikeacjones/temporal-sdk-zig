@@ -456,7 +456,7 @@ const TestDriver = struct {
         const claims = try arena.alloc(StorageClaim, payloads.len - @intFromBool(t.short));
         for (claims, payloads[0..claims.len]) |*c, p| {
             const entry = try arena.create(StorageClaim.Entry);
-            entry.* = .{ .key = "i", .value = try std.fmt.allocPrint(arena, "{d}", .{t.stored.items.len}) };
+            entry.* = .{ .key = "i", .value = try arena.print("{d}", .{t.stored.items.len}) };
             try t.stored.append(t.arena, p);
             c.* = .{ .data = entry[0..1] };
         }
@@ -545,7 +545,7 @@ test "storePayloads stores a payload at the threshold and keeps one a byte below
     const ref = try StorageReference.decode(a, out[1]);
     try testing.expectEqualStrings("test", ref.driver_name);
     try testing.expectEqual(size, ref.stored_size);
-    try testing.expect(std.mem.indexOf(u8, out[1].data, "xxxx") == null);
+    try testing.expect(std.mem.find(u8, out[1].data, "xxxx") == null);
 
     // A reference is never stored again, and nothing to store calls no driver.
     const again = try storePayloads(&storage, a, testing.io, &.{}, out);

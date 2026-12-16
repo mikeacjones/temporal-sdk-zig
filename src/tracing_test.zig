@@ -62,7 +62,7 @@ const RecordingTracer = struct {
         // The value from the tracer's own memory: what a span takes from `arena`, which may
         // be the run's, doesn't depend on the number of digits in its ID.
         const fields = try arena.alloc(tracing.Field, 1);
-        fields[0] = .{ .name = "span", .value = try std.fmt.allocPrint(own, "{d}", .{id}) };
+        fields[0] = .{ .name = "span", .value = try own.print("{d}", .{id}) };
         return .{ .handle = @ptrFromInt(id), .context = .{ .fields = fields } };
     }
 
@@ -108,7 +108,7 @@ const RecordingTracer = struct {
     fn expectChild(r: *RecordingTracer, child: []const u8, parent: []const u8) !usize {
         const c = try r.find(child);
         const p = try r.find(parent);
-        const want = try std.fmt.allocPrint(testing.allocator, "{d}", .{p});
+        const want = try testing.allocator.print("{d}", .{p});
         defer testing.allocator.free(want);
         const got = r.get(c).parent orelse "none";
         if (!std.mem.eql(u8, got, want)) {
@@ -186,7 +186,7 @@ fn currentSpan(values: *const propagation.Values) []const u8 {
 
 const Fixtures = struct {
     fn hello(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "{s} in span {s}", .{ name, currentSpan(ctx.propagated()) });
+        return ctx.allocator().print("{s} in span {s}", .{ name, currentSpan(ctx.propagated()) });
     }
     const Hello = activity.Def("TracedHello", hello);
     const LocalHello = activity.Def("TracedLocalHello", hello);
@@ -202,7 +202,7 @@ const Fixtures = struct {
         const remote = try ctx.executeActivity(Hello, .{ .start_to_close_timeout = .fromSeconds(30) }, .{"remote"}).get();
         const local = try ctx.executeLocalActivity(LocalHello, .{ .start_to_close_timeout = .fromSeconds(30) }, .{"local"}).get();
         const child = try ctx.executeChildWorkflow(Leaf, .{}, .{}).get();
-        return std.fmt.allocPrint(ctx.allocator(), "{s}|{s}|{s}", .{ remote, local, child });
+        return ctx.allocator().print("{s}|{s}|{s}", .{ remote, local, child });
     }
     const Chain = workflow.Def("TracedChain", chain);
 
@@ -267,7 +267,7 @@ test "tracing: a span chain runs from the client's start through the workflow to
     _ = try t.expectChild("RunWorkflow:TracedLeaf", "StartChildWorkflow:TracedLeaf");
 
     // Each activity's current span is its own RunActivity span.
-    const want = try std.fmt.allocPrint(s.arena.allocator(), "remote in span {d}|local in span {d}|leaf", .{ run_activity, run_local });
+    const want = try s.arena.allocator().print("remote in span {d}|local in span {d}|leaf", .{ run_activity, run_local });
     try testing.expectEqualStrings(want, result);
 
     const started = t.get(try t.find("StartWorkflow:TracedChain"));
@@ -333,7 +333,7 @@ const Echo = nexus.OperationDef("echo", []const u8, []const u8);
 const Service = nexus.ServiceDef("zig-tracing-service", .{Echo});
 
 fn echo(ctx: *nexus.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s} in span {s}", .{ input, currentSpan(ctx.propagated()) });
+    return ctx.allocator().print("{s} in span {s}", .{ input, currentSpan(ctx.propagated()) });
 }
 const EchoHandler = nexus.ServiceHandler(Service, .{nexus.OperationHandler(Echo, echo)});
 
@@ -349,7 +349,7 @@ test "tracing: a Nexus handler's span descends from the workflow's StartNexusOpe
     try s.env.registerNexusService(EchoHandler);
     var suffix: [4]u8 = undefined;
     testing.io.random(&suffix);
-    const endpoint = try std.fmt.allocPrint(s.arena.allocator(), "zig-tracing-{x}", .{suffix});
+    const endpoint = try s.arena.allocator().print("zig-tracing-{x}", .{suffix});
     try s.env.createNexusEndpoint(endpoint, .{});
 
     var run = try s.env.startWorkflow(CallEcho, .{}, .{endpoint});
@@ -359,7 +359,7 @@ test "tracing: a Nexus handler's span descends from the workflow's StartNexusOpe
     const t = &s.tracer;
     _ = try t.expectChild("StartNexusOperation:zig-tracing-service/echo", "RunWorkflow:TracedCallEcho");
     const handler = try t.expectChild("RunStartNexusOperationHandler:zig-tracing-service/echo", "StartNexusOperation:zig-tracing-service/echo");
-    try testing.expectEqualStrings(try std.fmt.allocPrint(s.arena.allocator(), "hi in span {d}", .{handler}), result);
+    try testing.expectEqualStrings(try s.arena.allocator().print("hi in span {d}", .{handler}), result);
     try t.expectAllFinished();
 
     const before = t.count();
@@ -552,7 +552,7 @@ const AppSpans = struct {
     /// Inside `workflow-operation`: an activity, a child and an external signal to it. After
     /// it ends: another activity and a signal through the child's future.
     fn operation(ctx: *workflow.Context) ![]const u8 {
-        const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+        const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
         const span = tracing.startSpan(ctx, "workflow-operation", .{ .attributes = &.{.{ .name = "step", .value = "one" }} });
         _ = try ctx.executeActivity(Fixtures.Hello, .{ .start_to_close_timeout = .fromSeconds(30) }, .{"inside"}).get();
         const child = ctx.executeChildWorkflow(Waiter, .{ .id = child_id }, .{});
@@ -652,8 +652,8 @@ test "tracing: outbound calls made while an application span is open are its chi
         break :blk parents;
     };
     const external = try t.find("SignalExternalWorkflow:go");
-    try testing.expectEqualStrings(try std.fmt.allocPrint(s.arena.allocator(), "{d}", .{external}), handled[0]);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(s.arena.allocator(), "{d}", .{child_signal}), handled[1]);
+    try testing.expectEqualStrings(try s.arena.allocator().print("{d}", .{external}), handled[0]);
+    try testing.expectEqualStrings(try s.arena.allocator().print("{d}", .{child_signal}), handled[1]);
     try t.expectAllFinished();
 
     // The replayer coverage: replaying the history starts no span, application spans included.
@@ -891,7 +891,7 @@ const ValidatorSpans = struct {
                 }
                 s.left_open = tracing.startSpan(s.ctx, "validator-left-open", .{});
             }
-            const message = std.fmt.allocPrint(s.ctx.allocator(), "rejected with {d} spans", .{n}) catch "out of memory";
+            const message = s.ctx.allocator().print("rejected with {d} spans", .{n}) catch "out of memory";
             return s.ctx.fail(.{ .message = message });
         }
         fn held(s: *State) u64 {
@@ -934,7 +934,7 @@ test "tracing: spans opened in update validators leave no memory in the run's ar
             const before = try env.queryWorkflow(ValidatorSpans.Held, arena, id, .{});
             var failure: ?@import("failure.zig").Failure = null;
             try testing.expectError(error.UpdateFailed, env.updateWorkflow(ValidatorSpans.Check, arena, id, .{n}, &failure));
-            try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "rejected with {d} spans", .{n}), failure.?.message);
+            try testing.expectEqualStrings(try arena.print("rejected with {d} spans", .{n}), failure.?.message);
             return try env.queryWorkflow(ValidatorSpans.Held, arena, id, .{}) - before;
         }
     };

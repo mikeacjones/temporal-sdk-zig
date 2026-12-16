@@ -187,7 +187,7 @@ fn writeNumeric(value: anytype, jws: *std.json.Stringify) std.json.Stringify.Err
             // Proto3 JSON writes 64-bit integers as strings.
             if (info.bits == 64) {
                 var buf: [20]u8 = undefined;
-                return jws.write(std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable);
+                return jws.write(std.mem.print(&buf, "{d}", .{value}) catch unreachable);
             }
             return jws.write(value);
         },
@@ -205,7 +205,7 @@ fn writeMapKey(key: anytype, jws: *std.json.Stringify) std.json.Stringify.Error!
         .bool => try jws.objectField(if (key) "true" else "false"),
         .int => {
             var buf: [20]u8 = undefined;
-            try jws.objectField(std.fmt.bufPrint(&buf, "{d}", .{key}) catch unreachable);
+            try jws.objectField(std.mem.print(&buf, "{d}", .{key}) catch unreachable);
         },
         .pointer => try jws.objectField(key),
         else => @compileError("protojson: unsupported map key type " ++ @typeName(@TypeOf(key))),
@@ -1062,7 +1062,7 @@ test "encode writes a Timestamp on 29 February and at the ends of the leap cycle
         const event: HistoryEvent = .{ .event_id = 1, .event_time = case.time, .event_type = .EVENT_TYPE_TIMER_FIRED };
         const json = try encode(a, event);
         try testing.expectEqualStrings(
-            try std.fmt.allocPrint(a, "{{\"eventId\":\"1\",\"eventTime\":\"{s}\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\"}}", .{case.text}),
+            try a.print("{{\"eventId\":\"1\",\"eventTime\":\"{s}\",\"eventType\":\"EVENT_TYPE_TIMER_FIRED\"}}", .{case.text}),
             json,
         );
         const back = try decode(HistoryEvent, a, json);
