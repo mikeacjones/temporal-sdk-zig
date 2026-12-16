@@ -62,7 +62,9 @@ const Doubles = struct {
     /// Waits until `longHeartbeat` has stopped, for at most 10 seconds. It never fails, so a
     /// cancel that never arrives shows in the test's assertions rather than as a hang.
     fn awaitStopped(ctx: *activity.Context) !void {
-        stopped.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+        stopped.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {
+            // timeout falls through to the test's assertions
+        };
     }
 
     const AwaitStopped = activity.Def("AwaitLongActivityStopped", awaitStopped);
@@ -149,7 +151,9 @@ test "the workflow recovers in a new session when its host stops" {
 fn heldOpenAfterCancel(ctx: *workflow.Context) !void {
     sample.recoverFromSessionFailures(ctx, .fromSeconds(1)) catch |err| {
         if (err == error.Canceled) {
-            ctx.executeActivity(Doubles.AwaitStopped, .{ .start_to_close_timeout = .fromSeconds(30) }, .{}).get() catch {};
+            ctx.executeActivity(Doubles.AwaitStopped, .{ .start_to_close_timeout = .fromSeconds(30) }, .{}).get() catch {
+                // best-effort wait; original cancellation error is returned below
+            };
         }
         return err;
     };

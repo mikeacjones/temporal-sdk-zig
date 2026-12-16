@@ -300,7 +300,9 @@ const Watchdog = struct {
         var seen: u64 = 0;
         var since = Io.Clock.awake.now(io);
         while (true) {
-            io.sleep(.fromSeconds(1), .awake) catch {};
+            io.sleep(.fromSeconds(1), .awake) catch {
+                // watchdog polls until the process exits
+            };
             const now = Io.Clock.awake.now(io);
             const it = iteration.load(.acquire);
             if (it != seen) {

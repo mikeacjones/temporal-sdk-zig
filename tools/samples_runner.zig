@@ -658,7 +658,9 @@ fn runCrossStage(gpa: Allocator, io: Io, queue: *CrossQueue, jobs: usize, count:
         runCrossLane(gpa, io, queue);
         break;
     };
-    lanes.await(io) catch {};
+    lanes.await(io) catch {
+        // Group.await still joins every lane on cancel
+    };
 }
 
 fn runCrossLane(gpa: Allocator, io: Io, queue: *CrossQueue) void {
@@ -1090,7 +1092,9 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
     const worker_pid = worker.id.?;
     var worker_reaped = false;
     defer if (!worker_reaped) {
-        std.posix.kill(worker_pid, .KILL) catch {};
+        std.posix.kill(worker_pid, .KILL) catch {
+            // worker may have already exited
+        };
         _ = waitExit(io, worker_pid, 5);
     };
 
@@ -1132,7 +1136,9 @@ fn runPair(gpa: Allocator, io: Io, arena: Allocator, work: Io.Dir, work_path: []
     };
 
     // Stop the worker the way an operator would, and require a clean exit.
-    std.posix.kill(worker_pid, .TERM) catch {};
+    std.posix.kill(worker_pid, .TERM) catch {
+        // worker may have already exited
+    };
     const worker_code = waitExit(io, worker_pid, stop_grace_seconds);
     worker_reaped = worker_code != null;
     if (worker_code == null) dumpStacks(gpa, io, worker_pid);
@@ -1232,9 +1238,13 @@ const Collector = struct {
 
     /// SIGTERM, then SIGKILL if it has not exited within 5 s; reaps it either way.
     fn stop(c: *const Collector, io: Io) void {
-        std.posix.kill(c.pid, .TERM) catch {};
+        std.posix.kill(c.pid, .TERM) catch {
+            // collector may have already exited
+        };
         if (waitExit(io, c.pid, 5) != null) return;
-        std.posix.kill(c.pid, .KILL) catch {};
+        std.posix.kill(c.pid, .KILL) catch {
+            // collector may have already exited
+        };
         _ = waitExit(io, c.pid, 5);
     }
 };
@@ -1353,7 +1363,9 @@ fn runBounded(gpa: Allocator, io: Io, argv: []const []const u8, environ_map: ?*c
     // first: a program that handles SIGTERM must not hang the runner. Does nothing once the
     // child has been reaped (`id` is then null), so a reaped PID is never signaled.
     defer if (child.id) |pid| {
-        std.posix.kill(pid, .KILL) catch {};
+        std.posix.kill(pid, .KILL) catch {
+            // child may have already exited
+        };
         child.kill(io);
     };
 

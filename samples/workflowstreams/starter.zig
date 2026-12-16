@@ -87,7 +87,9 @@ fn publisher(client: *Client, io: Io, arena: Allocator) anyerror!void {
 
     const stream = try workflowstreams.Client.init(client, workflow_id, .{});
     defer stream.deinit();
-    defer stream.close() catch {};
+    defer stream.close() catch {
+        // best-effort stream cleanup
+    };
 
     var sub = try stream.subscribe(.{ .topics = &.{ streams.topic_status, streams.topic_progress } });
     defer sub.deinit();
@@ -120,7 +122,9 @@ fn reconnecting(client: *Client, io: Io, arena: Allocator) anyerror!void {
     {
         const stream1 = try workflowstreams.Client.init(client, workflow_id, .{});
         defer stream1.deinit();
-        defer stream1.close() catch {};
+        defer stream1.close() catch {
+            // best-effort stream cleanup
+        };
         var sub = try stream1.topic(streams.topic_status).subscribe(0);
         defer sub.deinit();
         var seen: usize = 0;
@@ -137,7 +141,9 @@ fn reconnecting(client: *Client, io: Io, arena: Allocator) anyerror!void {
     std.log.info("--- phase 2: reconnected subscriber ---", .{});
     const stream2 = try workflowstreams.Client.init(client, workflow_id, .{});
     defer stream2.deinit();
-    defer stream2.close() catch {};
+    defer stream2.close() catch {
+        // best-effort stream cleanup
+    };
     var sub = try stream2.topic(streams.topic_status).subscribe(next);
     defer sub.deinit();
     while (try sub.next()) |item| {
@@ -164,13 +170,19 @@ fn externalPublisher(client: *Client, io: Io, arena: Allocator) anyerror!void {
     const workflow_id = try startWorkflow(client, arena, io, streams.HubWorkflow, "hub", .{.{ .hub_id = "newsroom" }});
 
     var subscriber = try io.concurrent(newsSubscriber, .{ client, workflow_id });
-    defer subscriber.cancel(io) catch {};
+    defer subscriber.cancel(io) catch {
+        // best-effort subscriber cleanup
+    };
     var producer = try io.concurrent(newsPublisher, .{ client, io, workflow_id });
-    defer producer.cancel(io) catch {};
+    defer producer.cancel(io) catch {
+        // best-effort producer cleanup
+    };
 
     // Without the publisher's sentinel and close, the subscriber would wait for ever.
     producer.await(io) catch |err| {
-        subscriber.cancel(io) catch {};
+        subscriber.cancel(io) catch {
+            // best-effort cleanup; return the producer error below
+        };
         return err;
     };
     try subscriber.await(io);
@@ -181,7 +193,9 @@ fn newsSubscriber(client: *Client, workflow_id: []const u8) !void {
     defer arena_state.deinit();
     const stream = try workflowstreams.Client.init(client, workflow_id, .{});
     defer stream.deinit();
-    defer stream.close() catch {};
+    defer stream.close() catch {
+        // best-effort stream cleanup
+    };
     var sub = try stream.topic(streams.topic_news).subscribe(0);
     defer sub.deinit();
     while (try sub.next()) |item| {
@@ -195,7 +209,9 @@ fn newsSubscriber(client: *Client, workflow_id: []const u8) !void {
 fn newsPublisher(client: *Client, io: Io, workflow_id: []const u8) !void {
     const producer = try workflowstreams.Client.init(client, workflow_id, .{});
     defer producer.deinit();
-    defer producer.close() catch {};
+    defer producer.close() catch {
+        // best-effort stream cleanup
+    };
     const news = producer.topic(streams.topic_news);
     for (headlines) |headline| {
         try news.publish(streams.NewsEvent{ .headline = headline }, false);
@@ -228,9 +244,13 @@ fn truncatingTicker(client: *Client, io: Io, arena: Allocator) anyerror!void {
     }});
 
     var fast = try io.concurrent(fastSubscriber, .{ client, workflow_id });
-    defer fast.cancel(io) catch {};
+    defer fast.cancel(io) catch {
+        // best-effort subscriber cleanup
+    };
     var late = try io.concurrent(lateSubscriber, .{ client, io, workflow_id });
-    defer late.cancel(io) catch {};
+    defer late.cancel(io) catch {
+        // best-effort subscriber cleanup
+    };
 
     const fast_result = fast.await(io);
     const late_result = late.await(io);
@@ -255,7 +275,9 @@ fn fastSubscriber(client: *Client, workflow_id: []const u8) !void {
     defer arena_state.deinit();
     const stream = try workflowstreams.Client.init(client, workflow_id, .{});
     defer stream.deinit();
-    defer stream.close() catch {};
+    defer stream.close() catch {
+        // best-effort stream cleanup
+    };
     var sub = try stream.topic(streams.topic_tick).subscribe(0);
     defer sub.deinit();
     while (try sub.next()) |item| {
@@ -273,7 +295,9 @@ fn lateSubscriber(client: *Client, io: Io, workflow_id: []const u8) !void {
     defer arena_state.deinit();
     const stream = try workflowstreams.Client.init(client, workflow_id, .{});
     defer stream.deinit();
-    defer stream.close() catch {};
+    defer stream.close() catch {
+        // best-effort stream cleanup
+    };
 
     // The first truncation happens once the ticker has published the first multiple of
     // `truncate_every` above `keep_last`; it then sets the base offset to published minus

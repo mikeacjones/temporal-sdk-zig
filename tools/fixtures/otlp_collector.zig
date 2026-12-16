@@ -184,7 +184,9 @@ const Collector = struct {
 
     fn reject(c: *Collector, comptime format: []const u8, args: anytype) void {
         c.rejections.print("otlp-collector: " ++ format ++ "\n", args) catch return;
-        c.rejections.flush() catch {};
+        c.rejections.flush() catch {
+            // best-effort diagnostic flush
+        };
     }
 };
 
@@ -223,7 +225,9 @@ const TestCollector = struct {
     fn stop(t: *TestCollector) void {
         const io = testing.io;
         t.collector.stopping.store(true, .release);
-        if (t.collector.server.socket.address.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        if (t.collector.server.socket.address.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {
+            // best-effort wake-up connection during shutdown
+        }
         t.task.await(io);
         t.collector.deinit();
         t.rejections.deinit();

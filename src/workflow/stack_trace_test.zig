@@ -121,7 +121,9 @@ const Waits = struct {
 
     fn nap(ctx: *workflow.Context) void {
         wait_lines.timer = @src().line + 1;
-        ctx.sleep(.fromSeconds(60), .{}) catch {};
+        ctx.sleep(.fromSeconds(60), .{}) catch {
+            // woken by cancellation
+        };
     }
 
     /// Waits on an activity, starts a coroutine that waits on a timer, and handles `approve`
@@ -298,10 +300,14 @@ const ChildWf = workflow.Def("Child", struct {
 const Kinds = workflow.Def("Kinds", struct {
     fn receive(ctx: *workflow.Context) void {
         const ch = ctx.signalChannel(Ping) catch return;
-        _ = ch.receive() catch {};
+        _ = ch.receive() catch {
+            // woken by cancellation
+        };
     }
     fn lock(ctx: *workflow.Context, m: *std.Io.Mutex) void {
-        m.lock(ctx.io()) catch {};
+        m.lock(ctx.io()) catch {
+            // woken by cancellation
+        };
     }
     fn run(ctx: *workflow.Context) !void {
         const io = ctx.io();
@@ -333,7 +339,9 @@ const fan_out = 40;
 
 const FanOut = workflow.Def("FanOut", struct {
     fn nap(ctx: *workflow.Context) void {
-        ctx.sleep(.fromSeconds(60), .{}) catch {};
+        ctx.sleep(.fromSeconds(60), .{}) catch {
+            // woken by cancellation
+        };
     }
     /// Starts `fan_out` coroutines that each wait on a timer, and waits on one itself.
     fn run(ctx: *workflow.Context) !void {

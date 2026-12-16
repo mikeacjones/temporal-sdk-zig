@@ -1153,7 +1153,9 @@ const SdkWait = struct {
     fn wait() void {
         if (!onArmedThread()) return;
         _ = waits.fetchAdd(1, .acq_rel);
-        testing.io.checkCancel() catch {};
+        testing.io.checkCancel() catch {
+            // probe intentionally consumes any pending cancel
+        };
     }
 
     fn allocator() Allocator {
@@ -1188,7 +1190,9 @@ const SdkWait = struct {
     fn encode(_: *anyopaque, arena: Allocator, io: Io, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
         if (onArmedThread()) {
             Probe.started.set(io);
-            waitForPendingCancel(io) catch {};
+            waitForPendingCancel(io) catch {
+                // timeout falls through to test assertions
+            };
             wait();
         }
         return arena.dupe(converter.Payload, payloads);
@@ -1218,7 +1222,9 @@ fn waitForPendingCancel(io: Io) error{Timeout}!void {
     const deadline = Io.Clock.Timestamp.fromNow(io, patience.duration);
     while (!cancelPending(io)) {
         if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
-        io.sleep(.fromMilliseconds(1), .awake) catch {};
+        io.sleep(.fromMilliseconds(1), .awake) catch {
+            // loop re-checks cancelPending and deadline
+        };
     }
 }
 
@@ -1277,7 +1283,9 @@ const SdkWaiters = struct {
             if (!std.mem.eql(u8, ctx.info().activity_type, BigInput.activity_name)) return .{};
             SdkWait.arm();
             Probe.started.set(ctx.io());
-            waitForPendingCancel(ctx.io()) catch {};
+            waitForPendingCancel(ctx.io()) catch {
+                // timeout falls through to test assertions
+            };
             return .{};
         }
     };

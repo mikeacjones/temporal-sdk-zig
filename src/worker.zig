@@ -1950,7 +1950,9 @@ fn workflowLoop(w: *Worker, core: bridge.Worker) void {
             processActivation(&runner, core, w.io, polled);
         };
     }
-    group.await(w.io) catch {};
+    group.await(w.io) catch {
+        // Group.await still joins every member on cancel
+    };
 }
 
 fn processActivation(runner: *WorkflowRunner, core: bridge.Worker, io: Io, polled: bridge.Worker.Polled) void {
@@ -3118,7 +3120,9 @@ fn nexusLoop(w: *Worker, core: bridge.Worker) void {
             finishNexusRequest(w, core, &running, req);
         };
     }
-    group.await(w.io) catch {};
+    group.await(w.io) catch {
+        // Group.await still joins every member on cancel
+    };
 }
 
 const no_thread_for_nexus_request: nexus.HandlerError = .{
@@ -3869,9 +3873,10 @@ const SessionHost = struct {
             if (!reservation.complete(permit)) h.creation_permits -= 1;
             return;
         }
-        // Beyond the preallocated room: a failed allocation drops the reservation, so that
-        // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
-        h.pending.append(h.gpa, reservation) catch {};
+        h.pending.append(h.gpa, reservation) catch {
+            // Beyond the preallocated room: a failed allocation drops the reservation, so that
+            // poller waits until the core cancels it; `cancelReserveSlot` then finds nothing.
+        };
     }
 
     fn cancelReserveSlot(ptr: ?*anyopaque, reservation: SlotReservation) void {
@@ -5213,7 +5218,9 @@ const LocalOnlyTest = struct {
         const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
         defer rt.deinit();
         var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-        defer server.shutdown(testing.io, null) catch {};
+        defer server.shutdown(testing.io, null) catch {
+            // best-effort shutdown
+        };
         var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
         defer client.close();
 
@@ -5224,7 +5231,9 @@ const LocalOnlyTest = struct {
         var running = try testing.io.concurrent(HelloTest.runWorker, .{&w});
         defer {
             w.stop();
-            running.await(testing.io) catch {};
+            running.await(testing.io) catch {
+                // best-effort worker shutdown
+            };
         }
         try w.waitUntilRunning();
 
@@ -5914,7 +5923,9 @@ const OutOfMemoryTest = struct {
         const head = ActivityTaskHead.read(polled.bytes()) orelse return;
         var buffer: [failed_activity_completion_len]u8 = undefined;
         const completion = encodeFailedActivityCompletion(&buffer, head.token, .{ .message = "released by the test" }) orelse return;
-        core.completeActivityTask(testing.allocator, testing.io, completion, null) catch {};
+        core.completeActivityTask(testing.allocator, testing.io, completion, null) catch {
+            // best-effort completion on test teardown
+        };
     }
 };
 
@@ -6936,7 +6947,9 @@ const FirstReadTest = struct {
 
     fn hold() void {
         held.set(testing.io);
-        release.waitTimeout(testing.io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {};
+        release.waitTimeout(testing.io, .{ .duration = .{ .raw = hold_limit, .clock = .awake } }) catch {
+            // bound the hold if the test ends early
+        };
         ended.store(true, .release);
     }
 
@@ -7359,7 +7372,9 @@ fn expectPollFailureReturned(comptime runFn: fn (*Worker) Worker.RunError!void, 
     const rt = try bridge.Runtime.init(testing.allocator, .{}, null);
     defer rt.deinit();
     var server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rt, .{}, null);
-    defer server.shutdown(testing.io, null) catch {};
+    defer server.shutdown(testing.io, null) catch {
+        // best-effort shutdown
+    };
     var client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = server.target });
     defer client.close();
 
@@ -8720,7 +8735,9 @@ const AbandonedNexusTest = struct {
         const f = ctx.executeNexusOperation(NexusCodecTest.Service, NexusCodecTest.Echo, .{ .endpoint = "ep", .cancellation_type = .abandon }, "hi");
         try ctx.sleep(.fromSeconds(1), .{});
         f.cancel();
-        _ = f.get() catch {};
+        _ = f.get() catch {
+            // expected cancellation error
+        };
         try ctx.sleep(.fromSeconds(60), .{});
         return "done";
     }
@@ -9093,7 +9110,9 @@ const RejectingCore = struct {
         rc.rt = try bridge.Runtime.init(testing.allocator, .{}, null);
         errdefer rc.rt.deinit();
         rc.server = try bridge.EphemeralServer.startDevServer(testing.allocator, testing.io, rc.rt, .{}, null);
-        errdefer rc.server.shutdown(testing.io, null) catch {};
+        errdefer rc.server.shutdown(testing.io, null) catch {
+            // best-effort shutdown
+        };
         rc.client_sink = .{};
         errdefer rc.client_sink.deinit();
         rc.client = try client_mod.Client.connect(testing.allocator, testing.io, .{ .host_port = rc.server.target, .logger = rc.client_sink.sink() });
@@ -9110,11 +9129,15 @@ const RejectingCore = struct {
     fn stop(rc: *RejectingCore) void {
         rc.core.initiateShutdown();
         while (rc.core.pollActivityTask(testing.allocator, testing.io, null) catch null) |polled| polled.deinit();
-        rc.core.finalizeShutdown(testing.allocator, testing.io, null) catch {};
+        rc.core.finalizeShutdown(testing.allocator, testing.io, null) catch {
+            // best-effort shutdown
+        };
         rc.core.deinit();
         rc.client.close();
         rc.client_sink.deinit();
-        rc.server.shutdown(testing.io, null) catch {};
+        rc.server.shutdown(testing.io, null) catch {
+            // best-effort shutdown
+        };
         rc.rt.deinit();
     }
 };
@@ -9881,7 +9904,9 @@ const DeadlockTest = struct {
         return "stepped";
     }
     fn step(ms: u32) void {
-        testing.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(ms), .awake) catch {
+            // sleep only simulates work
+        };
     }
     const Steps = workflow.Def("DeadlockSteps", steps);
 

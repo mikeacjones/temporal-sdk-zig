@@ -54,7 +54,9 @@ fn execute(ctx: *harness.Context) !void {
     var run = try ctx.client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Ends the run on a failed check, when no 2.1 worker may be left to complete it.
-    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     try waitUntilWaiting(ctx, run.id, run.run_id);
     try ctx.stopWorker();
     try harness.build_ids.resetStickyQueue(ctx, run.id, run.run_id);

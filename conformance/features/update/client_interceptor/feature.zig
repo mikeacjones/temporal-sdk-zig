@@ -33,7 +33,9 @@ const AddInterceptor = struct {
                         // workflow to reject.
                         if (converter.fromPayload(i64, input.arena, first.*)) |value| {
                             first.* = try converter.toPayload(input.arena, value + add_to_update_arg);
-                        } else |_| {}
+                        } else |_| {
+                            // non-integer first argument is passed through unchanged
+                        }
                     };
                 }
             };

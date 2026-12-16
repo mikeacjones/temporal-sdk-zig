@@ -1,5 +1,11 @@
 .{
     .rules = .{
         .no_inferred_error_unions = .{ .severity = .off },
+        .no_swallow_error = .{
+            .detect_catch_unreachable = .off,
+            .detect_else_unreachable = .off,
+            .detect_empty_catch = .off,
+            .detect_empty_else = .off,
+        },
     },
 }

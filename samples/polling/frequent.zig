@@ -19,7 +19,9 @@ pub const PollingActivities = struct {
     /// activity is canceled; a real poller would fail on errors that polling can't fix.
     pub fn doPoll(a: *PollingActivities, ctx: *activity.Context) ![]const u8 {
         while (true) {
-            if (a.test_service.getServiceResult()) |result| return result else |_| {}
+            if (a.test_service.getServiceResult()) |result| return result else |_| {
+                // retry on transient service error
+            }
             ctx.heartbeat({});
             try ctx.io().sleep(a.poll_interval, .awake);
         }

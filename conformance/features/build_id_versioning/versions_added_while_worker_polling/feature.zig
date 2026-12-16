@@ -56,7 +56,9 @@ fn execute(ctx: *harness.Context) !void {
     var run = try ctx.client.executeWorkflow(Workflow, ctx.startOptions(), .{});
     defer run.deinit();
     // Ends the run on a failed check before the cancel below does.
-    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(run.id, run.run_id, "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     try ctx.client.signalWorkflow(Add1, run.id, run.run_id, .{});
     try waitForCounter(ctx, run.id, run.run_id, 1, "the 1.0 worker");
 

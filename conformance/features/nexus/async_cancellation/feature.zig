@@ -89,7 +89,9 @@ fn execute(ctx: *harness.Context) !void {
     defer run.deinit();
     // The backing workflow never ends on its own: close it on a path where the caller failed
     // to cancel it. After a pass it has ended canceled, and this does nothing.
-    defer ctx.client.terminateWorkflow(backing_workflow_id, "", "feature cleanup") catch {};
+    defer ctx.client.terminateWorkflow(backing_workflow_id, "", "feature cleanup") catch {
+        // best-effort cleanup; run may already be closed
+    };
     const result = run.get(ctx.arena) catch |err| {
         if (run.failure()) |f| return ctx.fail("workflow failed: {s}", .{f.message});
         return err;

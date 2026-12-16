@@ -166,7 +166,9 @@ fn watchdogMain() void {
             }
             break :wait .fromNanoseconds(@min(limit_ns - elapsed, poll_interval.nanoseconds));
         } else poll_interval;
-        io().sleep(wait, .awake) catch {};
+        io().sleep(wait, .awake) catch {
+            // watchdog polls until the process exits
+        };
     }
 }
 
@@ -214,7 +216,9 @@ fn saveStderr() posix.fd_t {
 fn print(comptime format: []const u8, args: anytype) void {
     var buffer: [4096]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    w.print(prefix ++ format, args) catch {};
+    w.print(prefix ++ format, args) catch {
+        // fixed buffer full; write the formatted prefix
+    };
     writeStderr(w.buffered());
 }
 
@@ -239,7 +243,9 @@ fn writeStderr(bytes: []const u8) void {
                 return;
             }
             if (Io.Clock.awake.now(io()).compare(.gte, deadline)) break;
-            io().sleep(.fromMilliseconds(5), .awake) catch {};
+            io().sleep(.fromMilliseconds(5), .awake) catch {
+                // retry until the lock wait deadline elapses
+            };
         }
         stderr_held = true;
         writeUnlocked(prefix ++ "another thread holds std's stderr lock; the rest of this report is written without it\n");
@@ -521,10 +527,14 @@ fn freezeOne(t: *Thread, i: usize) void {
                 return;
             }
             // The thread took the request: it is a copy away from `captured`.
-            while (state.load(.seq_cst) != captured) std.Thread.yield() catch {};
+            while (state.load(.seq_cst) != captured) std.Thread.yield() catch {
+                // yield is only a scheduling hint
+            };
             break;
         }
-        io().sleep(.fromMilliseconds(1), .awake) catch {};
+        io().sleep(.fromMilliseconds(1), .awake) catch {
+            // retry until the freeze deadline elapses
+        };
     }
     // The thread is frozen from here to the store of `idle`: only `walkFrames`, which takes no
     // lock and reads memory only through the kernel, runs in between.
@@ -632,7 +642,9 @@ fn freezeHandler(sig: posix.SIG, info: *const posix.siginfo_t, ctx: ?*anyopaque)
     state.store(captured, .seq_cst);
     // No time limit: while this thread is frozen the watchdog only copies memory through the
     // kernel, which cannot wait on any thread.
-    while (state.load(.seq_cst) == captured) std.Thread.yield() catch {};
+    while (state.load(.seq_cst) == captured) std.Thread.yield() catch {
+        // yield is only a scheduling hint
+    };
 }
 
 /// One row of the report, formatted before stderr is locked: symbol lookup can wait on
@@ -706,7 +718,9 @@ fn writeRowsWithSymbols(list: []const Thread, total: usize) usize {
                 return lookup_row.load(.acquire);
             }
         }
-        io().sleep(.fromMilliseconds(5), .awake) catch {};
+        io().sleep(.fromMilliseconds(5), .awake) catch {
+            // retry until the symbol lookup finishes or times out
+        };
     }
 }
 
@@ -765,39 +779,45 @@ fn lookupFutexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected:
 }
 
 fn writeRow(w: *Io.Writer, t: *const Thread, i: usize, total: usize, with_symbols: bool) void {
-    const terminal: Io.Terminal = .{ .writer = w, .mode = .no_color };
-    {
-        w.print(prefix ++ "thread {d} of {d}, id {d}", .{ i + 1, total, t.id }) catch {};
-        if (t.name_len != 0) w.print(", \"{s}\"", .{t.nameSlice()}) catch {};
-        if (i == 0 and t.outcome != .watchdog) w.writeAll(" (running the test)") catch {};
-        switch (t.outcome) {
-            .captured => {
-                w.writeAll(":\n") catch {};
-                if (with_symbols) {
-                    std.debug.writeStackTrace(&traces[i], terminal) catch {};
-                } else {
-                    for (traces[i].return_addresses) |address| w.print("0x{x}\n", .{address}) catch {};
-                }
-            },
-            .watchdog => w.writeAll(" (this report's watchdog; stack not shown)\n") catch {},
-            .exited => w.writeAll(": exited before its stack was read\n") catch {},
-            .no_answer => {
-                w.print(": did not stop within {d}s", .{freeze_limit.toSeconds()}) catch {};
-                if (t.kernel) |k| w.print(" (state {c}, SIGURG {s}pending, {s}blocked)", .{
-                    k.state,
-                    if (k.urg_pending) "" else "not ",
-                    if (k.urg_blocked) "" else "not ",
-                }) catch {};
-                w.writeAll("; stack not shown\n") catch {};
-            },
-            .not_posix => w.writeAll(": not a POSIX thread; stack not shown\n") catch {},
-            .signal_failed => w.print(": cannot be signaled (errno {d}); stack not shown\n", .{t.err}) catch {},
-        }
-    }
+    writeRowBody(w, t, i, total, with_symbols) catch {
+        // fixed buffer full; truncated below
+    };
     // A row longer than the buffer ends where it was cut, on a line of its own.
     if (w.end == w.buffer.len) {
         w.end -= @min(w.end, 64);
-        w.writeAll("\n" ++ prefix ++ "(the rest of this stack was cut)\n") catch {};
+        w.writeAll("\n" ++ prefix ++ "(the rest of this stack was cut)\n") catch {
+            // fixed buffer smaller than the cut notice
+        };
+    }
+}
+
+fn writeRowBody(w: *Io.Writer, t: *const Thread, i: usize, total: usize, with_symbols: bool) Io.Writer.Error!void {
+    const terminal: Io.Terminal = .{ .writer = w, .mode = .no_color };
+    try w.print(prefix ++ "thread {d} of {d}, id {d}", .{ i + 1, total, t.id });
+    if (t.name_len != 0) try w.print(", \"{s}\"", .{t.nameSlice()});
+    if (i == 0 and t.outcome != .watchdog) try w.writeAll(" (running the test)");
+    switch (t.outcome) {
+        .captured => {
+            try w.writeAll(":\n");
+            if (with_symbols) {
+                try std.debug.writeStackTrace(&traces[i], terminal);
+            } else {
+                for (traces[i].return_addresses) |address| try w.print("0x{x}\n", .{address});
+            }
+        },
+        .watchdog => try w.writeAll(" (this report's watchdog; stack not shown)\n"),
+        .exited => try w.writeAll(": exited before its stack was read\n"),
+        .no_answer => {
+            try w.print(": did not stop within {d}s", .{freeze_limit.toSeconds()});
+            if (t.kernel) |k| try w.print(" (state {c}, SIGURG {s}pending, {s}blocked)", .{
+                k.state,
+                if (k.urg_pending) "" else "not ",
+                if (k.urg_blocked) "" else "not ",
+            });
+            try w.writeAll("; stack not shown\n");
+        },
+        .not_posix => try w.writeAll(": not a POSIX thread; stack not shown\n"),
+        .signal_failed => try w.print(": cannot be signaled (errno {d}); stack not shown\n", .{t.err}),
     }
 }
 

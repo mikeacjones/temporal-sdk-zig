@@ -97,7 +97,9 @@ fn startWith(ctx: *Context, comptime own_client: bool, options: temporal.worker.
             // The run task must end before the worker is freed, even if this task was canceled.
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            side.running.await(io) catch {};
+            side.running.await(io) catch {
+                // best-effort worker shutdown
+            };
         }
         worker.deinit();
         if (side.own_client) |*c| c.close();
