@@ -1,6 +1,0 @@
-.{
-    .rules = .{
-        // Temporary override until the follow-up no_deprecated migration slice covers conformance/.
-        .no_deprecated = .{ .severity = .off },
-    },
-}

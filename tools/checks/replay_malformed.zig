@@ -59,7 +59,7 @@ const limit_seconds = 10;
 const min_mutations = 100;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    return ctx.allocator().print("Hello {s}!", .{name});
 }
 const Greet = activity.Def("Greet", greet);
 
@@ -75,7 +75,7 @@ const Hello = workflow.Def("HelloWorld", hello);
 /// Fails its first two attempts, then greets.
 fn flakyGreet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     if (ctx.info().attempt < 3) return error.NotYet;
-    return std.fmt.allocPrint(ctx.allocator(), "Hello {s} on attempt {d}!", .{ name, ctx.info().attempt });
+    return ctx.allocator().print("Hello {s} on attempt {d}!", .{ name, ctx.info().attempt });
 }
 const FlakyGreet = activity.Def("FlakyGreet", flakyGreet);
 
@@ -86,7 +86,7 @@ fn localGreetings(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         .retry_policy = .{ .initial_interval = .fromSeconds(1), .backoff_coefficient = 1 },
         .local_retry_threshold = .fromMilliseconds(500),
     }, .{name}).get();
-    return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ first, second });
+    return ctx.allocator().print("{s} {s}", .{ first, second });
 }
 const LocalGreetings = workflow.Def("LocalGreetings", localGreetings);
 
@@ -187,7 +187,7 @@ pub fn main(init: std.process.Init) anyerror!u8 {
     const paths = args[first_file..];
     if (paths.len == 0) return usage();
     for (paths) |path| if (std.mem.startsWith(u8, path, "--")) return usage();
-    if (!std.mem.eql(u8, std.fs.path.basename(paths[0]), "helloworld_history.json")) return usage();
+    if (!std.mem.eql(u8, std.Io.Dir.path.basename(paths[0]), "helloworld_history.json")) return usage();
 
     var cases: std.ArrayList(Case) = .empty;
     var generated: usize = 0;
@@ -214,8 +214,8 @@ pub fn main(init: std.process.Init) anyerror!u8 {
                 .{ .name = "short", .json = json, .kind = .task_started_past_end, .k = 9, .expected = .{ .err = error.InvalidHistory, .message_part = "before its last workflow task started event, 12" } },
             });
         }
-        const file = std.fs.path.basename(path);
-        try cases.append(arena, .{ .name = try std.fmt.allocPrint(arena, "{s} unmodified", .{file}), .json = json, .kind = .unmodified, .k = 0 });
+        const file = std.Io.Dir.path.basename(path);
+        try cases.append(arena, .{ .name = try arena.print("{s} unmodified", .{file}), .json = json, .kind = .unmodified, .k = 0 });
         for (generated_kinds) |kind| {
             const n = events.len;
             const first: usize, const last: usize = switch (kind) {
@@ -228,7 +228,7 @@ pub fn main(init: std.process.Init) anyerror!u8 {
             while (k <= last) : (k += 1) {
                 if (kind == .task_started_past_end and events[k - 1].event_type != .EVENT_TYPE_WORKFLOW_TASK_STARTED) continue;
                 try cases.append(arena, .{
-                    .name = try std.fmt.allocPrint(arena, "{s} {s} {d}", .{ file, try kindName(arena, kind), k }),
+                    .name = try arena.print("{s} {s} {d}", .{ file, try kindName(arena, kind), k }),
                     .json = json,
                     .kind = kind,
                     .k = k,
@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) anyerror!u8 {
     var ran_generated: usize = 0;
     var failed = false;
     for (cases.items) |case| {
-        if (only) |text| if (std.mem.indexOf(u8, case.name, text) == null) continue;
+        if (only) |text| if (std.mem.find(u8, case.name, text) == null) continue;
         ran += 1;
         if (case.kind != .unmodified and case.expected == null) ran_generated += 1;
         _ = parse_arena.reset(.retain_capacity);
@@ -299,7 +299,7 @@ fn runCase(io: std.Io, arena: std.mem.Allocator, parse: std.mem.Allocator, case:
     record.* = .{ .name = case.name, .since = std.Io.Timestamp.now(io, .awake) };
     armed.store(record, .release);
 
-    var gpa_state: std.heap.DebugAllocator(.{}) = .init;
+    var gpa_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     var ok = true;
     {
         var r: WorkflowReplayer = .init(gpa_state.allocator(), io);
@@ -316,7 +316,7 @@ fn runCase(io: std.Io, arena: std.mem.Allocator, parse: std.mem.Allocator, case:
     }
     armed.store(null, .release);
 
-    if (gpa_state.deinit() == .leak) {
+    if (gpa_state.deinit() != 0) {
         std.debug.print("replay-malformed: {s}: leaked memory\n", .{case.name});
         ok = false;
     }
@@ -397,7 +397,7 @@ fn expect(result: WorkflowReplayer.ReplayResult, err: ?WorkflowReplayer.ReplayEr
     // byte past each 2-byte operand, which is stack garbage, so equal errors can compare
     // unequal. Comparing the unwrapped errors is compiled correctly.
     const err_matches = if (err) |e| (if (result.err) |got| got == e else false) else result.err == null;
-    const matches = err_matches and std.mem.indexOf(u8, result.message, message_part) != null;
+    const matches = err_matches and std.mem.find(u8, result.message, message_part) != null;
     if (!matches) std.debug.print("replay-malformed: {s}: expected {?t} with a message naming \"{s}\", got {?t}: {s}\n", .{ result.workflow_id, err, message_part, result.err, result.message });
     return matches;
 }

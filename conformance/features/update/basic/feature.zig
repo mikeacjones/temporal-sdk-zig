@@ -22,7 +22,7 @@ const State = struct {
     }
 
     fn update(state: *State, arg: []const u8) ![]const u8 {
-        const result = try std.fmt.allocPrint(state.allocator, "update-result:{s}", .{arg});
+        const result = try state.allocator.print("update-result:{s}", .{arg});
         state.value = arg;
         return result;
     }
@@ -38,7 +38,7 @@ fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
     state.* = .{ .allocator = allocator };
     try ctx.setUpdateHandlerWithValidator(Update, state, State.update, State.validate);
     try ctx.await(state, State.updated);
-    return std.fmt.allocPrint(allocator, "workflow-result:{s}", .{state.value.?});
+    return allocator.print("workflow-result:{s}", .{state.value.?});
 }
 
 fn execute(ctx: *harness.Context) !void {

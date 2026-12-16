@@ -1,6 +1,5 @@
 //! A start option pins a new run to a version other than the current one: with 2.0
 //! current, a run started pinned to 1.0 returns version 1.0's result.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const workflow = temporal.workflow;
@@ -34,7 +33,7 @@ fn waitForSignal(ctx: *workflow.Context, comptime suffix: []const u8) ![]const u
     state.* = .{};
     try ctx.setSignalHandler(StartSignal, state, SignalState.receive);
     try ctx.await(state, SignalState.received);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}" ++ suffix, .{state.value.?});
+    return ctx.allocator().print("{s}" ++ suffix, .{state.value.?});
 }
 
 fn waitForSignalV1(ctx: *workflow.Context) ![]const u8 {

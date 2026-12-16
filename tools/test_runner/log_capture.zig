@@ -107,7 +107,7 @@ fn Ring(comptime size: usize) type {
             if (r.dropped == 0) return .{ &.{}, parts[0], parts[1] };
             var cut: usize = 0;
             for (&parts) |*part| {
-                if (std.mem.indexOfScalar(u8, part.*, '\n')) |i| {
+                if (std.mem.findScalar(u8, part.*, '\n')) |i| {
                     cut += i + 1;
                     part.* = part.*[i + 1 ..];
                     break;
@@ -115,7 +115,7 @@ fn Ring(comptime size: usize) type {
                 cut += part.len;
                 part.* = &.{};
             }
-            const text = std.fmt.bufPrint(line, "test-runner: the first {d} bytes of this test's log output were dropped; the rest follows\n", .{r.dropped +% cut}) catch line[0..0];
+            const text = std.mem.print(line, "test-runner: the first {d} bytes of this test's log output were dropped; the rest follows\n", .{r.dropped +% cut}) catch line[0..0];
             return .{ text, parts[0], parts[1] };
         }
     };
@@ -384,7 +384,7 @@ const testing = std.testing;
 fn expectKept(r: anytype, expected: []const u8) !void {
     const parts = r.slices();
     var buffer: [64]u8 = undefined;
-    const joined = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ parts[0], parts[1] });
+    const joined = try std.mem.print(&buffer, "{s}{s}", .{ parts[0], parts[1] });
     try testing.expectEqualStrings(expected, joined);
 }
 
@@ -392,7 +392,7 @@ fn expectOutput(r: anytype, expected: []const u8) !void {
     var line: [128]u8 = undefined;
     const parts = r.output(&line);
     var buffer: [256]u8 = undefined;
-    const joined = try std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ parts[0], parts[1], parts[2] });
+    const joined = try std.mem.print(&buffer, "{s}{s}{s}", .{ parts[0], parts[1], parts[2] });
     try testing.expectEqualStrings(expected, joined);
 }
 

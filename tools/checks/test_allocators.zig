@@ -148,7 +148,7 @@ fn scanFile(arena: std.mem.Allocator, file: []const u8, source: [:0]const u8, en
     var found = false;
     // Attribute nested tests to the innermost body and visit findings in source order.
     for (tree.tokens.items(.tag), 0..) |tag, index| {
-        while (active.getLastOrNull()) |body| {
+        while (active.last()) |body| {
             if (index < body.end) break;
             _ = active.pop();
         }
@@ -156,7 +156,7 @@ fn scanFile(arena: std.mem.Allocator, file: []const u8, source: [:0]const u8, en
             try active.append(arena, tests.items[next]);
             next += 1;
         }
-        const body = active.getLastOrNull() orelse continue;
+        const body = active.last() orelse continue;
         if (tag != .identifier) continue;
         const token: Ast.TokenIndex = @intCast(index);
         const identifier = std.meta.stringToEnum(AllocatorName, tree.tokenSlice(token)) orelse continue;

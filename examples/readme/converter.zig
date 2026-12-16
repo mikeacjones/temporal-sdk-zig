@@ -15,7 +15,7 @@ const Cents = struct {
     value: u64,
 
     pub fn toPayload(c: Cents, arena: Allocator) error{OutOfMemory}!converter.Payload {
-        return converter.payloadWithEncoding(arena, "text/cents", try std.fmt.allocPrint(arena, "{d}", .{c.value}));
+        return converter.payloadWithEncoding(arena, "text/cents", try arena.print("{d}", .{c.value}));
     }
 
     pub fn fromPayload(_: Allocator, p: converter.Payload) converter.DecodeError!Cents {
@@ -94,7 +94,7 @@ const Ticket = struct {
 
 fn checkIn(ctx: *activity.Context, ticket: Ticket) ![]const u8 {
     // The activity's context names its workflow, its type and its ID.
-    return std.fmt.allocPrint(ctx.allocator(), "{s} for {s}", .{ ticket.seat, ctx.converterContext().workflow_id });
+    return ctx.allocator().print("{s} for {s}", .{ ticket.seat, ctx.converterContext().workflow_id });
 }
 
 fn board(ctx: *workflow.Context, ticket: Ticket) ![]const u8 {
@@ -179,7 +179,7 @@ test "converter: compress payloads with the zlib codec" {
     try env.registerWorkflow(Greeting);
     try env.registerActivity(Greet);
     const result = try env.executeWorkflow(Greeting, .{name}, arena, null);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Hello, {s}!", .{name}), result);
+    try testing.expectEqualStrings(try arena.print("Hello, {s}!", .{name}), result);
 }
 
 // example: converter-nexus-context
@@ -285,7 +285,7 @@ test "converter: a remote codec calls a codec server" {
     defer listener.deinit(io);
     var serving = try io.concurrent(serveCodecs, .{ io, &listener, &server_codecs });
     defer serving.cancel(io);
-    const endpoint = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/default", .{listener.socket.address.getPort()});
+    const endpoint = try arena.print("http://127.0.0.1:{d}/default", .{listener.socket.address.getPort()});
 
     // example: converter-remote-codec
     var remote = try converter.RemoteCodec.init(gpa, io, .{
@@ -310,7 +310,7 @@ test "converter: a remote codec calls a codec server" {
 // example: converter-failures
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     if (name.len == 0) return ctx.fail(.{ .message = "name is empty", .type = "InvalidName", .non_retryable = true });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 fn greeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
@@ -411,8 +411,8 @@ fn fulfill(ctx: *workflow.Context, sku: []const u8) ![]const u8 {
         const f = future.failure() orelse return err;
         // f is the activity failure; its cause is the one the activity raised.
         const reason = switch (temporal.failure.kind(f.cause orelse f)) {
-            .timeout => |t| try std.fmt.allocPrint(ctx.allocator(), "timed out ({t})", .{t.timeout_type}),
-            .application => |app| try std.fmt.allocPrint(ctx.allocator(), "{s} for {s}: {s}", .{
+            .timeout => |t| try ctx.allocator().print("timed out ({t})", .{t.timeout_type}),
+            .application => |app| try ctx.allocator().print("{s} for {s}: {s}", .{
                 app.type,
                 try app.details.get([]const u8, ctx.allocator(), 0),
                 temporal.failure.rootCause(f).message,
@@ -511,7 +511,7 @@ const Masking = struct {
 };
 
 fn chargeCardNumber(ctx: *activity.Context, card: []const u8) !void {
-    return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "card {s} declined", .{card}), .type = "Declined", .non_retryable = true });
+    return ctx.fail(.{ .message = try ctx.allocator().print("card {s} declined", .{card}), .type = "Declined", .non_retryable = true });
 }
 
 fn payByCard(ctx: *workflow.Context, card: []const u8) !void {
@@ -567,7 +567,7 @@ const ListDriver = struct {
             try d.stored.ensureUnusedCapacity(d.gpa, 1);
             d.stored.appendAssumeCapacity(try d.gpa.dupe(u8, bytes.written()));
             const entry = try arena.create(converter.StorageClaim.Entry);
-            entry.* = .{ .key = "index", .value = try std.fmt.allocPrint(arena, "{d}", .{d.stored.items.len - 1}) };
+            entry.* = .{ .key = "index", .value = try arena.print("{d}", .{d.stored.items.len - 1}) };
             claim.* = .{ .data = entry[0..1] };
         }
         return claims;
@@ -622,7 +622,7 @@ test "converter: external storage keeps large payloads out of history" {
     try env.registerWorkflow(Greeting);
     try env.registerActivity(Greet);
     const result = try env.executeWorkflow(Greeting, .{name}, arena, null);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Hello, {s}!", .{name}), result);
+    try testing.expectEqualStrings(try arena.print("Hello, {s}!", .{name}), result);
     try testing.expect(list.stored.items.len >= 4);
 }
 

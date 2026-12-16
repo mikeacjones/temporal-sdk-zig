@@ -8,7 +8,7 @@ const testing = std.testing;
 const workflow = temporal.workflow;
 
 fn greeting(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 const Greeting = workflow.Def("greeting", greeting);
 
@@ -28,7 +28,7 @@ fn echo(ctx: *nexus.Context, message: []const u8) ![]const u8 {
 
 // A workflow-run operation returns the workflow to start, and completes with its result.
 fn greet(ctx: *nexus.Context, name: []const u8) !nexus.WorkflowStart(Greeting) {
-    const id = try std.fmt.allocPrint(ctx.allocator(), "greet-{s}", .{ctx.info().request_id});
+    const id = try ctx.allocator().print("greet-{s}", .{ctx.info().request_id});
     return .{ .options = .{ .id = id }, .args = .{name} };
 }
 
@@ -50,7 +50,7 @@ const Order = workflow.Def("order", order);
 
 // example: nexus-activity-operation
 fn composeGreeting(ctx: *temporal.activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const ComposeGreeting = temporal.activity.Def("compose_greeting", composeGreeting);
 

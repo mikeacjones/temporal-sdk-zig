@@ -17,11 +17,11 @@ pub fn parse(gpa: Allocator, arena: Allocator, source: [:0]const u8, path: []con
         .diagnostics = &diagnostics,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ParseZon => return .{ .problem = try std.fmt.allocPrint(arena, "{f}", .{diagnostics.fmt(path)}) },
+        error.ParseZon => return .{ .problem = try arena.print("{f}", .{diagnostics.fmt(path)}) },
     };
     for (entries) |entry| {
         if (hasControl(entry.feature) or (entry.parity == .row and hasControl(entry.parity.row)))
-            return .{ .problem = try std.fmt.allocPrint(arena, "{s}: the entry for {s} holds a control character", .{ path, entry.feature }) };
+            return .{ .problem = try arena.print("{s}: the entry for {s} holds a control character", .{ path, entry.feature }) };
     }
     return .{ .entries = entries };
 }
@@ -38,21 +38,21 @@ pub fn validate(arena: Allocator, entries: []const Entry, suite: []const []const
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (entries) |entry| {
         if ((try seen.getOrPut(arena, entry.feature)).found_existing)
-            try problems.append(arena, try std.fmt.allocPrint(arena, "parity_map.zon has two entries for {s}", .{entry.feature}));
+            try problems.append(arena, try arena.print("parity_map.zon has two entries for {s}", .{entry.feature}));
         if (!contains(suite, entry.feature))
-            try problems.append(arena, try std.fmt.allocPrint(arena, "parity_map.zon has an entry for {s}, which is absent from the suite", .{entry.feature}));
+            try problems.append(arena, try arena.print("parity_map.zon has an entry for {s}, which is absent from the suite", .{entry.feature}));
         switch (entry.parity) {
             .row => |row| if (contains(not_applicable, entry.feature)) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "parity_map.zon maps {s} to the row \"{s}\", but not_applicable.zon lists it: map it to none", .{ entry.feature, row }));
+                try problems.append(arena, try arena.print("parity_map.zon maps {s} to the row \"{s}\", but not_applicable.zon lists it: map it to none", .{ entry.feature, row }));
             },
             .none => |reason| if (std.mem.trim(u8, reason, " \t\r\n").len == 0) {
-                try problems.append(arena, try std.fmt.allocPrint(arena, "parity_map.zon maps {s} to none with an empty reason", .{entry.feature}));
+                try problems.append(arena, try arena.print("parity_map.zon maps {s} to none with an empty reason", .{entry.feature}));
             },
         }
     }
     for (suite) |path| {
         if (!seen.contains(path))
-            try problems.append(arena, try std.fmt.allocPrint(arena, "parity_map.zon has no entry for {s}", .{path}));
+            try problems.append(arena, try arena.print("parity_map.zon has no entry for {s}", .{path}));
     }
     return problems.items;
 }
@@ -257,6 +257,6 @@ test "conformance parity map identifies unknown rows by feature with the missing
     };
     const unknown = try unknownRows(arena, entries, table.rows);
     try std.testing.expectEqualDeep(@as([]const Entry, &.{ fixture_entry, entries[0] }), unknown);
-    const message = try std.fmt.allocPrint(arena, unknown_row_message, .{ unknown[0].feature, unknown[0].parity.row });
+    const message = try arena.print(unknown_row_message, .{ unknown[0].feature, unknown[0].parity.row });
     try std.testing.expectEqualStrings("conformance/parity_map.zon maps a/one to the row \"One\", which PARITY.md's feature table lacks", message);
 }

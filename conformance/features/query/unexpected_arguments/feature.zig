@@ -8,7 +8,6 @@
 //! handler the same argument types, so `Client.queryWorkflow` won't compile with other
 //! arguments. The run-time case that stands in for it is the query sent by name
 //! (`Client.queryWorkflowByName`) with other arguments, as Go's and Python's dynamic calls do.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const workflow = temporal.workflow;
@@ -27,7 +26,7 @@ const State = struct {
     finished: bool = false,
 
     fn theQuery(state: *const State, a: i64) ![]const u8 {
-        return std.fmt.allocPrint(state.ctx.allocator(), "got {d}", .{a});
+        return state.ctx.allocator().print("got {d}", .{a});
     }
 
     fn finish(state: *State) void {

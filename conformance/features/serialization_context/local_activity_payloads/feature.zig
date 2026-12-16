@@ -22,7 +22,7 @@ fn runWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
 }
 
 fn runLocalActivity(ctx: *activity.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}|local", .{input});
+    return ctx.allocator().print("{s}|local", .{input});
 }
 
 /// The fields of core's local activity marker `data` payload this feature reads.

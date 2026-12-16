@@ -119,7 +119,7 @@ fn waitForVersion(ctx: *harness.Context, workflow_id: []const u8, run_id: []cons
         _ = scratch.reset(.retain_capacity);
         if (short.queryWorkflow(RunningOn, scratch.allocator(), workflow_id, run_id, .{})) |version| {
             if (std.mem.eql(u8, version, expected)) return;
-            last = std.fmt.bufPrint(&last_buf, "\"{s}\"", .{version[0..@min(version.len, 32)]}) catch "?";
+            last = std.mem.print(&last_buf, "\"{s}\"", .{version[0..@min(version.len, 32)]}) catch "?";
         } else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => last = @errorName(err),

@@ -44,7 +44,7 @@ pub fn start(gpa: Allocator, io: Io) (Allocator.Error || net.IpAddress.ListenErr
     };
     errdefer proxy.server.deinit(io);
     const port = proxy.server.socket.address.getPort();
-    proxy.host_port_len = (std.fmt.bufPrint(&proxy.host_port_buffer, "127.0.0.1:{d}", .{port}) catch unreachable).len;
+    proxy.host_port_len = (std.mem.print(&proxy.host_port_buffer, "127.0.0.1:{d}", .{port}) catch unreachable).len;
     proxy.accepting = try io.concurrent(acceptLoop, .{proxy});
     return proxy;
 }
@@ -71,9 +71,9 @@ pub fn stop(proxy: *Proxy) void {
 /// The failure message when `actual` differs from `expected`, else null.
 pub fn mismatch(arena: Allocator, expected: Counts, actual: Counts) error{OutOfMemory}!?[]const u8 {
     if (actual.unauthed != expected.unauthed)
-        return try std.fmt.allocPrint(arena, "expected {d} unauthed HTTP proxy connections, got {d}", .{ expected.unauthed, actual.unauthed });
+        return try arena.print("expected {d} unauthed HTTP proxy connections, got {d}", .{ expected.unauthed, actual.unauthed });
     if (actual.authed != expected.authed)
-        return try std.fmt.allocPrint(arena, "expected {d} authed HTTP proxy connections, got {d}", .{ expected.authed, actual.authed });
+        return try arena.print("expected {d} authed HTTP proxy connections, got {d}", .{ expected.authed, actual.authed });
     return null;
 }
 
@@ -121,7 +121,7 @@ fn tunnel(proxy: *Proxy, client: net.Stream) Io.Cancelable!void {
     var reader = client.reader(io, &head_buffer);
     const in = &reader.interface;
     const head_len = while (true) {
-        if (std.mem.indexOf(u8, in.buffered(), "\r\n\r\n")) |end| break end + 4;
+        if (std.mem.find(u8, in.buffered(), "\r\n\r\n")) |end| break end + 4;
         if (in.bufferedLen() == head_buffer.len) return respond(io, client, "400 Bad Request");
         in.fillMore() catch |err| switch (err) {
             error.EndOfStream => return,
@@ -179,7 +179,7 @@ fn parseRequest(head: []const u8) Request {
     var authorization: ?[]const u8 = null;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return .{ .status = .bad_request };
+        const colon = std.mem.findScalar(u8, line, ':') orelse return .{ .status = .bad_request };
         if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "Proxy-Authorization")) continue;
         if (authorization != null) return .{ .status = .auth_failed };
         authorization = std.mem.trim(u8, line[colon + 1 ..], " \t");
@@ -213,7 +213,7 @@ fn connectTarget(io: Io, target: []const u8) !net.Stream {
     } else |_| {
         // not an IP literal; resolve as host:port below
     }
-    const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return error.InvalidTarget;
+    const colon = std.mem.findScalarLast(u8, target, ':') orelse return error.InvalidTarget;
     const port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return error.InvalidTarget;
     if (port == 0) return error.InvalidTarget;
     const host = net.HostName.init(target[0..colon]) catch return error.InvalidTarget;
@@ -272,7 +272,7 @@ const Echo = struct {
     }
 
     fn hostPort(echo: *const Echo, buffer: []u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "127.0.0.1:{d}", .{echo.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(buffer, "127.0.0.1:{d}", .{echo.server.socket.address.getPort()}) catch unreachable;
     }
 };
 
@@ -319,7 +319,7 @@ test "connect proxy tunnels and counts requests with and without credentials" {
         const stream = try connectTo(proxy);
         defer stream.close(io);
         var head_buffer: [256]u8 = undefined;
-        const head = try std.fmt.bufPrint(&head_buffer, "CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n{s}\r\nhello", .{ target, target, case.auth });
+        const head = try std.mem.print(&head_buffer, "CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n{s}\r\nhello", .{ target, target, case.auth });
         var writer = stream.writer(io, &.{});
         try writer.interface.writeAll(head);
         var read_buffer: [256]u8 = undefined;
@@ -353,7 +353,7 @@ test "connect proxy refuses wrong credentials, other methods, bad requests and u
         .{ .head = "GET http://127.0.0.1:1/ HTTP/1.1\r\n\r\n", .status = "405" },
         .{ .head = "CONNECT\r\n\r\n", .status = "400" },
         .{ .head = "CONNECT 127.0.0.1 HTTP/1.1\r\n\r\n", .status = "400" },
-        .{ .head = try std.fmt.bufPrint(&head_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\n", .{closed_port}), .status = "502" },
+        .{ .head = try std.mem.print(&head_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\n", .{closed_port}), .status = "502" },
     }) |case| {
         const stream = try connectTo(proxy);
         defer stream.close(io);
@@ -376,7 +376,7 @@ test "connect proxy stops with a tunnel and a half-sent request still open" {
     const proxy = try start(testing.allocator, io);
     var target_buffer: [32]u8 = undefined;
     var head_buffer: [128]u8 = undefined;
-    const head = try std.fmt.bufPrint(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\n", .{echo.hostPort(&target_buffer)});
+    const head = try std.mem.print(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\n", .{echo.hostPort(&target_buffer)});
     const open = try connectTo(proxy);
     defer open.close(io);
     var read_buffer: [256]u8 = undefined;
@@ -463,7 +463,7 @@ test "connect proxy stop ends a tunnel whose target shutdown is canceled after i
     const proxy = try start(testing.allocator, CancelBeforeShutdown.io());
     var target_buffer: [32]u8 = undefined;
     var head_buffer: [128]u8 = undefined;
-    const head = try std.fmt.bufPrint(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\nhi", .{echo.hostPort(&target_buffer)});
+    const head = try std.mem.print(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\nhi", .{echo.hostPort(&target_buffer)});
     const stream = try connectTo(proxy);
     defer stream.close(io);
     var writer = stream.writer(io, &.{});
@@ -606,7 +606,7 @@ test "connect proxy stop ends a tunnel canceled while it starts copying to its c
     CancelInSpawn.armed.store(true, .release);
     var target_buffer: [32]u8 = undefined;
     var head_buffer: [128]u8 = undefined;
-    const head = try std.fmt.bufPrint(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\n", .{echo.hostPort(&target_buffer)});
+    const head = try std.mem.print(&head_buffer, "CONNECT {s} HTTP/1.1\r\n\r\n", .{echo.hostPort(&target_buffer)});
     const client = try connectTo(proxy);
     defer client.close(io);
     var read_buffer: [64]u8 = undefined;

@@ -15,7 +15,7 @@ const MetricsRecorder = temporal.testing.MetricsRecorder;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     if (name.len == 0) return ctx.fail(.{ .message = "name is empty", .type = "InvalidName", .non_retryable = true });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 const Greet = activity.Def("greet", greet);
@@ -28,7 +28,7 @@ const Greeting = workflow.Def("greeting", greeting);
 
 // example: testing-workflow-environment
 fn greetDouble(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hi, {s}!", .{name});
+    return ctx.allocator().print("Hi, {s}!", .{name});
 }
 
 test "testing: a workflow with a test double for its activity" {
