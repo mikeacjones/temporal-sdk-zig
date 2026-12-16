@@ -44,7 +44,7 @@ fn execute(ctx: *harness.Context) !void {
     };
     for (0..workflow_count) |i| {
         var options = ctx.startOptions();
-        options.id = try std.fmt.allocPrint(ctx.arena, "{s}-{d}", .{ ctx.task_queue, i });
+        options.id = try ctx.arena.print("{s}-{d}", .{ ctx.task_queue, i });
         options.task_timeout = .fromSeconds(5);
         runs.appendAssumeCapacity(try ctx.client.executeWorkflow(Workflow, options, .{}));
     }

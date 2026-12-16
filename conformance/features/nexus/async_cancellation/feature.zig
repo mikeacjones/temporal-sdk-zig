@@ -41,7 +41,7 @@ fn runBlockingWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
 
 /// Starts `BlockingWorkflow` as "async-cancellation-<name>" on the worker's task queue.
 fn blockForever(ctx: *nexus.Context, name: []const u8) !nexus.WorkflowStart(BlockingWorkflow) {
-    const id = try std.fmt.allocPrint(ctx.allocator(), "async-cancellation-{s}", .{name});
+    const id = try ctx.allocator().print("async-cancellation-{s}", .{name});
     return .{ .options = .{ .id = id }, .args = .{name} };
 }
 
@@ -60,13 +60,13 @@ fn runWorkflow(ctx: *workflow.Context, endpoint: []const u8) ![]const u8 {
             const top = operation.failure() orelse
                 return ctx.fail(.{ .message = "the canceled operation has no failure", .non_retryable = true });
             if (!isCanceled(top)) {
-                const message = try std.fmt.allocPrint(ctx.allocator(), "expected a canceled failure, got: {s}", .{top.message});
+                const message = try ctx.allocator().print("expected a canceled failure, got: {s}", .{top.message});
                 return ctx.fail(.{ .message = message, .non_retryable = true });
             }
             return "canceled";
         },
         error.NexusOperationFailed => {
-            const message = try std.fmt.allocPrint(ctx.allocator(), "expected a canceled error, the operation failed: {s}", .{if (operation.failure()) |f| f.message else "no failure"});
+            const message = try ctx.allocator().print("expected a canceled error, the operation failed: {s}", .{if (operation.failure()) |f| f.message else "no failure"});
             return ctx.fail(.{ .message = message, .non_retryable = true });
         },
         else => return err,

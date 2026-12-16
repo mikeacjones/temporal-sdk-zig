@@ -15,7 +15,7 @@ pub fn collect(io: std.Io, arena: std.mem.Allocator, root: Dir, paths: []const [
     var files: std.ArrayList([]const u8) = .empty;
     for (if (paths.len == 0) &default_roots else paths) |path| {
         failed.* = path;
-        if (path.len == 0 or Dir.path.isAbsolute(path) or Dir.path.diskDesignator(path).len != 0)
+        if (path.len == 0 or Dir.path.parsePath(path).kind != .relative)
             return error.InvalidRelativePath;
         const relative = try Dir.path.resolveAlloc(arena, &.{path});
         if (Dir.path.sep != '/') std.mem.replaceScalar(u8, relative, Dir.path.sep, '/');

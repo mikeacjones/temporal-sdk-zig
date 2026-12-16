@@ -17,7 +17,7 @@ const TargetState = struct {
     signals: std.ArrayList([]const u8) = .empty,
 
     fn add(state: *TargetState, value: []const u8) !void {
-        try state.signals.append(state.allocator, try std.fmt.allocPrint(state.allocator, "signal: {s}", .{value}));
+        try state.signals.append(state.allocator, try state.allocator.print("signal: {s}", .{value}));
     }
 
     fn done(state: *TargetState) bool {
@@ -32,7 +32,7 @@ fn runTarget(ctx: *workflow.Context, value: []const u8) ![]const []const u8 {
     try ctx.setSignalHandler(Add, state, TargetState.add);
     try ctx.await(state, TargetState.done);
     const result = try a.alloc([]const u8, 3);
-    result[0] = try std.fmt.allocPrint(a, "started: {s}", .{value});
+    result[0] = try a.print("started: {s}", .{value});
     result[1] = state.signals.items[0];
     result[2] = state.signals.items[1];
     return result;
@@ -54,14 +54,14 @@ fn runCaller(ctx: *workflow.Context, target_id: []const u8, task_queue: []const 
     if (first.run_id.len == 0) return ctx.fail(.{ .message = "first SignalWithStart returned no run ID", .non_retryable = true });
     if (second.run_id.len == 0) return ctx.fail(.{ .message = "second SignalWithStart returned no run ID", .non_retryable = true });
     if (!std.mem.eql(u8, first.run_id, second.run_id)) {
-        const message = try std.fmt.allocPrint(ctx.allocator(), "SignalWithStart calls targeted different runs: first='{s}' second='{s}'", .{ first.run_id, second.run_id });
+        const message = try ctx.allocator().print("SignalWithStart calls targeted different runs: first='{s}' second='{s}'", .{ first.run_id, second.run_id });
         return ctx.fail(.{ .message = message, .non_retryable = true });
     }
     return .{ target_id, first.run_id };
 }
 
 fn execute(ctx: *harness.Context) !void {
-    const target_id = try std.fmt.allocPrint(ctx.arena, "system-nexus-signal-with-start-{s}", .{ctx.task_queue});
+    const target_id = try ctx.arena.print("system-nexus-signal-with-start-{s}", .{ctx.task_queue});
     var run = try ctx.client.executeWorkflow(Caller, ctx.startOptions(), .{ target_id, ctx.task_queue });
     defer run.deinit();
     const caller = run.get(ctx.arena) catch |err| {

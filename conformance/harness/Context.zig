@@ -50,7 +50,7 @@ pub fn startOptions(ctx: *const Context) temporal.client.StartWorkflowOptions {
 }
 
 pub fn fail(ctx: *Context, comptime fmt: []const u8, args: anytype) error{FeatureFailed} {
-    const message = std.fmt.allocPrint(ctx.arena, fmt, args) catch "out of memory formatting feature failure";
+    const message = ctx.arena.print(fmt, args) catch "out of memory formatting feature failure";
     ctx.failure_message_ = if (message.len == 0) "feature failed without a message" else message;
     return error.FeatureFailed;
 }

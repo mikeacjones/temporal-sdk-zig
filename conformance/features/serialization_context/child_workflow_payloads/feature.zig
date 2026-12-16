@@ -1,4 +1,3 @@
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const sercontext = harness.sercontext;
@@ -16,12 +15,12 @@ pub const feature = harness.define(.{
 });
 
 fn runWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}_child", .{ctx.info().workflow_id});
+    const child_id = try ctx.allocator().print("{s}_child", .{ctx.info().workflow_id});
     return ctx.executeChildWorkflow(ChildWorkflow, .{ .id = child_id, .run_timeout = .fromSeconds(60) }, .{input}).get();
 }
 
 fn runChildWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}|child", .{input});
+    return ctx.allocator().print("{s}|child", .{input});
 }
 
 fn execute(ctx: *harness.Context) !void {
@@ -35,6 +34,6 @@ fn execute(ctx: *harness.Context) !void {
     try ctx.expectEqualStrings(workflow_input ++ "|child", result);
 
     const recorded = try ctx.fetchRawHistory(run.id, run.run_id);
-    const child_id = try std.fmt.allocPrint(ctx.arena, "{s}_child", .{run.id});
+    const child_id = try ctx.arena.print("{s}_child", .{run.id});
     try sercontext.expectChildPayloads(ctx, run.id, recorded, child_id);
 }

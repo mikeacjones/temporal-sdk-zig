@@ -10,14 +10,14 @@ const testing = std.testing;
 const activity = temporal.activity;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const Greet = activity.Def("greet", greet);
 
 pub const Greeter = struct {
     punctuation: []const u8,
     pub fn greetLoudly(g: *Greeter, ctx: *activity.Context, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(ctx.allocator(), "HELLO, {s}{s}", .{ name, g.punctuation });
+        return ctx.allocator().print("HELLO, {s}{s}", .{ name, g.punctuation });
     }
 };
 pub const greeter = activity.defs(Greeter, .{ .prefix = "Greeter." }); // "Greeter.greetLoudly"
@@ -236,7 +236,7 @@ fn greetMember(ctx: *activity.Context, name: []const u8) ![]const u8 {
         .category = .benign, // expected: logged at debug level, not counted as an error
         .next_retry_delay = .fromSeconds(30), // instead of the retry policy's backoff
     });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 pub const GreetMember = activity.Def("greet_member", greetMember);
 // end-example
@@ -252,7 +252,7 @@ test "activities: an activity fails with an application failure" {
 /// Runs every activity type the worker has no Def registered for.
 fn anyGreeting(ctx: *activity.Context, args: temporal.converter.EncodedValues) ![]const u8 {
     const name = try args.get([]const u8, ctx.allocator(), 0);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}: Hello, {s}!", .{ ctx.info().activity_type, name });
+    return ctx.allocator().print("{s}: Hello, {s}!", .{ ctx.info().activity_type, name });
 }
 pub const AnyGreeting = activity.DynamicDef(anyGreeting);
 

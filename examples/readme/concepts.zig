@@ -17,7 +17,7 @@ fn pickWinner(ctx: *workflow.Context, entrants: []const []const u8) ![]const u8 
     var seed: [8]u8 = undefined;
     io.random(&seed);
     const index = std.mem.readInt(u64, &seed, .little) % entrants.len;
-    return std.fmt.allocPrint(ctx.allocator(), "{s} (drawn at {d} s)", .{ entrants[index], drawn_at.toSeconds() });
+    return ctx.allocator().print("{s} (drawn at {d} s)", .{ entrants[index], drawn_at.toSeconds() });
 }
 pub const PickWinner = workflow.Def("pick_winner", pickWinner);
 // end-example
@@ -85,7 +85,7 @@ test "concepts: the workflow's Io refuses files, an activity reads them" {
     file.close(testing.io);
     try testing.expect(!try env.executeWorkflow(CanOpen, .{"build.zig.zon"}, arena.allocator(), null));
     const settings = try env.executeWorkflow(Configure, .{"build.zig.zon"}, arena.allocator(), null);
-    try testing.expect(std.mem.indexOf(u8, settings, ".minimum_zig_version") != null);
+    try testing.expect(std.mem.find(u8, settings, ".minimum_zig_version") != null);
 }
 
 test "concepts: the examples run in the build root, wherever zig build is started" {
@@ -142,7 +142,7 @@ fn register(ctx: *workflow.Context, number: []const u8) ![]const u8 {
         // The Zig error says that the activity failed; the future holds the Temporal failure.
         error.ActivityFailed => {
             const cause = temporal.failure.rootCause(future.failure().?);
-            return std.fmt.allocPrint(ctx.allocator(), "rejected: {s}", .{cause.message});
+            return ctx.allocator().print("rejected: {s}", .{cause.message});
         },
         else => return err,
     };
@@ -172,7 +172,7 @@ fn registerOrFail(ctx: *workflow.Context, number: []const u8) !void {
     future.get() catch |err| {
         // The activity failure wraps the failure validate_card raised.
         if (future.failure()) |f| ctx.logger().warn("validation failed", .{
-            .chain = try std.fmt.allocPrint(ctx.allocator(), "{f}", .{temporal.failure.chain(f.*)}),
+            .chain = try ctx.allocator().print("{f}", .{temporal.failure.chain(f.*)}),
         });
         return err; // fails the workflow with that failure
     };
@@ -190,7 +190,7 @@ test "concepts: a failure's chain prints every cause" {
     defer arena.deinit();
     var failure: ?temporal.Failure = null;
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(RegisterOrFail, .{"1234"}, arena.allocator(), &failure));
-    const text = try std.fmt.allocPrint(arena.allocator(), "{f}", .{temporal.failure.chain(failure.?)});
+    const text = try arena.allocator().print("{f}", .{temporal.failure.chain(failure.?)});
     try testing.expect(std.mem.endsWith(u8, text, "validate_card: a card number has 16 digits (InvalidCard)"));
 }
 

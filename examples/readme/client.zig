@@ -213,7 +213,7 @@ const Greeter = struct {
 
     pub fn run(g: *Greeter, ctx: *workflow.Context, name: []const u8) ![]const u8 {
         try ctx.await(g, isDone);
-        return std.fmt.allocPrint(ctx.allocator(), "{s}, {s}!", .{ g.greeting, name });
+        return ctx.allocator().print("{s}, {s}!", .{ g.greeting, name });
     }
 
     pub fn current(g: *Greeter) []const u8 {
@@ -347,7 +347,7 @@ pub fn manageWorkflows(client: *temporal.client.Client, arena: Allocator) !void 
     }
 
     // Visibility lags a moment behind the start: wait until a query sees the run.
-    const this_run = try std.fmt.allocPrint(arena, "WorkflowId = '{s}'", .{run.id});
+    const this_run = try arena.print("WorkflowId = '{s}'", .{run.id});
     try client.waitForWorkflowCount(this_run, 1, .fromSeconds(10));
     var it = try client.listWorkflows("WorkflowType = 'greeter' AND ExecutionStatus = 'Running'", .{});
     defer it.deinit();
@@ -632,7 +632,7 @@ fn slowGreeter(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     try ctx.setUpdateHandler(SetGreeting, s, SlowGreeter.setGreeting);
     try ctx.await(s, SlowGreeter.isDone);
     try ctx.await(ctx, workflow.Context.allHandlersFinished);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}, {s}!", .{ s.greeting, name });
+    return ctx.allocator().print("{s}, {s}!", .{ s.greeting, name });
 }
 
 /// Test support, not an example: what the reset run's history must hold before the

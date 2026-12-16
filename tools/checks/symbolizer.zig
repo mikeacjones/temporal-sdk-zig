@@ -50,7 +50,7 @@ pub const Request = struct {
     /// suffix names an arch that `std.debug` cannot read.
     pub fn parse(line: []const u8) ?Request {
         const text = std.mem.trimEnd(u8, line, "\r");
-        const space = std.mem.indexOfScalar(u8, text, ' ') orelse return null;
+        const space = std.mem.findScalar(u8, text, ' ') orelse return null;
         const kind: @FieldType(Request, "kind") = if (std.mem.eql(u8, text[0..space], "CODE"))
             .code
         else if (std.mem.eql(u8, text[0..space], "DATA"))
@@ -59,7 +59,7 @@ pub const Request = struct {
             return null;
         const rest = text[space + 1 ..];
         if (rest.len < 2 or rest[0] != '"') return null;
-        const close = std.mem.lastIndexOfScalar(u8, rest, '"') orelse return null;
+        const close = std.mem.findScalarLast(u8, rest, '"') orelse return null;
         if (close == 0) return null;
         const quoted = rest[1..close];
         const number = std.mem.trim(u8, rest[close + 1 ..], " ");
@@ -67,7 +67,7 @@ pub const Request = struct {
         const offset = std.fmt.parseInt(u64, number[2..], 16) catch return null;
         var module = quoted;
         var arch: ?std.Target.Cpu.Arch = null;
-        if (std.mem.lastIndexOfScalar(u8, quoted, ':')) |colon| {
+        if (std.mem.findScalarLast(u8, quoted, ':')) |colon| {
             if (archNamed(quoted[colon + 1 ..])) |known| {
                 module = quoted[0..colon];
                 arch = known.arch;
@@ -102,7 +102,7 @@ pub const Symbolizer = struct {
     gpa: Allocator,
     io: Io,
     /// Each module read so far, by path (owned), or null when it could not be read.
-    modules: std.StringArrayHashMapUnmanaged(?*Module) = .empty,
+    modules: std.array_hash_map.String(?*Module) = .empty,
     /// The text of one answer (source file names); reset before each request.
     scratch: std.heap.ArenaAllocator,
 
@@ -251,7 +251,7 @@ fn lookupElf(gpa: Allocator, text: Allocator, module: *Symbolizer.Module, vaddr:
 /// The symbol table's name wins: it is the linkage name, such as `race.write`, which
 /// llvm-symbolizer prints by default and suppressions match, while the debug info's
 /// `DW_AT_name` is the bare `write`.
-fn fromDwarf(gpa: Allocator, text: Allocator, dwarf: *std.debug.Dwarf, endian: std.builtin.Endian, vaddr: u64, table_name: ?[]const u8) error{OutOfMemory}!Location {
+fn fromDwarf(gpa: Allocator, text: Allocator, dwarf: *std.debug.Dwarf, endian: std.lang.Endian, vaddr: u64, table_name: ?[]const u8) error{OutOfMemory}!Location {
     const name = table_name orelse dwarf.getSymbolName(vaddr);
     const unit = dwarf.findCompileUnit(endian, vaddr) catch return .{ .name = name };
     const source = dwarf.getLineNumberInfo(gpa, text, endian, unit, vaddr) catch |err| switch (err) {
@@ -308,7 +308,7 @@ test "an address this test binary holds resolves to its function's name" {
     var symbolizer: Symbolizer = .init(testing.allocator, io);
     defer symbolizer.deinit();
     var line_buffer: [4096 + 64]u8 = undefined;
-    const line = try std.fmt.bufPrint(&line_buffer, "CODE \"{s}\" 0x{x}", .{ path, vaddr });
+    const line = try std.mem.print(&line_buffer, "CODE \"{s}\" 0x{x}", .{ path, vaddr });
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try symbolizer.answer(line, &out.writer);
@@ -324,7 +324,7 @@ test "an address this test binary holds resolves to its function's name" {
         }
         // The source line is the function's, in this file.
         const file_line = got["symbolizer.knownFunction\n".len..];
-        try testing.expect(std.mem.indexOf(u8, file_line, "symbolizer.zig:") != null);
+        try testing.expect(std.mem.find(u8, file_line, "symbolizer.zig:") != null);
         try testing.expect(!std.mem.endsWith(u8, file_line, ":0:0"));
     }
     try testing.expectEqualStrings("", answers.rest());

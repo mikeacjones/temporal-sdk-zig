@@ -1,4 +1,3 @@
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 
@@ -15,7 +14,7 @@ pub const feature = harness.define(.{
 });
 
 fn alwaysFail(ctx: *activity.Context) !void {
-    const message = try std.fmt.allocPrint(ctx.allocator(), "activity attempt {d} failed", .{ctx.info().attempt});
+    const message = try ctx.allocator().print("activity attempt {d} failed", .{ctx.info().attempt});
     return ctx.fail(.{ .message = message, .type = "AttemptFailed" });
 }
 

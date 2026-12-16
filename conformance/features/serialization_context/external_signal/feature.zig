@@ -47,7 +47,7 @@ fn runReceiver(ctx: *workflow.Context) ![]const u8 {
 
 fn execute(ctx: *harness.Context) !void {
     var receiver_options = ctx.startOptions();
-    receiver_options.id = try std.fmt.allocPrint(ctx.arena, "{s}_receiver", .{ctx.task_queue});
+    receiver_options.id = try ctx.arena.print("{s}_receiver", .{ctx.task_queue});
     var receiver = try ctx.client.executeWorkflow(Receiver, receiver_options, .{});
     defer receiver.deinit();
 
