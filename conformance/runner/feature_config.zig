@@ -54,7 +54,7 @@ pub fn parse(arena: Allocator, json: []const u8) error{OutOfMemory}!Parsed {
                 const name = item.object.get("name") orelse .null;
                 if (name != .string or name.string.len == 0)
                     return unsupported(arena, "runVariants[{d}].name must be a non-empty string", .{i});
-                if (std.mem.indexOfScalar(u8, name.string, 0) != null)
+                if (std.mem.findScalar(u8, name.string, 0) != null)
                     return unsupported(arena, "runVariants[{d}].name cannot contain a NUL byte", .{i});
                 for (variants[0..i]) |previous| {
                     if (std.mem.eql(u8, previous.name, name.string))
@@ -92,31 +92,31 @@ fn parseVariant(arena: Allocator, object: std.json.ObjectMap, variant: *Variant)
         const value = field.value_ptr.*;
         if (std.mem.eql(u8, key, "name")) continue;
         if (std.mem.eql(u8, key, "dynamicConfig")) {
-            if (value != .object) return try std.fmt.allocPrint(arena, "runVariants \"{s}\" dynamicConfig must be an object", .{variant.name});
+            if (value != .object) return try arena.print("runVariants \"{s}\" dynamicConfig must be an object", .{variant.name});
             const overrides = try arena.alloc(dynamic_config.Entry, value.object.count());
             for (overrides, value.object.keys(), value.object.values()) |*entry, setting, setting_value| {
-                if (setting.len == 0 or std.mem.indexOfAny(u8, setting, "\x00=") != null)
-                    return try std.fmt.allocPrint(arena, "runVariants \"{s}\" has invalid dynamicConfig key \"{f}\"", .{ variant.name, std.zig.fmtString(setting) });
+                if (setting.len == 0 or std.mem.findAny(u8, setting, "\x00=") != null)
+                    return try arena.print("runVariants \"{s}\" has invalid dynamicConfig key \"{f}\"", .{ variant.name, std.zig.fmtString(setting) });
                 entry.* = .{ .key = setting, .json_value = try std.json.Stringify.valueAlloc(arena, setting_value, .{}) };
             }
             variant.dynamic_config = overrides;
         } else if (std.mem.eql(u8, key, "expectNamespaceCapabilities")) {
-            if (value != .object) return try std.fmt.allocPrint(arena, "runVariants \"{s}\" expectNamespaceCapabilities must be an object", .{variant.name});
+            if (value != .object) return try arena.print("runVariants \"{s}\" expectNamespaceCapabilities must be an object", .{variant.name});
             const capabilities = try arena.alloc(Capability, value.object.count());
             for (capabilities, value.object.keys(), value.object.values()) |*capability, name, expected| {
-                if (expected != .bool) return try std.fmt.allocPrint(arena, "runVariants \"{s}\" namespace capability \"{s}\" must be a boolean", .{ variant.name, name });
+                if (expected != .bool) return try arena.print("runVariants \"{s}\" namespace capability \"{s}\" must be a boolean", .{ variant.name, name });
                 capability.* = .{ .name = name, .value = expected.bool };
             }
             variant.expect_namespace_capabilities = capabilities;
         } else {
-            return try std.fmt.allocPrint(arena, "runVariants \"{s}\" has unsupported key \"{s}\"", .{ variant.name, key });
+            return try arena.print("runVariants \"{s}\" has unsupported key \"{s}\"", .{ variant.name, key });
         }
     }
     return null;
 }
 
 fn unsupported(arena: Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Parsed {
-    return .{ .unsupported = try std.fmt.allocPrint(arena, fmt, args) };
+    return .{ .unsupported = try arena.print(fmt, args) };
 }
 
 test "feature config reads endpoint and ordered variants with JSON overrides" {
@@ -165,8 +165,8 @@ test "feature config reads the expected HTTP proxy connection counts" {
     try std.testing.expectEqualDeep(@as(Parsed, .{ .config = .{} }), try parse(arena, "{\"expectUnauthedProxyCount\": 0, \"expectAuthedProxyCount\": 0}"));
     for ([_][]const u8{ "-1", "1.5", "1.0", "1e0", "4294967296", "\"1\"", "true", "null", "[]" }) |value| {
         for ([_][]const u8{ "expectUnauthedProxyCount", "expectAuthedProxyCount" }) |key| {
-            const json = try std.fmt.allocPrint(arena, "{{\"{s}\": {s}}}", .{ key, value });
-            const message = try std.fmt.allocPrint(arena, "{s} must be a non-negative integer", .{key});
+            const json = try arena.print("{{\"{s}\": {s}}}", .{ key, value });
+            const message = try arena.print("{s} must be a non-negative integer", .{key});
             try std.testing.expectEqualDeep(@as(Parsed, .{ .unsupported = message }), try parse(arena, json));
         }
     }
@@ -195,6 +195,6 @@ test "feature config rejects unsupported keys and malformed variants" {
     }) |case| {
         const result = try parse(state.allocator(), case.json);
         try std.testing.expect(result == .unsupported);
-        try std.testing.expect(std.mem.indexOf(u8, result.unsupported, case.message) != null);
+        try std.testing.expect(std.mem.find(u8, result.unsupported, case.message) != null);
     }
 }

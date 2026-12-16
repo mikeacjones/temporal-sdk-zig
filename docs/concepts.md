@@ -28,7 +28,7 @@ fn pickWinner(ctx: *workflow.Context, entrants: []const []const u8) ![]const u8 
     var seed: [8]u8 = undefined;
     io.random(&seed);
     const index = std.mem.readInt(u64, &seed, .little) % entrants.len;
-    return std.fmt.allocPrint(ctx.allocator(), "{s} (drawn at {d} s)", .{ entrants[index], drawn_at.toSeconds() });
+    return ctx.allocator().print("{s} (drawn at {d} s)", .{ entrants[index], drawn_at.toSeconds() });
 }
 pub const PickWinner = workflow.Def("pick_winner", pickWinner);
 ```
@@ -119,7 +119,7 @@ fn register(ctx: *workflow.Context, number: []const u8) ![]const u8 {
         // The Zig error says that the activity failed; the future holds the Temporal failure.
         error.ActivityFailed => {
             const cause = temporal.failure.rootCause(future.failure().?);
-            return std.fmt.allocPrint(ctx.allocator(), "rejected: {s}", .{cause.message});
+            return ctx.allocator().print("rejected: {s}", .{cause.message});
         },
         else => return err,
     };
@@ -142,7 +142,7 @@ fn registerOrFail(ctx: *workflow.Context, number: []const u8) !void {
     future.get() catch |err| {
         // The activity failure wraps the failure validate_card raised.
         if (future.failure()) |f| ctx.logger().warn("validation failed", .{
-            .chain = try std.fmt.allocPrint(ctx.allocator(), "{f}", .{temporal.failure.chain(f.*)}),
+            .chain = try ctx.allocator().print("{f}", .{temporal.failure.chain(f.*)}),
         });
         return err; // fails the workflow with that failure
     };

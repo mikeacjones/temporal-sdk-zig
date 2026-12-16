@@ -84,7 +84,7 @@ fn execute(ctx: *harness.Context) !void {
 /// closed returns `error.NotFound`.
 fn signalOutOfExecution(ctx: *harness.Context) !void {
     var options = ctx.startOptions();
-    options.id = try std.fmt.allocPrint(ctx.arena, "{s}-out-of-execution", .{ctx.task_queue});
+    options.id = try ctx.arena.print("{s}-out-of-execution", .{ctx.task_queue});
     var run = try ctx.client.executeWorkflow(Workflow, options, .{});
     defer run.deinit();
     try ctx.client.signalWorkflow(Add, run.id, run.run_id, .{1});
@@ -103,7 +103,7 @@ fn signalOutOfExecution(ctx: *harness.Context) !void {
 /// is processed before the workflow closes.
 fn preventClose(ctx: *harness.Context) !void {
     var options = ctx.startOptions();
-    options.id = try std.fmt.allocPrint(ctx.arena, "{s}-prevent-close", .{ctx.task_queue});
+    options.id = try ctx.arena.print("{s}-prevent-close", .{ctx.task_queue});
     var run = try ctx.client.executeWorkflow(Workflow, options, .{});
     defer run.deinit();
 

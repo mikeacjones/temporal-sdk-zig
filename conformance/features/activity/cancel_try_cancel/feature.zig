@@ -59,14 +59,14 @@ fn runWorkflow(ctx: *workflow.Context) !void {
         return ctx.fail(.{ .message = "expected cancellation details for the activity" });
     const cause = temporal.failure.rootCause(failure);
     if (temporal.failure.kind(cause) != .canceled) {
-        const message = try std.fmt.allocPrint(ctx.allocator(), "expected activity cancellation, got {s}", .{cause.message});
+        const message = try ctx.allocator().print("expected activity cancellation, got {s}", .{cause.message});
         return ctx.fail(.{ .message = message });
     }
 
     try ctx.await(signals, Signals.hasResult);
     const result = signals.result.?;
     if (!std.mem.eql(u8, result, "cancelled")) {
-        const message = try std.fmt.allocPrint(ctx.allocator(), "expected activity-result \"cancelled\", got \"{s}\"", .{result});
+        const message = try ctx.allocator().print("expected activity-result \"cancelled\", got \"{s}\"", .{result});
         return ctx.fail(.{ .message = message });
     }
 }

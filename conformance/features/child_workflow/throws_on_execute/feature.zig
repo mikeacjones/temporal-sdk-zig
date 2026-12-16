@@ -22,7 +22,7 @@ pub const feature = harness.define(.{
 });
 
 fn runMainWorkflow(ctx: *workflow.Context) !void {
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+    const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
     return ctx.executeChildWorkflow(ChildWorkflow, .{ .id = child_id }, .{}).get();
 }
 
@@ -60,7 +60,7 @@ fn checkFailure(ctx: *harness.Context, maybe_top: ?*const failure.Failure) !void
         .application => |a| a,
         else => |k| return ctx.fail("expected the child workflow failure's cause to be an application failure, got {t} \"{s}\"", .{ std.meta.activeTag(k), cause.message }),
     };
-    try ctx.expect(std.mem.indexOf(u8, cause.message, failure_message) != null, "expected the application failure's message to contain \"{s}\", got \"{s}\"", .{ failure_message, cause.message });
+    try ctx.expect(std.mem.find(u8, cause.message, failure_message) != null, "expected the application failure's message to contain \"{s}\", got \"{s}\"", .{ failure_message, cause.message });
     try ctx.expectEqualStrings(failure_type, application.type);
     try ctx.expect(application.non_retryable, "expected the application failure to be non-retryable", .{});
     try ctx.expect(application.details.len() == 1, "expected 1 application failure detail, got {d}", .{application.details.len()});

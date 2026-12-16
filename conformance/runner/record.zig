@@ -36,7 +36,7 @@ pub fn collect(client: anytype, arena: Allocator, io: Io, namespace: []const u8,
     if (variant) |name| {
         if (!stored.validName(name)) return failed(arena, "invalid variant name \"{s}\" on task queue {s}", .{ name, task_queue });
     }
-    const query = try std.fmt.allocPrint(arena, "TaskQueue = '{s}'", .{task_queue});
+    const query = try arena.print("TaskQueue = '{s}'", .{task_queue});
     const start = Io.Timestamp.now(io, .boot);
     var previous: []const Execution = &.{};
     const settled: ?[]const Execution = while (true) {
@@ -146,7 +146,7 @@ fn sameExecutions(a: []const Execution, b: []const Execution) bool {
 }
 
 fn failed(arena: Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!Collected {
-    return .{ .failed = try std.fmt.allocPrint(arena, fmt, args) };
+    return .{ .failed = try arena.print(fmt, args) };
 }
 
 /// Re-indent the ProtoJSON export without changing numeric lexemes or decoding payloads.
@@ -168,33 +168,33 @@ pub fn store(arena: Allocator, io: Io, root: ?[]const u8, feature: []const u8, v
     if (outcome != .pass or sets.len == 0) return null;
     var components = std.mem.splitScalar(u8, feature, '/');
     while (components.next()) |name| {
-        if (!stored.validName(name)) return try std.fmt.allocPrint(arena, "invalid feature path \"{s}\"", .{feature});
+        if (!stored.validName(name)) return try arena.print("invalid feature path \"{s}\"", .{feature});
     }
     const relative = stored.directoryPath(arena, feature, version, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidName => return try std.fmt.allocPrint(arena, "invalid SDK version \"{s}\" for {s}", .{ version, feature }),
+        error.InvalidName => return try arena.print("invalid SDK version \"{s}\" for {s}", .{ version, feature }),
     };
-    const path = try std.fs.path.join(arena, &.{ base, relative });
+    const path = try std.Io.Dir.path.join(arena, &.{ base, relative });
     for (sets) |set| {
         if (set.variant) |name| {
-            if (!stored.validName(name)) return try std.fmt.allocPrint(arena, "invalid variant name \"{s}\" for {s}", .{ name, path });
+            if (!stored.validName(name)) return try arena.print("invalid variant name \"{s}\" for {s}", .{ name, path });
         }
         if (set.runs.len == 0 or set.runs.len > std.math.maxInt(u32))
-            return try std.fmt.allocPrint(arena, "invalid run count {d} for {s}", .{ set.runs.len, path });
+            return try arena.print("invalid run count {d} for {s}", .{ set.runs.len, path });
         for (set.runs) |run| {
             if (!stored.validName(run.workflow_type))
-                return try std.fmt.allocPrint(arena, "workflow {s} has invalid workflow type \"{s}\" for {s}", .{ run.workflow_id, run.workflow_type, path });
+                return try arena.print("workflow {s} has invalid workflow type \"{s}\" for {s}", .{ run.workflow_id, run.workflow_type, path });
         }
     }
 
     const cwd = Io.Dir.cwd();
     cwd.deleteTree(io, path) catch |err|
-        return try std.fmt.allocPrint(arena, "cannot remove {s}: error.{t}; the directory may be incomplete", .{ path, err });
+        return try arena.print("cannot remove {s}: error.{t}; the directory may be incomplete", .{ path, err });
     for (sets) |set| {
-        const leaf = if (set.variant) |name| try std.fs.path.join(arena, &.{ path, name }) else path;
+        const leaf = if (set.variant) |name| try std.Io.Dir.path.join(arena, &.{ path, name }) else path;
         writeSet(arena, io, leaf, set) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return try std.fmt.allocPrint(arena, "cannot write {s}: error.{t}; {s} may be incomplete", .{ leaf, err, path }),
+            else => return try arena.print("cannot write {s}: error.{t}; {s} may be incomplete", .{ leaf, err, path }),
         };
     }
     return null;
@@ -231,9 +231,9 @@ test "conformance stored histories carry no file system path of the recording ma
     var leaks: usize = 0;
     for (@import("stored_histories").files) |file| {
         var rest: []const u8 = file.bytes;
-        while (std.mem.indexOf(u8, rest, key)) |start| {
+        while (std.mem.find(u8, rest, key)) |start| {
             rest = rest[start + key.len ..];
-            const end = std.mem.indexOfScalar(u8, rest, '"') orelse rest.len;
+            const end = std.mem.findScalar(u8, rest, '"') orelse rest.len;
             const trace = rest[0..end];
             var frames = std.mem.splitSequence(u8, trace, "\\n");
             while (frames.next()) |frame| {
@@ -410,7 +410,7 @@ test "conformance store replaces the whole current version only for an opted-in 
         "area/other/0.0.0/1-W.json",
     };
     for (old_files) |path| {
-        try tmp.dir.createDirPath(io, std.fs.path.dirname(path).?);
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(path).?);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original" });
     }
     const sets: []const Set = &.{

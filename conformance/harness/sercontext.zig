@@ -20,7 +20,7 @@ pub const no_context = "none";
 
 /// "wf|<namespace>|<workflow_id>". Allocated from `arena`.
 pub fn workflowSignature(arena: Allocator, namespace: []const u8, workflow_id: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "wf|{s}|{s}", .{ namespace, workflow_id });
+    return arena.print("wf|{s}|{s}", .{ namespace, workflow_id });
 }
 
 /// "act|<namespace>|<workflow_id>|<workflow_type>|<activity_type>|<activity_id>". Allocated from `arena`.
@@ -32,7 +32,7 @@ pub fn activitySignature(
     activity_type: []const u8,
     activity_id: []const u8,
 ) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "act|{s}|{s}|{s}|{s}|{s}", .{ namespace, workflow_id, workflow_type, activity_type, activity_id });
+    return arena.print("act|{s}|{s}|{s}|{s}|{s}", .{ namespace, workflow_id, workflow_type, activity_type, activity_id });
 }
 
 /// The signature of `context`: `no_context` when every identity field is empty, the activity

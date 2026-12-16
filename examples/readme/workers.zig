@@ -10,7 +10,7 @@ const workflow = temporal.workflow;
 const Worker = temporal.worker.Worker;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 const Greet = activity.Def("greet", greet);
 
@@ -273,7 +273,7 @@ const Limited = struct {
         const self = lock(ptr);
         defer self.mutex.unlock();
         for (self.waiting[0..self.waiting_len], 0..) |r, i| if (r.eql(reservation)) {
-            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[i .. self.waiting_len - 1], self.waiting[i + 1 .. self.waiting_len]);
+            @memmove(self.waiting[i .. self.waiting_len - 1], self.waiting[i + 1 .. self.waiting_len]);
             self.waiting_len -= 1;
             return;
         };
@@ -297,7 +297,7 @@ const Limited = struct {
         // its cancel.
         while (self.in_use < self.limit and self.waiting_len > 0) {
             const next = self.waiting[0];
-            std.mem.copyForwards(worker_api.SlotReservation, self.waiting[0 .. self.waiting_len - 1], self.waiting[1..self.waiting_len]);
+            @memmove(self.waiting[0 .. self.waiting_len - 1], self.waiting[1..self.waiting_len]);
             self.waiting_len -= 1;
             if (next.complete(self.permit())) self.in_use += 1;
         }
@@ -425,12 +425,12 @@ test "workers: payload size limit options compile" {
 }
 
 fn writeCard(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "card-{s}.txt", .{name});
+    return ctx.allocator().print("card-{s}.txt", .{name});
 }
 const WriteCard = activity.Def("write_card", writeCard);
 
 fn printCard(ctx: *activity.Context, path: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "printed {s}", .{path});
+    return ctx.allocator().print("printed {s}", .{path});
 }
 const PrintCard = activity.Def("print_card", printCard);
 

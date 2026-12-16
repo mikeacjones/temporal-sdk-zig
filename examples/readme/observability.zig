@@ -14,7 +14,7 @@ const Payload = temporal.converter.Payload;
 const WorkflowEnvironment = temporal.testing.WorkflowEnvironment;
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s}!", .{name});
+    return ctx.allocator().print("Hello, {s}!", .{name});
 }
 
 const Greet = activity.Def("greet", greet);
@@ -57,7 +57,7 @@ const Greeting = workflow.Def("greeting", greeting);
 /// Whether a line of `s` starts with `prefix` and contains `part`.
 fn hasLine(s: *const LineSink, prefix: []const u8, part: []const u8) bool {
     for (s.lines.items) |line| {
-        if (std.mem.startsWith(u8, line, prefix) and std.mem.indexOf(u8, line, part) != null) return true;
+        if (std.mem.startsWith(u8, line, prefix) and std.mem.find(u8, line, part) != null) return true;
     }
     return false;
 }
@@ -108,7 +108,7 @@ test "observability: a workflow's counter is scraped from the Prometheus endpoin
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const address = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{try freePort(testing.io)});
+    const address = try a.print("127.0.0.1:{d}", .{try freePort(testing.io)});
 
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .metrics = prometheusMetrics(address) });
     defer env.deinit();
@@ -119,15 +119,15 @@ test "observability: a workflow's counter is scraped from the Prometheus endpoin
     var http: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer http.deinit();
     var body: Io.Writer.Allocating = .init(a);
-    const url = try std.fmt.allocPrint(a, "http://{s}/metrics", .{address});
+    const url = try a.print("http://{s}/metrics", .{address});
     const response = try http.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer });
     try testing.expectEqual(std.http.Status.ok, response.status);
     var lines = std.mem.splitScalar(u8, body.written(), '\n');
     const sample = while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "greetings{")) break line;
     } else return error.TestMetricNotScraped;
-    try testing.expect(std.mem.indexOf(u8, sample, "language=\"en\"") != null);
-    try testing.expect(std.mem.indexOf(u8, sample, "app=\"greetings\"") != null);
+    try testing.expect(std.mem.find(u8, sample, "language=\"en\"") != null);
+    try testing.expect(std.mem.find(u8, sample, "app=\"greetings\"") != null);
     try testing.expect(std.mem.endsWith(u8, sample, " 1"));
 }
 
@@ -172,7 +172,7 @@ const Shout = temporal.nexus.OperationDef("shout", []const u8, []const u8);
 const ShoutService = temporal.nexus.ServiceDef("shout-service", .{Shout});
 
 fn shout(ctx: *temporal.nexus.Context, text: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "{s}! for {s}", .{ text, ctx.info().header("tenant").? });
+    return ctx.allocator().print("{s}! for {s}", .{ text, ctx.info().header("tenant").? });
 }
 const ShoutHandler = temporal.nexus.ServiceHandler(ShoutService, .{temporal.nexus.OperationHandler(Shout, shout)});
 
@@ -264,7 +264,7 @@ const propagators = [_]temporal.propagation.ContextPropagator{temporal.propagati
 // TenantGreeting calls this activity, and the tenant goes along in its header.
 fn tenantGreet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     const who = ctx.propagated().get(tenant) orelse "nobody";
-    return std.fmt.allocPrint(ctx.allocator(), "Hello, {s} of {s}!", .{ name, who });
+    return ctx.allocator().print("Hello, {s} of {s}!", .{ name, who });
 }
 test "observability: a tenant travels from the client to the activity" {
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{ .propagators = &propagators });

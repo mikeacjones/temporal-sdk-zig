@@ -1,6 +1,5 @@
 //! A workflow starts a child with an argument, signals it through the child's future, and
 //! returns the child's result, which joins the argument and the signal's value.
-const std = @import("std");
 const temporal = @import("temporal");
 const harness = @import("harness");
 const workflow = temporal.workflow;
@@ -17,7 +16,7 @@ pub const feature = harness.define(.{
 });
 
 fn runWorkflow(ctx: *workflow.Context) ![]const u8 {
-    const child_id = try std.fmt.allocPrint(ctx.allocator(), "{s}-child", .{ctx.info().workflow_id});
+    const child_id = try ctx.allocator().print("{s}-child", .{ctx.info().workflow_id});
     const child = ctx.executeChildWorkflow(ChildWorkflow, .{ .id = child_id }, .{child_argument});
     const delivered = try child.signal(MySignal, .{signal_argument});
     try delivered.get();
@@ -41,7 +40,7 @@ fn runChildWorkflow(ctx: *workflow.Context, input: []const u8) ![]const u8 {
     state.* = .{};
     try ctx.setSignalHandler(MySignal, state, ChildState.receive);
     try ctx.await(state, ChildState.received);
-    return std.fmt.allocPrint(ctx.allocator(), "{s} {s}", .{ input, state.value });
+    return ctx.allocator().print("{s} {s}", .{ input, state.value });
 }
 
 fn execute(ctx: *harness.Context) !void {

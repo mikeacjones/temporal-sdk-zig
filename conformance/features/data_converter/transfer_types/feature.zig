@@ -56,7 +56,7 @@ fn Box(comptime T: type) type {
         const Self = @This();
 
         pub fn toPayload(self: Self, arena: Allocator) error{OutOfMemory}!Payload {
-            return toTransfer(arena, try std.fmt.allocPrint(arena, "{d}", .{self.value}), "box");
+            return toTransfer(arena, try arena.print("{d}", .{self.value}), "box");
         }
 
         pub fn fromPayload(arena: Allocator, p: Payload) converter.DecodeError!Self {
@@ -129,7 +129,7 @@ fn failWithTransferDetail(ctx: *activity.Context) !void {
 
 fn standaloneTransferActivity(ctx: *activity.Context, value: NonGenericValue) !NonGenericValue {
     if (!value.eql(.{ .value = "activity-input", .extra = transferred_marker })) {
-        const message = try std.fmt.allocPrint(ctx.allocator(), "unexpected activity input {{ \"{s}\", \"{s}\" }}", .{ value.value, value.extra });
+        const message = try ctx.allocator().print("unexpected activity input {{ \"{s}\", \"{s}\" }}", .{ value.value, value.extra });
         return ctx.fail(.{ .message = message, .type = "UnexpectedInput", .non_retryable = true });
     }
     return .{ .value = "activity-result", .extra = unserialized_marker };
@@ -231,7 +231,7 @@ fn execute(ctx: *harness.Context) !void {
 
 /// A conversion failure stops the start before any request reaches the server.
 fn expectThrowingStart(ctx: *harness.Context) !void {
-    const id = try std.fmt.allocPrint(ctx.arena, "{s}-failing", .{ctx.task_queue});
+    const id = try ctx.arena.print("{s}-failing", .{ctx.task_queue});
     var options = ctx.startOptions();
     options.id = id;
     if (ctx.client.executeWorkflow(ThrowingWorkflow, options, .{ThrowingValue{ .value = "expected transfer conversion failure" }})) |started| {
@@ -251,7 +251,7 @@ fn expectThrowingStart(ctx: *harness.Context) !void {
 }
 
 fn exerciseStandaloneActivity(ctx: *harness.Context) !void {
-    const id = try std.fmt.allocPrint(ctx.arena, "{s}-activity", .{ctx.task_queue});
+    const id = try ctx.arena.print("{s}-activity", .{ctx.task_queue});
     var handle = try ctx.client.executeActivity(StandaloneTransferActivity, .{
         .id = id,
         .task_queue = ctx.task_queue,

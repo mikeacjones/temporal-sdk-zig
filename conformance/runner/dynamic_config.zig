@@ -113,7 +113,7 @@ pub fn serverArgs(arena: Allocator, entries: []const Entry) error{OutOfMemory}![
     const args = try arena.alloc([]const u8, 2 * entries.len);
     for (entries, 0..) |entry, i| {
         args[2 * i] = "--dynamic-config-value";
-        args[2 * i + 1] = try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key, entry.json_value });
+        args[2 * i + 1] = try arena.print("{s}={s}", .{ entry.key, entry.json_value });
     }
     return args;
 }

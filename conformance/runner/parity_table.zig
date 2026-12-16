@@ -97,7 +97,7 @@ pub fn read(arena: Allocator, source: []const u8) error{OutOfMemory}!Table {
 }
 
 fn problem(arena: Allocator, line: usize, comptime format: []const u8, args: anytype) error{OutOfMemory}!Table {
-    return .{ .problem = try std.fmt.allocPrint(arena, "PARITY.md:{d}: " ++ format, .{line} ++ args) };
+    return .{ .problem = try arena.print("PARITY.md:{d}: " ++ format, .{line} ++ args) };
 }
 
 fn dropCarriageReturn(line: []const u8) []const u8 {
@@ -194,7 +194,7 @@ test "conformance parity table requires a delimiter for a table header" {
     defer state.deinit();
     const arena = state.allocator();
     for ([_][]const u8{ "", "| --- | : : |", "    | --- |", "-||-" }) |delimiter| {
-        const source = try std.fmt.allocPrint(arena, "## Feature table\nFeature | SDKs\n{s}", .{delimiter});
+        const source = try arena.print("## Feature table\nFeature | SDKs\n{s}", .{delimiter});
         const table = try read(arena, source);
         try std.testing.expectEqualStrings("PARITY.md:2: a | outside a table needs a header and delimiter above the feature rows", table.problem);
     }
@@ -207,7 +207,7 @@ test "conformance parity table ends tables at headings and blank lines" {
     defer state.deinit();
     const arena = state.allocator();
     for ([_][]const u8{ "\t ", "   ###\tHeading", "  #" }) |boundary| {
-        const source = try std.fmt.allocPrint(arena, fixture_header ++ "| A | all | GA | supported | docs |\n{s}\n| orphan |", .{boundary});
+        const source = try arena.print(fixture_header ++ "| A | all | GA | supported | docs |\n{s}\n| orphan |", .{boundary});
         const table = try read(arena, source);
         try std.testing.expectEqualStrings("PARITY.md:6: a | outside a table needs a header and delimiter above the feature rows", table.problem);
     }
@@ -221,7 +221,7 @@ test "conformance parity table rejects blocks inside a table" {
         "  > quote", " - item", "+\titem",            "* item", "32. item", "1)\titem",
         "   ```zig", "~~~",     "  <!-- comment -->", "---",    "* -\t_",
     }) |block| {
-        const source = try std.fmt.allocPrint(arena, fixture_header ++ "{s}", .{block});
+        const source = try arena.print(fixture_header ++ "{s}", .{block});
         const table = try read(arena, source);
         try std.testing.expectEqualStrings("PARITY.md:4: this line starts another block inside a table; put a blank line before it", table.problem);
     }
