@@ -855,3 +855,7 @@ test "a codec that refuses another context accepts a task token completion, fail
     try testing.expectEqualStrings("failed by token", try runByToken(env, a, "fail", Finish.fail));
     try testing.expectEqualStrings("heartbeated by token", try runByToken(env, a, "heartbeat", Finish.heartbeat));
 }
+
+test {
+    _ = @import("worker/event_group_codec_test.zig");
+}
