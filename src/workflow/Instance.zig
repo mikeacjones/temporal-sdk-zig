@@ -1510,9 +1510,8 @@ fn currentEventGroupMarkers(inst: *const Instance) []const sdk_pb.EventGroupMark
 }
 
 fn eventGroupMarkerList(a: Allocator, markers: []const sdk_pb.EventGroupMarker) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
-    if (markers.len == 0) return .empty;
-    var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, markers.len);
-    list.appendSliceAssumeCapacity(markers);
+    var list: std.ArrayList(sdk_pb.EventGroupMarker) = .empty;
+    try list.appendSlice(a, markers);
     return list;
 }
 
@@ -1523,19 +1522,11 @@ fn ambientEventGroupMarkers(inst: *Instance) error{OutOfMemory}!std.ArrayList(sd
 fn eventGroupMarkerKeyEql(a: sdk_pb.EventGroupMarker, b: sdk_pb.EventGroupMarker) bool {
     const va = a.variant orelse return false;
     const vb = b.variant orelse return false;
+    if (std.meta.activeTag(va) != std.meta.activeTag(vb)) return false;
     return switch (va) {
-        .label => |la| switch (vb) {
-            .label => |lb| std.mem.eql(u8, la.id, lb.id),
-            else => false,
-        },
-        .inbound_event => |ea| switch (vb) {
-            .inbound_event => |eb| ea.inbound_event_id == eb.inbound_event_id,
-            else => false,
-        },
-        .inbound_update => |ua| switch (vb) {
-            .inbound_update => |ub| std.mem.eql(u8, ua.inbound_update_id, ub.inbound_update_id),
-            else => false,
-        },
+        .label => |la| std.mem.eql(u8, la.id, vb.label.id),
+        .inbound_event => |ea| ea.inbound_event_id == vb.inbound_event.inbound_event_id,
+        .inbound_update => |ua| std.mem.eql(u8, ua.inbound_update_id, vb.inbound_update.inbound_update_id),
     };
 }
 
@@ -1555,35 +1546,24 @@ fn mergeEventGroupMarkers(
     added: []const sdk_pb.EventGroupMarker,
 ) error{OutOfMemory}![]const sdk_pb.EventGroupMarker {
     if (base.len == 0) return added;
-    if (added.len == 0) return base;
     var out: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + added.len);
     out.appendSliceAssumeCapacity(base);
     for (added) |m| upsertEventGroupMarker(&out, m);
     return out.items;
 }
 
-fn newImplicitEventGroupNode(inst: *Instance, marker: sdk_pb.EventGroupMarker) error{OutOfMemory}!*const EventGroupNode {
-    const a = inst.arena();
-    const markers = try a.alloc(sdk_pb.EventGroupMarker, 1);
-    markers[0] = marker;
+fn newEventGroupNode(
+    a: Allocator,
+    parent: ?*const EventGroupNode,
+    scope_id: u64,
+    added: []const sdk_pb.EventGroupMarker,
+) error{OutOfMemory}!*const EventGroupNode {
+    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, added);
     const node = try a.create(EventGroupNode);
     node.* = .{
-        .scope_id = 0,
-        .parent = null,
-        .added = markers,
-        .effective = markers,
-    };
-    return node;
-}
-
-fn rebuildEventGroupNode(inst: *Instance, parent: ?*const EventGroupNode, orig: *const EventGroupNode) error{OutOfMemory}!*const EventGroupNode {
-    const a = inst.arena();
-    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, orig.added);
-    const node = try a.create(EventGroupNode);
-    node.* = .{
-        .scope_id = orig.scope_id,
+        .scope_id = scope_id,
         .parent = parent,
-        .added = orig.added,
+        .added = added,
         .effective = effective,
     };
     return node;
@@ -1628,23 +1608,14 @@ pub fn enterEventGroups(inst: *Instance, groups: []const workflow.EventGroup) wo
         } } });
     }
 
-    const parent = inst.currentEventGroupNode();
-    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, added.items);
     const scope_id = inst.next_event_group_scope_id;
-    const node = try a.create(EventGroupNode);
+    const node = try newEventGroupNode(a, inst.currentEventGroupNode(), scope_id, added.items);
     inst.next_event_group_scope_id += 1;
-    node.* = .{
-        .scope_id = scope_id,
-        .parent = parent,
-        .added = added.items,
-        .effective = effective,
-    };
     inst.wio.setCurrentEventGroups(node);
     return .{
         .instance = inst,
         .fiber_id = fiber.id,
         .scope_id = scope_id,
-        .exited = false,
     };
 }
 
@@ -1670,7 +1641,6 @@ pub fn exitEventGroupScope(inst: *Instance, fiber_id: u32, scope_id: u64) bool {
     }
     const a = inst.arena();
     var above: std.ArrayList(*const EventGroupNode) = .empty;
-    defer above.deinit(a);
     var it: ?*const EventGroupNode = head;
     const target = while (it) |n| : (it = n.parent) {
         if (n.scope_id == scope_id) break n;
@@ -1684,7 +1654,7 @@ pub fn exitEventGroupScope(inst: *Instance, fiber_id: u32, scope_id: u64) bool {
     var i = above.items.len;
     while (i > 0) {
         i -= 1;
-        rebuilt = inst.rebuildEventGroupNode(rebuilt, above.items[i]) catch {
+        rebuilt = newEventGroupNode(a, rebuilt, above.items[i].scope_id, above.items[i].added) catch {
             inst.task_failure = "out of memory exiting event group scope";
             return false;
         };
@@ -2294,22 +2264,21 @@ fn propagatedContext(inst: *Instance, n: proto.temporal.api.nexus.v1.PropagatedS
 /// Spawns a handler coroutine for `run` and tracks it in `handlers`, or holds it until
 /// `releaseHandlers`.
 fn startHandler(inst: *Instance, run: *HandlerRun) error{OutOfMemory}!void {
-    if (inst.holding_handlers) return inst.held_handlers.append(inst.arena(), run);
-    const implicit_event_groups: ?*const EventGroupNode = switch (run.kind) {
-        .signal => |s| if (s.signal.originating_event_id > 0)
-            try inst.newImplicitEventGroupNode(.{ .variant = .{ .inbound_event = .{
-                .inbound_event_id = s.signal.originating_event_id,
-            } } })
-        else
-            null,
-        .update => |u| if (u.update.id.len > 0)
-            try inst.newImplicitEventGroupNode(.{ .variant = .{ .inbound_update = .{
-                .inbound_update_id = u.update.id,
-            } } })
-        else
-            null,
+    const a = inst.arena();
+    if (inst.holding_handlers) return inst.held_handlers.append(a, run);
+    const implicit_marker: ?sdk_pb.EventGroupMarker = switch (run.kind) {
+        .signal => |s| if (s.signal.originating_event_id > 0) .{ .variant = .{ .inbound_event = .{
+            .inbound_event_id = s.signal.originating_event_id,
+        } } } else null,
+        .update => |u| if (u.update.id.len > 0) .{ .variant = .{ .inbound_update = .{
+            .inbound_update_id = u.update.id,
+        } } } else null,
     };
-    try inst.handlers.ensureUnusedCapacity(inst.arena(), 1);
+    const implicit_event_groups = if (implicit_marker) |m|
+        try newEventGroupNode(a, null, 0, try a.dupe(sdk_pb.EventGroupMarker, &.{m}))
+    else
+        null;
+    try inst.handlers.ensureUnusedCapacity(a, 1);
     run.task = inst.wio.spawn(@tagName(run.kind), handlerMain, .{ inst, run }) catch |err| {
         inst.logger.warn("starting a handler coroutine failed", .{ .HandlerName = run.name, .error_name = err });
         return error.OutOfMemory;
