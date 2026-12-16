@@ -856,6 +856,65 @@ pub const CancelExternalOptions = struct {
     reason: []const u8 = "",
 };
 
+/// Experimental: may change or be removed without notice.
+/// Ties workflow commands and the history events they produce to a named group.
+///
+/// `id` identifies the group within the workflow run and is recorded verbatim in history
+/// without payload conversion or codec encoding (don't put secrets in `id`). Must be
+/// non-empty and valid UTF-8.
+///
+/// `label` is an optional human-readable name for the group, shown by the UI and CLI.
+/// When non-empty, it is encoded as a `json/plain` string payload and passed through the
+/// worker's payload codecs under the workflow run's converter context; empty sends no label
+/// payload. Must be valid UTF-8. For a given `id`, the server keeps the first label recorded
+/// in the run and ignores labels attached to later events with the same `id` (the server
+/// enforces a 400-byte limit on the encoded label payload).
+pub const EventGroup = struct {
+    /// Experimental: may change or be removed without notice.
+    id: []const u8,
+    /// Experimental: may change or be removed without notice.
+    label: []const u8 = "",
+};
+
+/// Experimental: may change or be removed without notice.
+/// `InvalidOptions`: an `EventGroup.id` is empty, or an `id` or `label` is not valid UTF-8
+/// (logged).
+/// `ReadOnly`: the caller is outside a workflow coroutine, in a query handler or update
+/// validator (`ReadOnlyViolation`), or inside a `sideEffect` / `mutableSideEffect` callback
+/// (logged).
+pub const EnterEventGroupError = error{ OutOfMemory, InvalidOptions, ReadOnly };
+
+/// Experimental: may change or be removed without notice.
+/// Guard returned by `Context.enterEventGroup` and `Context.enterEventGroups`. Call `exit`
+/// (typically `defer scope.exit();`) to leave the scope.
+///
+/// A default-initialized `.{}` value is inert (`exit` does nothing), so conditional scopes
+/// may declare `var scope: workflow.EventGroupScope = .{}; defer scope.exit();`.
+pub const EventGroupScope = struct {
+    /// Experimental: may change or be removed without notice.
+    instance: ?*Instance = null,
+    /// Experimental: may change or be removed without notice.
+    fiber: ?*anyopaque = null,
+    /// Experimental: may change or be removed without notice.
+    scope_id: u64 = 0,
+    /// Experimental: may change or be removed without notice.
+    exited: bool = false,
+
+    /// Experimental: may change or be removed without notice.
+    /// Leaves this event-group scope on the coroutine that entered it. Safe to call more than
+    /// once and safe if nested scopes on the same coroutine are exited out of LIFO order.
+    /// Calling `exit` from another coroutine logs a warning and leaves both coroutines'
+    /// scopes unchanged.
+    pub fn exit(s: *EventGroupScope) void {
+        if (s.exited) return;
+        const inst = s.instance orelse {
+            s.exited = true;
+            return;
+        };
+        if (inst.exitEventGroupScope(s.fiber, s.scope_id)) s.exited = true;
+    }
+};
+
 pub const Context = struct {
     instance: *Instance,
     /// Set by `fail` or `failWith` in the workflow function (or a coroutine it started) and
@@ -919,6 +978,28 @@ pub const Context = struct {
     /// (`ctx.allocator().dupe`) to keep it.
     pub fn currentDetails(ctx: *const Context) []const u8 {
         return ctx.instance.current_details;
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Attaches `group` to every workflow command the calling coroutine (and any child coroutines
+    /// it spawns while the scope is active) emits until `exit` is called on the returned scope:
+    ///
+    ///     var group = try ctx.enterEventGroup(.{ .id = "order-42", .label = "Order 42" });
+    ///     defer group.exit();
+    ///
+    /// Nested scopes compose; if an inner scope uses the same `id` as an outer scope, the inner
+    /// group replaces the outer one in place. `group.id` and `group.label` are copied/encoded
+    /// into the run's arena during this call.
+    pub fn enterEventGroup(ctx: *Context, group: EventGroup) EnterEventGroupError!EventGroupScope {
+        return ctx.enterEventGroups(&.{group});
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Like `enterEventGroup`, entering all `groups` in one scope. Duplicate IDs within `groups`
+    /// keep the last entry at the first entry's position. Passing an empty slice checks for
+    /// read-only calls and returns an inert scope.
+    pub fn enterEventGroups(ctx: *Context, groups: []const EventGroup) EnterEventGroupError!EventGroupScope {
+        return ctx.instance.enterEventGroups(groups);
     }
 
     pub fn info(ctx: *const Context) *const Info {

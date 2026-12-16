@@ -49,6 +49,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Failure policy](#failure-policy)
     - [Stack trace query](#stack-trace-query)
     - [Stack trace and metadata queries](#stack-trace-and-metadata-queries)
+    - [Event groups](#event-groups)
   - [Activities](#activities)
     - [Definition](#definition-1)
     - [Context](#context)
@@ -1759,6 +1760,44 @@ Notes:
 - Paths, function names and source text are valid UTF-8 in both answers, with each byte that isn't replaced by U+FFFD; the JSON encoder escapes the rest. Handler names and descriptions in the metadata are treated the same way.
 - Signal channels are listed with the signals, with an empty description. Dynamic handlers aren't listed. `current_details` is the value last set with `ctx.setCurrentDetails`, with each byte that isn't valid UTF-8 replaced by U+FFFD; `ctx.currentDetails()` returns it as set.
 - A description is copied into the run's memory when the handler is registered. Both answers are read-only and allocate only in the query's memory, which is freed once the answer is sent, so a run restored from history answers as the run that first got there did.
+
+#### Event groups
+Experimental: may change or be removed without notice. Event groups tie workflow commands and the history events they produce to a named group (`workflow.EventGroup`), shown by the UI and CLI.
+
+Call `ctx.enterEventGroup` (or `ctx.enterEventGroups` for several at once) to attach groups to every workflow command the calling coroutine emits until `exit` is called on the returned `workflow.EventGroupScope`:
+
+<!-- example: workflow-event-groups -->
+```zig
+fn greetInGroup(ctx: *workflow.Context, order_id: []const u8, name: []const u8) ![]const u8 {
+    var order_group = try ctx.enterEventGroup(.{ .id = order_id, .label = "Order fulfillment" });
+    defer order_group.exit();
+
+    // Nested scopes compose; child coroutines inherit the scopes active when they start.
+    var sub_groups = try ctx.enterEventGroups(&.{
+        .{ .id = "notify", .label = "Customer notification" },
+    });
+    defer sub_groups.exit();
+
+    // Conditional scopes can default-initialize an inert EventGroupScope.
+    var extra: workflow.EventGroupScope = .{};
+    defer extra.exit();
+    if (name.len > 0) extra = try ctx.enterEventGroup(.{ .id = "vip" });
+
+    var greeting_task = ctx.io().async(greetInChild, .{ ctx, name });
+    return greeting_task.await(ctx.io());
+}
+fn greetInChild(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+    return ctx.executeActivity(Greet, greet_options, .{name}).get();
+}
+pub const GreetInGroup = workflow.Def("greet_in_group", greetInGroup);
+```
+
+Notes:
+- `EventGroup.id` identifies the group within the run and is recorded verbatim in history without payload conversion or codec encoding (don't put secrets in `id`). It must be non-empty and valid UTF-8. `EventGroup.label` is optional human-readable UTF-8 text: when non-empty, it is encoded as a `json/plain` string payload; empty sends no label payload. Invalid options return `error.InvalidOptions` (logged) without changing active scopes.
+- Nested scopes compose in first-seen order; re-entering an existing `id` replaces its entry in place until the inner scope exits. Calling `exit` on a default-initialized `EventGroupScope{}` does nothing, double `exit` is safe, and nested scopes on the same coroutine may be exited out of LIFO order. Calling `exit` from another coroutine logs a warning and leaves both coroutines' scopes unchanged.
+- Child coroutines started with `ctx.io().async`, `ctx.io().concurrent`, `std.Io.Group.async`, and `std.Io.Select.async` inherit a snapshot of the parent coroutine's active event groups at spawn time; later scope changes in the parent or child do not affect each other.
+- Signal and update handlers start isolated from the main workflow coroutine's explicit scopes and automatically carry an implicit inbound marker for their triggering signal event or update ID (composed with any explicit scopes entered inside the handler and inherited by coroutines it starts). Signals received through a `SignalChannel` run on the receiving coroutine and carry that coroutine's scopes instead.
+- Calling `enterEventGroup` or `enterEventGroups` in a query handler, update validator, `sideEffect` / `mutableSideEffect` callback, or outside a workflow coroutine returns `error.ReadOnly` without changing active scopes.
 
 ### Activities
 
