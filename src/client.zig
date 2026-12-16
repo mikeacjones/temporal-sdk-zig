@@ -4266,9 +4266,10 @@ pub const Client = struct {
     /// cancellation, timeout and cancel-request failure events with the operation's Nexus
     /// context (an operation on the system endpoint excepted); the close event of a run a
     /// Nexus handler started, and the completion of an update whose request carried one,
-    /// with the propagated Nexus context; every other event, and the rest of the response,
-    /// with `base`. The contexts later events need are recorded in `history` (a page-local
-    /// record when null) as their first events are read.
+    /// with the propagated Nexus context; every other event, every event's
+    /// `event_group_markers`, and the rest of the response, with `base`. The contexts later
+    /// events need are recorded in `history` (a page-local record when null) as their first
+    /// events are read.
     fn decodeHistoryResponse(c: *Client, arena: Allocator, response: *wfs.GetWorkflowExecutionHistoryResponse, base: *const converter.Context, history: ?*HistoryContexts) converter.StoredPayloadsError!void {
         if (c.pipeline().isEmpty()) return;
         var local: HistoryContexts = .{ .gpa = arena };
@@ -4283,14 +4284,19 @@ pub const Client = struct {
             const n = (try contexts.contextOf(event)) orelse continue;
             const context: converter.Context = .{ .values = base.values, .namespace = base.namespace, .nexus = n };
             var copy = event.*;
+            const markers = copy.event_group_markers;
+            copy.event_group_markers = .empty;
             try payload_pass.decodeMessage(HistoryEvent, &copy, c.pipeline(), arena, c.io, &context);
             try own.append(arena, .{ .index = i, .event = copy });
-            event.* = .{};
+            event.* = .{ .event_group_markers = markers };
         }
         try payload_pass.decodeMessage(wfs.GetWorkflowExecutionHistoryResponse, response, c.pipeline(), arena, c.io, base);
         // Decoding copied the list, keeping its length and order; the events decoded alone go
-        // back into the copy.
-        for (own.items) |o| response.history.?.events.items[o.index] = o.event;
+        // back into the copy, keeping the markers decoded under `base`.
+        for (own.items) |*o| {
+            o.event.event_group_markers = response.history.?.events.items[o.index].event_group_markers;
+            response.history.?.events.items[o.index] = o.event;
+        }
     }
 
     /// Decodes a response other than a history page with the codecs. Each part is decoded with
