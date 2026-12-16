@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(pso.PsoWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "PSO_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("PSO_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = pso.task_queue,
     }, .{function_name}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

@@ -36,7 +36,7 @@ fn ioGroup(ctx: *workflow.Context, parallelism: i64) ![]const []const u8 {
     var group: std.Io.Group = .init;
     defer group.cancel(ctx.io());
     for (0..state.parallelism) |i| {
-        const input1 = try std.fmt.allocPrint(ctx.allocator(), "{d}", .{i});
+        const input1 = try ctx.allocator().print("{d}", .{i});
         group.async(ctx.io(), sequence, .{ ctx, &state, input1 });
     }
 
@@ -54,12 +54,12 @@ fn randomSleep(ctx: *activity.Context) !void {
 
 fn step1(ctx: *activity.Context, input: []const u8) ![]const u8 {
     try randomSleep(ctx);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}, Step1", .{input});
+    return ctx.allocator().print("{s}, Step1", .{input});
 }
 
 fn step2(ctx: *activity.Context, input: []const u8) ![]const u8 {
     try randomSleep(ctx);
-    return std.fmt.allocPrint(ctx.allocator(), "{s}, Step2", .{input});
+    return ctx.allocator().print("{s}, Step2", .{input});
 }
 
 pub const Step1 = activity.Def("Step1", step1);

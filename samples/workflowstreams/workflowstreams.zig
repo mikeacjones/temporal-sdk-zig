@@ -94,7 +94,7 @@ fn chargeCard(ctx: *activity.Context, order_id: []const u8) ![]const u8 {
     try progress.publish(ProgressEvent{ .message = "card charged" }, false);
     // Close sends the buffered items before the activity returns.
     try stream.close();
-    return std.fmt.allocPrint(ctx.allocator(), "charge-{s}", .{order_id});
+    return ctx.allocator().print("charge-{s}", .{order_id});
 }
 
 pub const ChargeCard = activity.Def("ChargeCard", chargeCard);
@@ -111,7 +111,7 @@ fn orderWorkflow(ctx: *workflow.Context, input: OrderInput) ![]const u8 {
     const charge_id = try ctx.executeActivity(ChargeCard, .{ .start_to_close_timeout = .fromSeconds(60) }, .{input.order_id}).get();
 
     try status.publish(StatusEvent{ .kind = "shipped", .order_id = input.order_id });
-    try progress.publish(ProgressEvent{ .message = try std.fmt.allocPrint(ctx.allocator(), "charge id: {s}", .{charge_id}) });
+    try progress.publish(ProgressEvent{ .message = try ctx.allocator().print("charge id: {s}", .{charge_id}) });
     try status.publish(StatusEvent{ .kind = "complete", .order_id = input.order_id });
 
     try ctx.sleep(drain_delay, .{});
@@ -134,7 +134,7 @@ fn pipelineWorkflow(ctx: *workflow.Context, input: PipelineInput) ![]const u8 {
     }
 
     try ctx.sleep(drain_delay, .{});
-    return std.fmt.allocPrint(ctx.allocator(), "pipeline {s} done", .{input.pipeline_id});
+    return ctx.allocator().print("pipeline {s} done", .{input.pipeline_id});
 }
 
 pub const PipelineWorkflow = workflow.Def("PipelineWorkflow", pipelineWorkflow);
@@ -150,7 +150,7 @@ fn hubWorkflow(ctx: *workflow.Context, input: HubInput) ![]const u8 {
     try ctx.await(closed, isClosed);
 
     try ctx.sleep(drain_delay, .{});
-    return std.fmt.allocPrint(ctx.allocator(), "hub {s} closed", .{input.hub_id});
+    return ctx.allocator().print("hub {s} closed", .{input.hub_id});
 }
 
 fn setClosed(closed: *bool) void {
@@ -187,7 +187,7 @@ fn tickerWorkflow(ctx: *workflow.Context, input: TickerInput) ![]const u8 {
     }
 
     try ctx.sleep(drain_delay, .{});
-    return std.fmt.allocPrint(ctx.allocator(), "ticker emitted {d} events", .{published});
+    return ctx.allocator().print("ticker emitted {d} events", .{published});
 }
 
 pub const TickerWorkflow = workflow.Def("TickerWorkflow", tickerWorkflow);

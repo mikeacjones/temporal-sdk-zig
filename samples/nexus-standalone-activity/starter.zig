@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer client.close();
 
-    const operation_id = try std.fmt.allocPrint(arena, "greeting-{s}", .{try temporal.client.uuid(arena, io)});
+    const operation_id = try arena.print("greeting-{s}", .{try temporal.client.uuid(arena, io)});
     const operation = caller.startGreet(&client, arena, io, caller.endpoint, operation_id, .{ .name = "World" }, .fromSeconds(10)) catch |err| {
         std.log.err("Unable to execute Greet operation: {t}", .{err});
         std.process.exit(1);

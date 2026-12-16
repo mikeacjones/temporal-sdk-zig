@@ -29,21 +29,21 @@ pub fn main(init: std.process.Init) !void {
 
     // Start all three first so they poll at the same time, then wait for each.
     var frequent_run = client.executeWorkflow(frequent.FrequentPolling, .{
-        .id = try std.fmt.allocPrint(arena, "FrequentPollingSampleWorkflow{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("FrequentPollingSampleWorkflow{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = frequent.task_queue,
     }, .{}) catch |err| fatal("Unable to execute workflow FrequentPolling", err);
     defer frequent_run.deinit();
     std.log.info("Started workflow WorkflowID={s} RunID={s}", .{ frequent_run.id, frequent_run.run_id });
 
     var infrequent_run = client.executeWorkflow(infrequent.InfrequentPolling, .{
-        .id = try std.fmt.allocPrint(arena, "InfrequentPollingSampleWorkflow{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("InfrequentPollingSampleWorkflow{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = infrequent.task_queue,
     }, .{infrequent_interval}) catch |err| fatal("Unable to execute workflow InfrequentPolling", err);
     defer infrequent_run.deinit();
     std.log.info("Started workflow WorkflowID={s} RunID={s}", .{ infrequent_run.id, infrequent_run.run_id });
 
     var periodic_run = client.executeWorkflow(periodic_sequence.PeriodicSequencePolling, .{
-        .id = try std.fmt.allocPrint(arena, "pollingSampleQueue_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("pollingSampleQueue_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = periodic_sequence.task_queue,
     }, .{periodic_interval}) catch |err| fatal("Unable to execute workflow PeriodicSequencePolling", err);
     defer periodic_run.deinit();

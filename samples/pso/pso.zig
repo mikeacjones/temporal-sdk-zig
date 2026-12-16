@@ -55,7 +55,7 @@ fn updateParticle(ctx: *activity.Context, swarm: Swarm, particle_idx: u32) !Part
     ctx.logger().info("updateParticleActivity started.", .{});
     if (particle_idx >= swarm.particles.len) {
         return ctx.fail(.{
-            .message = try std.fmt.allocPrint(ctx.allocator(), "particle index {d} is out of range: the swarm has {d} particles", .{ particle_idx, swarm.particles.len }),
+            .message = try ctx.allocator().print("particle index {d} is out of range: the swarm has {d} particles", .{ particle_idx, swarm.particles.len }),
             .type = "InvalidParticleIndex",
             .non_retryable = true,
         });
@@ -130,7 +130,7 @@ const ChildId = struct {
     /// values.
     fn generate(c: ChildId) ?[]const u8 {
         const uuid = temporal.client.uuid(c.allocator, std.Io.Threaded.global_single_threaded.io()) catch return null;
-        return std.fmt.allocPrint(c.allocator, "PSO_Child_{s}", .{uuid}) catch null;
+        return c.allocator.print("PSO_Child_{s}", .{uuid}) catch null;
     }
 };
 
@@ -152,7 +152,7 @@ fn psoWorkflow(ctx: *workflow.Context, function_name: []const u8) ![]const u8 {
     try ctx.setQueryHandler(ChildQuery, state, ParentState.child);
 
     const function = std.meta.stringToEnum(Function, function_name) orelse return ctx.fail(.{
-        .message = try std.fmt.allocPrint(a, "unknown function \"{s}\": use one of sphere, rosenbrock, griewank", .{function_name}),
+        .message = try a.print("unknown function \"{s}\": use one of sphere, rosenbrock, griewank", .{function_name}),
         .type = "UnknownFunction",
     });
     const settings: swarm_mod.Settings = .default(function);
@@ -177,13 +177,13 @@ fn psoWorkflow(ctx: *workflow.Context, function_name: []const u8) ![]const u8 {
             return err;
         };
         if (result.success) {
-            const msg = try std.fmt.allocPrint(a, "Optimization was successful at attempt #{d}. {s}", .{ attempt, result.msg });
+            const msg = try a.print("Optimization was successful at attempt #{d}. {s}", .{ attempt, result.msg });
             logger.info("Optimization was successful.", .{ .result = msg });
             return msg;
         }
     }
 
-    const msg = try std.fmt.allocPrint(a, "Unable to reach goal after {d} attempts", .{number_of_attempts});
+    const msg = try a.print("Unable to reach goal after {d} attempts", .{number_of_attempts});
     logger.info("Optimization did not reach the goal.", .{ .result = msg });
     return msg;
 }
@@ -221,7 +221,7 @@ fn psoChildWorkflow(ctx: *workflow.Context, initial: Swarm, starting_step: u32) 
         swarm.updateBest();
         if (swarm.gbest.fitness < Function.goal) break;
 
-        state.iteration_message = try std.fmt.allocPrint(a, "Step {d} :: min err={e:.5}", .{ step, swarm.gbest.fitness });
+        state.iteration_message = try a.print("Step {d} :: min err={e:.5}", .{ step, swarm.gbest.fitness });
         if (settings.print_every != 0 and step % settings.print_every == 0) {
             logger.info("Iteration progress", .{ .message = state.iteration_message });
         }
@@ -233,11 +233,11 @@ fn psoChildWorkflow(ctx: *workflow.Context, initial: Swarm, starting_step: u32) 
 
     const fitness = swarm.gbest.fitness;
     if (fitness < Function.goal) {
-        const msg = try std.fmt.allocPrint(a, "Yay! Goal was reached @ step {d} (fitness={e:.2}) :-)", .{ step, fitness });
+        const msg = try a.print("Yay! Goal was reached @ step {d} (fitness={e:.2}) :-)", .{ step, fitness });
         logger.info("Goal reached.", .{ .result = msg });
         return .{ .msg = msg, .success = true };
     }
-    const msg = try std.fmt.allocPrint(a, "Goal was not reached after {d} steps (fitness={e:.2}) :-)", .{ step, fitness });
+    const msg = try a.print("Goal was not reached after {d} steps (fitness={e:.2}) :-)", .{ step, fitness });
     logger.info("Goal not reached.", .{ .result = msg });
     return .{ .msg = msg, .success = false };
 }

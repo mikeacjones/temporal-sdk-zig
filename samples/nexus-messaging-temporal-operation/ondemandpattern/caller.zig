@@ -36,7 +36,7 @@ fn callerRemoteWorkflow(ctx: *workflow.Context) ![]const []const u8 {
         .note = "queued for localization review by the nightly batch",
         .user_id = user_one,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "attached approval context before the workflow existed: {s}", .{user_one}));
+    try entries.append(a, try a.print("attached approval context before the workflow existed: {s}", .{user_one}));
 
     // Start both workflows; each operation completes with its workflow's result. The first
     // user's workflow already runs: the handler starts with `.use_existing`, so the operation
@@ -46,46 +46,46 @@ fn callerRemoteWorkflow(ctx: *workflow.Context) ![]const []const u8 {
 
     // Wait for both to start before messaging them.
     _ = try one.started();
-    try entries.append(a, try std.fmt.allocPrint(a, "started remote workflow one: {s}", .{user_one}));
+    try entries.append(a, try a.print("started remote workflow one: {s}", .{user_one}));
     _ = try two.started();
-    try entries.append(a, try std.fmt.allocPrint(a, "started remote workflow two: {s}", .{user_two}));
+    try entries.append(a, try a.print("started remote workflow two: {s}", .{user_two}));
 
     // The second user's workflow runs already, so the signal-with-start only signals it.
     _ = try ctx.executeNexusOperation(Service, service.AttachApprovalContext, options, .{
         .note = "translation approved by the localization team",
         .user_id = user_two,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "attached approval context to the running workflow: {s}", .{user_two}));
+    try entries.append(a, try a.print("attached approval context to the running workflow: {s}", .{user_two}));
 
     const languages_one = try ctx.executeNexusOperation(Service, service.GetLanguages, options, .{
         .include_unsupported = false,
         .user_id = user_one,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguages (one) returned {d} languages", .{languages_one.languages.len}));
+    try entries.append(a, try a.print("getLanguages (one) returned {d} languages", .{languages_one.languages.len}));
 
     const languages_two = try ctx.executeNexusOperation(Service, service.GetLanguages, options, .{
         .include_unsupported = true,
         .user_id = user_two,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguages (two) with unsupported returned {d} languages", .{languages_two.languages.len}));
+    try entries.append(a, try a.print("getLanguages (two) with unsupported returned {d} languages", .{languages_two.languages.len}));
 
     const previous_one = try ctx.executeNexusOperation(Service, service.SetLanguage, options, .{
         .language = .french,
         .user_id = user_one,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "setLanguage(French) on one returned previous: {s}", .{previous_one.name()}));
+    try entries.append(a, try a.print("setLanguage(French) on one returned previous: {s}", .{previous_one.name()}));
 
     const previous_two = try ctx.executeNexusOperation(Service, service.SetLanguage, options, .{
         .language = .spanish,
         .user_id = user_two,
     }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "setLanguage(Spanish) on two returned previous: {s}", .{previous_two.name()}));
+    try entries.append(a, try a.print("setLanguage(Spanish) on two returned previous: {s}", .{previous_two.name()}));
 
     const current_one = try ctx.executeNexusOperation(Service, service.GetLanguage, options, .{ .user_id = user_one }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguage (one) = {s}", .{current_one.name()}));
+    try entries.append(a, try a.print("getLanguage (one) = {s}", .{current_one.name()}));
 
     const current_two = try ctx.executeNexusOperation(Service, service.GetLanguage, options, .{ .user_id = user_two }).get();
-    try entries.append(a, try std.fmt.allocPrint(a, "getLanguage (two) = {s}", .{current_two.name()}));
+    try entries.append(a, try a.print("getLanguage (two) = {s}", .{current_two.name()}));
 
     _ = try ctx.executeNexusOperation(Service, service.Approve, options, .{
         .name = "CallerRemoteWorkflow",
@@ -100,8 +100,8 @@ fn callerRemoteWorkflow(ctx: *workflow.Context) ![]const []const u8 {
     try entries.append(a, "approved workflow two");
 
     // Approved, both workflows complete, and so do their operations.
-    try entries.append(a, try std.fmt.allocPrint(a, "remote workflow one result: {s}", .{try one.get()}));
-    try entries.append(a, try std.fmt.allocPrint(a, "remote workflow two result: {s}", .{try two.get()}));
+    try entries.append(a, try a.print("remote workflow one result: {s}", .{try one.get()}));
+    try entries.append(a, try a.print("remote workflow two result: {s}", .{try two.get()}));
 
     return entries.items;
 }

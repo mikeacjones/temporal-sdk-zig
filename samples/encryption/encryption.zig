@@ -56,7 +56,7 @@ fn greet(ctx: *activity.Context, info: Info) ![]const u8 {
     const a = ctx.allocator();
     ctx.logger().info("Activity", .{ .info = try std.json.Stringify.valueAlloc(a, info, .{}) });
     const name = info.map.get("name") orelse "someone";
-    return std.fmt.allocPrint(a, "Hello {s}!", .{name});
+    return a.print("Hello {s}!", .{name});
 }
 
 pub const Activity = activity.Def("Activity", greet);

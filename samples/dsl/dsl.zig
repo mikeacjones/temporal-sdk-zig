@@ -141,8 +141,8 @@ pub const Activities = struct {
     fn run(_: *Activities, ctx: *activity.Context, input: []const []const u8) ![]const u8 {
         const name = ctx.info().activity_type;
         const joined = try std.mem.join(ctx.allocator(), " ", input);
-        ctx.logger().info("Run activity", .{ .name = name, .input = try std.fmt.allocPrint(ctx.allocator(), "[{s}]", .{joined}) });
-        return std.fmt.allocPrint(ctx.allocator(), "Result_{s}", .{name});
+        ctx.logger().info("Run activity", .{ .name = name, .input = try ctx.allocator().print("[{s}]", .{joined}) });
+        return ctx.allocator().print("Result_{s}", .{name});
     }
 };
 

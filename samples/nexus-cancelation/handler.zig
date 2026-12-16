@@ -31,7 +31,7 @@ fn helloHandlerWorkflow(ctx: *workflow.Context, input: service.HelloInput) !serv
         .es => "¡Hola!",
         .tr => "Merhaba",
     };
-    return .{ .message = try std.fmt.allocPrint(ctx.allocator(), "{s} {s} 👋", .{ greeting, input.name }) };
+    return .{ .message = try ctx.allocator().print("{s} {s} 👋", .{ greeting, input.name }) };
 }
 
 pub const HelloHandlerWorkflow = workflow.Def("HelloHandlerWorkflow", helloHandlerWorkflow);

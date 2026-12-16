@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(choice.MultiChoice, .{
-        .id = try std.fmt.allocPrint(arena, "choice-multi-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("choice-multi-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "choice-multi",
     }, .{}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

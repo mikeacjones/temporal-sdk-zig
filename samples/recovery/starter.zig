@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var recovery_run = client.executeWorkflow(recovery_workflow.RecoverWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "recovery_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("recovery_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "recovery",
         .execution_timeout = .fromSeconds(60),
     }, .{.{ .workflow_type = "TripWorkflow", .concurrency = 2 }}) catch |err| {

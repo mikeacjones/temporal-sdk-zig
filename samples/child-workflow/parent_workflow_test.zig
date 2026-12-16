@@ -19,7 +19,7 @@ test "parent workflow runs the real child workflow" {
 }
 
 fn childDouble(ctx: *temporal.workflow.Context, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(ctx.allocator(), "Hi {s}!", .{name});
+    return ctx.allocator().print("Hi {s}!", .{name});
 }
 
 test "parent workflow with a test double for its child workflow" {

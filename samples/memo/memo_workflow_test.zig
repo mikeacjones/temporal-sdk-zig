@@ -74,6 +74,6 @@ test "workflow started without a description memo logs an error and fails" {
     const a = arena.allocator();
     var failure: ?temporal.failure.Failure = null;
     try testing.expectError(error.WorkflowFailed, env.executeWorkflow(memo.MemoWorkflow, .{}, a, &failure));
-    try testing.expect(std.mem.indexOf(u8, failure.?.message, "MissingDescriptionMemo") != null);
+    try testing.expect(std.mem.find(u8, failure.?.message, "MissingDescriptionMemo") != null);
     try testing.expectEqual(1, recorder.count(.err, "Get memo failed: the workflow was started without a description memo."));
 }

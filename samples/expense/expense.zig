@@ -65,7 +65,7 @@ pub const Activities = struct {
         }
 
         logger.warn("Register callback failed.", .{ .expense_status = status });
-        return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "register callback failed status:{s}", .{status}) });
+        return ctx.fail(.{ .message = try ctx.allocator().print("register callback failed status:{s}", .{status}) });
     }
 
     pub fn payment(a: *Activities, ctx: *activity.Context, expense_id: []const u8) !void {
@@ -83,7 +83,7 @@ pub const Activities = struct {
         var http: std.http.Client = .{ .allocator = arena, .io = ctx.io() };
         defer http.deinit();
         var body: std.Io.Writer.Allocating = .init(arena);
-        const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ a.server_url, path });
+        const url = try arena.print("{s}{s}", .{ a.server_url, path });
         const response = http.fetch(.{
             .location = .{ .url = url },
             .payload = form,
@@ -93,7 +93,7 @@ pub const Activities = struct {
             ctx.logger().warn("Expense system request failed.", .{ .url = url, .err = err });
             return err;
         };
-        if (response.status != .ok) return ctx.fail(.{ .message = try std.fmt.allocPrint(arena, "expense system answered {s} with HTTP {d}", .{ url, @backingInt(response.status) }) });
+        if (response.status != .ok) return ctx.fail(.{ .message = try arena.print("expense system answered {s} with HTTP {d}", .{ url, @backingInt(response.status) }) });
         return body.written();
     }
 };

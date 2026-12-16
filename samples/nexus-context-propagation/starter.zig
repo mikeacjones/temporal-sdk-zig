@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
     try values.put(context.propagate_key, .{ .key = "caller-id", .value = "samples-zig" });
 
     var run = client.executeWorkflow(caller.HelloCallerWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "nexus_hello_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("nexus_hello_caller_workflow_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = caller.task_queue,
         .context = &values,
     }, .{ "Nexus", .es }) catch |err| {

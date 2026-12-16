@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(splitmerge.SplitMergeSelect, .{
-        .id = try std.fmt.allocPrint(arena, "splitmerge-select-{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("splitmerge-select-{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "splitmerge-select",
     }, .{5}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});

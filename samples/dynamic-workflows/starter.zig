@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
     // This workflow ID can be user business logic identifier as well. Each run reuses it once
     // the previous one has completed.
     const workflow_options: temporal.client.StartWorkflowOptions = .{
-        .id = try std.fmt.allocPrint(arena, "dynamic_workflows_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("dynamic_workflows_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = "dynamic-workflows",
     };
 

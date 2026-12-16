@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("T-Shirt Order", .{});
 
     var order = client.executeWorkflow(sp.OrderWorkflow, .{
-        .id = try std.fmt.allocPrint(arena, "order_{s}", .{try temporal.client.uuid(arena, io)}),
+        .id = try arena.print("order_{s}", .{try temporal.client.uuid(arena, io)}),
         .task_queue = sp.task_queue,
     }, .{}) catch |err| {
         std.log.err("Unable to create order: unable to execute order workflow: {t}", .{err});
@@ -66,7 +66,7 @@ fn askUntilValid(
         std.log.info("{s}", .{prompt});
         std.log.info("> {s}", .{answer});
         var run = client.executeWorkflow(sp.UpdateOrderWorkflow, .{
-            .id = try std.fmt.allocPrint(arena, "update-order_{s}", .{try temporal.client.uuid(arena, io)}),
+            .id = try arena.print("update-order_{s}", .{try temporal.client.uuid(arena, io)}),
             .task_queue = sp.task_queue,
         }, .{ order_id, stage, answer }) catch |err| {
             std.log.err("Unable to execute workflow: {t}", .{err});

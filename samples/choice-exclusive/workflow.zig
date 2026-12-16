@@ -31,7 +31,7 @@ fn exclusiveChoice(ctx: *workflow.Context) !void {
         // An activity can also be called by its name.
         try ctx.executeActivityByName(void, "OrderOrange", ao, .{order_choice}).get();
     } else {
-        return ctx.fail(.{ .message = try std.fmt.allocPrint(ctx.allocator(), "unknown order choice: {s}", .{order_choice}) });
+        return ctx.fail(.{ .message = try ctx.allocator().print("unknown order choice: {s}", .{order_choice}) });
     }
 
     logger.info("Workflow completed.", .{});

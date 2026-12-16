@@ -76,7 +76,7 @@ test "batch processes every record, each partition continuing as new after each 
     const expected_offsets = [_][]const u32{ &.{ 0, 5, 8 }, &.{ 8, 13, 16 }, &.{ 16, 21, 23 } };
     const expected_windows = [_]u32{ 3, 2, 2 };
     for (expected_offsets, expected_windows, 0..) |offsets, window, i| {
-        const id = try std.fmt.allocPrint(a, "{s}/{d}", .{ run.id, i });
+        const id = try a.print("{s}/{d}", .{ run.id, i });
         const inputs = try runInputs(env, a, id);
         try testing.expectEqual(offsets.len, inputs.len);
         for (offsets, 0..) |offset, run_index| {

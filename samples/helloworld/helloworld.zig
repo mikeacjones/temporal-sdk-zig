@@ -1,6 +1,5 @@
 //! Hello world: a workflow that calls one activity and returns its greeting.
 
-const std = @import("std");
 const temporal = @import("temporal");
 const workflow = temporal.workflow;
 const activity = temporal.activity;
@@ -23,7 +22,7 @@ pub const HelloWorld = workflow.Def("HelloWorld", helloWorld);
 
 fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
     ctx.logger().info("Greet", .{ .name = name });
-    return std.fmt.allocPrint(ctx.allocator(), "Hello {s}!", .{name});
+    return ctx.allocator().print("Hello {s}!", .{name});
 }
 
 pub const Greet = activity.Def("Greet", greet);

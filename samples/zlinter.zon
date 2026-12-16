@@ -1,7 +1,5 @@
 .{
     .rules = .{
-        // Temporary override until the follow-up no_deprecated migration slice covers samples/.
-        .no_deprecated = .{ .severity = .off },
         .no_inferred_error_unions = .{ .severity = .off },
     },
 }

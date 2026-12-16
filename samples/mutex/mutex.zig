@@ -113,7 +113,7 @@ const UnlockChannel = struct {
 
     /// Null when out of memory: a side effect returns failures as values.
     fn name(c: UnlockChannel) ?[]const u8 {
-        return std.fmt.allocPrint(c.allocator, "unlock-event-{s}-{d}", .{ c.sender_workflow_id, c.grant }) catch null;
+        return c.allocator.print("unlock-event-{s}-{d}", .{ c.sender_workflow_id, c.grant }) catch null;
     }
 };
 
@@ -183,7 +183,7 @@ pub const Activities = struct {
         unlock_timeout: Duration,
     ) !Execution {
         const logger = ctx.logger();
-        const workflow_id = try std.fmt.allocPrint(ctx.allocator(), "mutex:{s}:{s}", .{ namespace, resource_id });
+        const workflow_id = try ctx.allocator().print("mutex:{s}:{s}", .{ namespace, resource_id });
         var run = a.client.signalWithStartWorkflow(MutexWorkflow, .{
             .id = workflow_id,
             .task_queue = task_queue,
