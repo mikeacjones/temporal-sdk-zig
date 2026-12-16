@@ -1,9 +1,12 @@
-//! The small readers of serialized protobuf, and the list of registered names, that the
-//! worker and its activity runner (`ActivityRunner.zig`) both use.
+//! Internal worker helpers: small readers of serialized protobuf, the list of registered
+//! names, and per-item payload coding (`codeWithOwnContexts`).
 //!
 //! Internal: not reachable from `@import("temporal")`.
 const std = @import("std");
+const converter = @import("../converter.zig");
+const payload_pass = @import("../converter/storage.zig");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 /// The run ID of a serialized WorkflowActivation (field 1), read without decoding or
 /// allocating; null if it is missing, empty, or the bytes are malformed.
@@ -84,4 +87,66 @@ pub fn registeredNames(a: Allocator, map: anytype) error{OutOfMemory}![]const u8
         try out.appendSlice(a, k.*);
     }
     return out.items;
+}
+
+/// Codes `msg` (`.encode` or `.decode`) with `run_context`, except the items of `list`, a list
+/// inside `msg`, that `contextOf` gives a context of their own or, when encoding, that
+/// `headerFieldsOf` names header fields to encode for: each of those is coded alone, with its
+/// context (or `run_context`) and those names. When an item carries `event_group_markers`,
+/// those markers stay on the outer pass and are coded with `run_context` and no header fields,
+/// since they belong to the calling workflow's history. An encoding pass leaves every other
+/// header field as it is; a decoding pass decodes them all. `list` is replaced by a copy
+/// first, so the caller's items are left as they were. `a` must be an arena allocator.
+pub fn codeWithOwnContexts(
+    comptime Msg: type,
+    msg: *Msg,
+    list: anytype,
+    comptime contextOf: anytype,
+    comptime headerFieldsOf: anytype,
+    ctx: anytype,
+    pipeline: payload_pass.Pipeline,
+    a: Allocator,
+    io: Io,
+    run_context: *const converter.Context,
+    comptime direction: enum { encode, decode },
+) converter.StoredPayloadsError!void {
+    const Code = struct {
+        fn code(comptime T: type, m: *T, cs: payload_pass.Pipeline, arena: Allocator, i: Io, context: *const converter.Context, header_fields: []const []const u8) converter.StoredPayloadsError!void {
+            return switch (direction) {
+                .encode => payload_pass.encodeMessage(T, m, cs, arena, i, context, header_fields),
+                .decode => payload_pass.decodeMessage(T, m, cs, arena, i, context),
+            };
+        }
+    };
+    const Item = @typeInfo(@TypeOf(list.items)).pointer.child;
+    const has_markers = @hasField(Item, "event_group_markers");
+    const items = try a.dupe(Item, list.items);
+    list.* = .fromOwnedSlice(items);
+    var own: std.ArrayList(struct { index: usize, item: Item }) = .empty;
+    for (items, 0..) |*item, i| {
+        const own_context = contextOf(ctx, item);
+        const header_fields: []const []const u8 = if (direction == .encode) headerFieldsOf(ctx, item) else &.{};
+        if (own_context == null and header_fields.len == 0) continue;
+        var copy = item.*;
+        const placeholder: Item = if (has_markers) blk: {
+            const markers = copy.event_group_markers;
+            copy.event_group_markers = .empty;
+            break :blk .{ .event_group_markers = markers };
+        } else .{};
+        try Code.code(Item, &copy, pipeline, a, io, own_context orelse run_context, header_fields);
+        try own.append(a, .{ .index = i, .item = copy });
+        item.* = placeholder;
+    }
+    try Code.code(Msg, msg, pipeline, a, io, run_context, &.{});
+    // Coding copied the list, keeping its length and order; the items coded alone go back
+    // into the copy, keeping the markers coded under `run_context`.
+    for (own.items) |o| {
+        if (has_markers) {
+            var restored = o.item;
+            restored.event_group_markers = list.items[o.index].event_group_markers;
+            list.items[o.index] = restored;
+        } else {
+            list.items[o.index] = o.item;
+        }
+    }
 }
