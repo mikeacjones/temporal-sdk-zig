@@ -117,6 +117,35 @@ fn serviceCallsExample(client: *temporal.client.Client, arena: Allocator) ![]con
     return description;
 }
 
+fn cloudOperationsExample(gpa: Allocator, io: Io, arena: Allocator, api_key: []const u8, rotated_key: []const u8) !void {
+    // example: client-cloud-operations
+    // Connects to saas-api.tmprl.cloud:443 with TLS enabled and sends the
+    // temporal-cloud-api-version header (default "v0.17.0") on every call.
+    var cloud = try temporal.client.CloudOperationsClient.connect(gpa, io, .{
+        .api_key = api_key,
+    });
+    defer cloud.close();
+
+    // Typed calls to temporal.api.cloud.cloudservice.v1.CloudService.
+    const list = try cloud.call("GetNamespaces", arena, .{ .page_size = 50 }, null);
+    for (list.namespaces.items) |ns| {
+        std.log.info("cloud namespace: {s}", .{ns.namespace});
+    }
+
+    // Per-call deadline, retries, and metadata come from a borrowed view.
+    var quick = try cloud.withRpcOptions(.{ .timeout = .fromSeconds(5), .retry = true });
+    var failure: ?temporal.client.RpcFailure = null;
+    _ = quick.call("GetNamespace", arena, .{ .namespace = "orders.a1b2c" }, &failure) catch |err| switch (err) {
+        error.NotFound => std.log.info("missing namespace: {s}", .{failure.?.message}),
+        else => return err,
+    };
+
+    // Rotate the API key or extra headers without dropping temporal-cloud-api-version.
+    try cloud.updateApiKey(rotated_key);
+    try cloud.updateHeaders(&.{.{ .key = "x-caller", .value = "ops-tool" }});
+    // end-example
+}
+
 fn transportExample(gpa: Allocator, io: Io, proxy_password: []const u8) !void {
     // example: client-transport
     var client = try temporal.client.Client.connect(gpa, io, .{
@@ -505,6 +534,7 @@ fn runWorker(w: *temporal.worker.Worker) temporal.worker.Worker.RunError!void {
 test "client: connecting compiles" {
     _ = &connectExamples;
     _ = &transportExample;
+    _ = &cloudOperationsExample;
 }
 
 test "client: a config extension sets the API key" {
