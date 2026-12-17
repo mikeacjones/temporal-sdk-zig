@@ -175,6 +175,49 @@ test "event group options: all 8 existing option structs, 5 new option structs, 
     try testing.expect(@TypeOf(workflow.ChildWorkflowFuture(void).cancelWithOptions) == fn (workflow.ChildWorkflowFuture(void), workflow.CancelChildOptions) error{ OutOfMemory, InvalidOptions }!void);
 }
 
+test "event group options: direct event_groups override active entries in place and deduplicate in first-seen order" {
+    const Wf = workflow.Def("DirectMergeOrder", struct {
+        fn run(ctx: *workflow.Context) !void {
+            var scope = try ctx.enterEventGroups(&.{
+                .{ .id = "a", .label = "Active A" },
+                .{ .id = "b", .label = "Active B" },
+            });
+            defer scope.exit();
+
+            // Direct entries:
+            // - "b" overrides active "b" in place with empty label (clearing label to null)
+            // - "c" appears twice: keeps last label ("Direct C2") at first position (before "d")
+            // - "a" overrides active "a" in place with "Direct A"
+            _ = ctx.executeActivityByName(void, "MergeAct", .{
+                .start_to_close_timeout = .fromSeconds(5),
+                .event_groups = &.{
+                    .{ .id = "b", .label = "" },
+                    .{ .id = "c", .label = "Direct C1" },
+                    .{ .id = "d", .label = "Direct D" },
+                    .{ .id = "c", .label = "Direct C2" },
+                    .{ .id = "a", .label = "Direct A" },
+                },
+            }, .{});
+        }
+    }.run);
+
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const inst = try Instance.create(testing.allocator, Wf.registered, .{});
+    defer inst.destroy();
+
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "DirectMergeOrder", .{}), a));
+    try testing.expectEqual(@as(usize, 2), cmds.len);
+    try expectMarkers(a, cmds[0].event_group_markers.items, &.{
+        .{ .label = .{ .id = "a", .label = "Direct A" } },
+        .{ .label = .{ .id = "b", .label = null } },
+        .{ .label = .{ .id = "c", .label = "Direct C2" } },
+        .{ .label = .{ .id = "d", .label = "Direct D" } },
+    });
+}
+
 // ---------------------------------------------------------------- 2. Direct + ambient merge, cancelWithOptions, validation & non-mutation (Instance level)
 
 const ChildCancelCases = struct {
@@ -1794,6 +1837,7 @@ const CodecStorageE2E = struct {
     const ContextXorCodec = struct {
         const encoding = "test/eg-xor-ctx";
         const ctx_key = "x-eg-enc-ctx";
+        const dec_ctx_key = "x-eg-dec-ctx";
         const nexus_key = "x-eg-nexus";
         const orig_enc_key = "x-eg-orig-enc";
         const xor_mask: u8 = 0x5a;
@@ -1828,6 +1872,7 @@ const CodecStorageE2E = struct {
         }
 
         fn decodeWithContext(_: *anyopaque, arena: Allocator, _: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+            const dec_tag = try formatContext(arena, context);
             const want_nexus = if (context.nexus) |n| try arena.print("{s}/{s}/{s}", .{ n.endpoint, n.service, n.operation }) else "";
             const out = try arena.alloc(converter.Payload, payloads.len);
             for (payloads, out) |p, *dst| {
@@ -1844,6 +1889,7 @@ const CodecStorageE2E = struct {
                 if (payloadMeta(p, orig_enc_key)) |orig| {
                     try restored.metadata.append(arena, .{ .key = "encoding", .value = try arena.dupe(u8, orig) });
                 }
+                try restored.metadata.append(arena, .{ .key = dec_ctx_key, .value = dec_tag });
                 dst.* = restored;
             }
             return out;
@@ -2108,6 +2154,9 @@ test "event group options: context-sensitive codec and external storage round-tr
     while (try iter.next(a)) |ev| try iter_events.append(a, ev);
     try testing.expectEqual(decoded_history.events.items.len, iter_events.items.len);
 
+    const expected_client_ctx = try a.print("wf:default|{s}|||", .{run.id});
+    const expected_nexus_ctx = try a.print("nexus:default|{s}/eg-codec-svc/eg-codec-op|wf=|", .{endpoint});
+
     for ([_][]const history_pb.HistoryEvent{ decoded_history.events.items, iter_events.items }) |events| {
         var checked_decoded: usize = 0;
         for (events) |ev| {
@@ -2140,8 +2189,24 @@ test "event group options: context-sensitive codec and external storage round-tr
                         .{ .label = .{ .id = "run-secret-group", .label = "Sensitive workflow run group label above storage threshold" } },
                         .{ .label = .{ .id = "nexus-group-id", .label = "Nexus operation event group label above storage threshold" } },
                     });
+                    // Nexus operation's own input payload decoded under Nexus context, NOT workflow context.
+                    const nx_input = ev.attributes.?.nexus_operation_scheduled_event_attributes.input.?;
+                    try testing.expectEqualStrings(
+                        expected_nexus_ctx,
+                        CodecStorageE2E.payloadMeta(nx_input, CodecStorageE2E.ContextXorCodec.dec_ctx_key).?,
+                    );
                 },
-                else => {},
+                else => continue,
+            }
+            // Client.fetchHistory / historyIterator decodes every event's event_group_markers
+            // under the SDK's standard workflow context (namespace + workflow_id, empty workflow_type,
+            // never Nexus context).
+            for (ev.event_group_markers.items) |m| {
+                const p = m.variant.?.label.label orelse continue;
+                try testing.expectEqualStrings(
+                    expected_client_ctx,
+                    CodecStorageE2E.payloadMeta(p, CodecStorageE2E.ContextXorCodec.dec_ctx_key).?,
+                );
             }
         }
         try testing.expectEqual(@as(usize, 4), checked_decoded);
