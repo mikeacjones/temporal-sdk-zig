@@ -331,18 +331,7 @@ test "event group scope: validation errors and verbatim UTF-8 id with json/plain
     const inst = try create(testing.allocator, ValidationWf.registered, .{ .logger = recorder.sink() });
     defer inst.destroy();
 
-    const conv: converter.Context = .{};
-    var init: act_pb.InitializeWorkflow = .{
-        .workflow_type = "ValidationWf",
-        .workflow_id = "wf-val-1",
-        .randomness_seed = 7,
-        .attempt = 1,
-    };
-    try init.arguments.append(a, try converter.toPayloadWithContext(a, &conv, CustomConvertedArg{ .text = "ラベル" }));
-    var act: act_pb.WorkflowActivation = .{ .run_id = "run-val-1", .timestamp = .{ .seconds = 1_700_000_000 } };
-    try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
-
-    const cmds = commandsOf(try inst.activate(&act, a));
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "ValidationWf", .{CustomConvertedArg{ .text = "ラベル" }}), a));
     try testing.expectEqual(@as(usize, 2), cmds.len);
     try expectMarkers(a, cmds[0].event_group_markers.items, &.{
         .{ .label = .{ .id = "注文-42", .label = "ラベル" } },
@@ -374,18 +363,12 @@ const ReadOnlyChecks = struct {
         wait_done: bool = false,
 
         fn query(s: *State) anyerror![]const u8 {
-            _ = s.ctx.enterEventGroup(.{ .id = "q-grp" }) catch |err| {
-                try testing.expectEqual(error.ReadOnly, err);
-                return "read-only-seen";
-            };
-            return "unexpected";
+            try testing.expectError(error.ReadOnly, s.ctx.enterEventGroup(.{ .id = "q-grp" }));
+            return "read-only-seen";
         }
 
         fn validate(s: *State) anyerror!void {
-            _ = s.ctx.enterEventGroups(&.{}) catch |err| {
-                try testing.expectEqual(error.ReadOnly, err);
-                return;
-            };
+            try testing.expectError(error.ReadOnly, s.ctx.enterEventGroups(&.{}));
         }
 
         fn update(_: *State) []const u8 {
@@ -645,7 +628,6 @@ const ImplicitHandlers = struct {
 
     const State = struct {
         ctx: *workflow.Context,
-        done: bool = false,
 
         fn childEmit(ctx: *workflow.Context, name: []const u8) void {
             _ = ctx.executeActivityByName(void, name, .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
@@ -1135,13 +1117,12 @@ const FailAfterNextCanInterceptor = struct {
     }
 
     const Outbound = struct {
-        fail_second: bool = false,
         calls: usize = 0,
 
         pub fn continueAsNew(o: *Outbound, input: interceptor.ContinueAsNewInput, next: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
             o.calls += 1;
             try next.continueAsNew(input);
-            if (o.fail_second and o.calls == 2) return error.InvalidOptions;
+            if (o.calls == 2) return error.InvalidOptions;
         }
     };
 
@@ -1184,7 +1165,7 @@ test "event group scope: invariant 4 - continueAsNew captures markers before def
 
     // Interceptor failure after calling `next` restores previous continue_as_new_event_groups.
     {
-        FailAfterNextCanInterceptor.outbound_inst = .{ .fail_second = true, .calls = 0 };
+        FailAfterNextCanInterceptor.outbound_inst = .{};
         var ic: FailAfterNextCanInterceptor = .{};
         const interceptors = [_]interceptor.Worker{interceptor.Worker.from(FailAfterNextCanInterceptor, &ic)};
         const inst = try create(testing.allocator, ContinueAsNewRestoreWf.registered, .{ .interceptors = &interceptors });
@@ -1265,7 +1246,6 @@ const ExitReadOnlyChecks = struct {
     const SigEmit = workflow.SignalDef("emit", fn () void);
 
     const State = struct {
-        ctx: *workflow.Context,
         active_scope: workflow.EventGroupScope = .{},
         inert_scope: workflow.EventGroupScope = .{},
         exited_scope: workflow.EventGroupScope = .{},
@@ -1306,7 +1286,7 @@ const ExitReadOnlyChecks = struct {
 
     fn run(ctx: *workflow.Context) anyerror!void {
         const s = try ctx.allocator().create(State);
-        s.* = .{ .ctx = ctx };
+        s.* = .{};
 
         s.exited_scope = try ctx.enterEventGroup(.{ .id = "already-gone", .label = "Gone" });
         s.exited_scope.exit();

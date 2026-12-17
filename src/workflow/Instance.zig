@@ -1519,37 +1519,22 @@ fn ambientEventGroupMarkers(inst: *Instance) error{OutOfMemory}!std.ArrayList(sd
     return eventGroupMarkerList(inst.arena(), inst.currentEventGroupMarkers());
 }
 
-fn eventGroupMarkerKeyEql(a: sdk_pb.EventGroupMarker, b: sdk_pb.EventGroupMarker) bool {
-    const va = a.variant orelse return false;
-    const vb = b.variant orelse return false;
-    if (std.meta.activeTag(va) != std.meta.activeTag(vb)) return false;
-    return switch (va) {
-        .label => |la| std.mem.eql(u8, la.id, vb.label.id),
-        .inbound_event => |ea| ea.inbound_event_id == vb.inbound_event.inbound_event_id,
-        .inbound_update => |ua| std.mem.eql(u8, ua.inbound_update_id, vb.inbound_update.inbound_update_id),
-    };
-}
-
 fn upsertEventGroupMarker(list: *std.ArrayList(sdk_pb.EventGroupMarker), marker: sdk_pb.EventGroupMarker) void {
+    const vb = marker.variant.?;
     for (list.items) |*existing| {
-        if (eventGroupMarkerKeyEql(existing.*, marker)) {
+        const va = existing.variant.?;
+        if (std.meta.activeTag(va) != std.meta.activeTag(vb)) continue;
+        const same = switch (va) {
+            .label => |la| std.mem.eql(u8, la.id, vb.label.id),
+            .inbound_event => |ea| ea.inbound_event_id == vb.inbound_event.inbound_event_id,
+            .inbound_update => |ua| std.mem.eql(u8, ua.inbound_update_id, vb.inbound_update.inbound_update_id),
+        };
+        if (same) {
             existing.* = marker;
             return;
         }
     }
     list.appendAssumeCapacity(marker);
-}
-
-fn mergeEventGroupMarkers(
-    a: Allocator,
-    base: []const sdk_pb.EventGroupMarker,
-    added: []const sdk_pb.EventGroupMarker,
-) error{OutOfMemory}![]const sdk_pb.EventGroupMarker {
-    if (base.len == 0) return added;
-    var out: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + added.len);
-    out.appendSliceAssumeCapacity(base);
-    for (added) |m| upsertEventGroupMarker(&out, m);
-    return out.items;
 }
 
 fn newEventGroupNode(
@@ -1558,7 +1543,12 @@ fn newEventGroupNode(
     scope_id: u64,
     added: []const sdk_pb.EventGroupMarker,
 ) error{OutOfMemory}!*const EventGroupNode {
-    const effective = try mergeEventGroupMarkers(a, if (parent) |p| p.effective else &.{}, added);
+    const effective = if (parent) |p| blk: {
+        var out: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, p.effective.len + added.len);
+        out.appendSliceAssumeCapacity(p.effective);
+        for (added) |m| upsertEventGroupMarker(&out, m);
+        break :blk out.items;
+    } else added;
     const node = try a.create(EventGroupNode);
     node.* = .{
         .scope_id = scope_id,

@@ -925,11 +925,8 @@ pub const EventGroupScope = struct {
     /// on a default-initialized or already-exited scope does nothing.
     pub fn exit(s: *EventGroupScope) void {
         if (s.exited) return;
-        const inst = s.instance orelse {
-            s.exited = true;
-            return;
-        };
-        if (inst.exitEventGroupScope(s.fiber_id, s.scope_id)) s.exited = true;
+        if (s.instance) |inst| if (!inst.exitEventGroupScope(s.fiber_id, s.scope_id)) return;
+        s.exited = true;
     }
 };
 
