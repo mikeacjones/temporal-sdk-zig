@@ -11722,3 +11722,7 @@ test "update order: a coroutine an earlier update's handler wakes does not run b
     // The workflow function, woken by r1's handler, runs after p1's handler.
     try testing.expectEqualStrings("0", (try updateResponse(cmds[3], "p1")).completed.data);
 }
+
+test {
+    _ = @import("event_groups_test.zig");
+}

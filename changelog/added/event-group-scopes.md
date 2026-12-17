@@ -1,0 +1,1 @@
+**Experimental**: Added workflow event-group scopes (`workflow.EventGroup`, `workflow.EventGroupScope`, `workflow.Context.enterEventGroup`, and `workflow.Context.enterEventGroups`) and automatic inbound signal and update event-group markers.
