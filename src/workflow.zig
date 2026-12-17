@@ -1904,8 +1904,6 @@ pub const Context = struct {
     /// coroutine's active scopes. Invalid `options.event_groups` returns `error.InvalidOptions`
     /// (logged) without mutating `memo()`, even when `values` has no fields.
     pub fn upsertMemoWithOptions(ctx: *Context, values: anytype, options: UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
-        if (ctx.instance.wio.refuse("upsertMemo")) return;
-        try ctx.instance.validateEventGroups("upsertMemoWithOptions", options.event_groups);
         return ctx.instance.upsertMemoWithOptions(try converter.toFields(ctx.allocator(), values), options);
     }
 
