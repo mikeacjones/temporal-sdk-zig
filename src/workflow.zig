@@ -1896,7 +1896,7 @@ pub const Context = struct {
     ///
     ///     try ctx.upsertMemo(.{ .status = "shipped", .reviewer = @as(?[]const u8, null) });
     pub fn upsertMemo(ctx: *Context, values: anytype) error{OutOfMemory}!void {
-        return ctx.instance.upsertMemo(try converter.toFields(ctx.allocator(), values));
+        return ctx.instance.upsertMemo(values);
     }
 
     /// Experimental: may change or be removed without notice.
@@ -1904,7 +1904,7 @@ pub const Context = struct {
     /// coroutine's active scopes. Invalid `options.event_groups` returns `error.InvalidOptions`
     /// (logged) without mutating `memo()`, even when `values` has no fields.
     pub fn upsertMemoWithOptions(ctx: *Context, values: anytype, options: UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
-        return ctx.instance.upsertMemoWithOptions(try converter.toFields(ctx.allocator(), values), options);
+        return ctx.instance.upsertMemoWithOptions(values, options);
     }
 
     /// The workflow's search attributes: those it started with, with this run's

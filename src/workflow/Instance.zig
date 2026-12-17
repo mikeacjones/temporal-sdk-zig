@@ -2958,23 +2958,30 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
 
 // ---------------------------------------------------------------- memo
 
-/// Emits one ModifyWorkflowProperties command upserting `fields` (in their order) and applies
-/// them to `inst.memo`. `fields` must stay valid for the run (arena memory). Upserting no
+/// Emits one ModifyWorkflowProperties command upserting `values` (encoded like
+/// `converter.toFields`, in declaration order) and applies them to `inst.memo`. Upserting no
 /// fields does nothing.
-pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfMemory}!void {
-    if (fields.len == 0) return;
-    return inst.upsertMemoWithOptions(fields, .{}) catch |err| switch (err) {
+pub fn upsertMemo(inst: *Instance, values: anytype) error{OutOfMemory}!void {
+    const info = @typeInfo(@TypeOf(values));
+    if (info == .@"struct" and info.@"struct".field_names.len == 0) return;
+    return inst.upsertMemoWithOptions(values, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidOptions => unreachable,
     };
 }
 
-/// Like `upsertMemo`, with `options.event_groups` validated before returning on empty `fields`
-/// or mutating `inst.memo`, and merged onto active coroutine event groups.
-pub fn upsertMemoWithOptions(inst: *Instance, fields: []const converter.Field, options: workflow.UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
+/// Like `upsertMemo`, with `options.event_groups` validated before encoding `values`,
+/// returning on empty `values`, or mutating `inst.memo`, and merged onto active coroutine
+/// event groups.
+pub fn upsertMemoWithOptions(inst: *Instance, values: anytype, options: workflow.UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
     if (inst.wio.refuse("upsertMemo")) return;
     try inst.validateEventGroups("upsertMemoWithOptions", options.event_groups);
+    const fields = try converter.toFields(inst.arena(), values);
     if (fields.len == 0) return;
+    try inst.applyMemoUpsert(fields, options.event_groups);
+}
+
+fn applyMemoUpsert(inst: *Instance, fields: []const converter.Field, direct_event_groups: []const workflow.EventGroup) error{OutOfMemory}!void {
     const a = inst.arena();
     var upserted: common.Memo = .{};
     try upserted.fields.ensureTotalCapacity(a, fields.len);
@@ -2993,7 +3000,7 @@ pub fn upsertMemoWithOptions(inst: *Instance, fields: []const converter.Field, o
             merged.insertAssumeCapacity(i, f);
         }
     }
-    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), options.event_groups);
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), direct_event_groups);
     try inst.emit(.{
         .event_group_markers = markers,
         .variant = .{ .modify_workflow_properties = .{ .upserted_memo = upserted } },
