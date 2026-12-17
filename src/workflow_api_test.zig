@@ -2104,3 +2104,7 @@ test "workflow: cancelExternalWorkflowWithOptions records the reason as the caus
     // reason: <reason>".
     try testing.expectStringEndsWith(cause.?, " with reason: " ++ ExternalCancel.reason);
 }
+
+test {
+    _ = @import("event_groups_test.zig");
+}
