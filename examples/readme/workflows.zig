@@ -1017,3 +1017,64 @@ test "workflows: an interceptor keeps a workflow-local count that the workflow r
     try testing.expectEqualStrings("Hello, Ann! after 2 activities", try env.executeWorkflow(GreetAndCount, .{"Ann"}, a, null));
     try testing.expectEqualStrings("Hello, Bo! after 2 activities", try env.executeWorkflow(GreetAndCount, .{"Bo"}, a, null));
 }
+
+// example: workflow-event-groups
+fn greetInGroup(ctx: *workflow.Context, order_id: []const u8, name: []const u8) ![]const u8 {
+    var order_group = try ctx.enterEventGroup(.{ .id = order_id, .label = "Order fulfillment" });
+    defer order_group.exit();
+
+    // Nested scopes compose; child coroutines inherit the scopes active when they start.
+    var sub_groups = try ctx.enterEventGroups(&.{
+        .{ .id = "notify", .label = "Customer notification" },
+    });
+    defer sub_groups.exit();
+
+    // Conditional scopes can default-initialize an inert EventGroupScope.
+    var extra: workflow.EventGroupScope = .{};
+    defer extra.exit();
+    if (name.len > 0) extra = try ctx.enterEventGroup(.{ .id = "vip" });
+
+    var greeting_task = ctx.io().async(greetInChild, .{ ctx, name });
+    return greeting_task.await(ctx.io());
+}
+fn greetInChild(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+    return ctx.executeActivity(Greet, greet_options, .{name}).get();
+}
+pub const GreetInGroup = workflow.Def("greet_in_group", greetInGroup);
+// end-example
+
+test "workflows: event group scopes attach to commands and run end to end" {
+    const env = try temporal.testing.WorkflowEnvironment.start(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(GreetInGroup);
+    try env.registerActivity(Greet);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var run = try env.startWorkflow(GreetInGroup, .{}, .{ "order-42", "Ann" });
+    defer run.deinit();
+    try testing.expectEqualStrings("Hello, Ann!", try env.getResult(GreetInGroup, &run, a, null));
+
+    const history = try env.client.fetchHistory(a, run.id, run.run_id);
+    var saw_scheduled = false;
+    for (history.events.items) |ev| {
+        if (ev.event_type != .EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) continue;
+        saw_scheduled = true;
+        const markers = ev.event_group_markers.items;
+        try testing.expectEqual(@as(usize, 3), markers.len);
+
+        const m0 = markers[0].variant.?.label;
+        try testing.expectEqualStrings("order-42", m0.id);
+        try testing.expectEqualStrings("Order fulfillment", try temporal.converter.fromPayload([]const u8, a, m0.label.?));
+
+        const m1 = markers[1].variant.?.label;
+        try testing.expectEqualStrings("notify", m1.id);
+        try testing.expectEqualStrings("Customer notification", try temporal.converter.fromPayload([]const u8, a, m1.label.?));
+
+        const m2 = markers[2].variant.?.label;
+        try testing.expectEqualStrings("vip", m2.id);
+        try testing.expect(m2.label == null);
+    }
+    try testing.expect(saw_scheduled);
+}
