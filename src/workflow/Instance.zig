@@ -2972,6 +2972,7 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
 /// them to `inst.memo`. `fields` must stay valid for the run (arena memory). Upserting no
 /// fields does nothing.
 pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfMemory}!void {
+    if (fields.len == 0) return;
     return inst.upsertMemoWithOptions(fields, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidOptions => unreachable,
@@ -3033,6 +3034,7 @@ fn fieldOrder(name: []const u8, f: converter.Field) std.math.Order {
 /// Emits one UpsertWorkflowSearchAttributes command with `updates` (in their order) and
 /// applies them to `inst.search_attributes`. Upserting nothing does nothing.
 pub fn upsertSearchAttributes(inst: *Instance, updates: []const sa.Update) sa.EncodeError!void {
+    if (updates.len == 0) return;
     return inst.upsertSearchAttributesWithOptions(updates, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidSearchAttribute => error.InvalidSearchAttribute,
@@ -4077,6 +4079,7 @@ pub fn awaitChild(inst: *Instance, state: *ChildState, phase: ChildState.Phase) 
 /// and `resolveExternal` resolves the child as canceled once it succeeds. A child not started yet goes to the core, which cancels it before it is sent or requests its
 /// cancellation; `resolveChildStart` then sends that request once the child starts.
 pub fn cancelChild(inst: *Instance, state: *ChildState) void {
+    if (state.outcome != null or state.cancel_requested) return;
     inst.cancelChildWithOptions(state, .{}) catch |err| switch (err) {
         error.OutOfMemory => {
             inst.task_failure = "out of memory requesting child workflow cancellation";

@@ -523,6 +523,204 @@ test "event group options: invalid direct event_groups fail without mutating RNG
     try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(failed_q).?);
 }
 
+const ReadOnlyLegacyVsOptions = struct {
+    const BadGroups = [_]workflow.EventGroup{.{ .id = "" }};
+    const kw = sa.key(.keyword, "CustomKeywordField");
+    const ChildWf = workflow.Def("RoChild", struct {
+        fn run(_: *workflow.Context) !void {}
+    }.run);
+    const CheckQuery = workflow.QueryDef("ro_check", fn ([]const u8) []const u8);
+    const CheckUpdate = workflow.UpdateDef("ro_update", fn ([]const u8) []const u8);
+
+    const State = struct {
+        ctx: *workflow.Context,
+        done_child: workflow.ChildWorkflowFuture(void),
+        canceled_child: workflow.ChildWorkflowFuture(void),
+        inflight_child: workflow.ChildWorkflowFuture(void),
+
+        fn perform(s: *State, action: []const u8) anyerror!void {
+            if (std.mem.eql(u8, action, "legacy_memo_empty")) {
+                try s.ctx.upsertMemo(.{});
+            } else if (std.mem.eql(u8, action, "legacy_sa_empty")) {
+                try s.ctx.upsertSearchAttributes(&.{});
+            } else if (std.mem.eql(u8, action, "legacy_cancel_done")) {
+                s.done_child.cancel();
+            } else if (std.mem.eql(u8, action, "legacy_cancel_already")) {
+                s.canceled_child.cancel();
+            } else if (std.mem.eql(u8, action, "legacy_memo_nonempty")) {
+                try s.ctx.upsertMemo(.{ .k = "v" });
+            } else if (std.mem.eql(u8, action, "legacy_sa_nonempty")) {
+                try s.ctx.upsertSearchAttributes(&.{kw.set("v")});
+            } else if (std.mem.eql(u8, action, "legacy_cancel_inflight")) {
+                s.inflight_child.cancel();
+            } else if (std.mem.eql(u8, action, "opts_memo_empty")) {
+                try s.ctx.upsertMemoWithOptions(.{}, .{});
+            } else if (std.mem.eql(u8, action, "opts_memo_bad")) {
+                try s.ctx.upsertMemoWithOptions(.{}, .{ .event_groups = &BadGroups });
+            } else if (std.mem.eql(u8, action, "opts_sa_empty")) {
+                try s.ctx.upsertSearchAttributesWithOptions(&.{}, .{});
+            } else if (std.mem.eql(u8, action, "opts_sa_bad")) {
+                try s.ctx.upsertSearchAttributesWithOptions(&.{}, .{ .event_groups = &BadGroups });
+            } else if (std.mem.eql(u8, action, "opts_cancel_done")) {
+                try s.done_child.cancelWithOptions(.{});
+            } else if (std.mem.eql(u8, action, "opts_cancel_done_bad")) {
+                try s.done_child.cancelWithOptions(.{ .reason = "bad\xff", .event_groups = &BadGroups });
+            } else if (std.mem.eql(u8, action, "opts_cancel_already")) {
+                try s.canceled_child.cancelWithOptions(.{});
+            } else if (std.mem.eql(u8, action, "opts_cancel_already_bad")) {
+                try s.canceled_child.cancelWithOptions(.{ .event_groups = &BadGroups });
+            } else if (std.mem.eql(u8, action, "opts_patch_bad")) {
+                _ = try s.ctx.patchedWithOptions("ro-patch", .{ .event_groups = &BadGroups });
+            } else if (std.mem.eql(u8, action, "opts_dep_patch_bad")) {
+                try s.ctx.deprecatePatchWithOptions("ro-dep-patch", .{ .event_groups = &BadGroups });
+            } else {
+                return error.UnknownAction;
+            }
+        }
+
+        fn query(s: *State, action: []const u8) anyerror![]const u8 {
+            try s.perform(action);
+            return "ok";
+        }
+
+        fn validate(s: *State, action: []const u8) anyerror!void {
+            try s.perform(action);
+        }
+
+        fn handle(_: *State, _: []const u8) []const u8 {
+            return "ok";
+        }
+    };
+
+    fn run(ctx: *workflow.Context) !void {
+        const done_child = ctx.executeChildWorkflow(ChildWf, .{ .id = "ro-done" }, .{});
+        const canceled_child = ctx.executeChildWorkflow(ChildWf, .{ .id = "ro-canceled" }, .{});
+        const inflight_child = ctx.executeChildWorkflow(ChildWf, .{ .id = "ro-inflight" }, .{});
+
+        const st = try ctx.allocator().create(State);
+        st.* = .{
+            .ctx = ctx,
+            .done_child = done_child,
+            .canceled_child = canceled_child,
+            .inflight_child = inflight_child,
+        };
+        try ctx.setQueryHandler(CheckQuery, st, State.query);
+        try ctx.setUpdateHandlerWithValidator(CheckUpdate, st, State.handle, State.validate);
+
+        // Wait until done_child completes, and cancel canceled_child while inflight_child stays active.
+        try done_child.get();
+        canceled_child.cancel();
+        try inflight_child.get();
+    }
+
+    const Wf = workflow.Def("ReadOnlyLegacyVsOptions", run);
+};
+
+test "event group options: read-only legacy empty/finished no-ops succeed while WithOptions and mutating calls fail with ReadOnlyViolation" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const inst = try Instance.create(testing.allocator, ReadOnlyLegacyVsOptions.Wf.registered, .{});
+    defer inst.destroy();
+
+    // Activation 1: starts done_child (seq 1), canceled_child (seq 2), inflight_child (seq 3).
+    const c1 = commandsOf(try inst.activate(&try initActivation(a, "ReadOnlyLegacyVsOptions", .{}), a));
+    try testing.expectEqual(@as(usize, 3), c1.len);
+
+    // Activation 2: complete done_child (seq 1) and mark canceled_child (seq 2) + inflight_child (seq 3) started.
+    // Workflow then calls canceled_child.cancel() and waits on inflight_child.get().
+    var act2: act_pb.WorkflowActivation = .{ .run_id = "run-eg-opt-1", .timestamp = .{ .seconds = 1_700_000_010 } };
+    for ([_]u32{ 1, 2, 3 }) |seq| {
+        try act2.jobs.append(a, .{ .variant = .{ .resolve_child_workflow_execution_start = .{
+            .seq = seq,
+            .status = .{ .succeeded = .{ .run_id = try a.print("ro-run-{d}", .{seq}) } },
+        } } });
+    }
+    try act2.jobs.append(a, .{ .variant = .{ .resolve_child_workflow_execution = .{
+        .seq = 1,
+        .result = .{ .status = .{ .completed = .{} } },
+    } } });
+    const c2 = commandsOf(try inst.activate(&act2, a));
+    try testing.expectEqual(@as(usize, 1), c2.len);
+    try testing.expectEqual(@as(u32, 2), c2[0].variant.?.cancel_child_workflow_execution.child_workflow_seq);
+
+    const allowed_actions = [_][]const u8{
+        "legacy_memo_empty",
+        "legacy_sa_empty",
+        "legacy_cancel_done",
+        "legacy_cancel_already",
+    };
+    const refused_actions = [_][]const u8{
+        "legacy_memo_nonempty",
+        "legacy_sa_nonempty",
+        "legacy_cancel_inflight",
+        "opts_memo_empty",
+        "opts_memo_bad",
+        "opts_sa_empty",
+        "opts_sa_bad",
+        "opts_cancel_done",
+        "opts_cancel_done_bad",
+        "opts_cancel_already",
+        "opts_cancel_already_bad",
+        "opts_patch_bad",
+        "opts_dep_patch_bad",
+    };
+
+    // Verify all allowed legacy no-op calls succeed in both query handlers and update validators.
+    for (allowed_actions, 0..) |action, i| {
+        var q_job: act_pb.QueryWorkflow = .{
+            .query_id = try a.print("q-ok-{d}", .{i}),
+            .query_type = "ro_check",
+        };
+        q_job.arguments = try converter.toPayloads(a, .{action});
+        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
+        try testing.expectEqual(@as(usize, 1), q_cmds.len);
+        try testing.expect(q_cmds[0].variant.?.respond_to_query.variant.? == .succeeded);
+
+        const uid = try a.print("u-ok-{d}", .{i});
+        var u_job: act_pb.DoUpdate = .{
+            .id = uid,
+            .protocol_instance_id = uid,
+            .name = "ro_update",
+            .run_validator = true,
+        };
+        u_job.input = try converter.toPayloads(a, .{action});
+        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
+        // Accepted + completed responses (no rejection).
+        try testing.expectEqual(@as(usize, 2), u_cmds.len);
+        try testing.expect(u_cmds[0].variant.?.update_response.response.? == .accepted);
+        try testing.expect(u_cmds[1].variant.?.update_response.response.? == .completed);
+    }
+
+    // Verify mutating legacy calls and all *WithOptions calls (including empty inputs, finished
+    // children, and invalid options) fail with ReadOnlyViolation in both queries and update validators.
+    for (refused_actions, 0..) |action, i| {
+        var q_job: act_pb.QueryWorkflow = .{
+            .query_id = try a.print("q-fail-{d}", .{i}),
+            .query_type = "ro_check",
+        };
+        q_job.arguments = try converter.toPayloads(a, .{action});
+        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
+        try testing.expectEqual(@as(usize, 1), q_cmds.len);
+        const q_failed = q_cmds[0].variant.?.respond_to_query.variant.?.failed;
+        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(q_failed).?);
+
+        const uid = try a.print("u-fail-{d}", .{i});
+        var u_job: act_pb.DoUpdate = .{
+            .id = uid,
+            .protocol_instance_id = uid,
+            .name = "ro_update",
+            .run_validator = true,
+        };
+        u_job.input = try converter.toPayloads(a, .{action});
+        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
+        try testing.expectEqual(@as(usize, 1), u_cmds.len);
+        const u_rejected = u_cmds[0].variant.?.update_response.response.?.rejected;
+        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(u_rejected).?);
+    }
+}
+
 const SleepAndPatchLenient = struct {
     /// Outbound interceptor that injects an invalid EventGroup alongside a valid one into
     /// PatchInput.event_groups (cannot return an error because VTable.patched returns bool).
