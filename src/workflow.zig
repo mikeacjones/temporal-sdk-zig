@@ -510,6 +510,11 @@ pub const ActivityOptions = struct {
     /// future's `get` return `error.SessionFailed`, and a closed one `error.InvalidOptions`
     /// (logged); the activity isn't scheduled then.
     session: ?*const Session = null,
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// How `Context.createSession` and `recreateSession` open a session. A session is held by a
@@ -632,6 +637,11 @@ pub const LocalActivityOptions = struct {
     /// workflow's history beside the result. The marker holds the argument payloads as the
     /// worker's payload codecs encoded them. Off by default: a marker then holds only the result.
     arguments_in_marker: bool = false,
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// What canceling a child workflow does: `ChildWorkflowFuture.cancel`, or canceling the
@@ -730,6 +740,11 @@ pub const ChildWorkflowOptions = struct {
     /// Temporal Server 1.32.0 or later. An override the server refuses fails the future with
     /// `error.ChildWorkflowInvalidVersioningOverride`. Only read while starting.
     versioning_override: ?deployment.VersioningOverride = null,
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// What canceling a Nexus operation does: `NexusOperationFuture.cancel`, or canceling the
@@ -797,6 +812,11 @@ pub const NexusOperationOptions = struct {
     /// scheduled event. Sent as a JSON string payload, through the worker's payload codecs.
     /// Empty sends none.
     summary: []const u8 = "",
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// Experimental: how the server routes the first workflow task of the run a continue-as-new starts.
@@ -840,6 +860,11 @@ pub const ContinueAsNewOptions = struct {
     /// version, an auto-upgrade run moves only after the new run's first workflow task. A pinned
     /// versioning override on the run is inherited by the new run and wins over this field.
     initial_versioning_behavior: ?InitialVersioningBehavior = null,
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// How `Context.sleep` starts its timer. Only read while starting it; strings are copied.
@@ -848,6 +873,11 @@ pub const SleepOptions = struct {
     /// started event. Sent as a JSON string payload, through the worker's payload codecs.
     /// Empty sends none.
     summary: []const u8 = "",
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Invalid
+    /// entries are logged and skipped. Read during the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// Options of `Context.cancelExternalWorkflowWithOptions`. Only read during the call; strings
@@ -857,6 +887,71 @@ pub const CancelExternalOptions = struct {
     /// the server's prefix naming the requesting run. Empty sends none. Must be valid UTF-8: otherwise `get` returns `error.InvalidOptions`
     /// (logged).
     reason: []const u8 = "",
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
+};
+
+/// Experimental: may change or be removed without notice.
+/// Options of `Context.signalExternalWorkflowWithOptions`,
+/// `Context.signalExternalWorkflowByNameWithOptions`,
+/// `ChildWorkflowFuture.signalWithOptions`, and
+/// `ChildWorkflowFuture.signalByNameWithOptions`. Only read during the call; strings are copied.
+pub const SignalExternalOptions = struct {
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
+};
+
+/// Experimental: may change or be removed without notice.
+/// Options of `ChildWorkflowFuture.cancelWithOptions`. Only read during the call; strings
+/// are copied.
+pub const CancelChildOptions = struct {
+    /// Experimental: may change or be removed without notice.
+    /// Recorded as the cancellation cause. Empty uses the SDK's default reason
+    /// (`"the parent canceled the child workflow"` on `CancelChildWorkflowExecution`, or
+    /// empty on `wait_cancellation_requested`'s external cancel). Must be valid UTF-8.
+    reason: []const u8 = "",
+    /// Experimental: may change or be removed without notice.
+    /// Additional event groups for the child cancellation command. When empty, the
+    /// cancellation inherits the child workflow's start event groups. When non-empty,
+    /// these groups are merged onto the child workflow's start event groups (direct
+    /// entries overriding start entries with the same `id`).
+    event_groups: []const EventGroup = &.{},
+};
+
+/// Experimental: may change or be removed without notice.
+/// Options of `Context.upsertMemoWithOptions`.
+pub const UpsertMemoOptions = struct {
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
+};
+
+/// Experimental: may change or be removed without notice.
+/// Options of `Context.upsertSearchAttributesWithOptions`.
+pub const UpsertSearchAttributesOptions = struct {
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
+};
+
+/// Experimental: may change or be removed without notice.
+/// Options of `Context.patchedWithOptions` and `Context.deprecatePatchWithOptions`.
+pub const PatchedOptions = struct {
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// Experimental: may change or be removed without notice.
@@ -1129,7 +1224,7 @@ pub const Context = struct {
     /// duration longer than protobuf can carry (about 10,000 years), such as `Duration.max`,
     /// starts a timer of the longest one it can.
     pub fn sleep(ctx: *Context, duration: Duration, options: SleepOptions) std.Io.Cancelable!void {
-        return ctx.instance.sleep(duration, options.summary);
+        return ctx.instance.sleep(duration, options);
     }
 
     /// Blocks until `condition(state)` returns true.
@@ -1322,6 +1417,15 @@ pub const Context = struct {
         return ctx.instance.patched(patch_id, false);
     }
 
+    /// Experimental: may change or be removed without notice.
+    /// `patched` with `options`, such as per-command `event_groups` merged onto the calling
+    /// coroutine's active scopes. Validates `options.event_groups` before invoking outbound
+    /// interceptors or deciding the patch; invalid groups return `error.InvalidOptions` (logged)
+    /// without recording or deciding the patch.
+    pub fn patchedWithOptions(ctx: *Context, patch_id: []const u8, options: PatchedOptions) error{InvalidOptions}!bool {
+        return ctx.instance.patchedWithOptions(patch_id, false, options);
+    }
+
     /// Marks the change named `patch_id` as one whose old code path is gone: the run records
     /// the marker as `patched` does, but code without the call also replays it. Call it where
     /// `patched(patch_id)` was, once no run that took the old path is left; remove it once no
@@ -1331,6 +1435,15 @@ pub const Context = struct {
     ///     _ = try ctx.executeActivity(SendReceipt, opts, .{order}).get();
     pub fn deprecatePatch(ctx: *Context, patch_id: []const u8) void {
         _ = ctx.instance.patched(patch_id, true);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// `deprecatePatch` with `options`, such as per-command `event_groups` merged onto the
+    /// calling coroutine's active scopes. Validates `options.event_groups` before invoking
+    /// outbound interceptors or recording the patch; invalid groups return
+    /// `error.InvalidOptions` (logged) without recording the patch.
+    pub fn deprecatePatchWithOptions(ctx: *Context, patch_id: []const u8, options: PatchedOptions) error{InvalidOptions}!void {
+        _ = try ctx.instance.patchedWithOptions(patch_id, true, options);
     }
 
     /// The version of the change named `change_id` this run uses, for changes made a version
@@ -1674,14 +1787,28 @@ pub const Context = struct {
     /// future for its delivery. An empty `run_id` targets the workflow's latest run. The
     /// target runs in this workflow's namespace. `args` are encoded here; the IDs are copied.
     pub fn signalExternalWorkflow(ctx: *Context, comptime Signal: type, workflow_id: []const u8, run_id: []const u8, args: Signal.Args) SignalExternalFuture {
-        return ctx.signalExternalWorkflowByName(Signal.signal_name, workflow_id, run_id, args);
+        return ctx.signalExternalWorkflowWithOptions(Signal, workflow_id, run_id, .{}, args);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// `signalExternalWorkflow` with `options`, such as per-command `event_groups` merged onto
+    /// the calling coroutine's active scopes.
+    pub fn signalExternalWorkflowWithOptions(ctx: *Context, comptime Signal: type, workflow_id: []const u8, run_id: []const u8, options: SignalExternalOptions, args: Signal.Args) SignalExternalFuture {
+        return ctx.signalExternalWorkflowByNameWithOptions(Signal.signal_name, workflow_id, run_id, options, args);
     }
 
     /// Sends the signal called `signal_name`, named at run time, with `args` (a tuple of
     /// argument values) to the workflow `workflow_id`, like `signalExternalWorkflow`. The
     /// name and IDs are copied; `args` are encoded here.
     pub fn signalExternalWorkflowByName(ctx: *Context, signal_name: []const u8, workflow_id: []const u8, run_id: []const u8, args: anytype) SignalExternalFuture {
-        return ctx.instance.signalExternal(.{ .execution = .{ .workflow_id = workflow_id, .run_id = run_id } }, signal_name, args);
+        return ctx.signalExternalWorkflowByNameWithOptions(signal_name, workflow_id, run_id, .{}, args);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// `signalExternalWorkflowByName` with `options`, such as per-command `event_groups` merged
+    /// onto the calling coroutine's active scopes.
+    pub fn signalExternalWorkflowByNameWithOptions(ctx: *Context, signal_name: []const u8, workflow_id: []const u8, run_id: []const u8, options: SignalExternalOptions, args: anytype) SignalExternalFuture {
+        return ctx.instance.signalExternal(.{ .execution = .{ .workflow_id = workflow_id, .run_id = run_id } }, signal_name, options, args);
     }
 
     /// Experimental: starts the workflow `Workflow` (a `Def`) with `args` if no run of
@@ -1772,6 +1899,16 @@ pub const Context = struct {
         return ctx.instance.upsertMemo(try converter.toFields(ctx.allocator(), values));
     }
 
+    /// Experimental: may change or be removed without notice.
+    /// `upsertMemo` with `options`, such as per-command `event_groups` merged onto the calling
+    /// coroutine's active scopes. Invalid `options.event_groups` returns `error.InvalidOptions`
+    /// (logged) without mutating `memo()`, even when `values` has no fields.
+    pub fn upsertMemoWithOptions(ctx: *Context, values: anytype, options: UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
+        if (ctx.instance.wio.refuse("upsertMemo")) return;
+        try ctx.instance.validateEventGroups("upsertMemoWithOptions", options.event_groups);
+        return ctx.instance.upsertMemoWithOptions(try converter.toFields(ctx.allocator(), values), options);
+    }
+
     /// The workflow's search attributes: those it started with, with this run's
     /// `upsertSearchAttributes` calls applied, sorted by name. Read a value with
     /// `get(ctx.allocator(), key)`. The view lives in the run's arena; a later upsert leaves a
@@ -1792,6 +1929,15 @@ pub const Context = struct {
     ///     try ctx.upsertSearchAttributes(&.{ status.set("shipped"), reviewer.unset() });
     pub fn upsertSearchAttributes(ctx: *Context, updates: []const search_attributes.Update) search_attributes.EncodeError!void {
         return ctx.instance.upsertSearchAttributes(updates);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// `upsertSearchAttributes` with `options`, such as per-command `event_groups` merged onto
+    /// the calling coroutine's active scopes. Invalid `options.event_groups` returns
+    /// `error.InvalidOptions` (logged) without mutating `searchAttributes()`, even when
+    /// `updates` is empty.
+    pub fn upsertSearchAttributesWithOptions(ctx: *Context, updates: []const search_attributes.Update, options: UpsertSearchAttributesOptions) (search_attributes.EncodeError || error{InvalidOptions})!void {
+        return ctx.instance.upsertSearchAttributesWithOptions(updates, options);
     }
 
     pub const SetQueryHandlerError = error{
@@ -2494,13 +2640,40 @@ pub fn ChildWorkflowFuture(comptime T: type) type {
             f.ctx.instance.cancelChild(state);
         }
 
+        /// Experimental: may change or be removed without notice.
+        /// `cancel` with `options`: sets the cancellation `reason` and optional `event_groups`.
+        /// When `options.event_groups` is empty, the cancellation inherits the child workflow's
+        /// start event groups; when non-empty, it merges onto the child workflow's start event
+        /// groups rather than the calling coroutine's ambient scopes. Invalid `options.reason`
+        /// or `options.event_groups` returns `error.InvalidOptions` (logged) without mutating
+        /// cancellation state.
+        pub fn cancelWithOptions(f: Self, options: CancelChildOptions) error{ OutOfMemory, InvalidOptions }!void {
+            const state: ?*Instance.ChildState = f.state catch null;
+            return f.ctx.instance.cancelChildWithOptions(state, options);
+        }
+
         /// Sends `Signal` (a `SignalDef`) with `args` to the child and returns a future for its
         /// delivery. Waits for the child to start first (see `started`, whose errors this
         /// returns); the signal then goes to the child's run, and only to a child of this
         /// workflow.
         pub fn signal(f: Self, comptime Signal: type, args: Signal.Args) ChildWorkflowError!SignalExternalFuture {
+            return f.signalWithOptions(Signal, .{}, args);
+        }
+
+        /// Experimental: may change or be removed without notice.
+        /// `signal` with `options`, such as per-command `event_groups` merged onto the calling
+        /// coroutine's active scopes.
+        pub fn signalWithOptions(f: Self, comptime Signal: type, options: SignalExternalOptions, args: Signal.Args) ChildWorkflowError!SignalExternalFuture {
+            return f.signalByNameWithOptions(Signal.signal_name, options, args);
+        }
+
+        /// Experimental: may change or be removed without notice.
+        /// Sends the signal named `signal_name` at run time with `args` (a tuple of argument
+        /// values) and `options` to the child, waiting for the child to start first as
+        /// `signal` does.
+        pub fn signalByNameWithOptions(f: Self, signal_name: []const u8, options: SignalExternalOptions, args: anytype) ChildWorkflowError!SignalExternalFuture {
             _ = try f.started();
-            return f.ctx.instance.signalChildWorkflow(try f.state, Signal.signal_name, args);
+            return f.ctx.instance.signalChildWorkflow(try f.state, signal_name, options, args);
         }
     };
 }
@@ -2736,6 +2909,11 @@ pub const SignalWithStartOptions = struct {
     /// The target's search attributes, built with `search_attributes.Key.set`; unsets are
     /// ignored. A value that can't be indexed is `error.InvalidOptions` (logged).
     search_attributes: []const search_attributes.Update = &.{},
+    /// Experimental: may change or be removed without notice.
+    /// Event groups attached directly to this command, merged with any groups active on the
+    /// calling coroutine (direct entries override active entries with the same `id`). Read during
+    /// the call; strings are copied.
+    event_groups: []const EventGroup = &.{},
 };
 
 /// Experimental: what a signal-with-start did. Memory comes from the run's arena
