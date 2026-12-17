@@ -1034,11 +1034,22 @@ fn greetInGroup(ctx: *workflow.Context, order_id: []const u8, name: []const u8) 
     defer extra.exit();
     if (name.len > 0) extra = try ctx.enterEventGroup(.{ .id = "vip" });
 
+    // Per-command options attach groups directly to one command, overriding active scopes
+    // with the same id in place.
+    try ctx.upsertMemoWithOptions(.{ .customer = name }, .{
+        .event_groups = &.{.{ .id = "audit", .label = "Customer audit" }},
+    });
+    _ = try ctx.patchedWithOptions("greet-in-group-v2", .{
+        .event_groups = &.{.{ .id = "rollout", .label = "V2 rollout" }},
+    });
+
     var greeting_task = ctx.io().async(greetInChild, .{ ctx, name });
     return greeting_task.await(ctx.io());
 }
 fn greetInChild(ctx: *workflow.Context, name: []const u8) ![]const u8 {
-    return ctx.executeActivity(Greet, greet_options, .{name}).get();
+    var opts = greet_options;
+    opts.event_groups = &.{.{ .id = "notify", .label = "Greeting activity" }};
+    return ctx.executeActivity(Greet, opts, .{name}).get();
 }
 pub const GreetInGroup = workflow.Def("greet_in_group", greetInGroup);
 // end-example
@@ -1058,7 +1069,14 @@ test "workflows: event group scopes attach to commands and run end to end" {
 
     const history = try env.client.fetchHistory(a, run.id, run.run_id);
     var saw_scheduled = false;
+    var saw_memo = false;
     for (history.events.items) |ev| {
+        if (ev.event_type == .EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED) {
+            saw_memo = true;
+            const markers = ev.event_group_markers.items;
+            try testing.expectEqual(@as(usize, 4), markers.len);
+            try testing.expectEqualStrings("audit", markers[3].variant.?.label.id);
+        }
         if (ev.event_type != .EVENT_TYPE_ACTIVITY_TASK_SCHEDULED) continue;
         saw_scheduled = true;
         const markers = ev.event_group_markers.items;
@@ -1070,11 +1088,12 @@ test "workflows: event group scopes attach to commands and run end to end" {
 
         const m1 = markers[1].variant.?.label;
         try testing.expectEqualStrings("notify", m1.id);
-        try testing.expectEqualStrings("Customer notification", try temporal.converter.fromPayload([]const u8, a, m1.label.?));
+        try testing.expectEqualStrings("Greeting activity", try temporal.converter.fromPayload([]const u8, a, m1.label.?));
 
         const m2 = markers[2].variant.?.label;
         try testing.expectEqualStrings("vip", m2.id);
         try testing.expect(m2.label == null);
     }
     try testing.expect(saw_scheduled);
+    try testing.expect(saw_memo);
 }
