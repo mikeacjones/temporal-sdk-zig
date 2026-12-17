@@ -269,6 +269,9 @@ pub const SignalExternalInput = struct {
     child: bool,
     args: EncodedValues,
     header: *HeaderWriter,
+    /// Experimental: may change or be removed without notice.
+    /// `workflow.SignalExternalOptions.event_groups`; an interceptor may read or replace it.
+    event_groups: []const workflow.EventGroup = &.{},
 };
 
 /// Experimental: a signal-with-start the workflow sends, from `ctx.signalWithStartWorkflow` or
@@ -292,6 +295,9 @@ pub const CancelExternalInput = struct {
     run_id: []const u8,
     /// `CancelExternalOptions.reason`; an interceptor may change it.
     reason: []const u8 = "",
+    /// Experimental: may change or be removed without notice.
+    /// `workflow.CancelExternalOptions.event_groups`; an interceptor may read or replace it.
+    event_groups: []const workflow.EventGroup = &.{},
 };
 
 /// The next run the workflow continues as, from `continueAsNew` or `continueAsNewByName`; as
@@ -334,6 +340,9 @@ pub const PatchInput = struct {
     patch_id: []const u8,
     /// True for `ctx.deprecatePatch`, false for `ctx.patched`.
     deprecated: bool,
+    /// Experimental: may change or be removed without notice.
+    /// `workflow.PatchedOptions.event_groups`; an interceptor may read or replace it.
+    event_groups: []const workflow.EventGroup = &.{},
 };
 
 /// Wraps what a workflow run sends. See the namespace documentation.

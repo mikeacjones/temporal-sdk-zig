@@ -129,6 +129,8 @@ activities: std.AutoHashMapUnmanaged(u32, *ActivityState) = .empty,
 timers: std.AutoHashMapUnmanaged(u32, *WorkflowIo.Timer) = .empty,
 /// The summary of the timer `sleep` is about to start; `hostStartTimer` sends it.
 timer_summary: []const u8 = "",
+/// The direct event groups of the timer `sleep` is about to start; `hostStartTimer` merges them.
+timer_event_groups: []const workflow.EventGroup = &.{},
 /// Child workflows that have not closed, by seq.
 children: std.AutoHashMapUnmanaged(u32, *ChildState) = .empty,
 /// The activities and children whose payloads the worker's codecs code with the call's own
@@ -708,6 +710,12 @@ pub const ChildState = struct {
     /// The event-group markers active when StartChildWorkflowExecution was emitted, re-attached
     /// to RequestCancelExternalWorkflowExecution under `wait_cancellation_requested`.
     start_event_groups: []const sdk_pb.EventGroupMarker = &.{},
+    /// Cancellation reason from `ChildWorkflowFuture.cancelWithOptions`, or empty for the
+    /// default. Arena memory.
+    cancel_reason: []const u8 = "",
+    /// Merged `start_event_groups` + `CancelChildOptions.event_groups` when `cancelWithOptions`
+    /// received non-empty direct groups; null when inheriting `start_event_groups`.
+    cancel_event_groups: ?[]const sdk_pb.EventGroupMarker = null,
 
     pub const Outcome = ActivityState.Outcome;
 
@@ -1515,8 +1523,67 @@ fn eventGroupMarkerList(a: Allocator, markers: []const sdk_pb.EventGroupMarker) 
     return list;
 }
 
-fn ambientEventGroupMarkers(inst: *Instance) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
-    return eventGroupMarkerList(inst.arena(), inst.currentEventGroupMarkers());
+fn checkEventGroup(inst: *const Instance, comptime op: []const u8, comptime suffix: []const u8, g: workflow.EventGroup, index: usize) bool {
+    if (g.id.len == 0) {
+        inst.logger.warn(op ++ ": EventGroup.id is empty" ++ suffix, .{ .index = index });
+        return false;
+    }
+    if (!std.unicode.utf8ValidateSlice(g.id)) {
+        inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8" ++ suffix, .{ .index = index });
+        return false;
+    }
+    if (!std.unicode.utf8ValidateSlice(g.label)) {
+        inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8" ++ suffix, .{ .index = index, .EventGroupID = g.id });
+        return false;
+    }
+    return true;
+}
+
+fn validateEventGroups(inst: *const Instance, comptime op: []const u8, groups: []const workflow.EventGroup) error{InvalidOptions}!void {
+    for (groups, 0..) |g, i| {
+        if (!inst.checkEventGroup(op, "", g, i)) return error.InvalidOptions;
+    }
+}
+
+fn upsertLabelEventGroupMarker(a: Allocator, list: *std.ArrayList(sdk_pb.EventGroupMarker), g: workflow.EventGroup) error{OutOfMemory}!void {
+    const id_copy = try a.dupe(u8, g.id);
+    const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
+    upsertEventGroupMarker(list, .{ .variant = .{ .label = .{
+        .id = id_copy,
+        .label = label_payload,
+    } } });
+}
+
+fn mergeEventGroupMarkers(inst: *Instance, base: []const sdk_pb.EventGroupMarker, direct: []const workflow.EventGroup) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
+    const a = inst.arena();
+    if (direct.len == 0) return eventGroupMarkerList(a, base);
+    var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + direct.len);
+    list.appendSliceAssumeCapacity(base);
+    for (direct) |g| try upsertLabelEventGroupMarker(a, &list, g);
+    return list;
+}
+
+fn mergeEventGroupMarkersSlice(inst: *Instance, base: []const sdk_pb.EventGroupMarker, direct: []const workflow.EventGroup) error{OutOfMemory}![]const sdk_pb.EventGroupMarker {
+    if (direct.len == 0) return base;
+    return (try inst.mergeEventGroupMarkers(base, direct)).items;
+}
+
+fn warnInvalidEventGroups(inst: *const Instance, comptime op: []const u8, direct: []const workflow.EventGroup) void {
+    for (direct, 0..) |g, i| {
+        _ = inst.checkEventGroup(op, "; skipping invalid event group", g, i);
+    }
+}
+
+fn mergeEventGroupMarkersLenient(inst: *Instance, comptime op: []const u8, base: []const sdk_pb.EventGroupMarker, direct: []const workflow.EventGroup) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
+    const a = inst.arena();
+    if (direct.len == 0) return eventGroupMarkerList(a, base);
+    var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + direct.len);
+    list.appendSliceAssumeCapacity(base);
+    for (direct, 0..) |g, i| {
+        if (!inst.checkEventGroup(op, "; skipping invalid event group", g, i)) continue;
+        try upsertLabelEventGroupMarker(a, &list, g);
+    }
+    return list;
 }
 
 fn upsertEventGroupMarker(list: *std.ArrayList(sdk_pb.EventGroupMarker), marker: sdk_pb.EventGroupMarker) void {
@@ -1572,31 +1639,11 @@ pub fn enterEventGroups(inst: *Instance, comptime op: []const u8, groups: []cons
     };
     if (groups.len == 0) return .{};
 
-    for (groups, 0..) |g, i| {
-        if (g.id.len == 0) {
-            inst.logger.warn(op ++ ": EventGroup.id is empty", .{ .index = i });
-            return error.InvalidOptions;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.id)) {
-            inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8", .{ .index = i });
-            return error.InvalidOptions;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.label)) {
-            inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8", .{ .index = i, .EventGroupID = g.id });
-            return error.InvalidOptions;
-        }
-    }
+    try inst.validateEventGroups(op, groups);
 
     const a = inst.arena();
     var added: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, groups.len);
-    for (groups) |g| {
-        const id_copy = try a.dupe(u8, g.id);
-        const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
-        upsertEventGroupMarker(&added, .{ .variant = .{ .label = .{
-            .id = id_copy,
-            .label = label_payload,
-        } } });
-    }
+    for (groups) |g| try upsertLabelEventGroupMarker(a, &added, g);
 
     const scope_id = inst.next_event_group_scope_id;
     const node = try newEventGroupNode(a, inst.currentEventGroupNode(), scope_id, added.items);
@@ -2873,6 +2920,7 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
         inst.logger.warn("continueAsNew: ContinueAsNewOptions.task_queue is not valid UTF-8", fields);
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("continueAsNew", options.event_groups);
     const a = inst.arena();
     var cmd: cmd_pb.ContinueAsNewWorkflowExecution = .{
         // Copied: a name given at run time (or by an interceptor) may not outlive the call.
@@ -2904,17 +2952,36 @@ fn recordContinueAsNew(inst: *Instance, workflow_type: []const u8, options: work
     else
         try inst.search_attributes.toProto(a);
     inst.continue_as_new_codec_fields = try inst.copyCodecFields(codec_fields);
-    inst.continue_as_new_event_groups = inst.currentEventGroupMarkers();
+    inst.continue_as_new_event_groups = try inst.mergeEventGroupMarkersSlice(inst.currentEventGroupMarkers(), options.event_groups);
     inst.continue_as_new = cmd;
 }
 
 // ---------------------------------------------------------------- memo
 
-/// Emits one ModifyWorkflowProperties command upserting `fields` (in their order) and applies
-/// them to `inst.memo`. `fields` must stay valid for the run (arena memory). Upserting no
+/// Emits one ModifyWorkflowProperties command upserting `values` (encoded like
+/// `converter.toFields`, in declaration order) and applies them to `inst.memo`. Upserting no
 /// fields does nothing.
-pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfMemory}!void {
-    if (fields.len == 0 or inst.wio.refuse("upsertMemo")) return;
+pub fn upsertMemo(inst: *Instance, values: anytype) error{OutOfMemory}!void {
+    const info = @typeInfo(@TypeOf(values));
+    if (info == .@"struct" and info.@"struct".field_names.len == 0) return;
+    return inst.upsertMemoWithOptions(values, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidOptions => unreachable,
+    };
+}
+
+/// Like `upsertMemo`, with `options.event_groups` validated before encoding `values`,
+/// returning on empty `values`, or mutating `inst.memo`, and merged onto active coroutine
+/// event groups.
+pub fn upsertMemoWithOptions(inst: *Instance, values: anytype, options: workflow.UpsertMemoOptions) error{ OutOfMemory, InvalidOptions }!void {
+    if (inst.wio.refuse("upsertMemo")) return;
+    try inst.validateEventGroups("upsertMemoWithOptions", options.event_groups);
+    const fields = try converter.toFields(inst.arena(), values);
+    if (fields.len == 0) return;
+    try inst.applyMemoUpsert(fields, options.event_groups);
+}
+
+fn applyMemoUpsert(inst: *Instance, fields: []const converter.Field, direct_event_groups: []const workflow.EventGroup) error{OutOfMemory}!void {
     const a = inst.arena();
     var upserted: common.Memo = .{};
     try upserted.fields.ensureTotalCapacity(a, fields.len);
@@ -2933,8 +3000,9 @@ pub fn upsertMemo(inst: *Instance, fields: []const converter.Field) error{OutOfM
             merged.insertAssumeCapacity(i, f);
         }
     }
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), direct_event_groups);
     try inst.emit(.{
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .modify_workflow_properties = .{ .upserted_memo = upserted } },
     });
     inst.memo = merged.items;
@@ -2963,12 +3031,27 @@ fn fieldOrder(name: []const u8, f: converter.Field) std.math.Order {
 /// Emits one UpsertWorkflowSearchAttributes command with `updates` (in their order) and
 /// applies them to `inst.search_attributes`. Upserting nothing does nothing.
 pub fn upsertSearchAttributes(inst: *Instance, updates: []const sa.Update) sa.EncodeError!void {
-    if (updates.len == 0 or inst.wio.refuse("upsertSearchAttributes")) return;
+    if (updates.len == 0) return;
+    return inst.upsertSearchAttributesWithOptions(updates, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidSearchAttribute => error.InvalidSearchAttribute,
+        error.InvalidOptions => unreachable,
+    };
+}
+
+/// Like `upsertSearchAttributes`, with `options.event_groups` validated before returning on
+/// empty `updates` or mutating `inst.search_attributes`, and merged onto active coroutine
+/// event groups.
+pub fn upsertSearchAttributesWithOptions(inst: *Instance, updates: []const sa.Update, options: workflow.UpsertSearchAttributesOptions) (sa.EncodeError || error{InvalidOptions})!void {
+    if (inst.wio.refuse("upsertSearchAttributes")) return;
+    try inst.validateEventGroups("upsertSearchAttributesWithOptions", options.event_groups);
+    if (updates.len == 0) return;
     const a = inst.arena();
     const encoded = try sa.toProto(a, updates, .upsert);
     const view = try inst.search_attributes.withEntries(a, encoded.indexed_fields.items);
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), options.event_groups);
     try inst.emit(.{
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .upsert_workflow_search_attributes = .{ .search_attributes = encoded } },
     });
     inst.search_attributes = view;
@@ -2981,23 +3064,34 @@ pub fn upsertSearchAttributes(inst: *Instance, updates: []const sa.Update) sa.En
 /// The first call decides for the run; when it says yes, it emits a SetPatchMarker command
 /// (which the core sends at most once per patch). `deprecated` marks the marker as one that
 /// code without the patch may replay. Out of memory fails the workflow task, which retries.
-pub fn patch(inst: *Instance, patch_id: []const u8, deprecated: bool) bool {
-    if (inst.patches.get(patch_id)) |used| return used;
+pub fn patch(inst: *Instance, patch_id: []const u8, deprecated: bool, direct_event_groups: []const workflow.EventGroup) bool {
+    if (inst.patches.get(patch_id)) |used| {
+        if (direct_event_groups.len > 0 and inst.wio.currentReadOnly() == null) {
+            inst.warnInvalidEventGroups("patched", direct_event_groups);
+        }
+        return used;
+    }
     const used = !inst.replaying or inst.notified_patches.contains(patch_id);
     // Read-only code gets the answer without deciding it for the run.
     if (inst.wio.refuse("patched")) return used;
-    inst.recordPatch(patch_id, used, deprecated) catch {
+    inst.recordPatch(patch_id, used, deprecated, direct_event_groups) catch {
         inst.task_failure = "out of memory recording a patch";
     };
     return used;
 }
 
-fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bool) error{OutOfMemory}!void {
+fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bool, direct_event_groups: []const workflow.EventGroup) error{OutOfMemory}!void {
     const a = inst.arena();
     const id = try a.dupe(u8, patch_id);
+    const markers = if (used)
+        try inst.mergeEventGroupMarkersLenient("patched", inst.currentEventGroupMarkers(), direct_event_groups)
+    else blk: {
+        inst.warnInvalidEventGroups("patched", direct_event_groups);
+        break :blk std.ArrayList(sdk_pb.EventGroupMarker).empty;
+    };
     try inst.patches.put(a, id, used);
     if (used) try inst.emit(.{
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .set_patch_marker = .{ .patch_id = id, .deprecated = deprecated } },
     });
 }
@@ -3039,7 +3133,7 @@ pub fn getVersion(inst: *Instance, change_id: []const u8, min_supported: i32, ma
     }
     // Read-only code only reads the version: there is no marker to record.
     if (version == workflow.default_version or inst.readOnly() != null) return version;
-    _ = inst.patch(versionPatchId(a, change_id, version) catch return inst.versionOutOfMemory(version), false);
+    _ = inst.patch(versionPatchId(a, change_id, version) catch return inst.versionOutOfMemory(version), false, &.{});
     return version;
 }
 
@@ -3158,8 +3252,23 @@ pub fn currentMetrics(inst: *Instance) metrics_mod.Handler {
 /// `ctx.patched` (`deprecated` false) and `ctx.deprecatePatch` (true): `patch`, through the
 /// outbound interceptors.
 pub fn patched(inst: *Instance, patch_id: []const u8, deprecated: bool) bool {
-    if (inst.outbound.len == 0) return inst.patch(patch_id, deprecated);
+    if (inst.outbound.len == 0) return inst.patch(patch_id, deprecated, &.{});
     return inst.outboundNext().patched(.{ .patch_id = patch_id, .deprecated = deprecated });
+}
+
+/// `ctx.patchedWithOptions` (`deprecated` false) and `ctx.deprecatePatchWithOptions` (true):
+/// refuses read-only code and validates `options.event_groups` before invoking outbound
+/// interceptors or recording the patch.
+pub fn patchedWithOptions(inst: *Instance, patch_id: []const u8, deprecated: bool, options: workflow.PatchedOptions) error{InvalidOptions}!bool {
+    if (inst.wio.refuse(if (deprecated) "deprecatePatch" else "patched")) {
+        return inst.patches.get(patch_id) orelse (!inst.replaying or inst.notified_patches.contains(patch_id));
+    }
+    if (deprecated)
+        try inst.validateEventGroups("deprecatePatchWithOptions", options.event_groups)
+    else
+        try inst.validateEventGroups("patchedWithOptions", options.event_groups);
+    if (inst.outbound.len == 0) return inst.patch(patch_id, deprecated, options.event_groups);
+    return inst.outboundNext().patched(.{ .patch_id = patch_id, .deprecated = deprecated, .event_groups = options.event_groups });
 }
 
 /// Encodes `args` and schedules an activity through the outbound interceptors.
@@ -3254,7 +3363,7 @@ pub fn mutableSideEffectRecord(inst: *Instance, id: []const u8, call: u32, value
     {
         const patch_id = try inst.mutableSideEffectPatchId(id, call);
         defer inst.arena().free(patch_id);
-        try inst.recordPatch(patch_id, true, false);
+        try inst.recordPatch(patch_id, true, false, &.{});
     }
     const state = inst.sideEffect(value).state catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -3298,17 +3407,17 @@ pub fn executeChildWorkflow(inst: *Instance, workflow_type: []const u8, options:
 }
 
 /// Encodes `args` and sends a signal through the outbound interceptors.
-pub fn signalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, args: anytype) workflow.SignalExternalFuture {
-    return inst.signalWithContext(target, null, signal_name, args);
+pub fn signalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, options: workflow.SignalExternalOptions, args: anytype) workflow.SignalExternalFuture {
+    return inst.signalWithContext(target, null, signal_name, options, args);
 }
 
 /// `signalExternal` to the child `state`, encoding `args` with the child's converter context.
-pub fn signalChildWorkflow(inst: *Instance, state: *const ChildState, signal_name: []const u8, args: anytype) workflow.SignalExternalFuture {
-    return inst.signalWithContext(.{ .child = state.workflow_id }, &state.context, signal_name, args);
+pub fn signalChildWorkflow(inst: *Instance, state: *const ChildState, signal_name: []const u8, options: workflow.SignalExternalOptions, args: anytype) workflow.SignalExternalFuture {
+    return inst.signalWithContext(.{ .child = state.workflow_id }, &state.context, signal_name, options, args);
 }
 
 /// `context` null encodes `args` with the run's context naming the target workflow ID.
-fn signalWithContext(inst: *Instance, target: SignalTarget, context: ?*const converter.Context, signal_name: []const u8, args: anytype) workflow.SignalExternalFuture {
+fn signalWithContext(inst: *Instance, target: SignalTarget, context: ?*const converter.Context, signal_name: []const u8, options: workflow.SignalExternalOptions, args: anytype) workflow.SignalExternalFuture {
     if (inst.wio.refuse("signalExternalWorkflow")) return .{ .ctx = &inst.ctx, .state = error.InvalidOptions };
     const workflow_id, const run_id, const child = switch (target) {
         .execution => |e| .{ e.workflow_id, e.run_id, false },
@@ -3325,6 +3434,7 @@ fn signalWithContext(inst: *Instance, target: SignalTarget, context: ?*const con
         .child = child,
         .args = out.args,
         .header = out.header,
+        .event_groups = options.event_groups,
     });
 }
 
@@ -3397,7 +3507,12 @@ fn nexusHeadersWithPropagated(inst: *Instance, headers: []const client.NexusHead
 /// Requests another workflow's cancellation through the outbound interceptors.
 pub fn cancelExternalWorkflow(inst: *Instance, workflow_id: []const u8, run_id: []const u8, options: workflow.CancelExternalOptions) workflow.CancelExternalFuture {
     if (inst.wio.refuse("cancelExternalWorkflow")) return .{ .ctx = &inst.ctx, .state = error.InvalidOptions };
-    return inst.outboundNext().cancelExternalWorkflow(.{ .workflow_id = workflow_id, .run_id = run_id, .reason = options.reason });
+    return inst.outboundNext().cancelExternalWorkflow(.{
+        .workflow_id = workflow_id,
+        .run_id = run_id,
+        .reason = options.reason,
+        .event_groups = options.event_groups,
+    });
 }
 
 /// The state of an activity an interceptor refused: already failed with `f` (wrapped as
@@ -3494,7 +3609,9 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
         inst.logger.warn("activity options need start_to_close_timeout or schedule_to_close_timeout", .{ .ActivityType = activity_type });
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("executeActivity", options.event_groups);
     const a = inst.arena();
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), options.event_groups);
     const state = try inst.newActivity(activity_type, options.cancellation_type);
     const seq = state.seq;
 
@@ -3527,7 +3644,7 @@ fn scheduleActivity(inst: *Instance, activity_type: []const u8, options: workflo
     try inst.reserveCodecFields(names);
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .schedule_activity = cmd },
     });
     inst.markEmitted(.schedule_activity, seq, names);
@@ -3545,7 +3662,9 @@ fn scheduleLocalActivity(inst: *Instance, activity_type: []const u8, options: wo
         inst.logger.warn("local activity options need start_to_close_timeout or schedule_to_close_timeout", .{ .ActivityType = activity_type });
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("executeLocalActivity", options.event_groups);
     const a = inst.arena();
+    const event_group_markers = try inst.mergeEventGroupMarkersSlice(inst.currentEventGroupMarkers(), options.event_groups);
     const state = try inst.newActivity(activity_type, options.cancellation_type);
     const activity_id = if (options.activity_id.len > 0) try a.dupe(u8, options.activity_id) else try a.print("{d}", .{state.seq});
     state.context = inst.converter_context;
@@ -3569,7 +3688,7 @@ fn scheduleLocalActivity(inst: *Instance, activity_type: []const u8, options: wo
         .id_from_seq = options.activity_id.len == 0,
         .user_metadata = try summaryMetadata(a, options.summary),
         .codec_fields = try inst.copyCodecFields(codec_fields),
-        .event_group_markers = inst.currentEventGroupMarkers(),
+        .event_group_markers = event_group_markers,
     };
     if (options.retry_policy) |rp| local.cmd.retry_policy = try protoRetryPolicy(a, rp);
     state.local = local;
@@ -3833,14 +3952,16 @@ fn startChildWorkflow(inst: *Instance, workflow_type: []const u8, options: workf
             return error.InvalidOptions;
         }
     }
+    try inst.validateEventGroups("executeChildWorkflow", options.event_groups);
     const a = inst.arena();
+    const start_event_groups = try inst.mergeEventGroupMarkersSlice(inst.currentEventGroupMarkers(), options.event_groups);
     const state = try a.create(ChildState);
     state.* = .{
         .seq = inst.next_child_seq,
         .workflow_id = if (options.id.len > 0) try a.dupe(u8, options.id) else try client.uuid(a, inst.wio.io()),
         .workflow_type = try a.dupe(u8, workflow_type),
         .cancellation_type = options.cancellation_type,
-        .start_event_groups = inst.currentEventGroupMarkers(),
+        .start_event_groups = start_event_groups,
     };
     state.context = inst.converter_context;
     state.context.workflow_id = state.workflow_id;
@@ -3963,15 +4084,51 @@ pub fn awaitChild(inst: *Instance, state: *ChildState, phase: ChildState.Phase) 
 /// cancellation; `resolveChildStart` then sends that request once the child starts.
 pub fn cancelChild(inst: *Instance, state: *ChildState) void {
     if (state.outcome != null or state.cancel_requested) return;
-    if (inst.wio.refuse("ChildWorkflowFuture.cancel")) return;
-    state.cancel_requested = true;
-    if (state.cancellation_type == .wait_cancellation_requested and state.run_id != null) return inst.requestChildCancel(state);
-    inst.emit(.{ .variant = .{ .cancel_child_workflow_execution = .{
-        .child_workflow_seq = state.seq,
-        .reason = "the parent canceled the child workflow",
-    } } }) catch {
-        inst.task_failure = "out of memory requesting child workflow cancellation";
+    inst.cancelChildWithOptions(state, .{}) catch |err| switch (err) {
+        error.OutOfMemory => {
+            inst.task_failure = "out of memory requesting child workflow cancellation";
+        },
+        error.InvalidOptions => unreachable,
     };
+}
+
+/// Like `cancelChild`, with a custom `reason` and optional `event_groups` merged onto the
+/// child's `start_event_groups` (not the canceling coroutine's ambient scopes). Validates
+/// `options` up front before checking or mutating `maybe_state`.
+pub fn cancelChildWithOptions(inst: *Instance, maybe_state: ?*ChildState, options: workflow.CancelChildOptions) error{ OutOfMemory, InvalidOptions }!void {
+    if (inst.wio.refuse("ChildWorkflowFuture.cancel")) return;
+    if (!std.unicode.utf8ValidateSlice(options.reason)) {
+        inst.logger.warn("ChildWorkflowFuture.cancelWithOptions: CancelChildOptions.reason is not valid UTF-8", .{});
+        return error.InvalidOptions;
+    }
+    try inst.validateEventGroups("ChildWorkflowFuture.cancelWithOptions", options.event_groups);
+    const state = maybe_state orelse return;
+    if (state.outcome != null or state.cancel_requested) return;
+    const a = inst.arena();
+    const cancel_reason = if (options.reason.len > 0) try a.dupe(u8, options.reason) else "";
+    const cancel_event_groups: ?[]const sdk_pb.EventGroupMarker = if (options.event_groups.len > 0)
+        (try inst.mergeEventGroupMarkers(state.start_event_groups, options.event_groups)).items
+    else
+        null;
+    if (state.cancellation_type == .wait_cancellation_requested and state.run_id != null) {
+        const ext = inst.requestCancelExternal(state.workflow_id, "", cancel_reason, cancel_event_groups orelse state.start_event_groups, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidOptions => unreachable,
+        };
+        ext.child = state;
+        state.cancel_request = ext;
+    } else {
+        try inst.emit(.{
+            .event_group_markers = if (cancel_event_groups) |m| try eventGroupMarkerList(a, m) else .empty,
+            .variant = .{ .cancel_child_workflow_execution = .{
+                .child_workflow_seq = state.seq,
+                .reason = if (cancel_reason.len > 0) cancel_reason else "the parent canceled the child workflow",
+            } },
+        });
+    }
+    state.cancel_reason = cancel_reason;
+    state.cancel_event_groups = cancel_event_groups;
+    state.cancel_requested = true;
 }
 
 /// Sends RequestCancelExternalWorkflowExecution for a started child canceled under
@@ -3982,7 +4139,8 @@ pub fn cancelChild(inst: *Instance, state: *ChildState) void {
 /// that took the ID after the child closed; the core's lang command cannot set
 /// child_workflow_only, so this request can (see `workflow.ChildWorkflowCancellationType`).
 fn requestChildCancel(inst: *Instance, state: *ChildState) void {
-    const ext = inst.requestCancelExternal(state.workflow_id, "", "", state.start_event_groups) catch {
+    const markers = state.cancel_event_groups orelse state.start_event_groups;
+    const ext = inst.requestCancelExternal(state.workflow_id, "", state.cancel_reason, markers, &.{}) catch {
         inst.task_failure = "out of memory requesting child workflow cancellation";
         return;
     };
@@ -4106,7 +4264,12 @@ pub fn scheduleNexusOperation(inst: *Instance, service: []const u8, operation: [
             return error.InvalidOptions;
         };
     }
+    if (inst.nexus_by_name)
+        try inst.validateEventGroups("executeNexusOperationByName", options.event_groups)
+    else
+        try inst.validateEventGroups("executeNexusOperation", options.event_groups);
     const a = inst.arena();
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), options.event_groups);
     const state = try a.create(NexusOperationState);
     state.* = .{
         .seq = inst.next_nexus_seq,
@@ -4139,7 +4302,7 @@ pub fn scheduleNexusOperation(inst: *Instance, service: []const u8, operation: [
     inst.next_nexus_seq += 1;
     try inst.emit(.{
         .user_metadata = try summaryMetadata(a, options.summary),
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .schedule_nexus_operation = cmd },
     });
     return state;
@@ -4325,6 +4488,7 @@ fn sendSignalWithStart(
         inst.logger.warn("signalWithStartWorkflow: SignalWithStartOptions.retry_policy is one the server refuses", .{ .WorkflowID = options.id, .WorkflowType = workflow_type, .Problem = problem });
         return error.InvalidOptions;
     };
+    try inst.validateEventGroups("signalWithStartWorkflow", options.event_groups);
     const a = inst.arena();
     var request: system.SignalWithStartRequest = .{
         .namespace = inst.namespace,
@@ -4370,7 +4534,12 @@ fn sendSignalWithStart(
     const payload = try system.envelope(a, request);
     const names = try inst.copyCodecFields(codec_fields);
     try inst.reserveCodecFields(names);
-    const state = try inst.scheduleNexusOperation(system.workflow_service, system.signal_with_start_operation, .{ .endpoint = system.endpoint }, payload);
+    const state = try inst.scheduleNexusOperation(
+        system.workflow_service,
+        system.signal_with_start_operation,
+        .{ .endpoint = system.endpoint, .event_groups = options.event_groups },
+        payload,
+    );
     inst.markEmitted(.schedule_nexus_operation, state.seq, names);
     return state;
 }
@@ -4407,7 +4576,7 @@ pub const SignalTarget = union(enum) {
 /// memory) to `target`. The name and IDs are copied into the arena. `converted_with` is the
 /// context the arguments were converted with, borrowed for the call: the command's codec
 /// context keeps its workflow type when it names the same target.
-fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8, converted_with: *const converter.Context) ScheduleError!*ExternalState {
+fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []const u8, args: []const converter.Payload, header: converter.Header, codec_fields: []const []const u8, converted_with: *const converter.Context, direct_event_groups: []const workflow.EventGroup) ScheduleError!*ExternalState {
     const workflow_id = switch (target) {
         .execution => |e| e.workflow_id,
         .child => |id| id,
@@ -4416,7 +4585,9 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
         inst.logger.warn("signalExternalWorkflow: the target workflow ID is empty", .{ .SignalName = signal_name });
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("signalExternalWorkflow", direct_event_groups);
     const a = inst.arena();
+    const markers = try inst.mergeEventGroupMarkers(inst.currentEventGroupMarkers(), direct_event_groups);
     const names = try inst.copyCodecFields(codec_fields);
     try inst.reserveCodecFields(names);
     const state = try inst.newExternal(.signal, workflow_id);
@@ -4432,7 +4603,7 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
     else
         "";
     try inst.emit(.{
-        .event_group_markers = try inst.ambientEventGroupMarkers(),
+        .event_group_markers = markers,
         .variant = .{ .signal_external_workflow_execution = .{
             .seq = state.seq,
             .signal_name = try a.dupe(u8, signal_name),
@@ -4454,7 +4625,7 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
 
 /// Emits RequestCancelExternalWorkflowExecution for the workflow `workflow_id` (`run_id` empty
 /// for its latest run), with `reason` (empty for none). The strings are copied into the arena.
-fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, event_groups: []const sdk_pb.EventGroupMarker) ScheduleError!*ExternalState {
+fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, base_event_groups: []const sdk_pb.EventGroupMarker, direct_event_groups: []const workflow.EventGroup) ScheduleError!*ExternalState {
     if (workflow_id.len == 0) {
         inst.logger.warn("cancelExternalWorkflow: the target workflow ID is empty", .{});
         return error.InvalidOptions;
@@ -4465,10 +4636,12 @@ fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []con
         inst.logger.warn("cancelExternalWorkflow: CancelExternalOptions.reason is not valid UTF-8", .{ .WorkflowID = workflow_id });
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("cancelExternalWorkflow", direct_event_groups);
     const a = inst.arena();
+    const markers = try inst.mergeEventGroupMarkers(base_event_groups, direct_event_groups);
     const state = try inst.newExternal(.cancel, workflow_id);
     try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, event_groups),
+        .event_group_markers = markers,
         .variant = .{ .request_cancel_external_workflow_execution = .{
             .seq = state.seq,
             .workflow_execution = .{
@@ -4792,12 +4965,12 @@ fn rootSignalWithStartWorkflow(ptr: *anyopaque, input: interceptor.SignalWithSta
 fn rootSignalExternalWorkflow(ptr: *anyopaque, input: interceptor.SignalExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.SignalExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
     const target: SignalTarget = if (input.child) .{ .child = input.workflow_id } else .{ .execution = .{ .workflow_id = input.workflow_id, .run_id = input.run_id } };
-    return .{ .ctx = &inst.ctx, .state = inst.sendSignalExternal(target, input.signal_name, input.args.payloads, input.header.header(), input.header.codec_fields.items, input.args.context) };
+    return .{ .ctx = &inst.ctx, .state = inst.sendSignalExternal(target, input.signal_name, input.args.payloads, input.header.header(), input.header.codec_fields.items, input.args.context, input.event_groups) };
 }
 
 fn rootCancelExternalWorkflow(ptr: *anyopaque, input: interceptor.CancelExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.CancelExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason, inst.currentEventGroupMarkers()) };
+    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason, inst.currentEventGroupMarkers(), input.event_groups) };
 }
 
 fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
@@ -4817,7 +4990,7 @@ fn rootMetrics(ptr: *anyopaque, _: interceptor.MetricsInput, _: interceptor.Work
 
 fn rootPatched(ptr: *anyopaque, input: interceptor.PatchInput, _: interceptor.WorkflowOutbound.Next) bool {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    return inst.patch(input.patch_id, input.deprecated);
+    return inst.patch(input.patch_id, input.deprecated, input.event_groups);
 }
 
 /// The logger workflow code gets before the outbound interceptors: the run's `logger`, gated
@@ -4843,18 +5016,31 @@ fn hostNow(ctx: *anyopaque) std.Io.Timestamp {
     return .{ .nanoseconds = inst.now_ns };
 }
 
-/// `io.sleep` with a summary on its StartTimer command. Like `io.sleep`, it checks for
-/// cancellation first and emits CancelTimer when canceled while the timer runs.
-pub fn sleep(inst: *Instance, duration: std.Io.Duration, summary: []const u8) std.Io.Cancelable!void {
+/// `io.sleep` with options (`summary`, `event_groups`) on its StartTimer command. Like
+/// `io.sleep`, it checks for cancellation first and emits CancelTimer when canceled while the
+/// timer runs.
+pub fn sleep(inst: *Instance, duration: std.Io.Duration, options: workflow.SleepOptions) std.Io.Cancelable!void {
     // `io.sleep` starts its timer before it first yields, so no other coroutine can start a
-    // timer while the summary is set.
-    inst.timer_summary = summary;
-    defer inst.timer_summary = "";
+    // timer while the summary and event groups are set.
+    inst.timer_summary = options.summary;
+    inst.timer_event_groups = options.event_groups;
+    defer {
+        const unconsumed = inst.timer_event_groups;
+        inst.timer_summary = "";
+        inst.timer_event_groups = &.{};
+        if (unconsumed.len > 0 and (duration.nanoseconds <= 0 or inst.wio.currentReadOnly() == null)) {
+            inst.warnInvalidEventGroups("sleep", unconsumed);
+        }
+    }
     return inst.wio.io().sleep(duration, .awake);
 }
 
 fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Duration) void {
     const inst: *Instance = @ptrCast(@alignCast(ctx));
+    const summary = inst.timer_summary;
+    const direct_groups = inst.timer_event_groups;
+    inst.timer_summary = "";
+    inst.timer_event_groups = &.{};
     const seq = inst.next_timer_seq;
     inst.next_timer_seq += 1;
     timer.host_data = seq;
@@ -4862,13 +5048,11 @@ fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Du
         inst.task_failure = "out of memory starting a timer";
         return;
     };
-    const summary = inst.timer_summary;
-    inst.timer_summary = "";
     const metadata = summaryMetadata(inst.arena(), summary) catch {
         inst.task_failure = "out of memory starting a timer";
         return;
     };
-    const markers = inst.ambientEventGroupMarkers() catch {
+    const markers = inst.mergeEventGroupMarkersLenient("sleep", inst.currentEventGroupMarkers(), direct_groups) catch {
         inst.task_failure = "out of memory starting a timer";
         return;
     };
