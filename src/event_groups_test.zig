@@ -733,6 +733,158 @@ test "event group options: read-only legacy empty/finished no-ops succeed while 
     }
 }
 
+const UpsertMemoConversionOrder = struct {
+    const BadGroups = [_]workflow.EventGroup{.{ .id = "" }};
+    const CheckQuery = workflow.QueryDef("memo_conv_query", fn ([]const u8) []const u8);
+    const CheckUpdate = workflow.UpdateDef("memo_conv_update", fn ([]const u8) []const u8);
+    const CallsQuery = workflow.QueryDef("memo_conv_calls", fn () usize);
+
+    const FailingMemoValue = struct {
+        calls: *usize,
+
+        pub fn toPayload(self: FailingMemoValue, _: Allocator) error{OutOfMemory}!converter.Payload {
+            self.calls.* += 1;
+            return error.OutOfMemory;
+        }
+
+        pub fn fromPayload(_: Allocator, _: converter.Payload) converter.DecodeError!FailingMemoValue {
+            return error.InvalidPayload;
+        }
+    };
+
+    const State = struct {
+        ctx: *workflow.Context,
+        calls: usize = 0,
+
+        fn perform(s: *State, action: []const u8) anyerror!void {
+            const failing: FailingMemoValue = .{ .calls = &s.calls };
+            if (std.mem.eql(u8, action, "legacy_empty")) {
+                try s.ctx.upsertMemo(.{});
+            } else if (std.mem.eql(u8, action, "legacy_failing")) {
+                try s.ctx.upsertMemo(.{ .k = failing });
+            } else if (std.mem.eql(u8, action, "opts_failing_valid")) {
+                try s.ctx.upsertMemoWithOptions(.{ .k = failing }, .{});
+            } else if (std.mem.eql(u8, action, "opts_failing_bad")) {
+                try s.ctx.upsertMemoWithOptions(.{ .k = failing }, .{ .event_groups = &BadGroups });
+            } else {
+                return error.UnknownAction;
+            }
+        }
+
+        fn query(s: *State, action: []const u8) anyerror![]const u8 {
+            try s.perform(action);
+            return "ok";
+        }
+
+        fn validate(s: *State, action: []const u8) anyerror!void {
+            try s.perform(action);
+        }
+
+        fn handle(_: *State, _: []const u8) []const u8 {
+            return "ok";
+        }
+
+        fn callCount(s: *State) usize {
+            return s.calls;
+        }
+    };
+
+    fn run(ctx: *workflow.Context) !void {
+        const st = try ctx.allocator().create(State);
+        st.* = .{ .ctx = ctx };
+        const failing: FailingMemoValue = .{ .calls = &st.calls };
+
+        // Invalid event_groups must fail with error.InvalidOptions before running toPayload.
+        try testing.expectError(error.InvalidOptions, ctx.upsertMemoWithOptions(.{ .k = failing }, .{ .event_groups = &BadGroups }));
+        try testing.expectEqual(@as(usize, 0), st.calls);
+        try testing.expectEqual(@as(usize, 0), ctx.memo().len);
+
+        // With valid options outside read-only code, conversion runs and propagates OOM.
+        try testing.expectError(error.OutOfMemory, ctx.upsertMemoWithOptions(.{ .k = failing }, .{}));
+        try testing.expectEqual(@as(usize, 1), st.calls);
+        try testing.expectEqual(@as(usize, 0), ctx.memo().len);
+        st.calls = 0;
+
+        try ctx.setQueryHandler(CheckQuery, st, State.query);
+        try ctx.setQueryHandler(CallsQuery, st, State.callCount);
+        try ctx.setUpdateHandlerWithValidator(CheckUpdate, st, State.handle, State.validate);
+
+        try ctx.await({}, struct {
+            fn never(_: void) bool {
+                return false;
+            }
+        }.never);
+    }
+
+    const Wf = workflow.Def("UpsertMemoConversionOrder", run);
+};
+
+test "event group options: upsertMemoWithOptions checks read-only and event_groups before encoding memo values" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const inst = try Instance.create(testing.allocator, UpsertMemoConversionOrder.Wf.registered, .{});
+    defer inst.destroy();
+
+    const c1 = commandsOf(try inst.activate(&try initActivation(a, "UpsertMemoConversionOrder", .{}), a));
+    try testing.expectEqual(@as(usize, 0), c1.len);
+
+    // Legacy empty upsert remains allowed in read-only query handlers and update validators.
+    {
+        var q_job: act_pb.QueryWorkflow = .{ .query_id = "q-empty", .query_type = "memo_conv_query" };
+        q_job.arguments = try converter.toPayloads(a, .{"legacy_empty"});
+        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
+        try testing.expectEqual(@as(usize, 1), q_cmds.len);
+        try testing.expect(q_cmds[0].variant.?.respond_to_query.variant.? == .succeeded);
+
+        var u_job: act_pb.DoUpdate = .{
+            .id = "u-empty",
+            .protocol_instance_id = "u-empty",
+            .name = "memo_conv_update",
+            .run_validator = true,
+        };
+        u_job.input = try converter.toPayloads(a, .{"legacy_empty"});
+        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
+        try testing.expectEqual(@as(usize, 2), u_cmds.len);
+        try testing.expect(u_cmds[0].variant.?.update_response.response.? == .accepted);
+        try testing.expect(u_cmds[1].variant.?.update_response.response.? == .completed);
+    }
+
+    // Read-only calls with a failing conversion hook must report ReadOnlyViolation without running toPayload.
+    for ([_][]const u8{ "legacy_failing", "opts_failing_valid", "opts_failing_bad" }, 0..) |action, i| {
+        var q_job: act_pb.QueryWorkflow = .{
+            .query_id = try a.print("q-fail-{d}", .{i}),
+            .query_type = "memo_conv_query",
+        };
+        q_job.arguments = try converter.toPayloads(a, .{action});
+        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
+        try testing.expectEqual(@as(usize, 1), q_cmds.len);
+        const q_failed = q_cmds[0].variant.?.respond_to_query.variant.?.failed;
+        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(q_failed).?);
+
+        const uid = try a.print("u-fail-{d}", .{i});
+        var u_job: act_pb.DoUpdate = .{
+            .id = uid,
+            .protocol_instance_id = uid,
+            .name = "memo_conv_update",
+            .run_validator = true,
+        };
+        u_job.input = try converter.toPayloads(a, .{action});
+        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
+        try testing.expectEqual(@as(usize, 1), u_cmds.len);
+        const u_rejected = u_cmds[0].variant.?.update_response.response.?.rejected;
+        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(u_rejected).?);
+    }
+
+    // Confirm toPayload never ran during any of the rejected read-only calls.
+    const calls_job: act_pb.QueryWorkflow = .{ .query_id = "q-calls", .query_type = "memo_conv_calls" };
+    const calls_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = calls_job }), a));
+    try testing.expectEqual(@as(usize, 1), calls_cmds.len);
+    const resp = calls_cmds[0].variant.?.respond_to_query.variant.?.succeeded.response.?;
+    try testing.expectEqual(@as(usize, 0), try converter.fromPayload(usize, a, resp));
+}
+
 const SleepAndPatchLenient = struct {
     /// Outbound interceptor that injects an invalid EventGroup alongside a valid one into
     /// PatchInput.event_groups (cannot return an error because VTable.patched returns bool).
