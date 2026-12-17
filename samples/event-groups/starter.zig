@@ -7,28 +7,19 @@ const temporal = @import("temporal");
 const event_groups = @import("event_groups.zig");
 
 fn formatMarkers(arena: std.mem.Allocator, markers: []const temporal.proto.temporal.api.sdk.v1.EventGroupMarker) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+    var out: std.Io.Writer.Allocating = .init(arena);
     for (markers, 0..) |m, i| {
-        if (i > 0) try out.appendSlice(arena, ", ");
-        const v = m.variant orelse continue;
-        switch (v) {
-            .label => |l| {
-                if (l.label) |payload| {
-                    const text = try temporal.converter.fromPayload([]const u8, arena, payload);
-                    try out.appendSlice(arena, try arena.print("label({s}={s})", .{ l.id, text }));
-                } else {
-                    try out.appendSlice(arena, try arena.print("label({s})", .{l.id}));
-                }
-            },
-            .inbound_event => |e| {
-                try out.appendSlice(arena, try arena.print("inbound_event({d})", .{e.inbound_event_id}));
-            },
-            .inbound_update => |u| {
-                try out.appendSlice(arena, try arena.print("inbound_update({s})", .{u.inbound_update_id}));
-            },
+        if (i > 0) try out.writer.writeAll(", ");
+        switch (m.variant orelse continue) {
+            .label => |l| if (l.label) |payload| {
+                const text = try temporal.converter.fromPayload([]const u8, arena, payload);
+                try out.writer.print("label({s}={s})", .{ l.id, text });
+            } else try out.writer.print("label({s})", .{l.id}),
+            .inbound_event => |e| try out.writer.print("inbound_event({d})", .{e.inbound_event_id}),
+            .inbound_update => |u| try out.writer.print("inbound_update({s})", .{u.inbound_update_id}),
         }
     }
-    return out.items;
+    return out.written();
 }
 
 pub fn main(init: std.process.Init) !void {
