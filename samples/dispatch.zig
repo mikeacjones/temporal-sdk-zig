@@ -38,6 +38,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, name, "early-return:starter")) return @import("early-return/starter.zig").main(init);
     if (std.mem.eql(u8, name, "encryption:worker")) return @import("encryption/worker.zig").main(init);
     if (std.mem.eql(u8, name, "encryption:starter")) return @import("encryption/starter.zig").main(init);
+    if (std.mem.eql(u8, name, "event-groups:worker")) return @import("event-groups/worker.zig").main(init);
+    if (std.mem.eql(u8, name, "event-groups:starter")) return @import("event-groups/starter.zig").main(init);
     if (std.mem.eql(u8, name, "expense:worker")) return @import("expense/worker.zig").main(init);
     if (std.mem.eql(u8, name, "expense:starter")) return @import("expense/starter.zig").main(init);
     if (std.mem.eql(u8, name, "external-env-conf:worker")) return @import("external-env-conf/worker.zig").main(init);

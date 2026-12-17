@@ -1,0 +1,13 @@
+// How samples-test validates this sample: start the worker, run the starter, and check that
+// the starter's output contains each `expect` line before `timeout_seconds`.
+.{
+    .expect = .{
+        "Update result: completed:approve:Sam",
+        "Workflow result: completed:notify:Ann | completed:approve:Sam | completed:note:rush",
+        "Activity notify:Ann markers: label(order-42=Order fulfillment), label(notify=Customer notification), label(vip)",
+        "Activity approve:Sam markers: inbound_update(approve-order-42)",
+        "Activity note:rush markers: inbound_event(",
+    },
+    .timeout_seconds = 60,
+    .tests = .{"event_groups_test.zig"},
+}
