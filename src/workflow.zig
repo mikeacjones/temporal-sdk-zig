@@ -998,11 +998,26 @@ pub const Context = struct {
     }
 
     /// Experimental: may change or be removed without notice.
-    /// Attaches `group` to every workflow command the calling coroutine (and any child coroutines
-    /// it spawns while the scope is active) emits until `exit` is called on the returned scope:
+    /// Attaches `group` to operations and state changes initiated by the calling coroutine (and
+    /// any child coroutines it spawns while the scope is active) until `exit` is called on the
+    /// returned scope:
     ///
     ///     var group = try ctx.enterEventGroup(.{ .id = "order-42", .label = "Order 42" });
     ///     defer group.exit();
+    ///
+    /// Operations and state changes initiated while the scope is active carry the coroutine's
+    /// active event groups: activities, local activities, timers, child workflows, Nexus
+    /// operations, external and child signals, `cancelExternalWorkflow` (and
+    /// `cancelExternalWorkflowWithOptions`), search-attribute and memo updates,
+    /// patch/version/side-effect markers, and `continueAsNew` / `continueAsNewByName` (which
+    /// capture active groups at the call before `defer` blocks unwind).
+    ///
+    /// Canceling an already-started operation of the run (timer, activity, local activity,
+    /// child workflow including `.wait_cancellation_requested`, Nexus operation, or pending
+    /// external signal) and local-activity backoff timers and retries preserve the groups active
+    /// when that operation was started rather than any scope active when it is canceled or
+    /// retried. Workflow completion, failure, and workflow cancellation, query responses, and
+    /// update responses carry no event-group markers.
     ///
     /// Nested scopes compose; if an inner scope uses the same `id` as an outer scope, the inner
     /// group replaces the outer one in place. `group.id` and `group.label` are copied/encoded

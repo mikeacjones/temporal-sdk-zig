@@ -1764,7 +1764,7 @@ Notes:
 #### Event groups
 Experimental: may change or be removed without notice. Event groups tie workflow commands and the history events they produce to a named group (`workflow.EventGroup`), shown by the UI and CLI.
 
-Call `ctx.enterEventGroup` (or `ctx.enterEventGroups` for several at once) to attach groups to every workflow command the calling coroutine emits until `exit` is called on the returned `workflow.EventGroupScope`:
+Call `ctx.enterEventGroup` (or `ctx.enterEventGroups` for several at once) to attach groups to operations and state changes initiated by the calling coroutine (and any child coroutines it starts while the scope is active) until `exit` is called on the returned `workflow.EventGroupScope`:
 
 <!-- example: workflow-event-groups -->
 ```zig
@@ -1794,6 +1794,7 @@ pub const GreetInGroup = workflow.Def("greet_in_group", greetInGroup);
 
 Notes:
 - `EventGroup.id` identifies the group within the run and is recorded verbatim in history without payload conversion or codec encoding (don't put secrets in `id`). It must be non-empty and valid UTF-8. `EventGroup.label` is optional human-readable UTF-8 text: when non-empty, it is encoded as a `json/plain` string payload; empty sends no label payload. Invalid options return `error.InvalidOptions` (logged) without changing active scopes.
+- Operations and state changes initiated while a scope is active carry the coroutine's active event groups: activities, local activities, timers, child workflows, Nexus operations, external and child signals, `cancelExternalWorkflow` (and `cancelExternalWorkflowWithOptions`), search-attribute and memo updates, patch/version/side-effect markers, and `continueAsNew` / `continueAsNewByName` (which capture active groups at the call before `defer` blocks unwind). Canceling an already-started operation of the run (timer, activity, local activity, child workflow including `.wait_cancellation_requested`, Nexus operation, or pending external signal) and local-activity backoff timers and retries preserve the groups active when that operation was started rather than any scope active when it is canceled or retried. Workflow completion, failure, and workflow cancellation, query responses, and update responses carry no event-group markers.
 - Nested scopes compose in first-seen order; re-entering an existing `id` replaces its entry in place until the inner scope exits. Calling `exit` on a default-initialized `EventGroupScope{}` does nothing, double `exit` is safe, and nested scopes on the same coroutine may be exited out of LIFO order. Calling `exit` from another coroutine logs a warning and leaves both coroutines' scopes unchanged.
 - Child coroutines started with `ctx.io().async`, `ctx.io().concurrent`, `std.Io.Group.async`, and `std.Io.Select.async` inherit a snapshot of the parent coroutine's active event groups at spawn time; later scope changes in the parent or child do not affect each other.
 - Signal and update handlers start isolated from the main workflow coroutine's explicit scopes and automatically carry an implicit inbound marker for their triggering signal event or update ID (composed with any explicit scopes entered inside the handler and inherited by coroutines it starts). Signals received through a `SignalChannel` run on the receiving coroutine and carry that coroutine's scopes instead.
