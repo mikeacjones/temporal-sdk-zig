@@ -178,6 +178,7 @@ test "event group options: all 8 existing option structs, 5 new option structs, 
 // ---------------------------------------------------------------- 2. Direct + ambient merge, cancelWithOptions, validation & non-mutation (Instance level)
 
 const ChildCancelCases = struct {
+    const Sig = workflow.SignalDef("sig", fn ([]const u8) void);
     const ChildWf = workflow.Def("EgCancelChild", struct {
         fn run(_: *workflow.Context) !void {}
     }.run);
@@ -229,9 +230,13 @@ const ChildCancelCases = struct {
         var cancel_ambient = try ctx.enterEventGroup(.{ .id = "ambient-cancel", .label = "Must Not Appear" });
         defer cancel_ambient.exit();
 
-        // Invalid options validate up front without mutating cancel state!
+        // Invalid options validate up front without mutating cancel or external-seq state!
         try testing.expectError(error.InvalidOptions, c0.cancelWithOptions(.{ .reason = "bad\xff" }));
         try testing.expectError(error.InvalidOptions, c0.cancelWithOptions(.{ .event_groups = &.{.{ .id = "" }} }));
+        const bad_sig_typed = try c0.signalWithOptions(Sig, .{ .event_groups = &.{.{ .id = "" }} }, .{"bad"});
+        try testing.expectError(error.InvalidOptions, bad_sig_typed.get());
+        const bad_sig_dyn = try c0.signalByNameWithOptions("sig", .{ .event_groups = &.{.{ .id = "bad\xff" }} }, .{"bad"});
+        try testing.expectError(error.InvalidOptions, bad_sig_dyn.get());
 
         // Invalid start future (state == null): still validates options first, then returns {}.
         const bad_child = ctx.executeChildWorkflowByName(void, "", .{}, .{});
@@ -322,6 +327,7 @@ test "event group options: ChildWorkflowFuture.cancelWithOptions inherits or mer
 
     // c2: RequestCancelExternalWorkflowExecution, empty reason, inherited start_event_groups (no ambient-cancel!).
     const rc2 = c2[2].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqual(@as(u32, 1), rc2.seq);
     try testing.expectEqualStrings("c2", rc2.workflow_execution.?.workflow_id);
     try testing.expectEqualStrings("", rc2.reason);
     try expectMarkers(a, c2[2].event_group_markers.items, &.{
@@ -331,6 +337,7 @@ test "event group options: ChildWorkflowFuture.cancelWithOptions inherits or mer
 
     // c3: RequestCancelExternalWorkflowExecution, custom reason, merged start_event_groups + direct.
     const rc3 = c2[3].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqual(@as(u32, 2), rc3.seq);
     try testing.expectEqualStrings("c3", rc3.workflow_execution.?.workflow_id);
     try testing.expectEqualStrings("stop c3", rc3.reason);
     try expectMarkers(a, c2[3].event_group_markers.items, &.{
@@ -358,6 +365,7 @@ test "event group options: ChildWorkflowFuture.cancelWithOptions inherits or mer
     // Expect RequestCancelExternalWorkflowExecution + CompleteWorkflowExecution.
     try testing.expectEqual(@as(usize, 2), c3.len);
     const rc4 = c3[0].variant.?.request_cancel_external_workflow_execution;
+    try testing.expectEqual(@as(u32, 3), rc4.seq);
     try testing.expectEqualStrings("c4", rc4.workflow_execution.?.workflow_id);
     try testing.expectEqualStrings("stop c4 deferred", rc4.reason);
     try expectMarkers(a, c3[0].event_group_markers.items, &.{
