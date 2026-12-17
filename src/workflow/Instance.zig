@@ -1629,22 +1629,31 @@ pub fn exitEventGroupScope(inst: *Instance, fiber_id: u32, scope_id: u64) bool {
         inst.wio.setCurrentEventGroups(head.parent);
         return true;
     }
-    const a = inst.arena();
-    var above: std.ArrayList(*const EventGroupNode) = .empty;
+    var depth: usize = 0;
     var it: ?*const EventGroupNode = head;
     const target = while (it) |n| : (it = n.parent) {
         if (n.scope_id == scope_id) break n;
-        above.append(a, n) catch {
-            inst.task_failure = "out of memory exiting event group scope";
-            return false;
-        };
+        depth += 1;
     } else return true;
 
+    const a = inst.arena();
+    const above = a.alloc(*const EventGroupNode, depth) catch {
+        inst.task_failure = "out of memory exiting event group scope";
+        return false;
+    };
+    defer a.free(above);
+    it = head;
+    for (above) |*slot| {
+        const n = it.?;
+        slot.* = n;
+        it = n.parent;
+    }
+
     var rebuilt: ?*const EventGroupNode = target.parent;
-    var i = above.items.len;
+    var i = above.len;
     while (i > 0) {
         i -= 1;
-        rebuilt = newEventGroupNode(a, rebuilt, above.items[i].scope_id, above.items[i].added) catch {
+        rebuilt = newEventGroupNode(a, rebuilt, above[i].scope_id, above[i].added) catch {
             inst.task_failure = "out of memory exiting event group scope";
             return false;
         };
