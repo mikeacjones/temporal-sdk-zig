@@ -332,9 +332,7 @@ test "event group options: ChildWorkflowFuture.cancelWithOptions inherits or mer
     defer scratch.deinit();
     const a = scratch.allocator();
 
-    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
-    defer recorder.arena.deinit();
-    const inst = try Instance.create(testing.allocator, ChildCancelCases.Wf.registered, .{ .logger = recorder.sink() });
+    const inst = try Instance.create(testing.allocator, ChildCancelCases.Wf.registered, .{});
     defer inst.destroy();
 
     // Activation 1: starts c0..c4 (seq 1..5).
@@ -428,25 +426,10 @@ const ValidationNoSideEffects = struct {
     const ChildWf = workflow.Def("EgValChild", struct {
         fn run(_: *workflow.Context) !void {}
     }.run);
-    const CheckReadOnly = workflow.QueryDef("check_ro", fn () []const u8);
-
-    const State = struct {
-        ctx: *workflow.Context,
-        fn checkRo(s: *State) []const u8 {
-            // In a query handler, refuse runs before validation so these return without error.InvalidOptions
-            // and trigger ReadOnlyViolation.
-            s.ctx.upsertMemoWithOptions(.{}, .{ .event_groups = &BadGroups }) catch return "err";
-            return "ok";
-        }
-    };
 
     /// Runs invalid direct event_groups across every command and verifies zero side effects,
     /// then emits valid commands so seq/RNG/state invariance can be asserted.
     fn run(ctx: *workflow.Context, do_invalid: bool) ![]const u8 {
-        const st = try ctx.allocator().create(State);
-        st.* = .{ .ctx = ctx };
-        try ctx.setQueryHandler(CheckReadOnly, st, State.checkRo);
-
         var scope = try ctx.enterEventGroup(.{ .id = "outer", .label = "Outer" });
         defer scope.exit();
 
@@ -563,15 +546,6 @@ test "event group options: invalid direct event_groups fail without mutating RNG
         .{ .label = .{ .id = "can-good", .label = "Good CAN" } },
     });
     try testing.expect(recorder.hasContaining("signalWithStartWorkflow:"));
-
-    // Query read-only refusal runs before validation on upsertMemoWithOptions.
-    const q_cmds = commandsOf(try test_inst.activate(&try oneJob(a, .{ .query_workflow = .{
-        .query_id = "q1",
-        .query_type = "check_ro",
-    } }), a));
-    try testing.expectEqual(@as(usize, 1), q_cmds.len);
-    const failed_q = q_cmds[0].variant.?.respond_to_query.variant.?.failed;
-    try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(failed_q).?);
 }
 
 const ReadOnlyLegacyVsOptions = struct {
@@ -718,57 +692,44 @@ test "event group options: read-only legacy empty/finished no-ops succeed while 
         "opts_dep_patch_bad",
     };
 
-    // Verify all allowed legacy no-op calls succeed in both query handlers and update validators.
-    for (allowed_actions, 0..) |action, i| {
-        var q_job: act_pb.QueryWorkflow = .{
-            .query_id = try a.print("q-ok-{d}", .{i}),
-            .query_type = "ro_check",
-        };
-        q_job.arguments = try converter.toPayloads(a, .{action});
-        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
-        try testing.expectEqual(@as(usize, 1), q_cmds.len);
-        try testing.expect(q_cmds[0].variant.?.respond_to_query.variant.? == .succeeded);
+    // Verify allowed legacy no-op calls succeed, and mutating legacy calls plus all *WithOptions
+    // calls (including empty inputs, finished children, and invalid options) fail with
+    // ReadOnlyViolation, in both query handlers and update validators.
+    inline for (.{ .{ allowed_actions, true }, .{ refused_actions, false } }) |group| {
+        const actions, const allowed = group;
+        const prefix = if (allowed) "ok" else "fail";
+        for (actions, 0..) |action, i| {
+            var q_job: act_pb.QueryWorkflow = .{
+                .query_id = try a.print("q-{s}-{d}", .{ prefix, i }),
+                .query_type = "ro_check",
+            };
+            q_job.arguments = try converter.toPayloads(a, .{action});
+            const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
+            try testing.expectEqual(@as(usize, 1), q_cmds.len);
 
-        const uid = try a.print("u-ok-{d}", .{i});
-        var u_job: act_pb.DoUpdate = .{
-            .id = uid,
-            .protocol_instance_id = uid,
-            .name = "ro_update",
-            .run_validator = true,
-        };
-        u_job.input = try converter.toPayloads(a, .{action});
-        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
-        // Accepted + completed responses (no rejection).
-        try testing.expectEqual(@as(usize, 2), u_cmds.len);
-        try testing.expect(u_cmds[0].variant.?.update_response.response.? == .accepted);
-        try testing.expect(u_cmds[1].variant.?.update_response.response.? == .completed);
-    }
+            const uid = try a.print("u-{s}-{d}", .{ prefix, i });
+            var u_job: act_pb.DoUpdate = .{
+                .id = uid,
+                .protocol_instance_id = uid,
+                .name = "ro_update",
+                .run_validator = true,
+            };
+            u_job.input = try converter.toPayloads(a, .{action});
+            const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
 
-    // Verify mutating legacy calls and all *WithOptions calls (including empty inputs, finished
-    // children, and invalid options) fail with ReadOnlyViolation in both queries and update validators.
-    for (refused_actions, 0..) |action, i| {
-        var q_job: act_pb.QueryWorkflow = .{
-            .query_id = try a.print("q-fail-{d}", .{i}),
-            .query_type = "ro_check",
-        };
-        q_job.arguments = try converter.toPayloads(a, .{action});
-        const q_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .query_workflow = q_job }), a));
-        try testing.expectEqual(@as(usize, 1), q_cmds.len);
-        const q_failed = q_cmds[0].variant.?.respond_to_query.variant.?.failed;
-        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(q_failed).?);
-
-        const uid = try a.print("u-fail-{d}", .{i});
-        var u_job: act_pb.DoUpdate = .{
-            .id = uid,
-            .protocol_instance_id = uid,
-            .name = "ro_update",
-            .run_validator = true,
-        };
-        u_job.input = try converter.toPayloads(a, .{action});
-        const u_cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .do_update = u_job }), a));
-        try testing.expectEqual(@as(usize, 1), u_cmds.len);
-        const u_rejected = u_cmds[0].variant.?.update_response.response.?.rejected;
-        try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(u_rejected).?);
+            if (allowed) {
+                try testing.expect(q_cmds[0].variant.?.respond_to_query.variant.? == .succeeded);
+                try testing.expectEqual(@as(usize, 2), u_cmds.len);
+                try testing.expect(u_cmds[0].variant.?.update_response.response.? == .accepted);
+                try testing.expect(u_cmds[1].variant.?.update_response.response.? == .completed);
+            } else {
+                const q_failed = q_cmds[0].variant.?.respond_to_query.variant.?.failed;
+                try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(q_failed).?);
+                try testing.expectEqual(@as(usize, 1), u_cmds.len);
+                const u_rejected = u_cmds[0].variant.?.update_response.response.?.rejected;
+                try testing.expectEqualStrings("ReadOnlyViolation", failure_mod.applicationType(u_rejected).?);
+            }
+        }
     }
 }
 
@@ -862,27 +823,6 @@ test "event group options: lenient skip logs and drops invalid groups on sleep a
     try testing.expect(recorder.hasContaining("sleep: EventGroup.id is empty; skipping"));
     // 1 from rejected patchedWithOptions + 3 from patched interceptor + 3 from sleep (no duplicates).
     try testing.expectEqual(@as(usize, 7), recorder.messages.items.len);
-}
-
-test "event group options: zero-duration sleep warns about invalid direct groups without starting a timer" {
-    const Wf = workflow.Def("ZeroSleepWarn", struct {
-        fn run(ctx: *workflow.Context) !void {
-            try ctx.sleep(.fromMilliseconds(0), .{ .event_groups = &.{.{ .id = "" }} });
-        }
-    }.run);
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
-    defer recorder.arena.deinit();
-    const inst = try Instance.create(testing.allocator, Wf.registered, .{ .logger = recorder.sink() });
-    defer inst.destroy();
-
-    const cmds = commandsOf(try inst.activate(&try initActivation(a, "ZeroSleepWarn", .{}), a));
-    try testing.expectEqual(@as(usize, 1), cmds.len);
-    try testing.expect(cmds[0].variant.? == .complete_workflow_execution);
-    try testing.expect(recorder.hasContaining("sleep: EventGroup.id is empty; skipping"));
-    try testing.expectEqual(@as(usize, 1), recorder.messages.items.len);
 }
 
 test "event group options: zero, negative, and pre-canceled sleep warn about invalid direct groups without starting a timer" {
@@ -1225,7 +1165,7 @@ const E2E = struct {
                 return s.released;
             }
         };
-        fn run(ctx: *workflow.Context, expected_signals: u32) !u32 {
+        fn run(ctx: *workflow.Context) !u32 {
             const s = try ctx.allocator().create(S);
             s.* = .{};
             try ctx.setSignalHandler(Ping, s, S.onPing);
@@ -1235,7 +1175,6 @@ const E2E = struct {
                 error.Canceled => return error.Canceled,
                 else => return err,
             };
-            _ = expected_signals;
             return @intCast(s.got_signals);
         }
     }.run);
@@ -1359,7 +1298,7 @@ const E2E = struct {
                 .id = child_sig_id,
                 .cancellation_type = .try_cancel,
                 .event_groups = &.{.{ .id = "child-start", .label = "Child Start" }},
-            }, .{2});
+            }, .{});
             _ = try child_sig.started();
             try (try child_sig.signalWithOptions(Ping, .{
                 .event_groups = &.{.{ .id = "child-sig-typed", .label = "Child Sig Typed" }},
@@ -1373,7 +1312,7 @@ const E2E = struct {
                 .id = child_wcr_id,
                 .cancellation_type = .wait_cancellation_requested,
                 .event_groups = &.{.{ .id = "wcr-start", .label = "WCR Start" }},
-            }, .{0});
+            }, .{});
             _ = try child_wcr.started();
 
             // Cancel both children inside a different scope to prove cancelWithOptions uses
@@ -1430,7 +1369,7 @@ const E2E = struct {
                 .id = sws_target_id,
                 .id_conflict_policy = .use_existing,
                 .event_groups = &.{.{ .id = "sws-direct", .label = "SWS Direct" }},
-            }, .{1}, Release, .{}).get();
+            }, .{}, Release, .{}).get();
             try testing.expectEqualStrings(sws_target_id, sws_res.workflow_id);
 
             // 9. Wait for inbound signal and update handlers to complete.
@@ -1465,7 +1404,7 @@ test "event group options: dev-server E2E persists markers on all command histor
     const endpoint = try a.print("eg-ep-{d}", .{std.Io.Clock.awake.now(testing.io).nanoseconds});
     try env.createNexusEndpoint(endpoint, .{});
 
-    var ext_target = try env.startWorkflow(E2E.TargetWf, .{}, .{2});
+    var ext_target = try env.startWorkflow(E2E.TargetWf, .{}, .{});
     defer ext_target.deinit();
 
     const sws_id = try a.print("eg-sws-{s}", .{ext_target.id});

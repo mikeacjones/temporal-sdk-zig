@@ -1539,7 +1539,7 @@ fn checkEventGroup(inst: *const Instance, comptime op: []const u8, comptime suff
     return true;
 }
 
-pub fn validateEventGroups(inst: *const Instance, comptime op: []const u8, groups: []const workflow.EventGroup) error{InvalidOptions}!void {
+fn validateEventGroups(inst: *const Instance, comptime op: []const u8, groups: []const workflow.EventGroup) error{InvalidOptions}!void {
     for (groups, 0..) |g, i| {
         if (!inst.checkEventGroup(op, "", g, i)) return error.InvalidOptions;
     }
@@ -4104,29 +4104,21 @@ pub fn cancelChildWithOptions(inst: *Instance, maybe_state: ?*ChildState, option
     else
         null;
     if (state.cancellation_type == .wait_cancellation_requested and state.run_id != null) {
-        const markers = cancel_event_groups orelse state.start_event_groups;
-        const ext = inst.requestCancelExternal(state.workflow_id, "", cancel_reason, markers) catch |err| switch (err) {
+        const ext = inst.requestCancelExternal(state.workflow_id, "", cancel_reason, cancel_event_groups orelse state.start_event_groups, &.{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidOptions => unreachable,
         };
-        state.cancel_reason = cancel_reason;
-        state.cancel_event_groups = cancel_event_groups;
-        state.cancel_requested = true;
         ext.child = state;
         state.cancel_request = ext;
-        return;
+    } else {
+        try inst.emit(.{
+            .event_group_markers = if (cancel_event_groups) |m| try eventGroupMarkerList(a, m) else .empty,
+            .variant = .{ .cancel_child_workflow_execution = .{
+                .child_workflow_seq = state.seq,
+                .reason = if (cancel_reason.len > 0) cancel_reason else "the parent canceled the child workflow",
+            } },
+        });
     }
-    const cmd_markers: std.ArrayList(sdk_pb.EventGroupMarker) = if (cancel_event_groups) |m|
-        try eventGroupMarkerList(a, m)
-    else
-        .empty;
-    try inst.emit(.{
-        .event_group_markers = cmd_markers,
-        .variant = .{ .cancel_child_workflow_execution = .{
-            .child_workflow_seq = state.seq,
-            .reason = if (cancel_reason.len > 0) cancel_reason else "the parent canceled the child workflow",
-        } },
-    });
     state.cancel_reason = cancel_reason;
     state.cancel_event_groups = cancel_event_groups;
     state.cancel_requested = true;
@@ -4141,7 +4133,7 @@ pub fn cancelChildWithOptions(inst: *Instance, maybe_state: ?*ChildState, option
 /// child_workflow_only, so this request can (see `workflow.ChildWorkflowCancellationType`).
 fn requestChildCancel(inst: *Instance, state: *ChildState) void {
     const markers = state.cancel_event_groups orelse state.start_event_groups;
-    const ext = inst.requestCancelExternal(state.workflow_id, "", state.cancel_reason, markers) catch {
+    const ext = inst.requestCancelExternal(state.workflow_id, "", state.cancel_reason, markers, &.{}) catch {
         inst.task_failure = "out of memory requesting child workflow cancellation";
         return;
     };
@@ -4624,23 +4616,9 @@ fn sendSignalExternal(inst: *Instance, target: SignalTarget, signal_name: []cons
     return state;
 }
 
-fn cancelExternalWithDirectGroups(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, direct_event_groups: []const workflow.EventGroup) ScheduleError!*ExternalState {
-    if (workflow_id.len == 0) {
-        inst.logger.warn("cancelExternalWorkflow: the target workflow ID is empty", .{});
-        return error.InvalidOptions;
-    }
-    if (!std.unicode.utf8ValidateSlice(reason)) {
-        inst.logger.warn("cancelExternalWorkflow: CancelExternalOptions.reason is not valid UTF-8", .{ .WorkflowID = workflow_id });
-        return error.InvalidOptions;
-    }
-    try inst.validateEventGroups("cancelExternalWorkflow", direct_event_groups);
-    const markers = try inst.mergeEventGroupMarkersSlice(inst.currentEventGroupMarkers(), direct_event_groups);
-    return inst.requestCancelExternal(workflow_id, run_id, reason, markers);
-}
-
 /// Emits RequestCancelExternalWorkflowExecution for the workflow `workflow_id` (`run_id` empty
 /// for its latest run), with `reason` (empty for none). The strings are copied into the arena.
-fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, event_groups: []const sdk_pb.EventGroupMarker) ScheduleError!*ExternalState {
+fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []const u8, reason: []const u8, base_event_groups: []const sdk_pb.EventGroupMarker, direct_event_groups: []const workflow.EventGroup) ScheduleError!*ExternalState {
     if (workflow_id.len == 0) {
         inst.logger.warn("cancelExternalWorkflow: the target workflow ID is empty", .{});
         return error.InvalidOptions;
@@ -4651,10 +4629,12 @@ fn requestCancelExternal(inst: *Instance, workflow_id: []const u8, run_id: []con
         inst.logger.warn("cancelExternalWorkflow: CancelExternalOptions.reason is not valid UTF-8", .{ .WorkflowID = workflow_id });
         return error.InvalidOptions;
     }
+    try inst.validateEventGroups("cancelExternalWorkflow", direct_event_groups);
     const a = inst.arena();
+    const markers = try inst.mergeEventGroupMarkers(base_event_groups, direct_event_groups);
     const state = try inst.newExternal(.cancel, workflow_id);
     try inst.emit(.{
-        .event_group_markers = try eventGroupMarkerList(a, event_groups),
+        .event_group_markers = markers,
         .variant = .{ .request_cancel_external_workflow_execution = .{
             .seq = state.seq,
             .workflow_execution = .{
@@ -4983,7 +4963,7 @@ fn rootSignalExternalWorkflow(ptr: *anyopaque, input: interceptor.SignalExternal
 
 fn rootCancelExternalWorkflow(ptr: *anyopaque, input: interceptor.CancelExternalInput, _: interceptor.WorkflowOutbound.Next) workflow.CancelExternalFuture {
     const inst: *Instance = @ptrCast(@alignCast(ptr));
-    return .{ .ctx = &inst.ctx, .state = inst.cancelExternalWithDirectGroups(input.workflow_id, input.run_id, input.reason, input.event_groups) };
+    return .{ .ctx = &inst.ctx, .state = inst.requestCancelExternal(input.workflow_id, input.run_id, input.reason, inst.currentEventGroupMarkers(), input.event_groups) };
 }
 
 fn rootContinueAsNew(ptr: *anyopaque, input: interceptor.ContinueAsNewInput, _: interceptor.WorkflowOutbound.Next) interceptor.WorkflowOutbound.ContinueAsNewError!void {
