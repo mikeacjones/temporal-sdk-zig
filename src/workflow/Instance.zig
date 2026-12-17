@@ -1523,21 +1523,35 @@ fn eventGroupMarkerList(a: Allocator, markers: []const sdk_pb.EventGroupMarker) 
     return list;
 }
 
+fn checkEventGroup(inst: *const Instance, comptime op: []const u8, comptime suffix: []const u8, g: workflow.EventGroup, index: usize) bool {
+    if (g.id.len == 0) {
+        inst.logger.warn(op ++ ": EventGroup.id is empty" ++ suffix, .{ .index = index });
+        return false;
+    }
+    if (!std.unicode.utf8ValidateSlice(g.id)) {
+        inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8" ++ suffix, .{ .index = index });
+        return false;
+    }
+    if (!std.unicode.utf8ValidateSlice(g.label)) {
+        inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8" ++ suffix, .{ .index = index, .EventGroupID = g.id });
+        return false;
+    }
+    return true;
+}
+
 pub fn validateEventGroups(inst: *const Instance, comptime op: []const u8, groups: []const workflow.EventGroup) error{InvalidOptions}!void {
     for (groups, 0..) |g, i| {
-        if (g.id.len == 0) {
-            inst.logger.warn(op ++ ": EventGroup.id is empty", .{ .index = i });
-            return error.InvalidOptions;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.id)) {
-            inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8", .{ .index = i });
-            return error.InvalidOptions;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.label)) {
-            inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8", .{ .index = i, .EventGroupID = g.id });
-            return error.InvalidOptions;
-        }
+        if (!inst.checkEventGroup(op, "", g, i)) return error.InvalidOptions;
     }
+}
+
+fn upsertLabelEventGroupMarker(a: Allocator, list: *std.ArrayList(sdk_pb.EventGroupMarker), g: workflow.EventGroup) error{OutOfMemory}!void {
+    const id_copy = try a.dupe(u8, g.id);
+    const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
+    upsertEventGroupMarker(list, .{ .variant = .{ .label = .{
+        .id = id_copy,
+        .label = label_payload,
+    } } });
 }
 
 fn mergeEventGroupMarkers(inst: *Instance, base: []const sdk_pb.EventGroupMarker, direct: []const workflow.EventGroup) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
@@ -1545,14 +1559,7 @@ fn mergeEventGroupMarkers(inst: *Instance, base: []const sdk_pb.EventGroupMarker
     if (direct.len == 0) return eventGroupMarkerList(a, base);
     var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + direct.len);
     list.appendSliceAssumeCapacity(base);
-    for (direct) |g| {
-        const id_copy = try a.dupe(u8, g.id);
-        const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
-        upsertEventGroupMarker(&list, .{ .variant = .{ .label = .{
-            .id = id_copy,
-            .label = label_payload,
-        } } });
-    }
+    for (direct) |g| try upsertLabelEventGroupMarker(a, &list, g);
     return list;
 }
 
@@ -1567,24 +1574,8 @@ fn mergeEventGroupMarkersLenient(inst: *Instance, comptime op: []const u8, base:
     var list: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, base.len + direct.len);
     list.appendSliceAssumeCapacity(base);
     for (direct, 0..) |g, i| {
-        if (g.id.len == 0) {
-            inst.logger.warn(op ++ ": EventGroup.id is empty; skipping invalid event group", .{ .index = i });
-            continue;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.id)) {
-            inst.logger.warn(op ++ ": EventGroup.id is not valid UTF-8; skipping invalid event group", .{ .index = i });
-            continue;
-        }
-        if (!std.unicode.utf8ValidateSlice(g.label)) {
-            inst.logger.warn(op ++ ": EventGroup.label is not valid UTF-8; skipping invalid event group", .{ .index = i, .EventGroupID = g.id });
-            continue;
-        }
-        const id_copy = try a.dupe(u8, g.id);
-        const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
-        upsertEventGroupMarker(&list, .{ .variant = .{ .label = .{
-            .id = id_copy,
-            .label = label_payload,
-        } } });
+        if (!inst.checkEventGroup(op, "; skipping invalid event group", g, i)) continue;
+        try upsertLabelEventGroupMarker(a, &list, g);
     }
     return list;
 }
@@ -1646,14 +1637,7 @@ pub fn enterEventGroups(inst: *Instance, comptime op: []const u8, groups: []cons
 
     const a = inst.arena();
     var added: std.ArrayList(sdk_pb.EventGroupMarker) = try .initCapacity(a, groups.len);
-    for (groups) |g| {
-        const id_copy = try a.dupe(u8, g.id);
-        const label_payload: ?common.Payload = if (g.label.len == 0) null else try converter.toPayload(a, g.label);
-        upsertEventGroupMarker(&added, .{ .variant = .{ .label = .{
-            .id = id_copy,
-            .label = label_payload,
-        } } });
-    }
+    for (groups) |g| try upsertLabelEventGroupMarker(a, &added, g);
 
     const scope_id = inst.next_event_group_scope_id;
     const node = try newEventGroupNode(a, inst.currentEventGroupNode(), scope_id, added.items);
