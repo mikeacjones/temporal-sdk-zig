@@ -1568,6 +1568,12 @@ fn mergeEventGroupMarkersSlice(inst: *Instance, base: []const sdk_pb.EventGroupM
     return (try inst.mergeEventGroupMarkers(base, direct)).items;
 }
 
+fn warnInvalidEventGroups(inst: *const Instance, comptime op: []const u8, direct: []const workflow.EventGroup) void {
+    for (direct, 0..) |g, i| {
+        _ = inst.checkEventGroup(op, "; skipping invalid event group", g, i);
+    }
+}
+
 fn mergeEventGroupMarkersLenient(inst: *Instance, comptime op: []const u8, base: []const sdk_pb.EventGroupMarker, direct: []const workflow.EventGroup) error{OutOfMemory}!std.ArrayList(sdk_pb.EventGroupMarker) {
     const a = inst.arena();
     if (direct.len == 0) return eventGroupMarkerList(a, base);
@@ -3052,7 +3058,12 @@ pub fn upsertSearchAttributesWithOptions(inst: *Instance, updates: []const sa.Up
 /// (which the core sends at most once per patch). `deprecated` marks the marker as one that
 /// code without the patch may replay. Out of memory fails the workflow task, which retries.
 pub fn patch(inst: *Instance, patch_id: []const u8, deprecated: bool, direct_event_groups: []const workflow.EventGroup) bool {
-    if (inst.patches.get(patch_id)) |used| return used;
+    if (inst.patches.get(patch_id)) |used| {
+        if (direct_event_groups.len > 0 and inst.wio.currentReadOnly() == null) {
+            inst.warnInvalidEventGroups("patched", direct_event_groups);
+        }
+        return used;
+    }
     const used = !inst.replaying or inst.notified_patches.contains(patch_id);
     // Read-only code gets the answer without deciding it for the run.
     if (inst.wio.refuse("patched")) return used;
@@ -3067,8 +3078,10 @@ fn recordPatch(inst: *Instance, patch_id: []const u8, used: bool, deprecated: bo
     const id = try a.dupe(u8, patch_id);
     const markers = if (used)
         try inst.mergeEventGroupMarkersLenient("patched", inst.currentEventGroupMarkers(), direct_event_groups)
-    else
-        std.ArrayList(sdk_pb.EventGroupMarker).empty;
+    else blk: {
+        inst.warnInvalidEventGroups("patched", direct_event_groups);
+        break :blk std.ArrayList(sdk_pb.EventGroupMarker).empty;
+    };
     try inst.patches.put(a, id, used);
     if (used) try inst.emit(.{
         .event_group_markers = markers,
@@ -5025,14 +5038,22 @@ pub fn sleep(inst: *Instance, duration: std.Io.Duration, options: workflow.Sleep
     inst.timer_summary = options.summary;
     inst.timer_event_groups = options.event_groups;
     defer {
+        const unconsumed = inst.timer_event_groups;
         inst.timer_summary = "";
         inst.timer_event_groups = &.{};
+        if (unconsumed.len > 0 and (duration.nanoseconds <= 0 or inst.wio.currentReadOnly() == null)) {
+            inst.warnInvalidEventGroups("sleep", unconsumed);
+        }
     }
     return inst.wio.io().sleep(duration, .awake);
 }
 
 fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Duration) void {
     const inst: *Instance = @ptrCast(@alignCast(ctx));
+    const summary = inst.timer_summary;
+    const direct_groups = inst.timer_event_groups;
+    inst.timer_summary = "";
+    inst.timer_event_groups = &.{};
     const seq = inst.next_timer_seq;
     inst.next_timer_seq += 1;
     timer.host_data = seq;
@@ -5040,10 +5061,6 @@ fn hostStartTimer(ctx: *anyopaque, timer: *WorkflowIo.Timer, duration: std.Io.Du
         inst.task_failure = "out of memory starting a timer";
         return;
     };
-    const summary = inst.timer_summary;
-    const direct_groups = inst.timer_event_groups;
-    inst.timer_summary = "";
-    inst.timer_event_groups = &.{};
     const metadata = summaryMetadata(inst.arena(), summary) catch {
         inst.task_failure = "out of memory starting a timer";
         return;

@@ -817,6 +817,100 @@ test "event group options: lenient skip logs and drops invalid groups on sleep a
 
     try testing.expect(recorder.hasContaining("patched: EventGroup.id is empty; skipping"));
     try testing.expect(recorder.hasContaining("sleep: EventGroup.id is empty; skipping"));
+    // 1 from rejected patchedWithOptions + 3 from patched interceptor + 3 from sleep (no duplicates).
+    try testing.expectEqual(@as(usize, 7), recorder.messages.items.len);
+}
+
+test "event group options: zero-duration sleep warns about invalid direct groups without starting a timer" {
+    const Wf = workflow.Def("ZeroSleepWarn", struct {
+        fn run(ctx: *workflow.Context) !void {
+            try ctx.sleep(.fromMilliseconds(0), .{ .event_groups = &.{.{ .id = "" }} });
+        }
+    }.run);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
+    defer recorder.arena.deinit();
+    const inst = try Instance.create(testing.allocator, Wf.registered, .{ .logger = recorder.sink() });
+    defer inst.destroy();
+
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "ZeroSleepWarn", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expect(cmds[0].variant.? == .complete_workflow_execution);
+    try testing.expect(recorder.hasContaining("sleep: EventGroup.id is empty; skipping"));
+    try testing.expectEqual(@as(usize, 1), recorder.messages.items.len);
+}
+
+test "event group options: zero, negative, and pre-canceled sleep warn about invalid direct groups without starting a timer" {
+    const Wf = workflow.Def("ShortCircuitSleep", struct {
+        fn run(ctx: *workflow.Context) !void {
+            try ctx.sleep(.fromMilliseconds(0), .{ .event_groups = &.{.{ .id = "" }} });
+            try ctx.sleep(.fromMilliseconds(-5), .{ .event_groups = &.{.{ .id = "bad\xff" }} });
+
+            var task = ctx.io().async(canceledSleep, .{ctx});
+            task.cancel(ctx.io()) catch {};
+        }
+        fn canceledSleep(ctx: *workflow.Context) !void {
+            // Already canceled: sleep returns error.Canceled before hostStartTimer, yet still warns.
+            try testing.expectError(error.Canceled, ctx.sleep(.fromSeconds(5), .{
+                .event_groups = &.{.{ .id = "bad-lbl", .label = "\xfe" }},
+            }));
+        }
+    }.run);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
+    defer recorder.arena.deinit();
+    const inst = try Instance.create(testing.allocator, Wf.registered, .{ .logger = recorder.sink() });
+    defer inst.destroy();
+
+    const cmds = commandsOf(try inst.activate(&try initActivation(a, "ShortCircuitSleep", .{}), a));
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expect(cmds[0].variant.? == .complete_workflow_execution);
+    try testing.expect(recorder.hasContaining("sleep: EventGroup.id is empty; skipping"));
+    try testing.expect(recorder.hasContaining("sleep: EventGroup.id is not valid UTF-8; skipping"));
+    try testing.expect(recorder.hasContaining("sleep: EventGroup.label is not valid UTF-8; skipping"));
+    try testing.expectEqual(@as(usize, 3), recorder.messages.items.len);
+}
+
+test "event group options: cached patch call still warns when interceptor injects invalid PatchInput.event_groups" {
+    const InjectOnSecond = struct {
+        calls: usize = 0,
+        pub fn interceptWorkflow(self: *@This(), _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+            return .{ .outbound = interceptor.WorkflowOutbound.from(@This(), self) };
+        }
+        pub fn patched(self: *@This(), input: interceptor.PatchInput, next: interceptor.WorkflowOutbound.Next) bool {
+            self.calls += 1;
+            var mod = input;
+            if (self.calls == 2) mod.event_groups = &.{.{ .id = "" }};
+            return next.patched(mod);
+        }
+    };
+    const Wf = workflow.Def("CachedPatchWarn", struct {
+        fn run(ctx: *workflow.Context) !void {
+            try testing.expect(ctx.patched("cached-p"));
+            try testing.expect(ctx.patched("cached-p"));
+        }
+    }.run);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var recorder: WarnRecorder = .{ .arena = .init(testing.allocator) };
+    defer recorder.arena.deinit();
+    var ic: InjectOnSecond = .{};
+    const workers = [_]interceptor.Worker{.from(InjectOnSecond, &ic)};
+    const inst = try Instance.create(testing.allocator, Wf.registered, .{
+        .logger = recorder.sink(),
+        .interceptors = &workers,
+    });
+    defer inst.destroy();
+
+    _ = try inst.activate(&try initActivation(a, "CachedPatchWarn", .{}), a);
+    try testing.expectEqual(@as(usize, 2), ic.calls);
+    try testing.expect(recorder.hasContaining("patched: EventGroup.id is empty; skipping"));
+    try testing.expectEqual(@as(usize, 1), recorder.messages.items.len);
 }
 
 // ---------------------------------------------------------------- 3. Outbound interceptor tests across all 9 outbound methods
