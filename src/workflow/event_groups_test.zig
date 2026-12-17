@@ -1580,3 +1580,110 @@ test "event group scope: exit from another handler coroutine warns even when the
     }
     try testing.expect(saw_activity);
 }
+
+// ---------------------------------------------------------------- already-exited copy under OOM
+
+const StaleCopyOom = struct {
+    const RunCheck = workflow.SignalDef("run_check", fn () void);
+
+    var failing_alloc: ?*std.testing.FailingAllocator = null;
+
+    fn exitCopyUnderOom(ctx: *workflow.Context, copy: *workflow.EventGroupScope) anyerror!void {
+        const f = failing_alloc.?;
+        f.fail_index = f.alloc_index;
+        f.resize_fail_index = f.resize_index;
+        defer {
+            f.fail_index = std.math.maxInt(usize);
+            f.resize_fail_index = std.math.maxInt(usize);
+        }
+        // Exhaust any spare bytes in the arena's current chunk so any arena allocation hits OOM.
+        while (ctx.allocator().alloc(u8, 64)) |_| {} else |_| {}
+        while (ctx.allocator().alloc(u8, 1)) |_| {} else |_| {}
+        try testing.expectError(error.OutOfMemory, ctx.allocator().alloc(u8, 1));
+
+        const before_allocated = ctx.instance.allocated;
+        try testing.expect(!copy.exited);
+        copy.exit();
+        try testing.expect(copy.exited);
+        try testing.expectEqual(before_allocated, ctx.instance.allocated);
+        try testing.expect(ctx.instance.task_failure == null);
+    }
+
+    const State = struct {
+        ctx: *workflow.Context,
+
+        fn onCheck(s: *State) anyerror!void {
+            var outer = try s.ctx.enterEventGroup(.{ .id = "outer", .label = "Outer" });
+            var gone = try s.ctx.enterEventGroup(.{ .id = "gone", .label = "Gone" });
+            var gone_copy = gone;
+            gone.exit();
+
+            var inner = try s.ctx.enterEventGroup(.{ .id = "inner", .label = "Inner" });
+            var inner_copy = inner;
+
+            // Active stack: [InboundEvent(77), outer, inner]. `gone_copy` is already absent.
+            try exitCopyUnderOom(s.ctx, &gone_copy);
+            _ = s.ctx.executeActivityByName(void, "WithExplicitScopes", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+
+            inner.exit();
+            outer.exit();
+
+            // Active stack: [InboundEvent(77)] only. `inner_copy` is already absent.
+            try exitCopyUnderOom(s.ctx, &inner_copy);
+            _ = s.ctx.executeActivityByName(void, "WithImplicitOnly", .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+        }
+    };
+
+    fn run(ctx: *workflow.Context) anyerror!void {
+        const s = try ctx.allocator().create(State);
+        s.* = .{ .ctx = ctx };
+        try ctx.setSignalHandler(RunCheck, s, State.onCheck);
+        try ctx.io().sleep(.fromSeconds(600), .awake);
+    }
+};
+const StaleCopyOomWf = workflow.Def("StaleCopyOom", StaleCopyOom.run);
+
+test "event group scope: exiting a copy of an already-exited scope allocates nothing and survives OOM" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    StaleCopyOom.failing_alloc = &failing;
+    defer StaleCopyOom.failing_alloc = null;
+
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const inst = try create(failing.allocator(), StaleCopyOomWf.registered, .{});
+    defer inst.destroy();
+
+    _ = try inst.activate(&try initActivation(a, "StaleCopyOom", .{}), a);
+    const completion = try inst.activate(&try oneJob(a, .{ .signal_workflow = .{
+        .signal_name = "run_check",
+        .originating_event_id = 77,
+    } }), a);
+
+    try testing.expect(completion.status.? == .successful);
+    try testing.expect(inst.task_failure == null);
+    const cmds = commandsOf(completion);
+
+    var saw_explicit = false;
+    var saw_implicit = false;
+    for (cmds) |cmd| {
+        const v = cmd.variant orelse continue;
+        if (v != .schedule_activity) continue;
+        const name = v.schedule_activity.activity_type;
+        if (std.mem.eql(u8, name, "WithExplicitScopes")) {
+            saw_explicit = true;
+            try expectMarkers(a, cmd.event_group_markers.items, &.{
+                .{ .inbound_event = 77 },
+                .{ .label = .{ .id = "outer", .label = "Outer" } },
+                .{ .label = .{ .id = "inner", .label = "Inner" } },
+            });
+        } else if (std.mem.eql(u8, name, "WithImplicitOnly")) {
+            saw_implicit = true;
+            try expectMarkers(a, cmd.event_group_markers.items, &.{
+                .{ .inbound_event = 77 },
+            });
+        }
+    }
+    try testing.expect(saw_explicit and saw_implicit);
+}
