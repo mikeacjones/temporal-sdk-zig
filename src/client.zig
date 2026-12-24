@@ -5195,7 +5195,9 @@ pub const NexusSignalAttachments = struct {
 /// Experimental: what `Client.signalWithStartNexusWorkflow` did.
 pub const NexusSignalWithStarted = struct {
     run_id: []const u8,
-    /// True when the call started the run; false when it only signaled a running one.
+    /// True when the call started the run (including a retried request with the same ID that
+    /// deduplicates against the start on Temporal Server 1.33 and later); false when it only
+    /// signaled an already-running workflow.
     started: bool,
     /// The server's link to the signal's event, or null when it sends none.
     link: ?proto.temporal.api.common.v1.Link,

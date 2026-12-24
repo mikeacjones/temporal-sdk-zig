@@ -40,6 +40,20 @@ fn startDevServer() !DevServer {
     return DevServer.start(testing.allocator, testing.io, .{ .extra_args = &.{ "--namespace", second_namespace } });
 }
 
+/// Starts a dev server for a test that moves running workers between two independent servers:
+/// Server 1.33+ enables `worker_poll_complete_on_shutdown` by default, so sdk-core does not
+/// cancel in-flight long polls locally on shutdown and relies on `ShutdownWorker` reaching the
+/// polled server. Reconnecting to a different server leaves pre-reconnect polls orphaned on
+/// the old server past sdk-core's 5 s permit timeout.
+fn startDevServerForReconnect() !DevServer {
+    return DevServer.start(testing.allocator, testing.io, .{
+        .extra_args = &.{
+            "--namespace",            second_namespace,
+            "--dynamic-config-value", "frontend.enableCancelWorkerPollsOnShutdown=false",
+        },
+    });
+}
+
 test "a client for another namespace shares the runtime and the connection and carries the client's settings" {
     var recorder: bridge.metric.TestRecorder = .init(testing.allocator);
     defer recorder.deinit();
@@ -336,9 +350,9 @@ fn expectBothRun(first: *Client, second: *Client, arena: std.mem.Allocator, id: 
 test "reconnect on either client sharing a connection moves the workers running on both" {
     // Two servers: a workflow started on the one a reconnect moved to completes only if the
     // workers moved, since they started on the other.
-    var one = try startDevServer();
+    var one = try startDevServerForReconnect();
     defer one.stop(testing.io);
-    var two = try startDevServer();
+    var two = try startDevServerForReconnect();
     defer two.stop(testing.io);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

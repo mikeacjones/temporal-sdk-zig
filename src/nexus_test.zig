@@ -1444,6 +1444,18 @@ test "nexus: a handler that signals and is retried delivers its signal once, and
     try testing.expectEqual(1, completed_links);
 }
 
+/// Whether the server `c` is connected to reports at least `minimum` (such as "1.33.0"),
+/// ignoring pre-release and build suffixes.
+fn serverAtLeast(c: *client_mod.Client, comptime minimum: []const u8) !bool {
+    const want = comptime std.SemanticVersion.parse(minimum) catch unreachable;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const info = try c.callService(.workflow, "GetSystemInfo", arena.allocator(), .{}, null);
+    const have = try std.SemanticVersion.parse(info.server_version);
+    const core: std.SemanticVersion = .{ .major = have.major, .minor = have.minor, .patch = have.patch };
+    return core.order(want) != .lt;
+}
+
 test "nexus: a handler's signal-with-start needs a workflow ID, and with one starts and signals once across a retry" {
     var handlers: ActivityHandlers = .{};
     var s = try startActivitySetup(&handlers);
@@ -1456,10 +1468,12 @@ test "nexus: a handler's signal-with-start needs a workflow ID, and with one sta
 
     const id = try uniqueName(a, "ping-started");
     // The retry shares the first attempt's request ID: Temporal Server 1.33+ returns the
-    // existing run with started=true and drops the duplicate signal.
+    // existing run with started=true, while older servers return started=false; both drop
+    // the duplicate signal.
+    const retry_reports_started = try serverAtLeast(&s.env.client, "1.33.0");
     const retried = try s.run(CallActivityService, .{ s.endpoint, "signal-with-start", id });
     const started_run = try s.env.client.describeWorkflow(a, id, "");
-    try testing.expectEqualStrings(try a.print("started=true run={s} on attempt 2", .{started_run.run_id}), retried);
+    try testing.expectEqualStrings(try a.print("started={} run={s} on attempt 2", .{ retry_reports_started, started_run.run_id }), retried);
     try testing.expectEqualStrings("pings=1", try releasePings(&s, id));
 
     // A new Nexus request (distinct request ID) targeting an already-running workflow returns

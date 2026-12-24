@@ -7239,6 +7239,18 @@ const RequestCapture = struct {
 };
 
 const ResetFixtures = struct {
+    /// Whether the server `c` is connected to reports at least `minimum` (such as "1.33.0"),
+    /// ignoring pre-release and build suffixes.
+    fn serverAtLeast(c: *client_mod.Client, comptime minimum: []const u8) !bool {
+        const want = comptime std.SemanticVersion.parse(minimum) catch unreachable;
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const info = try c.callService(.workflow, "GetSystemInfo", arena.allocator(), .{}, null);
+        const have = try std.SemanticVersion.parse(info.server_version);
+        const core: std.SemanticVersion = .{ .major = have.major, .minor = have.minor, .patch = have.patch };
+        return core.order(want) != .lt;
+    }
+
     /// Continues as new `hops` times, then waits for one approval.
     fn hop(ctx: *workflow.Context, hops: u32) ![]const u8 {
         if (hops > 0) return ctx.continueAsNew(Hop, .{}, .{hops - 1});
@@ -7973,30 +7985,47 @@ test "client: a reset's request ID deduplicates repeating it, while a distinct o
     const options: client_mod.ResetOptions = .{ .workflow_task_finish_event_id = point, .request_id = "reset-once" };
     const first = try c.resetWorkflow(a, run.id, run.run_id, options);
     const second = try c.resetWorkflow(a, run.id, run.run_id, options);
-    try testing.expectEqualStrings(first, second);
-    const after_repeat = try c.describeWorkflow(a, run.id, "");
-    try testing.expectEqualStrings(first, after_repeat.run_id);
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, after_repeat.status);
+    const current = if (try ResetFixtures.serverAtLeast(c, "1.33.0")) blk: {
+        // Server 1.33+ deduplicates resets by request ID and leaves the reset run running;
+        // a distinct request ID resets again.
+        try testing.expectEqualStrings(first, second);
+        const after_repeat = try c.describeWorkflow(a, run.id, "");
+        try testing.expectEqualStrings(first, after_repeat.run_id);
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, after_repeat.status);
 
-    var distinct_options = options;
-    distinct_options.request_id = "reset-twice";
-    const again = try c.resetWorkflow(a, run.id, run.run_id, distinct_options);
-    try testing.expect(!std.mem.eql(u8, first, again));
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
-    const latest = try c.describeWorkflow(a, run.id, "");
-    try testing.expectEqualStrings(again, latest.run_id);
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest.status);
+        var distinct_options = options;
+        distinct_options.request_id = "reset-twice";
+        const again = try c.resetWorkflow(a, run.id, run.run_id, distinct_options);
+        try testing.expect(!std.mem.eql(u8, first, again));
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
+        const latest = try c.describeWorkflow(a, run.id, "");
+        try testing.expectEqualStrings(again, latest.run_id);
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest.status);
 
-    try testing.expectEqual(3, capture.resets.items.len);
-    try testing.expectEqualStrings("reset-once", capture.resets.items[0].request_id);
-    try testing.expectEqualStrings("reset-once", capture.resets.items[1].request_id);
-    try testing.expectEqualStrings("reset-twice", capture.resets.items[2].request_id);
+        try testing.expectEqual(3, capture.resets.items.len);
+        try testing.expectEqualStrings("reset-once", capture.resets.items[0].request_id);
+        try testing.expectEqualStrings("reset-once", capture.resets.items[1].request_id);
+        try testing.expectEqualStrings("reset-twice", capture.resets.items[2].request_id);
+        break :blk again;
+    } else blk: {
+        // Servers before 1.33 don't deduplicate resets by request ID: repeating it resets again.
+        try testing.expect(!std.mem.eql(u8, first, second));
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
+        const latest = try c.describeWorkflow(a, run.id, "");
+        try testing.expectEqualStrings(second, latest.run_id);
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest.status);
+
+        try testing.expectEqual(2, capture.resets.items.len);
+        try testing.expectEqualStrings("reset-once", capture.resets.items[0].request_id);
+        try testing.expectEqualStrings("reset-once", capture.resets.items[1].request_id);
+        break :blk second;
+    };
 
     // The chain's first run is still the original one: a reset run's ID doesn't match it.
     try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = first }));
-    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = again }));
+    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = current }));
     try c.terminateWorkflowWithOptions(run.id, "", "done", {}, .{ .first_execution_run_id = run.run_id });
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, again)).status);
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, current)).status);
 
     // A chain that continued as new once: its second run waits for an approval.
     var chain = try env.startWorkflow(ResetFixtures.Hop, .{ .id = "reset-chain", .task_queue = "" }, .{1});
