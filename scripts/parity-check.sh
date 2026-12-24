@@ -5,15 +5,17 @@
 # - a stage other than `GA`, `GA, deferred`, or `pre-release`, or a Zig status other than
 #   `supported`, `partial`, `missing`, or `not applicable`;
 # - `GA, deferred` (a GA feature the owner deferred past the first release) on a row that
-#   isn't partial or missing, or that names no bead ID (`unfiled` is not enough);
+#   isn't partial or missing, or that names no GitHub issue (`#<number>`) or bead ID
+#   (`unfiled` is not enough);
 # - an SDKs cell that isn't "all" or a list of two or more official SDKs;
 # - a supported row with no link to README.md (`](README.md#anchor)`) or to a sample
 #   (`](samples/<name>)` or a file in one), or with a README.md anchor no heading has
 #   (anchors are GitHub's: scripts/github-anchors.awk), an anchor of a stub section, or a
 #   sample path that isn't in a sample directory (one with a sample.zon);
 # - a README.md heading whose anchor it can't be sure of;
-# - a partial or missing row with neither a bead ID (`temporal-sdk-zig-...`) nor `unfiled`,
-#   or a partial row that doesn't say what is missing (`Missing:`);
+# - a partial or missing row with neither a GitHub issue (`#<number>`), a bead ID
+#   (`temporal-sdk-zig-...`), nor `unfiled`, or a partial row that doesn't say what is
+#   missing (`Missing:`);
 # - a not-applicable row that gives no reason.
 #
 # It then prints the GA rows that are partial or missing: what the first release still needs,
@@ -149,9 +151,41 @@ sdk_count() {
     BEGIN { while ((getline n < list) > 0) ok[n] = 1 }
     { for (i = 1; i <= NF; i++) { if (!($i in ok) || seen[$i]++) { print "bad"; exit } } print NF }'
 }
+# Tracking references in a Where cell, one per line in order of appearance: legacy bead IDs
+# (`temporal-sdk-zig-...`), standalone GitHub issue references (`#<number>` starting with
+# 1-9), and, when given "with-unfiled", the standalone word `unfiled`.
+tracking_refs() {
+  LC_ALL=C awk -v with_unfiled="$([ "${1:-}" = with-unfiled ] && echo 1 || echo 0)" '
+    {
+      s = $0
+      len = length(s)
+      pat = "temporal-sdk-zig-[a-z0-9]+(\\.[0-9]+)*|#[1-9][0-9]*"
+      if (with_unfiled) pat = pat "|unfiled"
+      pos = 1
+      while (pos <= len && match(substr(s, pos), pat)) {
+        abs_start = pos + RSTART - 1
+        tok = substr(s, abs_start, RLENGTH)
+        abs_end = abs_start + RLENGTH - 1
+        prev = (abs_start > 1) ? substr(s, abs_start - 1, 1) : ""
+        nextc = (abs_end < len) ? substr(s, abs_end + 1, 1) : ""
+        if (substr(tok, 1, 1) == "#") {
+          if (prev !~ /[A-Za-z0-9_#.\/-]/ && nextc !~ /[A-Za-z0-9_#-]/) {
+            if (!seen[tok]++) print tok
+          }
+        } else if (tok == "unfiled") {
+          if (prev !~ /[A-Za-z0-9_]/ && nextc !~ /[A-Za-z0-9_]/) {
+            if (!seen[tok]++) print tok
+          }
+        } else {
+          if (!seen[tok]++) print tok
+        }
+        pos = abs_end + 1
+      }
+    }'
+}
+
 ga_gaps=""
 deferred=""
-bead_re='temporal-sdk-zig-[a-z0-9]+(\.[0-9]+)*'
 
 while IFS="$sep" read -r line columns feature sdks stage status where; do
   case "$columns" in
@@ -159,7 +193,17 @@ while IFS="$sep" read -r line columns feature sdks stage status where; do
     orphan) fail "$line" "a | outside a top-level table: a table row with no header and delimiter row above it, or a table in a block quote or list item, which this check doesn't read; put feature rows in a table at column 0 and keep | out of the section's prose"; continue ;;
   esac
   # A comment hides what it holds, and an image is not a link to a section or sample.
-  where="$(printf '%s\n' "$where" | sed -e 's/<!--.*-->//g' -e 's/<!--.*//')"
+  where="$(printf '%s\n' "$where" | awk '{
+    s = $0
+    while ((i = index(s, "<!--")) > 0) {
+      before = substr(s, 1, i - 1)
+      rest = substr(s, i + 4)
+      j = index(rest, "-->")
+      if (j == 0) { s = before; break }
+      s = before substr(rest, j + 3)
+    }
+    print s
+  }')"
   if printf '%s\n' "$where" | grep -q '!\['; then
     fail "$line" "\"$feature\": an image in a row; link the README.md section or sample instead"
     continue
@@ -178,8 +222,9 @@ while IFS="$sep" read -r line columns feature sdks stage status where; do
     "GA, deferred")
       case "$status" in
         partial | missing)
-          printf '%s\n' "$where" | grep -qE "$bead_re" ||
-            fail "$line" "\"$feature\": a deferred row names the bead that still tracks it (\"unfiled\" is not enough)"
+          if [ -z "$(printf '%s\n' "$where" | tracking_refs)" ]; then
+            fail "$line" "\"$feature\": a deferred row names the GitHub issue (#<number>) or bead ID that still tracks it (\"unfiled\" is not enough)"
+          fi
           ;;
         *) fail "$line" "\"$feature\": only a partial or missing GA row can be deferred, not a $status one; its stage is \"GA\"" ;;
       esac
@@ -229,13 +274,17 @@ $links
 LINKS
       ;;
     partial | missing)
-      if ! printf '%s\n' "$where" | grep -qE "$bead_re"'|(^|[^a-z])unfiled([^a-z]|$)'; then
-        fail "$line" "\"$feature\": a $status row names its bead ID or \"unfiled\""
+      refs="$(printf '%s\n' "$where" | tracking_refs)"
+      if [ -z "$refs" ]; then
+        refs="$(printf '%s\n' "$where" | tracking_refs with-unfiled)"
+      fi
+      if [ -z "$refs" ]; then
+        fail "$line" "\"$feature\": a $status row names its GitHub issue (#<number>), bead ID, or \"unfiled\""
       fi
       if [ "$status" = partial ] && ! printf '%s\n' "$where" | grep -q 'Missing:'; then
         fail "$line" "\"$feature\": a partial row says what is missing (\"Missing: ...\")"
       fi
-      gap="$(printf '  %-8s %s (%s)' "$status" "$feature" "$(printf '%s\n' "$where" | grep -oE "$bead_re"'|unfiled' | tr '\n' ' ' | sed 's/ $//; s/ /, /g')")"
+      gap="$(printf '  %-8s %s (%s)' "$status" "$feature" "$(printf '%s\n' "$refs" | tr '\n' ' ' | sed 's/ $//; s/ /, /g')")"
       case "$stage" in
         GA) ga_gaps="$ga_gaps$gap
 " ;;
