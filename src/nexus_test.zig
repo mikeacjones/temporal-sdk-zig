@@ -1211,12 +1211,12 @@ const ActivityHandlers = struct {
     }
 
     /// Signal-with-starts `PingTarget` as workflow `id`, fails its first attempt with a
-    /// retryable handler error, and returns whether the second started the run.
+    /// retryable handler error, and returns whether the call started the run and its run ID.
     fn signalWithStart(h: *ActivityHandlers, ctx: *nexus.Context, id: []const u8) ![]const u8 {
         const r = try ctx.signalWithStartWorkflow(PingTarget, .{ .id = id }, .{}, Ping, .{"started"});
         const attempt = h.sws_calls.fetchAdd(1, .monotonic) + 1;
         if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "not yet" });
-        return ctx.allocator().print("started={} on attempt {d}", .{ r.started, attempt });
+        return ctx.allocator().print("started={} run={s} on attempt {d}", .{ r.started, r.run_id, attempt });
     }
 };
 
@@ -1455,9 +1455,21 @@ test "nexus: a handler's signal-with-start needs a workflow ID, and with one sta
     try testing.expectEqual(0, handlers.sws_calls.load(.monotonic));
 
     const id = try uniqueName(a, "ping-started");
-    // The retry finds the run the first attempt started, and its signal is dropped.
-    try testing.expectEqualStrings("started=false on attempt 2", try s.run(CallActivityService, .{ s.endpoint, "signal-with-start", id }));
+    // The retry shares the first attempt's request ID: Temporal Server 1.33+ returns the
+    // existing run with started=true and drops the duplicate signal.
+    const retried = try s.run(CallActivityService, .{ s.endpoint, "signal-with-start", id });
+    const started_run = try s.env.client.describeWorkflow(a, id, "");
+    try testing.expectEqualStrings(try a.print("started=true run={s} on attempt 2", .{started_run.run_id}), retried);
     try testing.expectEqualStrings("pings=1", try releasePings(&s, id));
+
+    // A new Nexus request (distinct request ID) targeting an already-running workflow returns
+    // started=false and delivers its signal.
+    const running_id = try uniqueName(a, "ping-running");
+    var running = try s.env.startWorkflow(PingTarget, .{ .id = running_id }, .{});
+    defer running.deinit();
+    const signaled = try s.run(CallActivityService, .{ s.endpoint, "signal-with-start", running_id });
+    try testing.expectEqualStrings(try a.print("started=false run={s} on attempt 3", .{running.run_id}), signaled);
+    try testing.expectEqualStrings("pings=1", try releasePings(&s, running_id));
 }
 
 // ---------------------------------------------------------------- serialization context

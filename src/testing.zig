@@ -7952,7 +7952,7 @@ test "client: reset with reapply exclusions: a reset completed workflow gets no 
     }
 }
 
-test "client: a reset's request ID is sent as given, and repeating it resets again; first-execution and closed run IDs across continue-as-new and a reset" {
+test "client: a reset's request ID deduplicates repeating it, while a distinct one resets again; first-execution and closed run IDs across continue-as-new and a reset" {
     var capture: RequestCapture = .{ .io = testing.io, .arena = .init(testing.allocator) };
     defer capture.arena.deinit();
     const interceptors = capture.interceptors();
@@ -7973,21 +7973,30 @@ test "client: a reset's request ID is sent as given, and repeating it resets aga
     const options: client_mod.ResetOptions = .{ .workflow_task_finish_event_id = point, .request_id = "reset-once" };
     const first = try c.resetWorkflow(a, run.id, run.run_id, options);
     const second = try c.resetWorkflow(a, run.id, run.run_id, options);
-    // Observed on dev server 1.32.2: the server doesn't deduplicate resets by request ID. If
-    // this fails, the server started to: update the README's note on request_id.
-    try testing.expect(!std.mem.eql(u8, first, second));
+    try testing.expectEqualStrings(first, second);
+    const after_repeat = try c.describeWorkflow(a, run.id, "");
+    try testing.expectEqualStrings(first, after_repeat.run_id);
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, after_repeat.status);
+
+    var distinct_options = options;
+    distinct_options.request_id = "reset-twice";
+    const again = try c.resetWorkflow(a, run.id, run.run_id, distinct_options);
+    try testing.expect(!std.mem.eql(u8, first, again));
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
     const latest = try c.describeWorkflow(a, run.id, "");
-    try testing.expectEqualStrings(second, latest.run_id);
+    try testing.expectEqualStrings(again, latest.run_id);
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest.status);
 
-    try testing.expectEqual(2, capture.resets.items.len);
-    for (capture.resets.items) |request| try testing.expectEqualStrings("reset-once", request.request_id);
+    try testing.expectEqual(3, capture.resets.items.len);
+    try testing.expectEqualStrings("reset-once", capture.resets.items[0].request_id);
+    try testing.expectEqualStrings("reset-once", capture.resets.items[1].request_id);
+    try testing.expectEqualStrings("reset-twice", capture.resets.items[2].request_id);
 
     // The chain's first run is still the original one: a reset run's ID doesn't match it.
     try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = first }));
+    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = again }));
     try c.terminateWorkflowWithOptions(run.id, "", "done", {}, .{ .first_execution_run_id = run.run_id });
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, second)).status);
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, again)).status);
 
     // A chain that continued as new once: its second run waits for an approval.
     var chain = try env.startWorkflow(ResetFixtures.Hop, .{ .id = "reset-chain", .task_queue = "" }, .{1});
@@ -10142,9 +10151,12 @@ test "client: standalone activities run without a workflow; get, describe, cance
     try testing.expectError(error.ActivityTerminated, terminated.get(a));
     try testing.expectEqual(client_mod.ActivityExecutionStatus.terminated, (try terminated.describe(a)).status);
     try testing.expectError(error.ActivityClosed, terminated.cancel("too late"));
+    try testing.expectError(error.ActivityClosed, terminated.terminate("too late"));
     var missing = try c.getActivityHandle(void, "no-such-activity", "");
     defer missing.deinit();
     try testing.expectError(error.NotFound, missing.describe(a));
+    try testing.expectError(error.NotFound, missing.cancel("nothing"));
+    try testing.expectError(error.NotFound, missing.terminate("nothing"));
 
     const query = try a.print("TaskQueue = '{s}'", .{env.task_queue});
     try StandaloneFixtures.waitForCount(c, query, 4);

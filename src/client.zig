@@ -2181,7 +2181,8 @@ pub const Client = struct {
     /// whichever run of the workflow is current; a closed base run stays as it was. Events
     /// after the reset point are reapplied to the new run as `options.reapply_exclude`
     /// allows, and the server applies `options.post_reset_operations` to the new run, in
-    /// order. A repeated call may reset again, even with the same `request_id`.
+    /// order. Repeating a call with the same `request_id` deduplicates and returns the
+    /// existing reset run ID on Temporal Server 1.33 and later; older servers may reset again.
     ///
     /// With `options.target`, the reset point is found before the reset, with ordinary
     /// calls that retry as `describeWorkflow` and `historyIterator` do: `.first_workflow_task`
@@ -4107,7 +4108,7 @@ pub const Client = struct {
 
     /// The failures of `method` that are returned instead of retried, whatever the status.
     /// For a reset, every failure but the server's rate limiting: an attempt the server
-    /// applied before the call failed would be applied again, and the server doesn't
+    /// applied before the call failed would be applied again on older servers that don't
     /// deduplicate resets.
     fn noRetryOn(comptime method: []const u8) ?*const fn (u32, []const u8) bool {
         return if (comptime std.mem.eql(u8, method, "ResetWorkflowExecution")) resetMayHaveBeenApplied else null;
@@ -5362,8 +5363,9 @@ pub const ResetOptions = struct {
     /// Recorded in the new run's history and in the terminated event of the run the reset
     /// terminates, if one was running.
     reason: []const u8 = "",
-    /// The request's ID, recorded by the server; empty generates a UUID. Don't rely on it to
-    /// deduplicate: a repeated request may reset again.
+    /// The request's ID, recorded by the server; empty generates a UUID. Repeating a call
+    /// with the same `request_id` deduplicates on Temporal Server 1.33 and later; older
+    /// servers may reset again.
     request_id: []const u8 = "",
     /// Which kinds of events recorded after the reset point are not reapplied to the new run.
     reapply_exclude: ResetReapplyExclude = .{},
@@ -6094,12 +6096,48 @@ pub fn ActivityHandle(comptime T: type) type {
             }, a, &status) catch |err| return h.controlError(err, status, "canceling");
         }
 
+        /// Reads only the activity's status from DescribeActivityExecution, without running
+        /// the client's codecs or payload converter over its response, so a closed activity
+        /// holding payloads the client can't decode can still be distinguished from a missing
+        /// one.
+        fn describeStatus(h: *const Self) ActivityError!ActivityExecutionStatus {
+            const c = h.client;
+            var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+            defer arena_state.deinit();
+            const response = c.rpcUndecoded(wfs.DescribeActivityExecutionResponse, "DescribeActivityExecution", wfs.DescribeActivityExecutionRequest{
+                .namespace = c.namespace,
+                .activity_id = h.id,
+                .run_id = h.run_id,
+            }, arena_state.allocator()) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                else => |e| return e,
+            };
+            const info = response.info orelse {
+                c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned no activity info", .{log_mod.escaped(h.id)});
+                return error.InvalidResponse;
+            };
+            return @fromBackingInt(@intCast(@backingInt(info.status)));
+        }
+
+        fn isClosedStatus(status: ActivityExecutionStatus) bool {
+            return switch (status) {
+                .completed, .failed, .canceled, .terminated, .timed_out => true,
+                .running, .paused, .unspecified, _ => false,
+            };
+        }
+
         fn controlError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
             switch (err) {
                 error.AlreadyExists => return error.InvalidResponse,
+                error.NotFound => {
+                    // Temporal Server 1.33+ reports NOT_FOUND for control RPCs on a closed
+                    // standalone activity as well as a nonexistent one.
+                    const activity_status = try h.describeStatus();
+                    return if (isClosedStatus(activity_status)) error.ActivityClosed else error.NotFound;
+                },
                 error.RpcFailed => {
                     const s = status orelse return error.RpcFailed;
-                    // FAILED_PRECONDITION: the activity is in a terminal state.
+                    // FAILED_PRECONDITION on older servers: the activity is in a terminal state.
                     if (s.code == 9) return error.ActivityClosed;
                     h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
@@ -6109,21 +6147,15 @@ pub fn ActivityHandle(comptime T: type) type {
         }
 
         /// `controlError` for `pause` and `unpause`, whose FAILED_PRECONDITION means either a
-        /// closed activity or one in the wrong state (already pausing, or not paused): the
-        /// activity's status tells them apart.
+        /// closed activity (on older servers) or one in the wrong state (already pausing, or
+        /// not paused): the activity's status tells them apart.
         fn pauseError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
             const s = status orelse return h.controlError(err, status, what);
             if (err != error.RpcFailed or s.code != 9) return h.controlError(err, status, what);
-            var arena_state: std.heap.ArenaAllocator = .init(h.client.gpa);
-            defer arena_state.deinit();
-            const d = try h.describe(arena_state.allocator());
-            switch (d.status) {
-                .running, .paused, .unspecified, _ => {
-                    h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
-                    return error.RpcFailed;
-                },
-                .completed, .failed, .canceled, .terminated, .timed_out => return error.ActivityClosed,
-            }
+            const activity_status = try h.describeStatus();
+            if (isClosedStatus(activity_status)) return error.ActivityClosed;
+            h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+            return error.RpcFailed;
         }
 
         /// Terminates the activity: it closes at once, and a running attempt's result is
@@ -6233,7 +6265,16 @@ pub fn ActivityHandle(comptime T: type) type {
                 .namespace = c.namespace,
                 .activity_id = h.id,
                 .run_id = run_id,
-            }, a, &status) catch |err| return h.controlError(err, status, "deleting");
+            }, a, &status) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                error.RpcFailed => {
+                    if (status) |s| {
+                        c.sdkLog().print(.warn, "deleting activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                    }
+                    return error.RpcFailed;
+                },
+                else => |e| return e,
+            };
             try h.waitUntilDeleted(run_id);
         }
 
