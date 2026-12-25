@@ -6095,14 +6095,14 @@ pub fn ActivityHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "canceling");
+            }, a, &status) catch |err| return h.controlError(err, status, "canceling", false);
         }
 
-        /// Reads only the activity's status from DescribeActivityExecution, without running
-        /// the client's codecs or payload converter over its response, so a closed activity
-        /// holding payloads the client can't decode can still be distinguished from a missing
-        /// one.
-        fn describeStatus(h: *const Self) ActivityError!ActivityExecutionStatus {
+        /// Reports whether DescribeActivityExecution sees the activity in a closed status,
+        /// without running the client's codecs or payload converter over its response, so a
+        /// closed activity holding undecodable payloads can still be distinguished from a
+        /// missing one.
+        fn isClosed(h: *const Self) ActivityError!bool {
             const c = h.client;
             var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
             defer arena_state.deinit();
@@ -6118,46 +6118,32 @@ pub fn ActivityHandle(comptime T: type) type {
                 c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned no activity info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
-            return @fromBackingInt(@intCast(@backingInt(info.status)));
-        }
-
-        fn isClosedStatus(status: ActivityExecutionStatus) bool {
-            return switch (status) {
-                .completed, .failed, .canceled, .terminated, .timed_out => true,
-                .running, .paused, .unspecified, _ => false,
+            return switch (info.status) {
+                .ACTIVITY_EXECUTION_STATUS_COMPLETED, .ACTIVITY_EXECUTION_STATUS_FAILED, .ACTIVITY_EXECUTION_STATUS_CANCELED, .ACTIVITY_EXECUTION_STATUS_TERMINATED, .ACTIVITY_EXECUTION_STATUS_TIMED_OUT => true,
+                .ACTIVITY_EXECUTION_STATUS_RUNNING, .ACTIVITY_EXECUTION_STATUS_PAUSED, .ACTIVITY_EXECUTION_STATUS_UNSPECIFIED, _ => false,
             };
         }
 
-        fn controlError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
+        /// Maps a control RPC failure (`cancel`, `terminate`, `pause`, `unpause`). When
+        /// `check_closed_on_precondition` is true (`pause`/`unpause`), FAILED_PRECONDITION can
+        /// also mean the wrong pause state, so the activity's status tells them apart.
+        fn controlError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8, comptime check_closed_on_precondition: bool) ActivityError {
             switch (err) {
                 error.AlreadyExists => return error.InvalidResponse,
                 error.NotFound => {
                     // Temporal Server 1.33+ reports NOT_FOUND for control RPCs on a closed
                     // standalone activity as well as a nonexistent one.
-                    const activity_status = try h.describeStatus();
-                    return if (isClosedStatus(activity_status)) error.ActivityClosed else error.NotFound;
+                    return if (try h.isClosed()) error.ActivityClosed else error.NotFound;
                 },
                 error.RpcFailed => {
                     const s = status orelse return error.RpcFailed;
-                    // FAILED_PRECONDITION on older servers: the activity is in a terminal state.
-                    if (s.code == 9) return error.ActivityClosed;
+                    // FAILED_PRECONDITION on older servers: terminal state (or wrong pause state).
+                    if (s.code == 9 and (!check_closed_on_precondition or try h.isClosed())) return error.ActivityClosed;
                     h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
                 },
                 else => |e| return e,
             }
-        }
-
-        /// `controlError` for `pause` and `unpause`, whose FAILED_PRECONDITION means either a
-        /// closed activity (on older servers) or one in the wrong state (already pausing, or
-        /// not paused): the activity's status tells them apart.
-        fn pauseError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
-            const s = status orelse return h.controlError(err, status, what);
-            if (err != error.RpcFailed or s.code != 9) return h.controlError(err, status, what);
-            const activity_status = try h.describeStatus();
-            if (isClosedStatus(activity_status)) return error.ActivityClosed;
-            h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
-            return error.RpcFailed;
         }
 
         /// Terminates the activity: it closes at once, and a running attempt's result is
@@ -6175,7 +6161,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "terminating");
+            }, a, &status) catch |err| return h.controlError(err, status, "terminating", false);
         }
 
         /// Pauses the activity: no new attempt is scheduled until `unpause`, and a running
@@ -6207,7 +6193,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .reason = reason,
                 .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
-            }, a, &status) catch |err| return h.pauseError(err, status, "pausing");
+            }, a, &status) catch |err| return h.controlError(err, status, "pausing", true);
         }
 
         /// Resumes a paused activity: its next attempt is scheduled at once, or at a random
@@ -6228,7 +6214,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .jitter = proto_time.durationToProto(options.jitter),
                 .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
-            }, a, &status) catch |err| return h.pauseError(err, status, "unpausing");
+            }, a, &status) catch |err| return h.controlError(err, status, "unpausing", true);
         }
 
         /// Deletes the activity and its record; a running activity is terminated first. The
@@ -6769,7 +6755,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "terminating");
+            }, a, &status) catch |err| return h.controlError(err, status, "terminating", false);
         }
 
         /// The operation's status and whether its cancellation was requested, for

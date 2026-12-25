@@ -3944,76 +3944,47 @@ test "ActivityHandle control RPCs map NOT_FOUND and FAILED_PRECONDITION on close
     // older servers return FAILED_PRECONDITION (code 9). Test both with a client whose codec
     // rejects the activity's payloads and with a client that has no codecs at all (so
     // decoding the undecodable summary would also fail).
-    const codecs = [_]converter.PayloadCodec{PoisonCodec.codec()};
-    for ([_][]const converter.PayloadCodec{ &codecs, &.{} }) |client_codecs| {
-        for (closed_statuses) |closed_status| {
-            const describe_closed = try describeActivityStatusAnswer(a, closed_status, true);
-            for (control_ops) |entry| {
-                // NOT_FOUND (5) -> DescribeActivityExecution -> ActivityClosed.
-                {
-                    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = client_codecs });
-                    defer c.close();
-                    var server: Server = .{ .answers = &.{
-                        .{ .rpc = entry.rpc, .proto = "", .status_code = 5, .message = "activity not found" },
-                        describe_closed,
-                    } };
-                    try connectToServer(&c, &server);
-                    var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
-                    defer h.deinit();
-                    const res = switch (entry.op) {
-                        .cancel => h.cancel("too late"),
-                        .terminate => h.terminate("too late"),
-                        .pause => h.pause("too late"),
-                        .unpause => h.unpause(.{}),
-                    };
-                    try testing.expectError(error.ActivityClosed, res);
-                    try testing.expectEqual(@as(usize, 2), server.callCount());
-                }
-
-                // FAILED_PRECONDITION (9) -> ActivityClosed (with describe for pause/unpause).
-                {
-                    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = client_codecs });
-                    defer c.close();
-                    const answers_one = [_]Answer{
-                        .{ .rpc = entry.rpc, .proto = "", .status_code = 9, .message = "activity closed" },
-                    };
-                    const answers_two = [_]Answer{
-                        .{ .rpc = entry.rpc, .proto = "", .status_code = 9, .message = "activity closed" },
-                        describe_closed,
-                    };
-                    const needs_describe = entry.op == .pause or entry.op == .unpause;
-                    var server: Server = .{ .answers = if (needs_describe) &answers_two else &answers_one };
-                    try connectToServer(&c, &server);
-                    var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
-                    defer h.deinit();
-                    const res = switch (entry.op) {
-                        .cancel => h.cancel("too late"),
-                        .terminate => h.terminate("too late"),
-                        .pause => h.pause("too late"),
-                        .unpause => h.unpause(.{}),
-                    };
-                    try testing.expectError(error.ActivityClosed, res);
-                    try testing.expectEqual(@as(usize, if (needs_describe) 2 else 1), server.callCount());
-                }
+    var answers: std.ArrayList(Answer) = .empty;
+    for (closed_statuses) |closed_status| {
+        const describe_closed = try describeActivityStatusAnswer(a, closed_status, true);
+        for (control_ops) |entry| {
+            for ([_]u32{ 5, 9 }) |code| {
+                try answers.append(a, .{ .rpc = entry.rpc, .proto = "", .status_code = code, .message = "activity closed" });
+                if (code == 5 or entry.op == .pause or entry.op == .unpause) try answers.append(a, describe_closed);
             }
         }
     }
+    try answers.append(a, try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_COMPLETED, true));
 
-    // Sanity check: public describe still fails on the poisoned payloads when codecs fail
-    // or when the summary can't decode without codecs.
+    const codecs = [_]converter.PayloadCodec{PoisonCodec.codec()};
     var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
     defer recorder.deinit();
-    for ([_]struct { codecs: []const converter.PayloadCodec, want: anyerror }{
-        .{ .codecs = &codecs, .want = error.CodecFailed },
-        .{ .codecs = &.{}, .want = error.InvalidResponse },
+    for ([_]struct { codecs: []const converter.PayloadCodec, describe_err: anyerror }{
+        .{ .codecs = &codecs, .describe_err = error.CodecFailed },
+        .{ .codecs = &.{}, .describe_err = error.InvalidResponse },
     }) |case| {
         var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null, .codecs = case.codecs, .logger = recorder.sink() });
         defer c.close();
-        var server: Server = .{ .answers = &.{try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_COMPLETED, true)} };
+        var server: Server = .{ .answers = answers.items };
         try connectToServer(&c, &server);
         var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
         defer h.deinit();
-        try testing.expectError(case.want, h.describe(a));
+        for (closed_statuses) |_| {
+            for (control_ops) |entry| {
+                for ([_]u32{ 5, 9 }) |_| {
+                    const res = switch (entry.op) {
+                        .cancel => h.cancel("too late"),
+                        .terminate => h.terminate("too late"),
+                        .pause => h.pause("too late"),
+                        .unpause => h.unpause(.{}),
+                    };
+                    try testing.expectError(error.ActivityClosed, res);
+                }
+            }
+        }
+        // Public describe still fails on the poisoned payloads.
+        try testing.expectError(case.describe_err, h.describe(a));
+        try testing.expectEqual(answers.items.len, server.callCount());
     }
 }
 
@@ -4023,12 +3994,15 @@ test "ActivityHandle control RPCs preserve NotFound for missing activities, RpcF
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // Nonexistent activity: NOT_FOUND on control RPC + NOT_FOUND on describe -> NotFound.
     const missing_describe: Answer = .{ .rpc = "DescribeActivityExecution", .proto = "", .status_code = 5, .message = "not found" };
-    {
-        var c = try initClient();
-        defer c.close();
-        var server: Server = .{ .answers = &.{
+    const running_describe = try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_RUNNING, false);
+    const paused_describe = try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_PAUSED, false);
+
+    var c = try initClient();
+    defer c.close();
+    var server: Server = .{
+        .answers = &.{
+            // Nonexistent activity: NOT_FOUND on control RPC + NOT_FOUND on describe -> NotFound.
             .{ .rpc = "RequestCancelActivityExecution", .proto = "", .status_code = 5, .message = "not found" },
             missing_describe,
             .{ .rpc = "TerminateActivityExecution", .proto = "", .status_code = 5, .message = "not found" },
@@ -4038,67 +4012,38 @@ test "ActivityHandle control RPCs preserve NotFound for missing activities, RpcF
             .{ .rpc = "UnpauseActivityExecution", .proto = "", .status_code = 5, .message = "not found" },
             missing_describe,
             .{ .rpc = "DeleteActivityExecution", .proto = "", .status_code = 5, .message = "not found" },
-        } };
-        try connectToServer(&c, &server);
-        var h = try c.getActivityHandle([]const u8, "act-missing", "run-missing");
-        defer h.deinit();
-        try testing.expectError(error.NotFound, h.cancel("gone"));
-        try testing.expectError(error.NotFound, h.terminate("gone"));
-        try testing.expectError(error.NotFound, h.pause("gone"));
-        try testing.expectError(error.NotFound, h.unpause(.{}));
-        try testing.expectError(error.NotFound, h.delete());
-        try testing.expectEqual(@as(usize, 9), server.callCount());
-    }
-
-    // delete never returns ActivityClosed, even on FAILED_PRECONDITION (code 9), and an empty
-    // run_id on a missing activity still returns NotFound.
-    {
-        var c = try initClient();
-        defer c.close();
-        var server: Server = .{ .answers = &.{
+            // delete never returns ActivityClosed, even on FAILED_PRECONDITION (code 9), and an
+            // empty run_id on a missing activity still returns NotFound.
             .{ .rpc = "DeleteActivityExecution", .proto = "", .status_code = 9, .message = "cannot delete" },
             missing_describe,
-        } };
-        try connectToServer(&c, &server);
-        var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
-        defer h.deinit();
-        try testing.expectError(error.RpcFailed, h.delete());
-        var missing_latest = try c.getActivityHandle([]const u8, "act-missing", "");
-        defer missing_latest.deinit();
-        try testing.expectError(error.NotFound, missing_latest.delete());
-        try testing.expectEqual(@as(usize, 2), server.callCount());
-    }
-
-    // NOT_FOUND on a control RPC whose describe sees a non-closed status stays NotFound.
-    {
-        var c = try initClient();
-        defer c.close();
-        var server: Server = .{ .answers = &.{
+            // NOT_FOUND on a control RPC whose describe sees a non-closed status stays NotFound.
             .{ .rpc = "RequestCancelActivityExecution", .proto = "", .status_code = 5, .message = "not found" },
-            try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_RUNNING, false),
-        } };
-        try connectToServer(&c, &server);
-        var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
-        defer h.deinit();
-        try testing.expectError(error.NotFound, h.cancel("race"));
-        try testing.expectEqual(@as(usize, 2), server.callCount());
-    }
-
-    // pause on a paused activity and unpause on a running activity still return RpcFailed.
-    {
-        var c = try initClient();
-        defer c.close();
-        var server: Server = .{ .answers = &.{
+            running_describe,
+            // pause on a paused activity and unpause on a running activity still return RpcFailed.
             .{ .rpc = "PauseActivityExecution", .proto = "", .status_code = 9, .message = "already paused" },
-            try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_PAUSED, false),
+            paused_describe,
             .{ .rpc = "UnpauseActivityExecution", .proto = "", .status_code = 9, .message = "not paused" },
-            try describeActivityStatusAnswer(a, .ACTIVITY_EXECUTION_STATUS_RUNNING, false),
-        } };
-        try connectToServer(&c, &server);
-        var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
-        defer h.deinit();
-        try testing.expectError(error.RpcFailed, h.pause("again"));
-        try testing.expectError(error.RpcFailed, h.unpause(.{}));
-        try testing.expectEqual(@as(usize, 4), server.callCount());
-    }
+            running_describe,
+        },
+    };
+    try connectToServer(&c, &server);
+    var h = try c.getActivityHandle([]const u8, "act-1", "act-run");
+    defer h.deinit();
+
+    try testing.expectError(error.NotFound, h.cancel("gone"));
+    try testing.expectError(error.NotFound, h.terminate("gone"));
+    try testing.expectError(error.NotFound, h.pause("gone"));
+    try testing.expectError(error.NotFound, h.unpause(.{}));
+    try testing.expectError(error.NotFound, h.delete());
+
+    try testing.expectError(error.RpcFailed, h.delete());
+    var missing_latest = try c.getActivityHandle([]const u8, "act-missing", "");
+    defer missing_latest.deinit();
+    try testing.expectError(error.NotFound, missing_latest.delete());
+
+    try testing.expectError(error.NotFound, h.cancel("race"));
+
+    try testing.expectError(error.RpcFailed, h.pause("again"));
+    try testing.expectError(error.RpcFailed, h.unpause(.{}));
+    try testing.expectEqual(@as(usize, 17), server.callCount());
 }
