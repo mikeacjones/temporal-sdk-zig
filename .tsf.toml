@@ -7,7 +7,7 @@ caches = ["zig", "cargo"]
 
 [git]
 base_branch = "main"
-branch_prefix = "tsf/"
+branch_prefix = ""
 merge_method = "merge"
 
 [preflight]
