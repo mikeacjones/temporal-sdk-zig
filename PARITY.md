@@ -129,7 +129,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Asynchronous completion | all | GA | supported | [Asynchronous completion](README.md#asynchronous-completion), [expense](samples/expense) |
 | Application failures: non-retryable, details, next retry delay, category (benign failures) | Go, Java, Python, TypeScript, .NET, Ruby | GA | supported | [Failures](README.md#failures) |
 | Dynamic activities | all | GA | supported | [Dynamic activities](README.md#dynamic-activities), [dynamic](samples/dynamic) |
-| Activity pause, unpause, and reset (Activity Operations, Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | partial | `temporal-sdk-zig-d51.5.17`. Missing: a heartbeat that reports the activity paused or reset, and typed client calls that pause, unpause, or reset (today only raw WorkflowService calls through `(try client.currentConnection()).call`); a cancel already gives the reason `paused` or `reset`. |
+| Activity pause, unpause, and reset (Activity Operations, Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Pausing, unpausing, and resetting workflow activities](README.md#pausing-unpausing-and-resetting-workflow-activities), [Heartbeating and cancellation](README.md#heartbeating-and-cancellation) |
 
 ### Workers
 

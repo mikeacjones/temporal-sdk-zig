@@ -1694,15 +1694,22 @@ pub const ActivityEnvironment = struct {
     }
 
     /// Cancels the activities this environment is running, as a worker does: each sees
-    /// `ctx.cancelReason()` return `reason`, and its next wait on `ctx.io()` returns
-    /// `error.Canceled`. An activity that was already canceled keeps its first reason. Does
-    /// nothing while no activity runs. Safe to call from any thread.
+    /// `ctx.cancelReason()` return `reason` (and `ctx.cancellationDetails()` return
+    /// `activity.CancellationDetails.fromReason(reason)`), and its next wait on `ctx.io()`
+    /// returns `error.Canceled`. An activity that was already canceled keeps its first reason.
+    /// Does nothing while no activity runs. Safe to call from any thread.
     pub fn cancel(env: *ActivityEnvironment, reason: activity.CancelReason) void {
+        env.cancelWithDetails(reason, .fromReason(reason));
+    }
+
+    /// `cancel` with explicit `activity.CancellationDetails`, for testing combined flags such
+    /// as `paused` and `reset` reported together.
+    pub fn cancelWithDetails(env: *ActivityEnvironment, reason: activity.CancelReason, details: activity.CancellationDetails) void {
         env.mutex.lockUncancelable(env.io);
         defer env.mutex.unlock(env.io);
         var it = env.running;
         while (it) |r| : (it = r.next) {
-            if (r.ctx.setCancelReason(reason)) r.wake.set(env.io);
+            if (r.ctx.setCancel(reason, details)) r.wake.set(env.io);
         }
     }
 

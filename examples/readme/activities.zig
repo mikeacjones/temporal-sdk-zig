@@ -44,7 +44,13 @@ test "activities: a function activity and a method activity run in the activity 
 fn sendGreetings(ctx: *activity.Context, names: []const []const u8) !u32 {
     var sent: u32 = if (ctx.hasHeartbeatDetails()) try ctx.heartbeatDetails(u32) else 0;
     while (sent < names.len) : (sent += 1) {
-        try ctx.io().checkCancel(); // error.Canceled after a cancel; ctx.cancelReason() says why
+        ctx.io().checkCancel() catch |err| {
+            // cancelReason() gives the primary reason; cancellationDetails() exposes all flags.
+            if (ctx.cancellationDetails()) |d| {
+                ctx.logger().info("activity interrupted", .{ .paused = d.paused, .reset = d.reset, .canceled = d.cancel_requested });
+            }
+            return err;
+        };
         ctx.logger().info("Hello!", .{ .name = names[sent] });
         ctx.heartbeat(sent + 1);
     }

@@ -9217,12 +9217,25 @@ test "an activity task's token and kind are read from its bytes without decoding
         try (task_pb.ActivityTask{ .task_token = "token-2", .variant = .{ .cancel = .{ .reason = reason } } }).encode(&out.writer, a);
         const cancel = ActivityTaskHead.read(out.written()).?;
         try testing.expectEqualStrings("token-2", cancel.token);
-        try testing.expectEqual(reason, cancel.kind.cancel);
+        try testing.expectEqual(reason, cancel.kind.cancel.reason);
+        try testing.expectEqual(@as(?activity.CancellationDetails, null), cancel.kind.cancel.details);
+    }
+    {
+        var out: Io.Writer.Allocating = .init(a);
+        try (task_pb.ActivityTask{ .task_token = "token-3", .variant = .{ .cancel = .{
+            .reason = .RESET,
+            .details = .{ .is_paused = true, .is_reset = true, .is_cancelled = true },
+        } } }).encode(&out.writer, a);
+        const cancel = ActivityTaskHead.read(out.written()).?;
+        try testing.expectEqualStrings("token-3", cancel.token);
+        try testing.expectEqual(task_pb.ActivityCancelReason.RESET, cancel.kind.cancel.reason);
+        try testing.expectEqual(activity.CancellationDetails{ .cancel_requested = true, .paused = true, .reset = true }, cancel.kind.cancel.details.?);
     }
     // A Cancel with reason NOT_FOUND and no details is an empty submessage.
     const not_found = ActivityTaskHead.read(&.{ 0x0a, 3, 't', 'o', 'k', 0x22, 0 }).?;
     try testing.expectEqualStrings("tok", not_found.token);
-    try testing.expectEqual(task_pb.ActivityCancelReason.NOT_FOUND, not_found.kind.cancel);
+    try testing.expectEqual(task_pb.ActivityCancelReason.NOT_FOUND, not_found.kind.cancel.reason);
+    try testing.expectEqual(@as(?activity.CancellationDetails, null), not_found.kind.cancel.details);
     // No token, an empty one, or no variant.
     try testing.expect(ActivityTaskHead.read(&.{ 0x22, 0 }) == null);
     try testing.expect(ActivityTaskHead.read(&.{ 0x0a, 0, 0x22, 0 }) == null);

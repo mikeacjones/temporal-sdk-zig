@@ -522,6 +522,24 @@ pub fn finishGreeting(client: *temporal.client.Client, task_token: []const u8) !
 }
 // end-example
 
+pub fn controlWorkflowActivities(client: *temporal.client.Client, workflow_id: []const u8) !void {
+    // example: client-activity-operations
+    // Pause a workflow's pending activity by ID (or by `.{ .type = "send_greetings" }`).
+    try client.pauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+        .reason = "maintenance window",
+    });
+    // Reset its attempt counter to 1 and clear heartbeat details while keeping it paused.
+    try client.resetActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+        .reset_heartbeat = true,
+        .keep_paused = true,
+    });
+    // Unpause by ID, by type, or `.all`, with optional jitter and attempt/heartbeat reset.
+    try client.unpauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+        .jitter = .fromSeconds(1),
+    });
+    // end-example
+}
+
 fn greetLaterWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     return ctx.executeActivity(GreetLater, .{ .start_to_close_timeout = .fromSeconds(60) }, .{name}).get();
 }
@@ -535,6 +553,7 @@ test "client: connecting compiles" {
     _ = &connectExamples;
     _ = &transportExample;
     _ = &cloudOperationsExample;
+    _ = &controlWorkflowActivities;
 }
 
 test "client: a config extension sets the API key" {

@@ -146,17 +146,75 @@ pub const CancelReason = enum(u8) {
     timed_out,
     /// The worker is shutting down and its graceful shutdown period has passed.
     worker_shutdown,
-    /// The activity was paused (`client.ActivityHandle.pause` for a standalone activity).
-    /// The worker reports the attempt's `error.Canceled` as a retryable failure of type
-    /// `ActivityPause`, and the next attempt runs once the activity is unpaused.
+    /// The activity was paused (`client.Client.pauseActivity` for a workflow activity, or
+    /// `client.ActivityHandle.pause` for a standalone activity). The worker reports the
+    /// attempt's `error.Canceled` as a retryable failure of type `ActivityPause`, and the next
+    /// attempt runs once the activity is unpaused.
     paused,
-    /// The activity was reset. The worker reports the attempt's `error.Canceled` as a
-    /// retryable failure of type `ActivityReset`.
+    /// The activity was reset (`client.Client.resetActivity`). The worker reports the
+    /// attempt's `error.Canceled` as a retryable failure of type `ActivityReset`. On Temporal
+    /// Server 1.33.0, resetting a running retry attempt (`attempt >= 2`) reports `.not_found`
+    /// instead of `.reset`; see `client.Client.resetActivity`.
     reset,
 };
 
+/// All flags the worker or server reported when canceling an activity attempt, from
+/// `coresdk.activity_task.ActivityCancellationDetails`. More than one flag may be set — for
+/// example, a heartbeat can report `paused` and `reset`, or `cancel_requested` and `paused`,
+/// at the same time.
+pub const CancellationDetails = struct {
+    /// The server no longer knows the activity (it already completed, timed out, or its
+    /// workflow closed).
+    not_found: bool = false,
+    /// Cancellation of the activity was requested.
+    cancel_requested: bool = false,
+    /// The activity was paused.
+    paused: bool = false,
+    /// The activity passed its heartbeat or start-to-close timeout.
+    timed_out: bool = false,
+    /// The worker is shutting down and its graceful shutdown period has passed.
+    worker_shutdown: bool = false,
+    /// The activity was reset.
+    reset: bool = false,
+
+    /// The details corresponding to a single `CancelReason` when no richer details were sent.
+    pub fn fromReason(reason: CancelReason) CancellationDetails {
+        return switch (reason) {
+            .not_found => .{ .not_found = true },
+            .canceled => .{ .cancel_requested = true },
+            .timed_out => .{ .timed_out = true },
+            .worker_shutdown => .{ .worker_shutdown = true },
+            .paused => .{ .paused = true },
+            .reset => .{ .reset = true },
+        };
+    }
+
+    fn toBits(d: CancellationDetails) u8 {
+        var bits: u8 = 0;
+        if (d.not_found) bits |= 1 << 0;
+        if (d.cancel_requested) bits |= 1 << 1;
+        if (d.paused) bits |= 1 << 2;
+        if (d.timed_out) bits |= 1 << 3;
+        if (d.worker_shutdown) bits |= 1 << 4;
+        if (d.reset) bits |= 1 << 5;
+        return bits;
+    }
+
+    fn fromBits(bits: u8) CancellationDetails {
+        return .{
+            .not_found = (bits & (1 << 0)) != 0,
+            .cancel_requested = (bits & (1 << 1)) != 0,
+            .paused = (bits & (1 << 2)) != 0,
+            .timed_out = (bits & (1 << 3)) != 0,
+            .worker_shutdown = (bits & (1 << 4)) != 0,
+            .reset = (bits & (1 << 5)) != 0,
+        };
+    }
+};
+
 /// An activity's context. The activity uses it from its own task; `cancelReason`,
-/// `isWorkerStopping` and `waitForWorkerStop` are also safe to call from other threads.
+/// `cancellationDetails`, `isWorkerStopping` and `waitForWorkerStop` are also safe to call
+/// from other threads.
 pub const Context = struct {
     arena: Allocator,
     io_: std.Io,
@@ -187,13 +245,15 @@ pub const Context = struct {
     /// Records with the activity's attributes; the worker frees it after the activity.
     metrics_: metrics_mod.Handler = .noop,
     /// Written once by the worker when a cancel arrives, possibly from another thread.
-    cancel_reason_: std.atomic.Value(u8) = .init(not_canceled),
+    /// Low byte holds the `CancelReason` (or `not_canceled`); high byte holds the
+    /// `CancellationDetails` bitmask so both are published atomically.
+    cancel_state_: std.atomic.Value(u16) = .init(not_canceled),
     /// Set once by the worker (any thread) when it begins stopping.
     worker_stopping_: std.atomic.Value(bool) = .init(false),
     /// Set when the worker begins stopping or a cancel arrives; wakes `waitForWorkerStop`.
     stop_wake_: std.Io.Event = .unset,
 
-    const not_canceled = std.math.maxInt(u8);
+    const not_canceled: u8 = std.math.maxInt(u8);
 
     /// Receives an activity's heartbeats: the worker sends them to the server, and the test
     /// environment records them.
@@ -217,14 +277,32 @@ pub const Context = struct {
     /// reaches the activity's `std.Io`, so after a wait returns `error.Canceled` because of a
     /// cancel, this is not null.
     pub fn cancelReason(ctx: *const Context) ?CancelReason {
-        const r = ctx.cancel_reason_.load(.acquire);
-        return if (r == not_canceled) null else @fromBackingInt(@intCast(r));
+        const r: u8 = @truncate(ctx.cancel_state_.load(.acquire));
+        return if (r == not_canceled) null else @fromBackingInt(r);
+    }
+
+    /// All flags the worker or server reported when canceling the activity, or null if it
+    /// hasn't been canceled. Set atomically with `cancelReason` before the cancel reaches the
+    /// activity's `std.Io`.
+    pub fn cancellationDetails(ctx: *const Context) ?CancellationDetails {
+        const s = ctx.cancel_state_.load(.acquire);
+        const r: u8 = @truncate(s);
+        return if (r == not_canceled) null else CancellationDetails.fromBits(@truncate(s >> 8));
     }
 
     /// Records why the activity is being canceled, before its task is canceled. The first
-    /// reason wins; returns whether this call set it. Called by the worker (any thread).
+    /// reason wins; returns whether this call set it. Sets `cancellationDetails` to
+    /// `CancellationDetails.fromReason(reason)`. Called by the worker (any thread).
     pub fn setCancelReason(ctx: *Context, reason: CancelReason) bool {
-        const set = ctx.cancel_reason_.cmpxchgStrong(not_canceled, @backingInt(reason), .acq_rel, .acquire) == null;
+        return ctx.setCancel(reason, .fromReason(reason));
+    }
+
+    /// Records why the activity is being canceled together with its full
+    /// `CancellationDetails`, before its task is canceled. The first cancel wins; returns
+    /// whether this call set it. Called by the worker (any thread).
+    pub fn setCancel(ctx: *Context, reason: CancelReason, details: CancellationDetails) bool {
+        const packed_state: u16 = @as(u16, @backingInt(reason)) | (@as(u16, details.toBits()) << 8);
+        const set = ctx.cancel_state_.cmpxchgStrong(not_canceled, packed_state, .acq_rel, .acquire) == null;
         if (set) ctx.stop_wake_.set(ctx.io_);
         return set;
     }
@@ -1086,11 +1164,38 @@ test "a cancel reaches the activity's Io and records the first reason" {
     };
     var ctx: Context = .{ .arena = std.testing.allocator, .io_ = std.testing.io, .info_ = undefined, .logger_ = .{} };
     try std.testing.expectEqual(null, ctx.cancelReason());
+    try std.testing.expectEqual(null, ctx.cancellationDetails());
     var task = try std.testing.io.concurrent(S.sleepForever, .{&ctx});
     try std.testing.expect(ctx.setCancelReason(.timed_out));
     try std.testing.expect(!ctx.setCancelReason(.canceled));
     try std.testing.expectError(error.Canceled, task.cancel(std.testing.io));
     try std.testing.expectEqual(CancelReason.timed_out, ctx.cancelReason().?);
+    try std.testing.expectEqual(CancellationDetails{ .timed_out = true }, ctx.cancellationDetails().?);
+}
+
+test "setCancel records all cancellation details flags atomically and first cancel wins" {
+    var ctx: Context = .{ .arena = std.testing.allocator, .io_ = std.testing.io, .info_ = undefined, .logger_ = .{} };
+    try std.testing.expectEqual(null, ctx.cancellationDetails());
+    const combined: CancellationDetails = .{ .paused = true, .reset = true };
+    try std.testing.expect(ctx.setCancel(.reset, combined));
+    try std.testing.expect(!ctx.setCancel(.canceled, .{ .cancel_requested = true }));
+    try std.testing.expectEqual(CancelReason.reset, ctx.cancelReason().?);
+    try std.testing.expectEqual(combined, ctx.cancellationDetails().?);
+
+    const all: CancellationDetails = .{
+        .not_found = true,
+        .cancel_requested = true,
+        .paused = true,
+        .timed_out = true,
+        .worker_shutdown = true,
+        .reset = true,
+    };
+    try std.testing.expectEqual(all, CancellationDetails.fromBits(all.toBits()));
+    for (std.enums.values(CancelReason)) |reason| {
+        var c: Context = .{ .arena = std.testing.allocator, .io_ = std.testing.io, .info_ = undefined, .logger_ = .{} };
+        try std.testing.expect(c.setCancelReason(reason));
+        try std.testing.expectEqual(CancellationDetails.fromReason(reason), c.cancellationDetails().?);
+    }
 }
 
 test "DynamicDef hands the arguments over undecoded, to a function or a method" {

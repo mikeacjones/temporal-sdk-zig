@@ -2640,6 +2640,161 @@ pub const Client = struct {
         return .{ .cancel_requested = response.cancel_requested, .paused = response.activity_paused, .reset = response.activity_reset };
     }
 
+    // zlinter-disable no_deprecated - workflow-activity PauseActivity/UnpauseActivity/ResetActivity RPCs carry upstream deprecation doc comments pointing at standalone-activity RPCs
+    /// Pauses a pending activity (or every pending activity of a given type) of workflow
+    /// `workflow_id` (run `run_id`, or the latest run when empty). While paused, no new
+    /// attempt is scheduled until `unpauseActivity` or `resetActivity` runs, and a running
+    /// heartbeating attempt learns of the pause as `std.Io` cancellation with
+    /// `ctx.cancelReason() == .paused` and `ctx.cancellationDetails().?.paused == true`.
+    ///
+    /// An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions`
+    /// (logged as a warning) before any call. An unknown workflow or no matching pending
+    /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
+    /// `error.RpcFailed`.
+    pub fn pauseActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: PauseActivityTarget, options: PauseWorkflowActivityOptions) ActivityOperationError!void {
+        if (workflow_id.len == 0) {
+            c.sdkLog().print(.warn, "pausing an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
+            return error.InvalidOptions;
+        }
+        const activity_target: wfs.PauseActivityRequest.activity_union = switch (target) {
+            .id => |id| blk: {
+                if (id.len == 0) {
+                    c.sdkLog().print(.warn, "pausing an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .id = id };
+            },
+            .type => |t| blk: {
+                if (t.len == 0) {
+                    c.sdkLog().print(.warn, "pausing an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .type = t };
+            },
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const request: wfs.PauseActivityRequest = .{
+            .namespace = c.namespace,
+            .execution = .{ .workflow_id = workflow_id, .run_id = run_id },
+            .identity = if (options.identity.len > 0) options.identity else c.identity,
+            .reason = options.reason,
+            .request_id = if (options.request_id.len > 0) options.request_id else try uuid(a, c.io),
+            .activity = activity_target,
+        };
+        _ = try c.workflowChange(wfs.PauseActivityResponse, "PauseActivity", request, a, workflow_id);
+    }
+
+    /// Unpauses a paused activity (by activity ID, activity type, or `.all`) of workflow
+    /// `workflow_id` (run `run_id`, or the latest run when empty). Schedules the next attempt
+    /// immediately or within `options.jitter`, optionally resetting the attempt counter
+    /// (`options.reset_attempts`) and clearing recorded heartbeat details
+    /// (`options.reset_heartbeat`).
+    ///
+    /// An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions`
+    /// (logged as a warning) before any call. An unknown workflow or no matching pending
+    /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
+    /// `error.RpcFailed`.
+    pub fn unpauseActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: UnpauseActivityTarget, options: UnpauseWorkflowActivityOptions) ActivityOperationError!void {
+        if (workflow_id.len == 0) {
+            c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
+            return error.InvalidOptions;
+        }
+        const activity_target: wfs.UnpauseActivityRequest.activity_union = switch (target) {
+            .id => |id| blk: {
+                if (id.len == 0) {
+                    c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .id = id };
+            },
+            .type => |t| blk: {
+                if (t.len == 0) {
+                    c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .type = t };
+            },
+            .all => .{ .unpause_all = true },
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const request: wfs.UnpauseActivityRequest = .{
+            .namespace = c.namespace,
+            .execution = .{ .workflow_id = workflow_id, .run_id = run_id },
+            .identity = if (options.identity.len > 0) options.identity else c.identity,
+            .reset_attempts = options.reset_attempts,
+            .reset_heartbeat = options.reset_heartbeat,
+            .jitter = proto_time.durationToProto(options.jitter),
+            .activity = activity_target,
+        };
+        _ = try c.workflowChange(wfs.UnpauseActivityResponse, "UnpauseActivity", request, a, workflow_id);
+    }
+
+    /// Resets a pending activity (by activity ID, activity type, or `.all`) of workflow
+    /// `workflow_id` (run `run_id`, or the latest run when empty): resets its attempt counter
+    /// to 1, optionally clears recorded heartbeat details (`options.reset_heartbeat`), keeps
+    /// a paused activity paused (`options.keep_paused`), spreads scheduling across
+    /// `options.jitter`, or restores its original options
+    /// (`options.restore_original_options`). A running heartbeating attempt on attempt 1
+    /// learns of the reset on its next heartbeat as `std.Io` cancellation with
+    /// `ctx.cancelReason() == .reset` and `ctx.cancellationDetails().?.reset == true`.
+    ///
+    /// On Temporal Server 1.33.0, calling `resetActivity` while a retry attempt
+    /// (`attempt >= 2`) is currently running immediately sets the pending attempt counter to
+    /// 1 while the attempt is still started, so the worker's task-token heartbeat
+    /// (`RecordActivityTaskHeartbeat`) no longer matches and receives `NotFound`
+    /// (`ctx.cancelReason() == .not_found`, and the core skips completion until the attempt's
+    /// heartbeat or start-to-close timeout elapses). To reset a running retry attempt cleanly
+    /// without waiting for a timeout, pause it first with `pauseActivity` (which delivers
+    /// `.paused` on any attempt) and call `resetActivity` once `describeWorkflow` reports
+    /// `state == .paused`, or unpause with `reset_attempts = true`.
+    ///
+    /// An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions`
+    /// (logged as a warning) before any call. An unknown workflow or no matching pending
+    /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
+    /// `error.RpcFailed`.
+    pub fn resetActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: ResetActivityTarget, options: ResetWorkflowActivityOptions) ActivityOperationError!void {
+        if (workflow_id.len == 0) {
+            c.sdkLog().print(.warn, "resetting an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
+            return error.InvalidOptions;
+        }
+        const activity_target: wfs.ResetActivityRequest.activity_union = switch (target) {
+            .id => |id| blk: {
+                if (id.len == 0) {
+                    c.sdkLog().print(.warn, "resetting an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .id = id };
+            },
+            .type => |t| blk: {
+                if (t.len == 0) {
+                    c.sdkLog().print(.warn, "resetting an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
+                    return error.InvalidOptions;
+                }
+                break :blk .{ .type = t };
+            },
+            .all => .{ .match_all = true },
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const request: wfs.ResetActivityRequest = .{
+            .namespace = c.namespace,
+            .execution = .{ .workflow_id = workflow_id, .run_id = run_id },
+            .identity = if (options.identity.len > 0) options.identity else c.identity,
+            .reset_heartbeat = options.reset_heartbeat,
+            .keep_paused = options.keep_paused,
+            .jitter = proto_time.durationToProto(options.jitter),
+            .restore_original_options = options.restore_original_options,
+            .activity = activity_target,
+        };
+        _ = try c.workflowChange(wfs.ResetActivityResponse, "ResetActivity", request, a, workflow_id);
+    }
+    // zlinter-enable no_deprecated
+
     /// The converter context of an activity completion or heartbeat: `nexus` alone with the
     /// namespace when set, otherwise the one `id` names, or with `id` null the identity
     /// `task_token` carries (`taskTokenContext`). Borrows all three.
@@ -5282,6 +5437,99 @@ pub const ActivityCompletionError = error{
     RpcFailed,
     /// The activity is no longer waiting: it completed, failed, or timed out, or its
     /// workflow closed.
+    NotFound,
+    InvalidResponse,
+};
+
+/// Which pending activity or activities of a workflow execution `Client.pauseActivity`
+/// targets.
+pub const PauseActivityTarget = union(enum) {
+    /// Pause the pending activity with this activity ID. Must be non-empty.
+    id: []const u8,
+    /// Pause every pending activity of this activity type. Must be non-empty.
+    type: []const u8,
+};
+
+/// Which paused activity or activities of a workflow execution `Client.unpauseActivity`
+/// targets.
+pub const UnpauseActivityTarget = union(enum) {
+    /// Unpause the paused activity with this activity ID. Must be non-empty.
+    id: []const u8,
+    /// Unpause every paused activity of this activity type. Must be non-empty.
+    type: []const u8,
+    /// Unpause every paused activity of the workflow execution.
+    all,
+};
+
+/// Which pending activity or activities of a workflow execution `Client.resetActivity`
+/// targets.
+pub const ResetActivityTarget = union(enum) {
+    /// Reset the pending activity with this activity ID. Must be non-empty.
+    id: []const u8,
+    /// Reset every pending activity of this activity type. Must be non-empty.
+    type: []const u8,
+    /// Reset every pending activity of the workflow execution.
+    all,
+};
+
+/// How `Client.pauseActivity` pauses a workflow's activity.
+pub const PauseWorkflowActivityOptions = struct {
+    /// Caller identity recorded with the request. Empty uses the client's identity.
+    identity: []const u8 = "",
+    /// Recorded with the pause.
+    reason: []const u8 = "",
+    /// The request's ID; empty generates a random UUID.
+    request_id: []const u8 = "",
+};
+
+/// How `Client.unpauseActivity` resumes a workflow's paused activity.
+/// A duration longer than protobuf can carry (about 10,000 years), such as `Duration.max`, is
+/// sent as the longest one it can; a negative one is sent as it is.
+pub const UnpauseWorkflowActivityOptions = struct {
+    /// Caller identity recorded with the request. Empty uses the client's identity.
+    identity: []const u8 = "",
+    /// Reset the activity's attempt counter to 1 when unpausing.
+    reset_attempts: bool = false,
+    /// Clear the activity's recorded heartbeat details when unpausing.
+    reset_heartbeat: bool = false,
+    /// Schedule the next attempt at a random time within this duration, to spread out many
+    /// activities unpaused at once. Null schedules it at once.
+    jitter: ?Duration = null,
+};
+
+/// How `Client.resetActivity` resets a workflow's activity.
+/// A duration longer than protobuf can carry (about 10,000 years), such as `Duration.max`, is
+/// sent as the longest one it can; a negative one is sent as it is.
+pub const ResetWorkflowActivityOptions = struct {
+    /// Caller identity recorded with the request. Empty uses the client's identity.
+    identity: []const u8 = "",
+    /// Clear the activity's recorded heartbeat details.
+    reset_heartbeat: bool = false,
+    /// If the activity is paused, keep it paused after resetting rather than scheduling a
+    /// new attempt right away.
+    keep_paused: bool = false,
+    /// Schedule the next attempt at a random time within this duration. Null schedules it at
+    /// once.
+    jitter: ?Duration = null,
+    /// Restore the activity's options to the original ones it was scheduled with.
+    restore_original_options: bool = false,
+};
+
+/// Errors returned by `Client.pauseActivity`, `Client.unpauseActivity`, and
+/// `Client.resetActivity`.
+pub const ActivityOperationError = error{
+    /// `workflow_id` or a target `id`/`type` is empty; logged as a warning, and nothing was
+    /// sent.
+    InvalidOptions,
+    /// A payload codec (`Options.codecs`) failed; logged.
+    CodecFailed,
+    /// An external storage driver (`Options.external_storage`) failed; logged.
+    StorageFailed,
+    OutOfMemory,
+    Canceled,
+    /// The server refused; logged as a warning with its reason.
+    RpcFailed,
+    /// No such workflow or run, or no matching pending activity.
     NotFound,
     InvalidResponse,
 };

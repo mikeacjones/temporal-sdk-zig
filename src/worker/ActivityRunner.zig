@@ -297,7 +297,13 @@ const RunningActivity = struct {
 /// Borrows `bytes`.
 pub const ActivityTaskHead = struct {
     token: []const u8,
-    kind: union(enum) { start, cancel: task_pb.ActivityCancelReason },
+    kind: union(enum) { start, cancel: Cancel },
+
+    pub const Cancel = struct {
+        reason: task_pb.ActivityCancelReason,
+        /// Null when the Cancel carried no `details` submessage.
+        details: ?activity.CancellationDetails = null,
+    };
 
     /// Null without a token or a variant, or for malformed bytes.
     pub fn read(bytes: []const u8) ?ActivityTaskHead {
@@ -307,7 +313,18 @@ pub const ActivityTaskHead = struct {
         // A Cancel with reason NOT_FOUND (0) and no details is empty on the wire.
         const cancel = bytesField(bytes, 4) orelse return null;
         const reason = varintField(cancel, 1) orelse 0;
-        return .{ .token = token, .kind = .{ .cancel = @fromBackingInt(@as(i32, @bitCast(@as(u32, @truncate(reason))))) } };
+        const details: ?activity.CancellationDetails = if (bytesField(cancel, 2)) |d| .{
+            .not_found = (varintField(d, 1) orelse 0) != 0,
+            .cancel_requested = (varintField(d, 2) orelse 0) != 0,
+            .paused = (varintField(d, 3) orelse 0) != 0,
+            .timed_out = (varintField(d, 4) orelse 0) != 0,
+            .worker_shutdown = (varintField(d, 5) orelse 0) != 0,
+            .reset = (varintField(d, 6) orelse 0) != 0,
+        } else null;
+        return .{ .token = token, .kind = .{ .cancel = .{
+            .reason = @fromBackingInt(@as(i32, @bitCast(@as(u32, @truncate(reason))))),
+            .details = details,
+        } } };
     }
 };
 
@@ -367,17 +384,18 @@ fn failActivityOutOfMemory(q: *Queue, token: []const u8, comptime message_fmt: [
 
 /// Delivers a Cancel task to the run it names, if this worker is running it. Allocates
 /// nothing, so a cancel reaches its activity however short of memory the worker is.
-fn deliverActivityCancel(r: *ActivityRunner, token: []const u8, reason: task_pb.ActivityCancelReason) void {
+fn deliverActivityCancel(r: *ActivityRunner, token: []const u8, cancel: ActivityTaskHead.Cancel) void {
     const running = &r.running;
     running.mutex.lockUncancelable(r.options.io);
     defer running.mutex.unlock(r.options.io);
-    const c = cancelReason(reason);
+    const c = cancelReason(cancel.reason);
+    const details = cancel.details orelse activity.CancellationDetails.fromReason(c);
     // A run that already finished has nothing to cancel.
     const target = running.map.get(token) orelse {
         r.logger().print(.debug, "a cancel task ({t}) arrived for an activity this worker is not running; ignoring it", .{c});
         return;
     };
-    if (target.ctx.setCancelReason(c)) {
+    if (target.ctx.setCancel(c, details)) {
         r.logger().print(.debug, "activity {f}: cancel task received ({t}); waking its supervisor", .{ log_mod.escaped(target.start.activity_id), c });
         target.wake.set(r.options.io);
     } else r.logger().print(.debug, "activity {f}: cancel task received ({t}) after an earlier cancel ({t}); nothing to do", .{ log_mod.escaped(target.start.activity_id), c, target.ctx.cancelReason().? });
@@ -397,8 +415,8 @@ fn receiveActivityTask(q: *Queue, polled: Task) ?*RunningActivity {
         return null;
     };
     switch (head.kind) {
-        .cancel => |reason| {
-            deliverActivityCancel(r, head.token, reason);
+        .cancel => |cancel| {
+            deliverActivityCancel(r, head.token, cancel);
             polled.deinit();
             return null;
         },
