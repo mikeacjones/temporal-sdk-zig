@@ -255,8 +255,10 @@ fn checkCount(want: usize, got: []Payload, comptime what: []const u8) CodecError
 /// fields, which it leaves as they are. Memory comes from `arena`; `msg` may borrow memory it
 /// doesn't own, which is left unchanged. No codecs leaves `msg` as it is. A payload marked
 /// `__temporal_system_payload: "true"` (a system Nexus envelope) is not given to the codecs;
-/// the payloads inside it are, with the context of the workflow its request names. A marked
-/// payload of a message type the SDK doesn't know is `error.CodecFailed` (logged).
+/// instead, a `SignalWithStart` request's inner payloads are coded with the context of the
+/// workflow it names, an `OnComplete` request's inner payloads keep the caller's `context`,
+/// and envelopes without inner payloads leave the envelope bytes untouched. A marked payload
+/// of a message type the SDK doesn't know is `error.CodecFailed` (logged).
 pub fn encodeMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, arena: Allocator, io: Io, context: *const Context) CodecError!void {
     return encodeMessageWithHeaderFields(T, msg, codecs, arena, io, context, &.{});
 }
@@ -273,9 +275,11 @@ pub fn encodeMessageWithHeaderFields(comptime T: type, msg: *T, codecs: []const 
 
 /// Decodes every payload in the protobuf message `msg` with `codecs`, as `encodeMessage`, and
 /// every header field too, encoded or not: a codec passes through what it didn't encode. A
-/// payload marked `__temporal_system_payload: "true"` is not given to the codecs; the
-/// payloads inside it are, with the context of the workflow its request names. A marked
-/// payload of a message type the SDK doesn't know is `error.CodecFailed` (logged).
+/// payload marked `__temporal_system_payload: "true"` is not given to the codecs; instead, a
+/// `SignalWithStart` request's inner payloads are coded with the context of the workflow it
+/// names, an `OnComplete` request's inner payloads keep the caller's `context`, and envelopes
+/// without inner payloads leave the envelope bytes untouched. A marked payload of a message
+/// type the SDK doesn't know is `error.CodecFailed` (logged).
 pub fn decodeMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, arena: Allocator, io: Io, context: *const Context) CodecError!void {
     if (codecs.len == 0) return;
     return visitPayloads(T, msg, arena, ChainVisitor{ .codecs = codecs, .arena = arena, .io = io, .context = context, .encode = false });
