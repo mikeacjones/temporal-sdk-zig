@@ -6755,7 +6755,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "terminating", false);
+            }, a, &status) catch |err| return h.controlError(err, status, "terminating");
         }
 
         /// The operation's status and whether its cancellation was requested, for
