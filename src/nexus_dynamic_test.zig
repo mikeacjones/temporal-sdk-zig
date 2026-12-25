@@ -9,7 +9,6 @@ const failure_mod = @import("failure.zig");
 const nexus = @import("nexus.zig");
 const outcome = @import("nexus/outcome.zig");
 const testing_mod = @import("testing.zig");
-const worker_mod = @import("worker.zig");
 const workflow = @import("workflow.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -261,6 +260,11 @@ test "nexus_dynamic_test: DynamicResult constructors encode comptime literals, v
     try testing.expectEqualStrings(wf1.workflow.options.id, act2.activity.options.id);
     const expected_act_arg = try a.print("\"a|act=CustomAct/{s} ns=default\"", .{wf1.workflow.options.id});
     try testing.expectEqualStrings(expected_act_arg, act2.activity.args[0].data);
+
+    // Explicit info.request_id takes precedence over the cached generated UUID.
+    ctx.info_.request_id = "explicit-req-id";
+    const wf3 = try nexus.DynamicResult.startWorkflowByName(&ctx, "CustomWf", .{}, .{});
+    try testing.expectEqualStrings("explicit-req-id", wf3.workflow.options.id);
 }
 
 // ---------------------------------------------------------------- codecs & external storage
@@ -473,19 +477,35 @@ test "nexus_dynamic_test: pre-RPC validation rejects empty workflow_type, empty 
     try testing.expectEqual(nexus.HandlerErrorType.internal, e5.type);
     try testing.expect(!e5.retryable());
 
-    // Invalid cancel tokens rejected before any client call.
-    var cancel_ctx = makeContext(a, "val-svc", "cancel-bad-op");
-    for ([_][]const u8{
-        "",
-        "not!base64",
-        try encodeBase64(a, "{}"),
-        try encodeBase64(a, "{\"t\":99,\"ns\":\"default\"}"),
-        try encodeBase64(a, "{\"t\":1,\"ns\":\"default\",\"wid\":\"w\",\"v\":2}"),
-    }) |bad_token| {
-        const cerr = op.cancel(&cancel_ctx, bad_token).handler_error;
+    // Token-typed cancel routing (t=1 -> workflow, t=2 -> activity) and invalid token rejection.
+    var cancel_ctx = makeContext(a, "val-svc", "cancel-op");
+    const wf_cancel_err = op.cancel(&cancel_ctx, try encodeBase64(a, "{\"t\":1,\"ns\":\"default\",\"wid\":\"wf-1\"}")).handler_error;
+    try testing.expectEqual(nexus.HandlerErrorType.internal, wf_cancel_err.type);
+    try testing.expect(!wf_cancel_err.retryable());
+    try testing.expect(std.mem.find(u8, wf_cancel_err.message, "canceling its workflow needs a client") != null);
+    try testing.expect(std.mem.find(u8, wf_cancel_err.message, "cancel-op") != null);
+
+    const act_cancel_err = op.cancel(&cancel_ctx, try encodeBase64(a, "{\"t\":2,\"ns\":\"default\",\"aid\":\"act-1\",\"rid\":\"run-1\"}")).handler_error;
+    try testing.expectEqual(nexus.HandlerErrorType.internal, act_cancel_err.type);
+    try testing.expect(!act_cancel_err.retryable());
+    try testing.expect(std.mem.find(u8, act_cancel_err.message, "canceling its activity needs a client") != null);
+    try testing.expect(std.mem.find(u8, act_cancel_err.message, "cancel-op") != null);
+
+    const BadToken = struct { token: []const u8, expected: []const u8 };
+    for ([_]BadToken{
+        .{ .token = "", .expected = "the token is empty" },
+        .{ .token = "not!base64", .expected = "it is not base64url" },
+        .{ .token = try encodeBase64(a, "[1,2]"), .expected = "it is not a JSON object" },
+        .{ .token = try encodeBase64(a, "{\"t\":99,\"ns\":\"default\"}"), .expected = "unknown type 99" },
+        .{ .token = try encodeBase64(a, "{\"t\":1,\"ns\":\"default\",\"wid\":\"w\",\"v\":2}"), .expected = "its version is 2" },
+        .{ .token = try encodeBase64(a, "{\"t\":1,\"ns\":\"default\"}"), .expected = "it names no workflow ID" },
+        .{ .token = try encodeBase64(a, "{\"t\":2,\"ns\":\"default\"}"), .expected = "it names no activity ID" },
+    }) |case| {
+        const cerr = op.cancel(&cancel_ctx, case.token).handler_error;
         try testing.expectEqual(nexus.HandlerErrorType.bad_request, cerr.type);
         try testing.expect(!cerr.retryable());
-        try testing.expect(std.mem.find(u8, cerr.message, "cancel-bad-op") != null);
+        try testing.expect(std.mem.find(u8, cerr.message, "cancel-op") != null);
+        try testing.expect(std.mem.find(u8, cerr.message, case.expected) != null);
     }
 }
 
@@ -547,13 +567,14 @@ test "nexus_dynamic_test: Worker registration, isolation, WorkflowEnvironment re
 
     var router: Router = .{ .task_queue = env.task_queue };
 
-    // Register via WorkflowEnvironment (delegates to env.worker).
+    // Register via WorkflowEnvironment and Worker directly.
     try env.registerNexusService(StaticOnlyHandler);
     try env.registerNexusServiceWith(MixedHandler, &router);
     try env.registerNexusServiceWith(DynOnlyHandler, &router);
     try env.registerNexusService(DynStateless);
     try testing.expectError(error.AlreadyRegistered, env.registerNexusService(DynStateless));
-    try testing.expectError(error.AlreadyRegistered, env.registerNexusServiceWith(DynOnlyHandler, &router));
+    try testing.expectError(error.AlreadyRegistered, env.worker.registerNexusService(DynStateless));
+    try testing.expectError(error.AlreadyRegistered, env.worker.registerNexusServiceWith(DynOnlyHandler, &router));
 
     // Dynamic fallback never leaks across services.
     try testing.expectError(error.ServiceNotFound, env.worker.nexusOperation("unknown-service", "anything"));
@@ -652,13 +673,4 @@ test "nexus_dynamic_test: Worker registration, isolation, WorkflowEnvironment re
     var act_cancel_ctx = makeContext(a, "dyn-only-svc", "start-act");
     act_cancel_ctx.client_ = &env.client;
     try testing.expectEqual(nexus.CancelResult.requested, act_bound.cancel(&act_cancel_ctx, act_started.token));
-
-    // Also verify Worker.init + registerNexusService directly.
-    var standalone_worker = try worker_mod.Worker.init(testing.allocator, testing.io, &env.client, "direct-worker-tq", .{});
-    defer standalone_worker.deinit();
-    try standalone_worker.registerNexusService(DynStateless);
-    try testing.expectError(error.AlreadyRegistered, standalone_worker.registerNexusService(DynStateless));
-    var dctx = makeContext(a, "dyn-stateless-svc", "ping-dyn");
-    const dres = (try standalone_worker.nexusOperation("dyn-stateless-svc", "ping-dyn")).start(&dctx, null);
-    try testing.expectEqualStrings("\"ping-dyn\"", dres.succeeded.result.data);
 }
