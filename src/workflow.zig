@@ -1203,11 +1203,19 @@ pub const Context = struct {
         return ctx.instance.replaying;
     }
 
-    /// The reason carried by the incoming workflow cancellation request, or null if no
-    /// workflow cancellation has arrived. An empty slice (`""`) means the workflow was
-    /// canceled without a reason, distinguishing it from an uncanceled run.
+    /// The full cause string from the incoming `WorkflowExecutionCancelRequested` event, or
+    /// null if no workflow cancellation has arrived. An empty slice (`""`) means the workflow
+    /// was canceled with an empty cause, distinguishing it from an uncanceled run.
     ///
-    /// The first cancellation request's reason wins if another arrives later. Local coroutine
+    /// For cancellations sent by another workflow (`cancelExternalWorkflow`,
+    /// `cancelExternalWorkflowWithOptions`, or a child canceled under
+    /// `.wait_cancellation_requested`), the server records a prefix naming the requesting run
+    /// in the cause, so the returned slice includes that prefix (it does not equal
+    /// `options.reason` verbatim) and is non-empty even when no reason was given. Default
+    /// child cancellation on `.try_cancel` or `.wait_cancellation_completed` carries the SDK's
+    /// default reason (`"the parent canceled the child workflow"`).
+    ///
+    /// The first cancellation request's cause wins if another arrives later. Local coroutine
     /// cancellation (`Future.cancel`, `std.Io.Group.cancel`, `std.Io.Select.cancel`) and cache
     /// eviction do not set it.
     ///
@@ -1890,8 +1898,9 @@ pub const Context = struct {
         return ctx.cancelExternalWorkflowWithOptions(workflow_id, run_id, .{});
     }
 
-    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded as the cause on
-    /// the target's WorkflowExecutionCancelRequested event, which the target reads with
+    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded in the cause on
+    /// the target's `WorkflowExecutionCancelRequested` event after the server's prefix naming
+    /// the requesting run, and the target reads the full cause (prefix included) with
     /// `cancelReason()`.
     pub fn cancelExternalWorkflowWithOptions(ctx: *Context, workflow_id: []const u8, run_id: []const u8, options: CancelExternalOptions) CancelExternalFuture {
         return ctx.instance.cancelExternalWorkflow(workflow_id, run_id, options);
