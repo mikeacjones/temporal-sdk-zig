@@ -151,36 +151,23 @@ sdk_count() {
     BEGIN { while ((getline n < list) > 0) ok[n] = 1 }
     { for (i = 1; i <= NF; i++) { if (!($i in ok) || seen[$i]++) { print "bad"; exit } } print NF }'
 }
-# Tracking references in a Where cell, one per line in order of appearance: legacy bead IDs
-# (`temporal-sdk-zig-...`), standalone GitHub issue references (`#<number>` starting with
-# 1-9), and, when given "with-unfiled", the standalone word `unfiled`.
+# Tracking references in a Where cell (legacy bead IDs and standalone GitHub `#<number>`
+# issues), comma-separated in order of appearance.
 tracking_refs() {
-  LC_ALL=C awk -v with_unfiled="$([ "${1:-}" = with-unfiled ] && echo 1 || echo 0)" '
+  LC_ALL=C awk '
     {
-      s = $0
-      len = length(s)
-      pat = "temporal-sdk-zig-[a-z0-9]+(\\.[0-9]+)*|#[1-9][0-9]*"
-      if (with_unfiled) pat = pat "|unfiled"
-      pos = 1
-      while (pos <= len && match(substr(s, pos), pat)) {
-        abs_start = pos + RSTART - 1
-        tok = substr(s, abs_start, RLENGTH)
-        abs_end = abs_start + RLENGTH - 1
-        prev = (abs_start > 1) ? substr(s, abs_start - 1, 1) : ""
-        nextc = (abs_end < len) ? substr(s, abs_end + 1, 1) : ""
-        if (substr(tok, 1, 1) == "#") {
-          if (prev !~ /[A-Za-z0-9_#.\/-]/ && nextc !~ /[A-Za-z0-9_#-]/) {
-            if (!seen[tok]++) print tok
-          }
-        } else if (tok == "unfiled") {
-          if (prev !~ /[A-Za-z0-9_]/ && nextc !~ /[A-Za-z0-9_]/) {
-            if (!seen[tok]++) print tok
-          }
-        } else {
-          if (!seen[tok]++) print tok
+      len = length($0); pos = 1; out = ""
+      while (pos <= len && match(substr($0, pos), /temporal-sdk-zig-[a-z0-9]+(\.[0-9]+)*|#[1-9][0-9]*/)) {
+        start = pos + RSTART - 1; end = start + RLENGTH - 1
+        tok = substr($0, start, RLENGTH)
+        prev = (start > 1) ? substr($0, start - 1, 1) : ""
+        nextc = (end < len) ? substr($0, end + 1, 1) : ""
+        if ((substr(tok, 1, 1) != "#" || (prev !~ /[A-Za-z0-9_#.\/-]/ && nextc !~ /[A-Za-z0-9_#-]/)) && !seen[tok]++) {
+          out = (out == "" ? tok : out ", " tok)
         }
-        pos = abs_end + 1
+        pos = end + 1
       }
+      if (out != "") print out
     }'
 }
 
@@ -194,15 +181,11 @@ while IFS="$sep" read -r line columns feature sdks stage status where; do
   esac
   # A comment hides what it holds, and an image is not a link to a section or sample.
   where="$(printf '%s\n' "$where" | awk '{
-    s = $0
-    while ((i = index(s, "<!--")) > 0) {
-      before = substr(s, 1, i - 1)
-      rest = substr(s, i + 4)
-      j = index(rest, "-->")
-      if (j == 0) { s = before; break }
-      s = before substr(rest, j + 3)
+    while ((i = index($0, "<!--")) > 0) {
+      r = substr($0, i + 4); j = index(r, "-->")
+      $0 = substr($0, 1, i - 1) (j ? substr(r, j + 3) : "")
     }
-    print s
+    print
   }')"
   if printf '%s\n' "$where" | grep -q '!\['; then
     fail "$line" "\"$feature\": an image in a row; link the README.md section or sample instead"
@@ -221,11 +204,7 @@ while IFS="$sep" read -r line columns feature sdks stage status where; do
     GA | pre-release) ;;
     "GA, deferred")
       case "$status" in
-        partial | missing)
-          if [ -z "$(printf '%s\n' "$where" | tracking_refs)" ]; then
-            fail "$line" "\"$feature\": a deferred row names the GitHub issue (#<number>) or bead ID that still tracks it (\"unfiled\" is not enough)"
-          fi
-          ;;
+        partial | missing) ;;
         *) fail "$line" "\"$feature\": only a partial or missing GA row can be deferred, not a $status one; its stage is \"GA\"" ;;
       esac
       ;;
@@ -275,16 +254,19 @@ LINKS
       ;;
     partial | missing)
       refs="$(printf '%s\n' "$where" | tracking_refs)"
-      if [ -z "$refs" ]; then
-        refs="$(printf '%s\n' "$where" | tracking_refs with-unfiled)"
-      fi
-      if [ -z "$refs" ]; then
-        fail "$line" "\"$feature\": a $status row names its GitHub issue (#<number>), bead ID, or \"unfiled\""
+      if [ "$stage" = "GA, deferred" ]; then
+        [ -n "$refs" ] || fail "$line" "\"$feature\": a deferred row names the GitHub issue (#<number>) or bead ID that still tracks it (\"unfiled\" is not enough)"
+      elif [ -z "$refs" ]; then
+        if printf '%s\n' "$where" | LC_ALL=C grep -qE '(^|[^A-Za-z0-9_])unfiled([^A-Za-z0-9_]|$)'; then
+          refs=unfiled
+        else
+          fail "$line" "\"$feature\": a $status row names its GitHub issue (#<number>), bead ID, or \"unfiled\""
+        fi
       fi
       if [ "$status" = partial ] && ! printf '%s\n' "$where" | grep -q 'Missing:'; then
         fail "$line" "\"$feature\": a partial row says what is missing (\"Missing: ...\")"
       fi
-      gap="$(printf '  %-8s %s (%s)' "$status" "$feature" "$(printf '%s\n' "$refs" | tr '\n' ' ' | sed 's/ $//; s/ /, /g')")"
+      gap="$(printf '  %-8s %s (%s)' "$status" "$feature" "$refs")"
       case "$stage" in
         GA) ga_gaps="$ga_gaps$gap
 " ;;

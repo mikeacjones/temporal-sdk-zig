@@ -122,7 +122,6 @@ expect fail "a deferred not-applicable row" "only a partial or missing GA row ca
 expect fail "a deferred row without an issue or bead" "a deferred row names the GitHub issue (#<number>) or bead ID" \
   '| Later | Alpha, Beta | GA, deferred | partial | unfiled. Missing: all. |'
 # GitHub issue references (`#<number>`) are accepted alongside legacy bead IDs and printed bare.
-# shellcheck disable=SC2016
 expect_output "GitHub issue references in partial, missing, and deferred rows" "$(printf '%s\n' \
   'parity-check: 3 rows checked. GA features the first release still needs:' \
   '  partial  Partly (#123)' \
@@ -161,26 +160,14 @@ expect fail "partial without a GitHub issue, bead ID, or unfiled" 'names its Git
   '| Feature | Alpha, Beta | GA | partial | Missing: half. |'
 expect fail "partial with GitHub issue that doesn't say what is missing" "says what is missing" \
   '| Feature | Alpha, Beta | GA | partial | #123. |'
-expect fail "GitHub issue #0 is rejected on missing" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | #0. |'
-expect fail "GitHub issue #0 is rejected on deferred" "a deferred row names the GitHub issue (#<number>) or bead ID" \
-  '| Feature | Alpha, Beta | GA, deferred | missing | #0. |'
-expect fail "GitHub issue #01 with leading zero is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | #01. |'
-expect fail "bare # is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | # |'
-expect fail "suffixed #123abc is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | #123abc |'
-expect fail "embedded foo#123 is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | foo#123 |'
-expect fail "README.md#123 is rejected as an issue reference" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | README.md#123 |'
-expect fail "doubled ##123 is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | ##123 |'
-expect fail "GitHub issue hidden in an HTML comment is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
-  '| Feature | Alpha, Beta | GA | missing | <!-- #123 --> |'
-expect fail "GitHub issue hidden in an HTML comment is rejected on deferred" "a deferred row names the GitHub issue (#<number>) or bead ID" \
-  '| Feature | Alpha, Beta | GA, deferred | missing | <!-- #123 --> |'
+for bad in '#0.' '#01.' '#' '#123abc' 'foo#123' 'README.md#123' '##123' '<!-- #123 -->'; do
+  expect fail "invalid issue reference $bad is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
+    "| Feature | Alpha, Beta | GA | missing | $bad |"
+done
+for bad in '#0.' '<!-- #123 -->'; do
+  expect fail "invalid issue reference $bad is rejected on deferred" "a deferred row names the GitHub issue (#<number>) or bead ID" \
+    "| Feature | Alpha, Beta | GA, deferred | missing | $bad |"
+done
 expect fail "partial that doesn't say what is missing" "says what is missing" \
   '| Feature | Alpha, Beta | GA | partial | unfiled |'
 expect fail "not applicable without a reason" "gives the reason" \
