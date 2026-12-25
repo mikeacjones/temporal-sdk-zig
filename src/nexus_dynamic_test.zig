@@ -460,7 +460,8 @@ test "nexus_dynamic_test: pre-RPC validation rejects empty workflow_type, empty 
     try testing.expectEqual(nexus.HandlerErrorType.bad_request, e3.type);
     try testing.expect(!e3.retryable());
     try testing.expect(std.mem.find(u8, e3.message, "no-timeout-op") != null);
-    try testing.expect(std.mem.find(u8, e3.message, "timeout") != null);
+    try testing.expect(std.mem.find(u8, e3.message, "options.start_to_close_timeout or options.schedule_to_close_timeout") != null);
+    try testing.expect(std.mem.find(u8, e3.message, "ActivityStart") == null);
 
     var c4 = makeContext(a, "val-svc", "wf-noclient-op");
     const e4 = op.start(&c4, try converter.toPayload(a, @as([]const u8, "wf-noclient"))).handler_error;

@@ -236,6 +236,12 @@ fn checkTupleArgs(comptime caller: []const u8, comptime Args: type) void {
 /// Experimental: may change or be removed without notice.
 /// What a dynamic Nexus operation handler returns: a synchronous payload (`.sync`), a
 /// workflow to start (`.workflow`), or a standalone activity to start (`.activity`).
+///
+/// Borrowed data in a raw `DynamicResult` — the `.sync` payload, `workflow_type` or
+/// `activity_type`, strings in `options`, and the `args` slice and its payloads — must live
+/// until the handler's response has been sent, as `ctx.allocator()` memory does, and must
+/// not point into the handler's stack. The constructor helpers (`syncValue`,
+/// `startWorkflow*`, `startActivity*`) allocate encoded payloads in `ctx.allocator()`.
 pub const DynamicResult = union(enum) {
     sync: Payload,
     workflow: Workflow,
@@ -244,6 +250,14 @@ pub const DynamicResult = union(enum) {
     /// Experimental: may change or be removed without notice.
     /// A workflow for a dynamic operation to start; the operation completes when the workflow
     /// closes, with its result.
+    ///
+    /// Start behavior and `options` defaults follow `WorkflowStart`: an empty `options.id`
+    /// uses the Nexus request ID, an empty `options.task_queue` uses the worker's task queue,
+    /// and a null `options.context` starts the workflow with the request's propagated values
+    /// (`Context.propagated`). An empty `workflow_type` fails the request as a non-retryable
+    /// `bad_request`. `workflow_type`, strings in `options`, and `args` (including its
+    /// payloads) must live until the handler's response has been sent, as `ctx.allocator()`
+    /// memory does.
     pub const Workflow = struct {
         workflow_type: []const u8,
         options: client_mod.StartWorkflowOptions = .{},
@@ -253,6 +267,16 @@ pub const DynamicResult = union(enum) {
     /// Experimental: may change or be removed without notice.
     /// A standalone activity for a dynamic operation to start; the operation completes when
     /// the activity closes, with its result.
+    ///
+    /// Start behavior and `options` defaults follow `ActivityStart`: an empty `options.id`
+    /// uses the Nexus request ID, an empty `options.task_queue` uses the worker's task queue,
+    /// and a null `options.context` starts the activity with the request's propagated values
+    /// (`Context.propagated`). An empty `activity_type` fails the request as a non-retryable
+    /// `bad_request`. At least one of `options.start_to_close_timeout` and
+    /// `options.schedule_to_close_timeout` must be set; otherwise the request fails as a
+    /// non-retryable `bad_request`. `activity_type`, strings in `options`, and `args`
+    /// (including its payloads) must live until the handler's response has been sent, as
+    /// `ctx.allocator()` memory does.
     pub const Activity = struct {
         activity_type: []const u8,
         options: client_mod.StartActivityOptions,
@@ -1726,7 +1750,7 @@ fn startActivityInternal(what: []const u8, ctx: *Context, activity_type: []const
     var options = start_options;
     if (options.start_to_close_timeout == null and options.schedule_to_close_timeout == null) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = a.print("{s} starts activity \"{s}\" without a timeout; set options.start_to_close_timeout or options.schedule_to_close_timeout of its nexus.ActivityStart", .{ what, activity_type }) catch "nexus operation starts an activity without a timeout",
+        .message = a.print("{s} starts activity \"{s}\" without a timeout; set options.start_to_close_timeout or options.schedule_to_close_timeout", .{ what, activity_type }) catch "nexus operation starts an activity without a timeout",
         .retry = .non_retryable,
     } };
     const c = ctx.client_ orelse return .{ .handler_error = .{
