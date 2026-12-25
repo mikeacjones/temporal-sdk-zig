@@ -119,8 +119,26 @@ expect fail "a deferred supported row" "only a partial or missing GA row can be 
   '| Done | Alpha, Beta | GA, deferred | supported | [W](README.md#workflows) |'
 expect fail "a deferred not-applicable row" "only a partial or missing GA row can be deferred" \
   '| Elsewhere | Alpha, Beta | GA, deferred | not applicable | Zig has no such thing. |'
-expect fail "a deferred row without a bead" "a deferred row names the bead" \
+expect fail "a deferred row without an issue or bead" "a deferred row names the GitHub issue (#<number>) or bead ID" \
   '| Later | Alpha, Beta | GA, deferred | partial | unfiled. Missing: all. |'
+# GitHub issue references (`#<number>`) are accepted alongside legacy bead IDs and printed bare.
+expect_output "GitHub issue references in partial, missing, and deferred rows" "$(printf '%s\n' \
+  'parity-check: 3 rows checked. GA features the first release still needs:' \
+  '  partial  Partly (#123)' \
+  '  missing  Absent (#456)' \
+  'GA features deferred past the first release:' \
+  '  missing  Later (#789)')" \
+  '| Partly | Alpha, Beta | GA | partial | #123. Existing part. Missing: the rest. |' \
+  '| Absent | Alpha, Beta | GA | missing | #456. |' \
+  '| Later | Alpha, Beta | GA, deferred | missing | #789. Blocked upstream. |'
+# shellcheck disable=SC2016
+expect_output "backticked, parenthesized, and mixed GitHub issue and bead IDs print bare" "$(printf '%s\n' \
+  'parity-check: 2 rows checked. GA features the first release still needs:' \
+  '  partial  Mixed (temporal-sdk-zig-d51.1, #123)' \
+  'GA features deferred past the first release:' \
+  '  partial  Deferred (#456)')" \
+  '| Mixed | Alpha, Beta | GA | partial | `temporal-sdk-zig-d51.1`, (#123). Missing: rest. |' \
+  '| Deferred | Alpha, Beta | GA, deferred | partial | `#456`. Missing: all. |'
 # shellcheck disable=SC2016
 expect fail "a deferred pre-release row" 'unknown stage "pre-release, deferred"' \
   '| Later | Alpha, Beta | pre-release, deferred | partial | `temporal-sdk-zig-d51.2`. Missing: all. |'
@@ -136,10 +154,20 @@ expect fail "heading inside a code block is no anchor" "no heading for #not-a-he
   '| Feature | Alpha, Beta | GA | supported | [D](README.md#not-a-heading) |'
 expect fail "sample that doesn't exist" "no sample directory samples/missing" \
   '| Feature | Alpha, Beta | GA | supported | [m](samples/missing) |'
-expect fail "missing without a bead or unfiled" 'names its bead ID or "unfiled"' \
+expect fail "missing without a GitHub issue, bead ID, or unfiled" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
   '| Feature | Alpha, Beta | GA | missing | later |'
-expect fail "partial without a bead or unfiled" 'names its bead ID or "unfiled"' \
+expect fail "partial without a GitHub issue, bead ID, or unfiled" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
   '| Feature | Alpha, Beta | GA | partial | Missing: half. |'
+expect fail "partial with GitHub issue that doesn't say what is missing" "says what is missing" \
+  '| Feature | Alpha, Beta | GA | partial | #123. |'
+for bad in '#0.' '#01.' '#' '#123abc' 'foo#123' 'README.md#123' '##123' '<!-- #123 -->'; do
+  expect fail "invalid issue reference $bad is rejected" 'names its GitHub issue (#<number>), bead ID, or "unfiled"' \
+    "| Feature | Alpha, Beta | GA | missing | $bad |"
+done
+for bad in '#0.' '<!-- #123 -->'; do
+  expect fail "invalid issue reference $bad is rejected on deferred" "a deferred row names the GitHub issue (#<number>) or bead ID" \
+    "| Feature | Alpha, Beta | GA, deferred | missing | $bad |"
+done
 expect fail "partial that doesn't say what is missing" "says what is missing" \
   '| Feature | Alpha, Beta | GA | partial | unfiled |'
 expect fail "not applicable without a reason" "gives the reason" \
