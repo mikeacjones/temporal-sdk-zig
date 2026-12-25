@@ -697,6 +697,15 @@ Notes:
 try client.pauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
     .reason = "maintenance window",
 });
+// Wait until any running attempt stops and the activity is paused before resetting.
+while (true) {
+    const desc = try client.describeWorkflow(arena, workflow_id, "");
+    const pending = for (desc.pending_activities) |a| {
+        if (std.mem.eql(u8, a.activity_id, "greet-1")) break a;
+    } else return error.NotFound;
+    if (pending.state == .paused) break;
+    try io.sleep(.fromMilliseconds(100), .awake);
+}
 // Reset its attempt counter to 1 and clear heartbeat details while keeping it paused.
 try client.resetActivity(workflow_id, "", .{ .id = "greet-1" }, .{
     .reset_heartbeat = true,

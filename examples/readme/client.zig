@@ -522,12 +522,21 @@ pub fn finishGreeting(client: *temporal.client.Client, task_token: []const u8) !
 }
 // end-example
 
-pub fn controlWorkflowActivities(client: *temporal.client.Client, workflow_id: []const u8) !void {
+pub fn controlWorkflowActivities(client: *temporal.client.Client, io: Io, arena: Allocator, workflow_id: []const u8) !void {
     // example: client-activity-operations
     // Pause a workflow's pending activity by ID (or by `.{ .type = "send_greetings" }`).
     try client.pauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
         .reason = "maintenance window",
     });
+    // Wait until any running attempt stops and the activity is paused before resetting.
+    while (true) {
+        const desc = try client.describeWorkflow(arena, workflow_id, "");
+        const pending = for (desc.pending_activities) |a| {
+            if (std.mem.eql(u8, a.activity_id, "greet-1")) break a;
+        } else return error.NotFound;
+        if (pending.state == .paused) break;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
     // Reset its attempt counter to 1 and clear heartbeat details while keeping it paused.
     try client.resetActivity(workflow_id, "", .{ .id = "greet-1" }, .{
         .reset_heartbeat = true,
@@ -539,6 +548,51 @@ pub fn controlWorkflowActivities(client: *temporal.client.Client, workflow_id: [
     });
     // end-example
 }
+
+const RetryGreet = struct {
+    mutex: Io.Mutex = .init,
+    attempt2_running: Io.Event = .unset,
+    saw_pause: std.atomic.Value(bool) = .init(false),
+    cancel_reason: ?activity.CancelReason = null,
+    completed_attempt: u32 = 0,
+    had_heartbeat_after_reset: bool = true,
+
+    fn greet(r: *RetryGreet, ctx: *activity.Context, name: []const u8) ![]const u8 {
+        if (r.saw_pause.load(.acquire)) {
+            r.mutex.lockUncancelable(ctx.io());
+            r.completed_attempt = ctx.info().attempt;
+            r.had_heartbeat_after_reset = ctx.hasHeartbeatDetails();
+            r.mutex.unlock(ctx.io());
+            return ctx.allocator().print("Hello, {s}!", .{name});
+        }
+        if (ctx.info().attempt < 2) return error.TransientFailure;
+        ctx.heartbeat("in-progress");
+        r.attempt2_running.set(ctx.io());
+        while (true) {
+            ctx.heartbeat("in-progress");
+            ctx.io().sleep(.fromMilliseconds(50), .awake) catch |err| {
+                if (err == error.Canceled) {
+                    r.mutex.lockUncancelable(ctx.io());
+                    r.cancel_reason = ctx.cancelReason();
+                    r.mutex.unlock(ctx.io());
+                    r.saw_pause.store(true, .release);
+                }
+                return err;
+            };
+        }
+    }
+};
+const RetryGreetActivity = activity.Def("retry_greet", RetryGreet.greet);
+
+fn retryGreetWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
+    return ctx.executeActivity(RetryGreetActivity, .{
+        .activity_id = "greet-1",
+        .start_to_close_timeout = .fromSeconds(60),
+        .heartbeat_timeout = .fromSeconds(5),
+        .retry_policy = .{ .initial_interval = .fromMilliseconds(100), .backoff_coefficient = 1.0 },
+    }, .{name}).get();
+}
+const RetryGreetWorkflow = workflow.Def("retry_greet_workflow", retryGreetWorkflow);
 
 fn greetLaterWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     return ctx.executeActivity(GreetLater, .{ .start_to_close_timeout = .fromSeconds(60) }, .{name}).get();
@@ -553,7 +607,6 @@ test "client: connecting compiles" {
     _ = &connectExamples;
     _ = &transportExample;
     _ = &cloudOperationsExample;
-    _ = &controlWorkflowActivities;
 }
 
 test "client: a config extension sets the API key" {
@@ -763,14 +816,20 @@ test "client: examples against a dev server" {
 
     var outbox: Outbox = .{ .gpa = gpa };
     defer gpa.free(outbox.task_token);
-    var w = try temporal.worker.Worker.init(gpa, io, &client, "greetings", .{});
+    var retry_greet: RetryGreet = .{};
+    var w = try temporal.worker.Worker.init(gpa, io, &client, "greetings", .{
+        .default_heartbeat_throttle_interval = .fromMilliseconds(200),
+        .max_heartbeat_throttle_interval = .fromMilliseconds(200),
+    });
     defer w.deinit();
     try w.registerWorkflow(Greeting);
     try w.registerWorkflow(GreeterWorkflow);
     try w.registerWorkflow(SlowGreeterWorkflow);
     try w.registerWorkflow(GreetLaterWorkflow);
+    try w.registerWorkflow(RetryGreetWorkflow);
     try w.registerActivity(Greet);
     try w.registerActivityWith(GreetLater, &outbox);
+    try w.registerActivityWith(RetryGreetActivity, &retry_greet);
     var running = try io.concurrent(runWorker, .{&w});
     defer {
         w.stop();
@@ -888,4 +947,24 @@ test "client: examples against a dev server" {
     try outbox.ready.wait(io);
     try finishGreeting(&client, outbox.task_token);
     try std.testing.expectEqualStrings("Hello, Lin!", try later.get(arena));
+
+    var retried = try client.executeWorkflow(RetryGreetWorkflow, .{ .id = "retry-greet-1", .task_queue = "greetings" }, .{"Ada"});
+    defer retried.deinit();
+    try retry_greet.attempt2_running.wait(io);
+    // Wait until the server has recorded attempt 2's first heartbeat before running the example.
+    while (true) {
+        const desc = try client.describeWorkflow(arena, retried.id, retried.run_id);
+        if (desc.pending_activities.len == 1 and desc.pending_activities[0].attempt >= 2 and desc.pending_activities[0].last_heartbeat_time != null) break;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try controlWorkflowActivities(&client, io, arena, retried.id);
+    try std.testing.expectEqualStrings("Hello, Ada!", try retried.get(arena));
+    retry_greet.mutex.lockUncancelable(io);
+    const pause_reason = retry_greet.cancel_reason;
+    const completed_attempt = retry_greet.completed_attempt;
+    const had_heartbeat = retry_greet.had_heartbeat_after_reset;
+    retry_greet.mutex.unlock(io);
+    try std.testing.expectEqual(activity.CancelReason.paused, pause_reason.?);
+    try std.testing.expectEqual(@as(u32, 1), completed_attempt);
+    try std.testing.expect(!had_heartbeat);
 }
