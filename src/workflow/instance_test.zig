@@ -11734,28 +11734,17 @@ const CancelReasonTests = struct {
     const State = struct {
         ctx: *workflow.Context,
         signal_seen: ?[]const u8 = null,
-        signal_ran: bool = false,
         validator_seen: ?[]const u8 = null,
-        validator_ran: bool = false,
         released: bool = false,
-        shielded_before: ?[]const u8 = null,
-        shielded_after: ?[]const u8 = null,
-        first_cleanup: ?[]const u8 = null,
-        second_cleanup: ?[]const u8 = null,
 
-        fn peek(s: *State) ?[]const u8 {
-            return s.ctx.cancelReason();
-        }
         fn ping(s: *State) void {
             s.signal_seen = s.ctx.cancelReason();
-            s.signal_ran = true;
         }
         fn inspect(s: *State) ?[]const u8 {
             return s.ctx.cancelReason();
         }
         fn validateInspect(s: *State) void {
             s.validator_seen = s.ctx.cancelReason();
-            s.validator_ran = true;
         }
         fn release(s: *State) void {
             s.released = true;
@@ -11771,27 +11760,24 @@ const CancelReasonTests = struct {
         const s = try ctx.allocator().create(State);
         s.* = .{ .ctx = ctx };
         last_state = s;
-        try ctx.setQueryHandler(Peek, s, State.peek);
+        try ctx.setQueryHandler(Peek, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
         try ctx.setSignalHandler(Ping, s, State.ping);
         try ctx.setUpdateHandlerWithValidator(Inspect, s, State.inspect, State.validateInspect);
-        try ctx.setSignalHandler(Release, s, State.release);
 
         if (ctx.cancelReason() != null) return error.UnexpectedCancelReason;
 
         ctx.io().sleep(.fromSeconds(60), .awake) catch |err| switch (err) {
             error.Canceled => {
-                s.first_cleanup = ctx.cancelReason();
+                const first = ctx.cancelReason();
                 if (wait_twice) {
                     ctx.io().sleep(.fromSeconds(60), .awake) catch |err2| switch (err2) {
-                        error.Canceled => {
-                            s.second_cleanup = ctx.cancelReason();
-                        },
+                        error.Canceled => {},
                     };
                 }
-                const tag = if (ctx.cancelReason()) |r|
-                    try ctx.allocator().print("some:{s}", .{r})
-                else
-                    "null";
+                const cur = ctx.cancelReason();
+                if ((first == null) != (cur == null) or !std.mem.eql(u8, first orelse "", cur orelse ""))
+                    return error.CancelReasonChanged;
+                const tag = if (cur) |r| try ctx.allocator().print("some:{s}", .{r}) else "null";
                 _ = try ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{tag}).get();
                 return error.Canceled;
             },
@@ -11803,20 +11789,19 @@ const CancelReasonTests = struct {
     fn shieldedFlow(ctx: *workflow.Context) ![]const u8 {
         const s = try ctx.allocator().create(State);
         s.* = .{ .ctx = ctx };
-        last_state = s;
-        try ctx.setQueryHandler(Peek, s, State.peek);
+        try ctx.setQueryHandler(Peek, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
         try ctx.setSignalHandler(Release, s, State.release);
 
         const prev = ctx.io().swapCancelProtection(.blocked);
-        s.shielded_before = ctx.cancelReason();
+        if (ctx.cancelReason() != null) return error.UnexpectedCancelReason;
         try ctx.await(s, State.isReleased);
-        s.shielded_after = ctx.cancelReason();
+        const shielded_after = ctx.cancelReason();
         _ = ctx.io().swapCancelProtection(prev);
 
         ctx.io().sleep(.fromSeconds(60), .awake) catch |err| switch (err) {
             error.Canceled => {
                 const msg = try ctx.allocator().print("shielded={s}|cleanup={s}", .{
-                    s.shielded_after orelse "null",
+                    shielded_after orelse "null",
                     ctx.cancelReason() orelse "null",
                 });
                 _ = try ctx.executeActivity(Greet, .{ .start_to_close_timeout = .fromSeconds(10) }, .{msg}).get();
@@ -11835,12 +11820,6 @@ const CancelReasonTests = struct {
                     out.* = c.cancelReason() == null;
                 };
             }
-            fn selectSleep(c: *workflow.Context, out: *bool) std.Io.Cancelable!void {
-                c.io().sleep(.fromSeconds(60), .awake) catch |err| {
-                    out.* = c.cancelReason() == null;
-                    return err;
-                };
-            }
             fn selectFast() void {}
         };
 
@@ -11856,10 +11835,10 @@ const CancelReasonTests = struct {
         if (!group_null or ctx.cancelReason() != null) return error.LocalGroupSetCancelReason;
 
         var select_null = false;
-        const Case = union(enum) { fast: void, slow: std.Io.Cancelable!void };
+        const Case = union(enum) { fast: void, slow: void };
         var buf: [2]Case = undefined;
         var sel: std.Io.Select(Case) = .init(io, &buf);
-        sel.async(.slow, Check.selectSleep, .{ ctx, &select_null });
+        sel.async(.slow, Check.waitAndCheck, .{ ctx, &select_null });
         sel.async(.fast, Check.selectFast, .{});
         _ = try sel.await();
         sel.cancelDiscard();
@@ -11880,9 +11859,7 @@ const CancelReasonTests = struct {
     const EvictionProbeWf = workflow.Def("CancelReasonEvictionProbe", evictionProbe);
 
     fn finishImmediate(ctx: *workflow.Context) ![]const u8 {
-        const s = try ctx.allocator().create(State);
-        s.* = .{ .ctx = ctx };
-        try ctx.setQueryHandler(Peek, s, State.peek);
+        try ctx.setQueryHandler(Peek, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
         return "finished";
     }
     const FinishImmediateWf = workflow.Def("CancelReasonFinishImmediate", finishImmediate);
@@ -11895,14 +11872,10 @@ const CancelReasonTests = struct {
         _ = try c2.started();
         const Wait = struct {
             fn get(f: workflow.ChildWorkflowFuture(void)) void {
-                f.get() catch {
-                    // canceled by parent
-                };
+                f.get() catch return;
             }
             fn waitStart(f: workflow.ChildWorkflowFuture(void)) void {
-                _ = f.started() catch {
-                    // canceled by parent
-                };
+                _ = f.started() catch return;
             }
         };
         var group: std.Io.Group = .init;
@@ -11936,7 +11909,7 @@ test "cancelReason: null before cancel, copied into arena outliving activation b
     // Deliver CancelWorkflow from a short-lived mutable buffer, then overwrite the buffer
     // immediately after activate to verify the reason was copied into the workflow arena.
     var reason_buf = "operator canceled run".*;
-    const cancel_cmds = blk: {
+    const cancel_seq = blk: {
         var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
         defer tmp.deinit();
         const ta = tmp.allocator();
@@ -11951,7 +11924,6 @@ test "cancelReason: null before cancel, copied into arena outliving activation b
     @memset(&reason_buf, 'X');
 
     const state = CancelReasonTests.last_state.?;
-    try testing.expectEqualStrings("operator canceled run", state.first_cleanup.?);
 
     // Readable while open during cleanup in query handler, signal handler, update validator, and update handler.
     try testing.expectEqualStrings("operator canceled run", (try CancelReasonTests.queryPeek(inst, a)).?);
@@ -11959,58 +11931,42 @@ test "cancelReason: null before cancel, copied into arena outliving activation b
     var msg_act = try oneJob(a, try signalJob(a, "cancel_reason_ping", .{}));
     try msg_act.jobs.append(a, .{ .variant = try updateJob(a, "u1", "cancel_reason_inspect", .{}, true) });
     const msg_cmds = commandsOf(try inst.activate(&msg_act, a));
-    try testing.expect(state.signal_ran);
     try testing.expectEqualStrings("operator canceled run", state.signal_seen.?);
-    try testing.expect(state.validator_ran);
     try testing.expectEqualStrings("operator canceled run", state.validator_seen.?);
     const u_resp = (try updateResponse(msg_cmds[1], "u1")).completed;
     try testing.expectEqualStrings("operator canceled run", (try converter.fromPayload(?[]const u8, a, u_resp)).?);
 
-    // Complete cleanup activity so workflow closes canceled, then query again.
-    const done = commandsOf(try inst.activate(&try resolveOk(a, cancel_cmds, "ok"), a));
+    // Complete cleanup activity so workflow closes canceled, then query again and verify a
+    // late CancelWorkflow after finish is ignored.
+    const done = commandsOf(try inst.activate(&try resolveOk(a, cancel_seq, "ok"), a));
     try testing.expectEqual(@as(usize, 1), done.len);
     try testing.expect(done[0].variant.? == .cancel_workflow_execution);
     try testing.expect(inst.finished);
     try testing.expectEqualStrings("operator canceled run", (try CancelReasonTests.queryPeek(inst, a)).?);
+
+    const late = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "after finish" } }), a));
+    try testing.expectEqual(@as(usize, 0), late.len);
+    try testing.expectEqualStrings("operator canceled run", (try CancelReasonTests.queryPeek(inst, a)).?);
 }
 
-test "cancelReason: empty reason returns non-null empty slice distinct from null" {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-
-    CancelReasonTests.last_state = null;
-    const inst = try create(testing.allocator, CancelReasonTests.CleanupWf.registered, .{});
-    defer inst.destroy();
-
-    _ = try inst.activate(&try initActivation(a, "CancelReasonCleanup", .{false}), a);
-    try testing.expectEqual(@as(?[]const u8, null), try CancelReasonTests.queryPeek(inst, a));
-
-    const cmds = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "" } }), a));
-    try testing.expectEqual(@as(usize, 2), cmds.len);
-    try testing.expectEqualStrings("\"some:\"", cmds[1].variant.?.schedule_activity.arguments.items[0].data);
-
-    const peeked = try CancelReasonTests.queryPeek(inst, a);
-    try testing.expect(peeked != null);
-    try testing.expectEqualStrings("", peeked.?);
-}
-
-test "cancelReason: first cancellation reason wins (non-empty first and empty first) while still canceling root" {
+test "cancelReason: empty reason is distinct from null, and first reason wins while still canceling root" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
 
     for ([_][]const u8{ "first reason", "" }) |first_reason| {
-        CancelReasonTests.last_state = null;
         const inst = try create(testing.allocator, CancelReasonTests.CleanupWf.registered, .{});
         defer inst.destroy();
 
         _ = try inst.activate(&try initActivation(a, "CancelReasonCleanup", .{true}), a);
+        try testing.expectEqual(@as(?[]const u8, null), try CancelReasonTests.queryPeek(inst, a));
+
         const c1 = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = first_reason } }), a));
         // First timer canceled, second timer started.
         try testing.expectEqual(@as(usize, 2), c1.len);
         try testing.expect(c1[0].variant.? == .cancel_timer);
         try testing.expect(c1[1].variant.? == .start_timer);
+        try testing.expectEqualStrings(first_reason, (try CancelReasonTests.queryPeek(inst, a)).?);
 
         // Second CancelWorkflow with a different reason still cancels root (waking the second
         // sleep), while retaining `first_reason`.
@@ -12019,10 +11975,6 @@ test "cancelReason: first cancellation reason wins (non-empty first and empty fi
         try testing.expect(c2[0].variant.? == .cancel_timer);
         const want_arg = try a.print("\"some:{s}\"", .{first_reason});
         try testing.expectEqualStrings(want_arg, c2[1].variant.?.schedule_activity.arguments.items[0].data);
-
-        const state = CancelReasonTests.last_state.?;
-        try testing.expectEqualStrings(first_reason, state.first_cleanup.?);
-        try testing.expectEqualStrings(first_reason, state.second_cleanup.?);
         try testing.expectEqualStrings(first_reason, (try CancelReasonTests.queryPeek(inst, a)).?);
     }
 }
@@ -12032,13 +11984,10 @@ test "cancelReason: readable inside swapCancelProtection(.blocked) shielded bloc
     defer scratch.deinit();
     const a = scratch.allocator();
 
-    CancelReasonTests.last_state = null;
     const inst = try create(testing.allocator, CancelReasonTests.ShieldedWf.registered, .{});
     defer inst.destroy();
 
-    _ = try inst.activate(&try initActivation(a, "CancelReasonShielded", .{}), a);
-    const state = CancelReasonTests.last_state.?;
-    try testing.expectEqual(@as(?[]const u8, null), state.shielded_before);
+    try testing.expectEqual(@as(usize, 0), commandsOf(try inst.activate(&try initActivation(a, "CancelReasonShielded", .{}), a)).len);
 
     // CancelWorkflow arrives while root is blocked inside swapCancelProtection(.blocked):
     // cancel is recorded, root stays blocked in await.
@@ -12048,7 +11997,6 @@ test "cancelReason: readable inside swapCancelProtection(.blocked) shielded bloc
     // Release signal lets root finish the shielded block (seeing the reason while shielded),
     // restore protection, and hit the cancelable wait.
     const cmds = commandsOf(try inst.activate(&try oneJob(a, try signalJob(a, "cancel_reason_release", .{})), a));
-    try testing.expectEqualStrings("shielded cancel", state.shielded_after.?);
     try testing.expectEqual(@as(usize, 1), cmds.len);
     try testing.expectEqualStrings("\"shielded=shielded cancel|cleanup=shielded cancel\"", cmds[0].variant.?.schedule_activity.arguments.items[0].data);
 }
@@ -12086,34 +12034,16 @@ test "cancelReason: CancelWorkflow arriving after inst.finished is ignored" {
     defer scratch.deinit();
     const a = scratch.allocator();
 
-    // Completed run: late CancelWorkflow leaves cancel_reason null and emits nothing.
-    {
-        const inst = try create(testing.allocator, CancelReasonTests.FinishImmediateWf.registered, .{});
-        defer inst.destroy();
-        const done = try inst.activate(&try initActivation(a, "CancelReasonFinishImmediate", .{}), a);
-        try testing.expectEqualStrings("\"finished\"", completedWith(done));
-        try testing.expect(inst.finished);
+    const inst = try create(testing.allocator, CancelReasonTests.FinishImmediateWf.registered, .{});
+    defer inst.destroy();
+    const done = try inst.activate(&try initActivation(a, "CancelReasonFinishImmediate", .{}), a);
+    try testing.expectEqualStrings("\"finished\"", completedWith(done));
+    try testing.expect(inst.finished);
 
-        const late = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "too late" } }), a));
-        try testing.expectEqual(@as(usize, 0), late.len);
-        try testing.expectEqual(@as(?[]const u8, null), inst.cancel_reason);
-        try testing.expectEqual(@as(?[]const u8, null), try CancelReasonTests.queryPeek(inst, a));
-    }
-
-    // Already-canceled run: late CancelWorkflow after finished leaves original reason intact.
-    {
-        const inst = try create(testing.allocator, CancelReasonTests.CleanupWf.registered, .{});
-        defer inst.destroy();
-        _ = try inst.activate(&try initActivation(a, "CancelReasonCleanup", .{false}), a);
-        const c1 = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "original" } }), a));
-        _ = try inst.activate(&try resolveOk(a, c1[1].variant.?.schedule_activity.seq, "ok"), a);
-        try testing.expect(inst.finished);
-
-        const late = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "after finish" } }), a));
-        try testing.expectEqual(@as(usize, 0), late.len);
-        try testing.expectEqualStrings("original", inst.cancel_reason.?);
-        try testing.expectEqualStrings("original", (try CancelReasonTests.queryPeek(inst, a)).?);
-    }
+    const late = commandsOf(try inst.activate(&try oneJob(a, .{ .cancel_workflow = .{ .reason = "too late" } }), a));
+    try testing.expectEqual(@as(usize, 0), late.len);
+    try testing.expectEqual(@as(?[]const u8, null), inst.cancel_reason);
+    try testing.expectEqual(@as(?[]const u8, null), try CancelReasonTests.queryPeek(inst, a));
 }
 
 test "cancelReason: automatic child cancellation does not implicitly inherit parent cancel_reason" {

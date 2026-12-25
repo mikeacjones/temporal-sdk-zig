@@ -1232,9 +1232,7 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
                 else => false,
             }),
             .cancel_workflow => |c| if (!inst.finished) {
-                if (inst.cancel_reason == null) {
-                    inst.cancel_reason = if (c.reason.len > 0) try inst.arena().dupe(u8, c.reason) else "";
-                }
+                if (inst.cancel_reason == null) inst.cancel_reason = try inst.arena().dupe(u8, c.reason);
                 if (inst.root) |root| inst.wio.cancelTask(root);
             },
             .remove_from_cache => {},

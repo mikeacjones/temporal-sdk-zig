@@ -2113,10 +2113,10 @@ const CancelReasonE2E = struct {
     const AwaitReady = workflow.UpdateDef("e2e_await_ready", fn () void);
 
     const ProbeResult = struct {
-        shielded_before: ?[]const u8,
-        shielded_after: ?[]const u8,
-        cleanup_seen: ?[]const u8,
-        activity_arg: []const u8,
+        shielded_before: ?[]const u8 = null,
+        shielded_after: ?[]const u8 = null,
+        cleanup_seen: ?[]const u8 = null,
+        activity_arg: []const u8 = "",
     };
 
     fn echoReason(_: *activity.Context, text: []const u8) ![]const u8 {
@@ -2126,23 +2126,11 @@ const CancelReasonE2E = struct {
     const echo_opts: workflow.ActivityOptions = .{ .start_to_close_timeout = .fromSeconds(10) };
 
     const ProbeState = struct {
-        ctx: *workflow.Context,
         released: bool = false,
-        shielded_before: ?[]const u8 = null,
-        shielded_after: ?[]const u8 = null,
-        cleanup_seen: ?[]const u8 = null,
-        activity_arg: []const u8 = "",
+        result: ProbeResult = .{},
 
-        fn getCancelReason(s: *ProbeState) ?[]const u8 {
-            return s.ctx.cancelReason();
-        }
         fn getProbe(s: *ProbeState) ProbeResult {
-            return .{
-                .shielded_before = s.shielded_before,
-                .shielded_after = s.shielded_after,
-                .cleanup_seen = s.cleanup_seen,
-                .activity_arg = s.activity_arg,
-            };
+            return s.result;
         }
         fn release(s: *ProbeState) void {
             s.released = true;
@@ -2157,25 +2145,25 @@ const CancelReasonE2E = struct {
     /// runs a cleanup activity passing the reason, and closes canceled.
     fn probe(ctx: *workflow.Context) ![]const u8 {
         const s = try ctx.allocator().create(ProbeState);
-        s.* = .{ .ctx = ctx };
-        try ctx.setQueryHandler(GetCancelReason, s, ProbeState.getCancelReason);
+        s.* = .{};
+        try ctx.setQueryHandler(GetCancelReason, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
         try ctx.setQueryHandler(GetProbe, s, ProbeState.getProbe);
         try ctx.setSignalHandler(ReleaseShield, s, ProbeState.release);
 
         const prev = ctx.io().swapCancelProtection(.blocked);
-        s.shielded_before = ctx.cancelReason();
+        s.result.shielded_before = ctx.cancelReason();
         try ctx.await(s, ProbeState.isReleased);
-        s.shielded_after = ctx.cancelReason();
+        s.result.shielded_after = ctx.cancelReason();
         _ = ctx.io().swapCancelProtection(prev);
 
         ctx.io().sleep(.fromSeconds(60 * 60), .awake) catch |err| switch (err) {
             error.Canceled => {
-                s.cleanup_seen = ctx.cancelReason();
+                s.result.cleanup_seen = ctx.cancelReason();
                 const label = if (ctx.cancelReason()) |r|
                     try ctx.allocator().print("some:{s}", .{r})
                 else
                     "null";
-                s.activity_arg = try ctx.executeActivity(EchoReason, echo_opts, .{label}).get();
+                s.result.activity_arg = try ctx.executeActivity(EchoReason, echo_opts, .{label}).get();
                 return error.Canceled;
             },
         };
@@ -2183,27 +2171,14 @@ const CancelReasonE2E = struct {
     }
     const Probe = workflow.Def("e2e_cancel_reason_probe", probe);
 
-    const TargetState = struct {
-        ctx: *workflow.Context,
-        fn getCancelReason(s: *TargetState) ?[]const u8 {
-            return s.ctx.cancelReason();
-        }
-    };
-
     /// Sleeps until canceled, runs a cleanup activity recording `cancelReason()`, and closes
     /// canceled.
     fn target(ctx: *workflow.Context) ![]const u8 {
-        const s = try ctx.allocator().create(TargetState);
-        s.* = .{ .ctx = ctx };
-        try ctx.setQueryHandler(GetCancelReason, s, TargetState.getCancelReason);
+        try ctx.setQueryHandler(GetCancelReason, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
 
         ctx.io().sleep(.fromSeconds(60 * 60), .awake) catch |err| switch (err) {
             error.Canceled => {
-                const label = if (ctx.cancelReason()) |r|
-                    try ctx.allocator().print("some:{s}", .{r})
-                else
-                    "null";
-                _ = try ctx.executeActivity(EchoReason, echo_opts, .{label}).get();
+                _ = try ctx.executeActivity(EchoReason, echo_opts, .{ctx.cancelReason() orelse "null"}).get();
                 return error.Canceled;
             },
         };
@@ -2211,44 +2186,10 @@ const CancelReasonE2E = struct {
     }
     const Target = workflow.Def("e2e_cancel_reason_target", target);
 
-    /// Cancels `target_id` externally with `reason`.
-    fn cancelExternal(ctx: *workflow.Context, target_id: []const u8, reason: []const u8) !void {
-        try ctx.cancelExternalWorkflowWithOptions(target_id, "", .{ .reason = reason }).get();
-    }
-    const CancelExternal = workflow.Def("e2e_cancel_reason_external", cancelExternal);
-
-    /// Starts two children — one under `.wait_cancellation_completed` (CancelChildWorkflowExecution)
-    /// and one under `.wait_cancellation_requested` (RequestCancelExternalWorkflowExecution) —
-    /// cancels each with `cancelWithOptions`, and awaits both outcomes.
-    fn cancelChildren(ctx: *workflow.Context, completed_id: []const u8, requested_id: []const u8) ![]const u8 {
-        const c1 = ctx.executeChildWorkflow(Target, .{
-            .id = completed_id,
-            .cancellation_type = .wait_cancellation_completed,
-            .parent_close_policy = .abandon,
-        }, .{});
-        _ = try c1.started();
-        try c1.cancelWithOptions(.{ .reason = "child-completed-reason" });
-        const r1: []const u8 = if (c1.get()) |_| "completed" else |err| @errorName(err);
-
-        const c2 = ctx.executeChildWorkflow(Target, .{
-            .id = requested_id,
-            .cancellation_type = .wait_cancellation_requested,
-            .parent_close_policy = .abandon,
-        }, .{});
-        _ = try c2.started();
-        try c2.cancelWithOptions(.{ .reason = "child-requested-reason" });
-        const r2: []const u8 = if (c2.get()) |_| "completed" else |err| @errorName(err);
-
-        return ctx.allocator().print("{s}|{s}", .{ r1, r2 });
-    }
-    const CancelChildren = workflow.Def("e2e_cancel_reason_children", cancelChildren);
-
     const ForwardState = struct {
         ctx: *workflow.Context,
         ready: bool = false,
-        fn getCancelReason(s: *ForwardState) ?[]const u8 {
-            return s.ctx.cancelReason();
-        }
+
         fn awaitReady(s: *ForwardState) !void {
             try s.ctx.await(s, isReady);
         }
@@ -2257,32 +2198,43 @@ const CancelReasonE2E = struct {
         }
     };
 
-    /// Starts a child workflow, signals readiness via `AwaitReady`, then waits until canceled.
-    /// In post-cancel cleanup, reads `ctx.cancelReason()` and explicitly forwards it to both
-    /// the child (via `cancelWithOptions`) and an external workflow (via
+    /// Starts two children — one under `.wait_cancellation_completed`
+    /// (`CancelChildWorkflowExecution`) and one under `.wait_cancellation_requested`
+    /// (`RequestCancelExternalWorkflowExecution`) — signals readiness via `AwaitReady`, then
+    /// waits until canceled. In post-cancel cleanup, reads `ctx.cancelReason()` and explicitly
+    /// forwards it to both children (via `cancelWithOptions`) and an external workflow (via
     /// `cancelExternalWorkflowWithOptions`).
-    fn forwardReason(ctx: *workflow.Context, child_id: []const u8, ext_id: []const u8) ![]const u8 {
+    fn forwardReason(ctx: *workflow.Context, completed_id: []const u8, requested_id: []const u8, ext_id: []const u8) ![]const u8 {
         const s = try ctx.allocator().create(ForwardState);
         s.* = .{ .ctx = ctx };
-        try ctx.setQueryHandler(GetCancelReason, s, ForwardState.getCancelReason);
+        try ctx.setQueryHandler(GetCancelReason, @as(*const workflow.Context, ctx), workflow.Context.cancelReason);
         try ctx.setUpdateHandler(AwaitReady, s, ForwardState.awaitReady);
 
-        const child = ctx.executeChildWorkflow(Target, .{
-            .id = child_id,
+        const c1 = ctx.executeChildWorkflow(Target, .{
+            .id = completed_id,
             .cancellation_type = .wait_cancellation_completed,
             .parent_close_policy = .abandon,
         }, .{});
-        _ = try child.started();
+        const c2 = ctx.executeChildWorkflow(Target, .{
+            .id = requested_id,
+            .cancellation_type = .wait_cancellation_requested,
+            .parent_close_policy = .abandon,
+        }, .{});
+        _ = try c1.started();
+        _ = try c2.started();
         s.ready = true;
 
         ctx.io().sleep(.fromSeconds(60 * 60), .awake) catch |err| switch (err) {
             error.Canceled => {
                 const reason = ctx.cancelReason() orelse "";
-                try child.cancelWithOptions(.{ .reason = reason });
-                _ = child.get() catch |child_err| switch (child_err) {
-                    error.ChildWorkflowFailed => {},
-                    else => return child_err,
-                };
+                for ([_]workflow.ChildWorkflowFuture([]const u8){ c1, c2 }) |child| {
+                    try child.cancelWithOptions(.{ .reason = reason });
+                    _ = child.get() catch |child_err| switch (child_err) {
+                        error.ChildWorkflowFailed => continue,
+                        else => return child_err,
+                    };
+                    return error.ChildNotCanceled;
+                }
                 try ctx.cancelExternalWorkflowWithOptions(ext_id, "", .{ .reason = reason }).get();
                 return error.Canceled;
             },
@@ -2317,36 +2269,28 @@ test "workflow: cancelReason exposes Client.cancelWorkflow non-empty and empty r
 
         // Query while still open (blocked inside swapCancelProtection(.blocked)) returns the
         // reason and ensures the CancelWorkflow activation ran before ReleaseShield.
-        const open_reason = try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, run.id, .{});
-        try testing.expect(open_reason != null);
-        try testing.expectEqualStrings(reason, open_reason.?);
+        try testing.expectEqualStrings(reason, (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, run.id, .{})).?);
 
         try env.signalWorkflow(CancelReasonE2E.ReleaseShield, run.id, .{});
         try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Probe, &run, a, null));
 
         // After closing canceled: query still returns the exact reason and probe snapshots.
-        const closed_reason = try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, run.id, .{});
-        try testing.expect(closed_reason != null);
-        try testing.expectEqualStrings(reason, closed_reason.?);
+        try testing.expectEqualStrings(reason, (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, run.id, .{})).?);
 
         const probe = try env.queryWorkflow(CancelReasonE2E.GetProbe, a, run.id, .{});
         try testing.expectEqual(@as(?[]const u8, null), probe.shielded_before);
         try testing.expectEqualStrings(reason, probe.shielded_after.?);
         try testing.expectEqualStrings(reason, probe.cleanup_seen.?);
-        const want_arg = try a.print("some:{s}", .{reason});
-        try testing.expectEqualStrings(want_arg, probe.activity_arg);
+        try testing.expectEqualStrings(try a.print("some:{s}", .{reason}), probe.activity_arg);
 
-        const history = try env.client.fetchHistory(a, run.id, run.run_id);
-        try replayer.replayHistory(history);
+        try replayer.replayHistory(try env.client.fetchHistory(a, run.id, run.run_id));
     }
 }
 
-test "workflow: cancelReason receives external cancel, child cancelWithOptions (both paths), explicit forwarding, and replays" {
+test "workflow: cancelReason forwards reason to child cancelWithOptions (both paths) and external cancel, and replays" {
     const env = try testing_ns.WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(CancelReasonE2E.Target);
-    try env.registerWorkflow(CancelReasonE2E.CancelExternal);
-    try env.registerWorkflow(CancelReasonE2E.CancelChildren);
     try env.registerWorkflow(CancelReasonE2E.ForwardReason);
     try env.registerActivity(CancelReasonE2E.EchoReason);
 
@@ -2357,81 +2301,44 @@ test "workflow: cancelReason receives external cancel, child cancelWithOptions (
     var replayer: testing_ns.WorkflowReplayer = .init(testing.allocator, testing.io);
     defer replayer.deinit();
     try replayer.registerWorkflow(CancelReasonE2E.Target);
-    try replayer.registerWorkflow(CancelReasonE2E.CancelExternal);
-    try replayer.registerWorkflow(CancelReasonE2E.CancelChildren);
     try replayer.registerWorkflow(CancelReasonE2E.ForwardReason);
 
-    // 1. Context.cancelExternalWorkflowWithOptions with a reason.
-    {
-        var target = try env.startWorkflow(CancelReasonE2E.Target, .{}, .{});
-        defer target.deinit();
-        try testing.expectEqual(@as(?[]const u8, null), try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, target.id, .{}));
+    var ext = try env.startWorkflow(CancelReasonE2E.Target, .{}, .{});
+    defer ext.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, ext.id, .{}));
 
-        try env.executeWorkflow(CancelReasonE2E.CancelExternal, .{ target.id, "external-cancel-reason" }, a, null);
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &target, a, null));
+    const c1_id = try a.print("cancel-reason-child-completed-{s}", .{env.task_queue});
+    const c2_id = try a.print("cancel-reason-child-requested-{s}", .{env.task_queue});
+    var parent = try env.startWorkflow(CancelReasonE2E.ForwardReason, .{}, .{ c1_id, c2_id, ext.id });
+    defer parent.deinit();
+    // Blocks deterministically until both children have started and parent is ready to sleep.
+    try env.updateWorkflow(CancelReasonE2E.AwaitReady, a, parent.id, .{}, null);
 
-        const got = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, target.id, .{})).?;
-        try testing.expectStringEndsWith(got, " with reason: external-cancel-reason");
-        try replayer.replayHistory(try env.client.fetchHistory(a, target.id, target.run_id));
-    }
+    const reason = "forwarded shutdown reason";
+    try env.client.cancelWorkflow(parent.id, parent.run_id, reason);
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.ForwardReason, &parent, a, null));
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &ext, a, null));
 
-    // 2. ChildWorkflowFuture.cancelWithOptions on both CancelChildWorkflowExecution and
-    // .wait_cancellation_requested paths.
-    {
-        const c1_id = try a.print("cancel-reason-child-completed-{s}", .{env.task_queue});
-        const c2_id = try a.print("cancel-reason-child-requested-{s}", .{env.task_queue});
-        var parent = try env.startWorkflow(CancelReasonE2E.CancelChildren, .{}, .{ c1_id, c2_id });
-        defer parent.deinit();
-        const summary = try env.getResult(CancelReasonE2E.CancelChildren, &parent, a, null);
-        try testing.expectEqualStrings("ChildWorkflowFailed|ChildWorkflowFailed", summary);
+    var c1 = try env.client.getWorkflow([]const u8, c1_id, "");
+    defer c1.deinit();
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &c1, a, null));
 
-        var c1 = try env.client.getWorkflow([]const u8, c1_id, "");
-        defer c1.deinit();
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &c1, a, null));
-        const r1 = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, c1_id, .{})).?;
-        try testing.expect(std.mem.find(u8, r1, "child-completed-reason") != null);
+    var c2 = try env.client.getWorkflow([]const u8, c2_id, "");
+    defer c2.deinit();
+    try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &c2, a, null));
 
-        var c2 = try env.client.getWorkflow([]const u8, c2_id, "");
-        defer c2.deinit();
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &c2, a, null));
-        const r2 = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, c2_id, .{})).?;
-        try testing.expectStringEndsWith(r2, " with reason: child-requested-reason");
+    try testing.expectEqualStrings(reason, (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, parent.id, .{})).?);
+    const r1 = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, c1_id, .{})).?;
+    try testing.expect(std.mem.find(u8, r1, reason) != null);
+    const r2 = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, c2_id, .{})).?;
+    try testing.expectStringEndsWith(r2, " with reason: " ++ reason);
+    const ext_reason = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, ext.id, .{})).?;
+    try testing.expectStringEndsWith(ext_reason, " with reason: " ++ reason);
 
-        try replayer.replayHistory(try env.client.fetchHistory(a, parent.id, parent.run_id));
-        try replayer.replayHistory(try env.client.fetchHistory(a, c1_id, ""));
-        try replayer.replayHistory(try env.client.fetchHistory(a, c2_id, ""));
-    }
-
-    // 3. Explicit reason forwarding from a canceled workflow to a child and an external workflow.
-    {
-        var ext = try env.startWorkflow(CancelReasonE2E.Target, .{}, .{});
-        defer ext.deinit();
-        try testing.expectEqual(@as(?[]const u8, null), try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, ext.id, .{}));
-
-        const child_id = try a.print("cancel-reason-forwarded-child-{s}", .{env.task_queue});
-        var parent = try env.startWorkflow(CancelReasonE2E.ForwardReason, .{}, .{ child_id, ext.id });
-        defer parent.deinit();
-        // Blocks deterministically until the child has started and parent is ready to sleep.
-        try env.updateWorkflow(CancelReasonE2E.AwaitReady, a, parent.id, .{}, null);
-
-        try env.client.cancelWorkflow(parent.id, parent.run_id, "forwarded shutdown reason");
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.ForwardReason, &parent, a, null));
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &ext, a, null));
-
-        var child = try env.client.getWorkflow([]const u8, child_id, "");
-        defer child.deinit();
-        try testing.expectError(error.WorkflowCanceled, env.getResult(CancelReasonE2E.Target, &child, a, null));
-
-        try testing.expectEqualStrings("forwarded shutdown reason", (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, parent.id, .{})).?);
-        const child_reason = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, child_id, .{})).?;
-        try testing.expect(std.mem.find(u8, child_reason, "forwarded shutdown reason") != null);
-        const ext_reason = (try env.queryWorkflow(CancelReasonE2E.GetCancelReason, a, ext.id, .{})).?;
-        try testing.expectStringEndsWith(ext_reason, " with reason: forwarded shutdown reason");
-
-        try replayer.replayHistory(try env.client.fetchHistory(a, parent.id, parent.run_id));
-        try replayer.replayHistory(try env.client.fetchHistory(a, child_id, ""));
-        try replayer.replayHistory(try env.client.fetchHistory(a, ext.id, ext.run_id));
-    }
+    try replayer.replayHistory(try env.client.fetchHistory(a, parent.id, parent.run_id));
+    try replayer.replayHistory(try env.client.fetchHistory(a, c1_id, ""));
+    try replayer.replayHistory(try env.client.fetchHistory(a, c2_id, ""));
+    try replayer.replayHistory(try env.client.fetchHistory(a, ext.id, ext.run_id));
 }
 
 test {
