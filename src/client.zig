@@ -1692,7 +1692,13 @@ pub const Client = struct {
     /// started later use it too. The clients sharing this client's connection (see
     /// `forNamespace`) and their workers move with it. TLS files named by `options.tls` are
     /// read again, so this is how to rotate a client certificate: sdk-core can't change the
-    /// certificate of a live connection. The new connection is checked first; if that fails
+    /// certificate of a live connection. On Temporal Server 1.33+
+    /// (`worker_poll_complete_on_shutdown`), reconnecting running workers to a different server
+    /// leaves pre-reconnect long polls open on the old server because `ShutdownWorker` reaches
+    /// only the new server, so stopping those workers waits up to sdk-core's 5 s permit timeout
+    /// and logs an sdk-core error; reconnecting to the same server (for example to rotate
+    /// certificates or credentials) completes polls on shutdown normally. The new connection is
+    /// checked first; if that fails
     /// (`ConnectError`, logged as a warning), the client keeps the current one. The old
     /// connection is freed once no call or `acquireConnection` holds it: at once on an idle
     /// client, otherwise by the last `releaseConnection` (calls hold it until they return), or
@@ -2181,7 +2187,10 @@ pub const Client = struct {
     /// whichever run of the workflow is current; a closed base run stays as it was. Events
     /// after the reset point are reapplied to the new run as `options.reapply_exclude`
     /// allows, and the server applies `options.post_reset_operations` to the new run, in
-    /// order. A repeated call may reset again, even with the same `request_id`.
+    /// order. On Temporal Server 1.33 and later, repeating a call with the same `request_id`
+    /// returns the existing reset run ID while that run is still the workflow's current run;
+    /// after another reset or a continue-as-new it resets again. Older servers may always
+    /// reset again.
     ///
     /// With `options.target`, the reset point is found before the reset, with ordinary
     /// calls that retry as `describeWorkflow` and `historyIterator` do: `.first_workflow_task`
@@ -4107,8 +4116,8 @@ pub const Client = struct {
 
     /// The failures of `method` that are returned instead of retried, whatever the status.
     /// For a reset, every failure but the server's rate limiting: an attempt the server
-    /// applied before the call failed would be applied again, and the server doesn't
-    /// deduplicate resets.
+    /// applied before the call failed would be applied again on older servers that don't
+    /// deduplicate resets, or on 1.33+ if another run has since become current.
     fn noRetryOn(comptime method: []const u8) ?*const fn (u32, []const u8) bool {
         return if (comptime std.mem.eql(u8, method, "ResetWorkflowExecution")) resetMayHaveBeenApplied else null;
     }
@@ -5194,7 +5203,9 @@ pub const NexusSignalAttachments = struct {
 /// Experimental: what `Client.signalWithStartNexusWorkflow` did.
 pub const NexusSignalWithStarted = struct {
     run_id: []const u8,
-    /// True when the call started the run; false when it only signaled a running one.
+    /// True when the call started the run (including a retried request with the same ID that
+    /// deduplicates against the start on Temporal Server 1.33 and later); false when it only
+    /// signaled an already-running workflow.
     started: bool,
     /// The server's link to the signal's event, or null when it sends none.
     link: ?proto.temporal.api.common.v1.Link,
@@ -5362,8 +5373,10 @@ pub const ResetOptions = struct {
     /// Recorded in the new run's history and in the terminated event of the run the reset
     /// terminates, if one was running.
     reason: []const u8 = "",
-    /// The request's ID, recorded by the server; empty generates a UUID. Don't rely on it to
-    /// deduplicate: a repeated request may reset again.
+    /// The request's ID, recorded by the server; empty generates a UUID. On Temporal Server
+    /// 1.33 and later, repeating a call with the same `request_id` deduplicates only while the
+    /// run that reset created is still the workflow's current run; otherwise, and on older
+    /// servers, it may reset again.
     request_id: []const u8 = "",
     /// Which kinds of events recorded after the reset point are not reapplied to the new run.
     reapply_exclude: ResetReapplyExclude = .{},
@@ -6091,38 +6104,54 @@ pub fn ActivityHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "canceling");
+            }, a, &status) catch |err| return h.controlError(err, status, "canceling", false);
         }
 
-        fn controlError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
+        /// Reports whether DescribeActivityExecution sees the activity in a closed status,
+        /// without running the client's codecs or payload converter over its response, so a
+        /// closed activity holding undecodable payloads can still be distinguished from a
+        /// missing one.
+        fn isClosed(h: *const Self) ActivityError!bool {
+            const c = h.client;
+            var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+            defer arena_state.deinit();
+            const response = c.rpcUndecoded(wfs.DescribeActivityExecutionResponse, "DescribeActivityExecution", wfs.DescribeActivityExecutionRequest{
+                .namespace = c.namespace,
+                .activity_id = h.id,
+                .run_id = h.run_id,
+            }, arena_state.allocator()) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                else => |e| return e,
+            };
+            const info = response.info orelse {
+                c.sdkLog().print(.err, "DescribeActivityExecution for activity {f} returned no activity info", .{log_mod.escaped(h.id)});
+                return error.InvalidResponse;
+            };
+            return switch (info.status) {
+                .ACTIVITY_EXECUTION_STATUS_COMPLETED, .ACTIVITY_EXECUTION_STATUS_FAILED, .ACTIVITY_EXECUTION_STATUS_CANCELED, .ACTIVITY_EXECUTION_STATUS_TERMINATED, .ACTIVITY_EXECUTION_STATUS_TIMED_OUT => true,
+                .ACTIVITY_EXECUTION_STATUS_RUNNING, .ACTIVITY_EXECUTION_STATUS_PAUSED, .ACTIVITY_EXECUTION_STATUS_UNSPECIFIED, _ => false,
+            };
+        }
+
+        /// Maps a control RPC failure (`cancel`, `terminate`, `pause`, `unpause`). When
+        /// `check_closed_on_precondition` is true (`pause`/`unpause`), FAILED_PRECONDITION can
+        /// also mean the wrong pause state, so the activity's status tells them apart.
+        fn controlError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8, comptime check_closed_on_precondition: bool) ActivityError {
             switch (err) {
                 error.AlreadyExists => return error.InvalidResponse,
+                error.NotFound => {
+                    // Temporal Server 1.33+ reports NOT_FOUND for control RPCs on a closed
+                    // standalone activity as well as a nonexistent one.
+                    return if (try h.isClosed()) error.ActivityClosed else error.NotFound;
+                },
                 error.RpcFailed => {
                     const s = status orelse return error.RpcFailed;
-                    // FAILED_PRECONDITION: the activity is in a terminal state.
-                    if (s.code == 9) return error.ActivityClosed;
+                    // FAILED_PRECONDITION on older servers: terminal state (or wrong pause state).
+                    if (s.code == 9 and (!check_closed_on_precondition or try h.isClosed())) return error.ActivityClosed;
                     h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
                     return error.RpcFailed;
                 },
                 else => |e| return e,
-            }
-        }
-
-        /// `controlError` for `pause` and `unpause`, whose FAILED_PRECONDITION means either a
-        /// closed activity or one in the wrong state (already pausing, or not paused): the
-        /// activity's status tells them apart.
-        fn pauseError(h: *const Self, err: Client.RpcError, status: ?Client.RpcStatus, comptime what: []const u8) ActivityError {
-            const s = status orelse return h.controlError(err, status, what);
-            if (err != error.RpcFailed or s.code != 9) return h.controlError(err, status, what);
-            var arena_state: std.heap.ArenaAllocator = .init(h.client.gpa);
-            defer arena_state.deinit();
-            const d = try h.describe(arena_state.allocator());
-            switch (d.status) {
-                .running, .paused, .unspecified, _ => {
-                    h.client.sdkLog().print(.warn, what ++ " activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
-                    return error.RpcFailed;
-                },
-                .completed, .failed, .canceled, .terminated, .timed_out => return error.ActivityClosed,
             }
         }
 
@@ -6141,7 +6170,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .identity = c.identity,
                 .request_id = try uuid(a, c.io),
                 .reason = reason,
-            }, a, &status) catch |err| return h.controlError(err, status, "terminating");
+            }, a, &status) catch |err| return h.controlError(err, status, "terminating", false);
         }
 
         /// Pauses the activity: no new attempt is scheduled until `unpause`, and a running
@@ -6173,7 +6202,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .reason = reason,
                 .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
-            }, a, &status) catch |err| return h.pauseError(err, status, "pausing");
+            }, a, &status) catch |err| return h.controlError(err, status, "pausing", true);
         }
 
         /// Resumes a paused activity: its next attempt is scheduled at once, or at a random
@@ -6194,7 +6223,7 @@ pub fn ActivityHandle(comptime T: type) type {
                 .jitter = proto_time.durationToProto(options.jitter),
                 .resource_id = try a.print("activity:{s}", .{h.id}),
                 .request_id = try uuid(a, c.io),
-            }, a, &status) catch |err| return h.pauseError(err, status, "unpausing");
+            }, a, &status) catch |err| return h.controlError(err, status, "unpausing", true);
         }
 
         /// Deletes the activity and its record; a running activity is terminated first. The
@@ -6233,7 +6262,16 @@ pub fn ActivityHandle(comptime T: type) type {
                 .namespace = c.namespace,
                 .activity_id = h.id,
                 .run_id = run_id,
-            }, a, &status) catch |err| return h.controlError(err, status, "deleting");
+            }, a, &status) catch |err| switch (err) {
+                error.AlreadyExists => return error.InvalidResponse,
+                error.RpcFailed => {
+                    if (status) |s| {
+                        c.sdkLog().print(.warn, "deleting activity {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(h.id), log_mod.escaped(s.message), s.code });
+                    }
+                    return error.RpcFailed;
+                },
+                else => |e| return e,
+            };
             try h.waitUntilDeleted(run_id);
         }
 

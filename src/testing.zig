@@ -7952,7 +7952,7 @@ test "client: reset with reapply exclusions: a reset completed workflow gets no 
     }
 }
 
-test "client: a reset's request ID is sent as given, and repeating it resets again; first-execution and closed run IDs across continue-as-new and a reset" {
+test "client: a reset's request ID deduplicates while that run is current, and resets again otherwise; first-execution and closed run IDs across continue-as-new and a reset" {
     var capture: RequestCapture = .{ .io = testing.io, .arena = .init(testing.allocator) };
     defer capture.arena.deinit();
     const interceptors = capture.interceptors();
@@ -7973,21 +7973,50 @@ test "client: a reset's request ID is sent as given, and repeating it resets aga
     const options: client_mod.ResetOptions = .{ .workflow_task_finish_event_id = point, .request_id = "reset-once" };
     const first = try c.resetWorkflow(a, run.id, run.run_id, options);
     const second = try c.resetWorkflow(a, run.id, run.run_id, options);
-    // Observed on dev server 1.32.2: the server doesn't deduplicate resets by request ID. If
-    // this fails, the server started to: update the README's note on request_id.
-    try testing.expect(!std.mem.eql(u8, first, second));
+    const server_version = try std.SemanticVersion.parse((try c.callService(.workflow, "GetSystemInfo", a, .{}, null)).server_version);
+    const deduplicates = server_version.major > 1 or (server_version.major == 1 and server_version.minor >= 33);
+    const current = if (deduplicates) blk: {
+        // Server 1.33+ deduplicates resets by request ID only while the reset run is
+        // still the workflow's current run.
+        try testing.expectEqualStrings(first, second);
+        const after_repeat = try c.describeWorkflow(a, run.id, "");
+        try testing.expectEqualStrings(first, after_repeat.run_id);
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, after_repeat.status);
+
+        // A distinct request ID resets again and terminates the prior reset run.
+        var distinct_options = options;
+        distinct_options.request_id = "reset-twice";
+        const after_distinct = try c.resetWorkflow(a, run.id, run.run_id, distinct_options);
+        try testing.expect(!std.mem.eql(u8, first, after_distinct));
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
+        const latest_distinct = try c.describeWorkflow(a, run.id, "");
+        try testing.expectEqualStrings(after_distinct, latest_distinct.run_id);
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest_distinct.status);
+
+        // Repeating the first request ID after another run has become current resets
+        // again and terminates that current run.
+        const after_stale_repeat = try c.resetWorkflow(a, run.id, run.run_id, options);
+        try testing.expect(!std.mem.eql(u8, first, after_stale_repeat));
+        try testing.expect(!std.mem.eql(u8, after_distinct, after_stale_repeat));
+        try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, after_distinct)).status);
+        break :blk after_stale_repeat;
+    } else second;
+
+    try testing.expect(!std.mem.eql(u8, first, current));
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, first)).status);
     const latest = try c.describeWorkflow(a, run.id, "");
-    try testing.expectEqualStrings(second, latest.run_id);
+    try testing.expectEqualStrings(current, latest.run_id);
     try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, latest.status);
 
-    try testing.expectEqual(2, capture.resets.items.len);
-    for (capture.resets.items) |request| try testing.expectEqualStrings("reset-once", request.request_id);
+    const expected_ids: []const []const u8 = if (deduplicates) &.{ "reset-once", "reset-once", "reset-twice", "reset-once" } else &.{ "reset-once", "reset-once" };
+    try testing.expectEqual(expected_ids.len, capture.resets.items.len);
+    for (expected_ids, capture.resets.items) |want, request| try testing.expectEqualStrings(want, request.request_id);
 
     // The chain's first run is still the original one: a reset run's ID doesn't match it.
     try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = first }));
+    try testing.expectError(error.NotFound, c.terminateWorkflowWithOptions(run.id, "", "x", {}, .{ .first_execution_run_id = current }));
     try c.terminateWorkflowWithOptions(run.id, "", "done", {}, .{ .first_execution_run_id = run.run_id });
-    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, second)).status);
+    try testing.expectEqual(client_mod.WorkflowExecutionStatus.terminated, (try c.describeWorkflow(a, run.id, current)).status);
 
     // A chain that continued as new once: its second run waits for an approval.
     var chain = try env.startWorkflow(ResetFixtures.Hop, .{ .id = "reset-chain", .task_queue = "" }, .{1});
@@ -10142,9 +10171,12 @@ test "client: standalone activities run without a workflow; get, describe, cance
     try testing.expectError(error.ActivityTerminated, terminated.get(a));
     try testing.expectEqual(client_mod.ActivityExecutionStatus.terminated, (try terminated.describe(a)).status);
     try testing.expectError(error.ActivityClosed, terminated.cancel("too late"));
+    try testing.expectError(error.ActivityClosed, terminated.terminate("too late"));
     var missing = try c.getActivityHandle(void, "no-such-activity", "");
     defer missing.deinit();
     try testing.expectError(error.NotFound, missing.describe(a));
+    try testing.expectError(error.NotFound, missing.cancel("nothing"));
+    try testing.expectError(error.NotFound, missing.terminate("nothing"));
 
     const query = try a.print("TaskQueue = '{s}'", .{env.task_queue});
     try StandaloneFixtures.waitForCount(c, query, 4);
