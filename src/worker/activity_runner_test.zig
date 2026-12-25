@@ -247,6 +247,10 @@ const Harness = struct {
         return h.polled(.{ .task_token = token, .variant = .{ .cancel = .{ .reason = reason } } });
     }
 
+    fn cancelWithDetails(h: *Harness, token: []const u8, reason: task_pb.ActivityCancelReason, details: task_pb.ActivityCancellationDetails) !*Polled {
+        return h.polled(.{ .task_token = token, .variant = .{ .cancel = .{ .reason = reason, .details = details } } });
+    }
+
     fn polled(h: *Harness, task: task_pb.ActivityTask) !*Polled {
         const a = h.arena.allocator();
         var encoded: Io.Writer.Allocating = .init(a);
@@ -364,12 +368,14 @@ test "a cancel task reaches its running activity without allocating" {
     const first = try h.cancel("token-1", .CANCELLED);
     h.queue.receive(first.task());
     try testing.expectEqual(activity.CancelReason.canceled, ctx.cancelReason().?);
+    try testing.expectEqual(activity.CancellationDetails{ .cancel_requested = true }, ctx.cancellationDetails().?);
     // A later cancel keeps the first reason; one for an activity not running is ignored.
     const later = try h.cancel("token-1", .TIMED_OUT);
     h.queue.receive(later.task());
     const elsewhere = try h.cancel("token-2", .TIMED_OUT);
     h.queue.receive(elsewhere.task());
     try testing.expectEqual(activity.CancelReason.canceled, ctx.cancelReason().?);
+    try testing.expectEqual(activity.CancellationDetails{ .cancel_requested = true }, ctx.cancellationDetails().?);
     gpa.refusing.store(false, .release);
     try testing.expectEqual(0, gpa.refused.load(.acquire));
 
@@ -378,6 +384,56 @@ test "a cancel task reaches its running activity without allocating" {
     h.queue.drain();
     try expectCanceled(try h.recorder.completion(1), "token-1", "activity canceled: canceled");
     for ([_]*Polled{ start, first, later, elsewhere }) |p| try testing.expectEqual(1, p.releases());
+}
+
+test "a cancel task delivers full ActivityCancellationDetails without allocating" {
+    var gpa: Switchable = .{};
+    var h: Harness = undefined;
+    try h.init(gpa.allocator(), testing.io);
+    defer h.deinit();
+    const start = try h.start("token-1", Probe.HoldThenCancel);
+    h.queue.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    const ctx = Probe.ctx.load(.acquire).?;
+
+    const cancel = try h.cancelWithDetails("token-1", .RESET, .{
+        .is_paused = true,
+        .is_reset = true,
+    });
+    gpa.refusing.store(true, .release);
+    h.queue.receive(cancel.task());
+    try testing.expectEqual(activity.CancelReason.reset, ctx.cancelReason().?);
+    try testing.expectEqual(activity.CancellationDetails{ .paused = true, .reset = true }, ctx.cancellationDetails().?);
+    gpa.refusing.store(false, .release);
+    try testing.expectEqual(0, gpa.refused.load(.acquire));
+
+    Probe.release.set(testing.io);
+    h.queue.drain();
+    _ = try expectFailed(try h.recorder.completion(1), "token-1", "ActivityReset", false);
+    try testing.expectEqual(1, cancel.releases());
+    try testing.expectEqual(1, start.releases());
+}
+
+test "a cancel task with cancel_requested alongside paused ends canceled without asking the server" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    const start = try h.start("token-1", Probe.HoldThenCancel);
+    h.queue.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    const ctx = Probe.ctx.load(.acquire).?;
+
+    const cancel = try h.cancelWithDetails("token-1", .CANCELLED, .{
+        .is_cancelled = true,
+        .is_paused = true,
+    });
+    h.queue.receive(cancel.task());
+    try testing.expectEqual(activity.CancelReason.canceled, ctx.cancelReason().?);
+    try testing.expectEqual(activity.CancellationDetails{ .cancel_requested = true, .paused = true }, ctx.cancellationDetails().?);
+    Probe.release.set(testing.io);
+    h.queue.drain();
+    try expectCanceled(try h.recorder.completion(1), "token-1", "activity canceled: canceled");
+    try testing.expectEqual(@as(usize, 0), h.recorder.questions.items.len);
 }
 
 test "notifyStop reaches an attempt that is running, and one that starts after it" {
@@ -863,6 +919,29 @@ test "heartbeats reach the link for an activity, not for a local one, and a paus
     for (h.recorder.heartbeats.items) |hb| try testing.expectEqualStrings("token-2", hb.task_token);
     try testing.expect(std.mem.find(u8, h.recorder.heartbeats.items[1].details.items[0].data, "latest") != null);
     // Asked with the latest details, so asking doesn't clear them.
+    try testing.expect(std.mem.find(u8, details.asked_with.?, "latest") != null);
+}
+
+test "a reset attempt flushes throttled heartbeats and asks cancelRequested with the latest details" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    try h.activities.put(h.arena.allocator(), Beats.BeatThenWait.activity_name, Beats.BeatThenWait.registered);
+    var details: DetailsLink = .{ .recorder = &h.recorder };
+    var q = h.runner.queue(Harness.task_queue, details.link());
+
+    const start = try h.start("token-reset", Beats.BeatThenWait);
+    q.receive(start.task());
+    try Probe.started.waitTimeout(testing.io, patience);
+    const reset_cancel = try h.cancelWithDetails("token-reset", .RESET, .{ .is_reset = true });
+    q.receive(reset_cancel.task());
+    q.drain();
+    _ = try expectFailed(try h.recorder.completion(1), "token-reset", "ActivityReset", false);
+    // Guarantee S4: the throttled "latest" heartbeat is flushed before the failure completion.
+    try testing.expectEqual(@as(usize, 2), h.recorder.heartbeats.items.len);
+    for (h.recorder.heartbeats.items) |hb| try testing.expectEqualStrings("token-reset", hb.task_token);
+    try testing.expect(std.mem.find(u8, h.recorder.heartbeats.items[1].details.items[0].data, "latest") != null);
+    // cancelRequested repeats the latest details so the probe does not clear them when reset_heartbeat = false.
     try testing.expect(std.mem.find(u8, details.asked_with.?, "latest") != null);
 }
 

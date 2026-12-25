@@ -1694,15 +1694,22 @@ pub const ActivityEnvironment = struct {
     }
 
     /// Cancels the activities this environment is running, as a worker does: each sees
-    /// `ctx.cancelReason()` return `reason`, and its next wait on `ctx.io()` returns
-    /// `error.Canceled`. An activity that was already canceled keeps its first reason. Does
-    /// nothing while no activity runs. Safe to call from any thread.
+    /// `ctx.cancelReason()` return `reason` (and `ctx.cancellationDetails()` return
+    /// `activity.CancellationDetails.fromReason(reason)`), and its next wait on `ctx.io()`
+    /// returns `error.Canceled`. An activity that was already canceled keeps its first reason.
+    /// Does nothing while no activity runs. Safe to call from any thread.
     pub fn cancel(env: *ActivityEnvironment, reason: activity.CancelReason) void {
+        env.cancelWithDetails(reason, .fromReason(reason));
+    }
+
+    /// `cancel` with explicit `activity.CancellationDetails`, for testing combined flags such
+    /// as `paused` and `reset` reported together.
+    pub fn cancelWithDetails(env: *ActivityEnvironment, reason: activity.CancelReason, details: activity.CancellationDetails) void {
         env.mutex.lockUncancelable(env.io);
         defer env.mutex.unlock(env.io);
         var it = env.running;
         while (it) |r| : (it = r.next) {
-            if (r.ctx.setCancelReason(reason)) r.wake.set(env.io);
+            if (r.ctx.setCancel(reason, details)) r.wake.set(env.io);
         }
     }
 
@@ -4362,12 +4369,14 @@ test "ActivityEnvironment calls the activity directly" {
 const EnvironmentStopFixtures = struct {
     var started: Io.Event = .unset;
     var seen_reason: ?activity.CancelReason = null;
+    var seen_details: ?activity.CancellationDetails = null;
 
-    /// Waits until canceled, recording the reason.
+    /// Waits until canceled, recording the reason and details.
     fn hold(ctx: *activity.Context) !void {
         started.set(ctx.io());
         while (true) ctx.io().sleep(.fromSeconds(60), .awake) catch |err| {
             seen_reason = ctx.cancelReason();
+            seen_details = ctx.cancellationDetails();
             return err;
         };
     }
@@ -4572,12 +4581,33 @@ test "ActivityEnvironment.cancel cancels the running activity with the reason" {
     for ([_]activity.CancelReason{ .timed_out, .paused }) |reason| {
         EnvironmentStopFixtures.started = .unset;
         EnvironmentStopFixtures.seen_reason = null;
+        EnvironmentStopFixtures.seen_details = null;
         var running = try testing.io.concurrent(EnvironmentStopFixtures.runHold, .{ &env, arena.allocator() });
         try EnvironmentStopFixtures.started.wait(testing.io);
         env.cancel(reason);
         try testing.expectError(error.Canceled, running.await(testing.io));
         try testing.expectEqual(@as(?activity.CancelReason, reason), EnvironmentStopFixtures.seen_reason);
+        try testing.expectEqual(@as(?activity.CancellationDetails, .fromReason(reason)), EnvironmentStopFixtures.seen_details);
     }
+    try testing.expectEqual(null, env.running);
+}
+
+test "ActivityEnvironment.cancelWithDetails cancels the running activity with combined flags" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env: ActivityEnvironment = .init(testing.io);
+    const combined: activity.CancellationDetails = .{ .paused = true, .reset = true };
+    // Without a running activity it does nothing.
+    env.cancelWithDetails(.reset, combined);
+    EnvironmentStopFixtures.started = .unset;
+    EnvironmentStopFixtures.seen_reason = null;
+    EnvironmentStopFixtures.seen_details = null;
+    var running = try testing.io.concurrent(EnvironmentStopFixtures.runHold, .{ &env, arena.allocator() });
+    try EnvironmentStopFixtures.started.wait(testing.io);
+    env.cancelWithDetails(.reset, combined);
+    try testing.expectError(error.Canceled, running.await(testing.io));
+    try testing.expectEqual(@as(?activity.CancelReason, .reset), EnvironmentStopFixtures.seen_reason);
+    try testing.expectEqual(@as(?activity.CancellationDetails, combined), EnvironmentStopFixtures.seen_details);
     try testing.expectEqual(null, env.running);
 }
 

@@ -25,6 +25,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Schedules](#schedules)
     - [Standalone activities](#standalone-activities)
     - [Completing activities asynchronously](#completing-activities-asynchronously)
+    - [Pausing, unpausing, and resetting workflow activities](#pausing-unpausing-and-resetting-workflow-activities)
     - [Worker deployments](#worker-deployments)
     - [Workflow reset and execution options](#workflow-reset-and-execution-options)
     - [Namespaces and raw service access](#namespaces-and-raw-service-access)
@@ -685,6 +686,43 @@ Notes:
 - Copy `ctx.info().task_token`: it is freed with the activity's other memory.
 - `failActivity`, `recordActivityHeartbeat` (its `ActivityHeartbeatResult` says whether cancellation was requested or the activity was paused or reset), and `reportActivityCancellation` cover the other outcomes; each has a `ById` variant taking `client.ActivityId`. Copy the workflow type and activity type into its `workflow_type` and `activity_type` from `ctx.info()` along with the IDs: a codec or converter that depends on the context needs them to match the worker's.
 - Each call returns `error.NotFound` once the activity is no longer waiting. Local activities can't complete asynchronously.
+
+#### Pausing, unpausing, and resetting workflow activities
+
+`Client.pauseActivity`, `Client.unpauseActivity`, and `Client.resetActivity` pause, resume, and reset pending activities of a workflow execution (by activity ID, activity type, or `.all` for unpause and reset).
+
+<!-- example: client-activity-operations -->
+```zig
+// Pause a workflow's pending activity by ID (or by `.{ .type = "send_greetings" }`).
+try client.pauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+    .reason = "maintenance window",
+});
+// Wait until any running attempt stops and the activity is paused before resetting.
+while (true) {
+    const desc = try client.describeWorkflow(arena, workflow_id, "");
+    const pending = for (desc.pending_activities) |a| {
+        if (std.mem.eql(u8, a.activity_id, "greet-1")) break a;
+    } else return error.NotFound;
+    if (pending.state == .paused) break;
+    try io.sleep(.fromMilliseconds(100), .awake);
+}
+// Reset its attempt counter to 1 and clear heartbeat details while keeping it paused.
+try client.resetActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+    .reset_heartbeat = true,
+    .keep_paused = true,
+});
+// Unpause by ID, by type, or `.all`, with optional jitter and attempt/heartbeat reset.
+try client.unpauseActivity(workflow_id, "", .{ .id = "greet-1" }, .{
+    .jitter = .fromSeconds(1),
+});
+```
+Notes:
+- `pauseActivity` targets `.id` or `.type` (`client.PauseActivityTarget`) and accepts `client.PauseWorkflowActivityOptions` (`identity`, defaulting to the client's identity when empty, `reason`, and `request_id`, defaulting to a UUID). While paused, `Client.describeWorkflow` reports the pending activity with `state == .paused` and no new attempt is scheduled until `unpauseActivity` or `resetActivity` runs.
+- `unpauseActivity` targets `.id`, `.type`, or `.all` (`client.UnpauseActivityTarget`) and accepts `client.UnpauseWorkflowActivityOptions` (`identity`, `reset_attempts`, `reset_heartbeat`, and `jitter`).
+- `resetActivity` targets `.id`, `.type`, or `.all` (`client.ResetActivityTarget`) and accepts `client.ResetWorkflowActivityOptions` (`identity`, `reset_heartbeat`, `keep_paused`, `jitter`, and `restore_original_options`). Resetting while paused with `keep_paused = true` keeps attempt 1 visible in `describeWorkflow` until unpaused.
+- A running heartbeating activity learns of a pause on any attempt, or of a reset on attempt 1, on its next heartbeat as `std.Io` cancellation, with `ctx.cancelReason()` returning `.paused` or `.reset` and `ctx.cancellationDetails()` exposing all reported flags (`paused`, `reset`, `cancel_requested`, `timed_out`, `worker_shutdown`, `not_found`). When the activity returns `error.Canceled`, the worker checks whether cancellation was also requested (ending canceled if so), flushes any throttled heartbeat details, and otherwise reports a retryable `ActivityPause` or `ActivityReset` failure: with `reset_heartbeat = false` the next attempt receives the latest flushed details, and with `reset_heartbeat = true` the server clears heartbeat details for the next attempt. That failure counts against the retry policy: resetting a *running* attempt advances the counter that was just reset so the next attempt runs as attempt 2, and pausing or resetting a running attempt with no attempts left (such as `retry_policy.maximum_attempts = 1`) fails the activity instead. To get attempt 1, pause first with `pauseActivity`, wait until `describeWorkflow` reports `state == .paused`, and then call `resetActivity` (or call `unpauseActivity` with `reset_attempts = true`).
+- On Temporal Server 1.33.0, calling `resetActivity` while a retry attempt (`attempt >= 2`) is currently running immediately sets the pending attempt counter to 1 while the attempt is still started, so the worker's task-token heartbeat no longer matches and receives `NotFound` (`ctx.cancelReason() == .not_found`, `ctx.cancellationDetails().?.not_found == true`, and the core skips completion until a timeout fires). Pausing first, waiting for `state == .paused`, and then resetting (or unpausing with `reset_attempts = true`) avoids that mismatch too.
+- An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions` (logged as a warning) before any RPC. An unknown workflow or no matching pending activity returns `error.NotFound`. Server refusals are logged as warnings and return `error.RpcFailed`.
 
 #### Worker deployments
 
@@ -1876,6 +1914,7 @@ Notes:
 - `isWorkerStopping()` and `waitForWorkerStop()`: see [Worker shutdown](#worker-shutdown).
 - `logger()`: a logger carrying the activity's and its workflow's IDs and types, writing to `worker.Options.logger`.
 - `cancelReason()`: `not_found`, `canceled`, `timed_out`, `worker_shutdown`, `paused`, or `reset`, or null before a cancel.
+- `cancellationDetails()`: all flags the worker or server reported on cancellation (`not_found`, `cancel_requested`, `paused`, `timed_out`, `worker_shutdown`, `reset`), or null before a cancel. More than one flag may be set at once (for example `paused` and `reset`, or `cancel_requested` and `paused`).
 - `client()`: the worker's client (don't `close` it); `error.NoClient` in an `ActivityEnvironment` without one.
 - `headers()`, `propagated()`, `metrics()`: the header, its propagated values, and a metrics handler valid until the activity returns.
 
@@ -1888,7 +1927,13 @@ Notes:
 fn sendGreetings(ctx: *activity.Context, names: []const []const u8) !u32 {
     var sent: u32 = if (ctx.hasHeartbeatDetails()) try ctx.heartbeatDetails(u32) else 0;
     while (sent < names.len) : (sent += 1) {
-        try ctx.io().checkCancel(); // error.Canceled after a cancel; ctx.cancelReason() says why
+        ctx.io().checkCancel() catch |err| {
+            // cancelReason() gives the primary reason; cancellationDetails() exposes all flags.
+            if (ctx.cancellationDetails()) |d| {
+                ctx.logger().info("activity interrupted", .{ .paused = d.paused, .reset = d.reset, .canceled = d.cancel_requested });
+            }
+            return err;
+        };
         ctx.logger().info("Hello!", .{ .name = names[sent] });
         ctx.heartbeat(sent + 1);
     }
@@ -1898,9 +1943,10 @@ pub const SendGreetings = activity.Def("send_greetings", sendGreetings);
 ```
 
 Notes:
-- A cancel from the workflow arrives only in the server's answer to a heartbeat, so an activity that should notice it must heartbeat. Heartbeats are throttled to 80% of the heartbeat timeout, at most the worker's `max_heartbeat_throttle_interval` (60 seconds), and to its `default_heartbeat_throttle_interval` (30 seconds) without a heartbeat timeout, so calling `heartbeat` often is cheap. The worker throttles before the codecs and external storage: the first heartbeat of a window is sent at once, later ones in it only keep their details, and the latest are sent when the window ends, or before the completion of an attempt that fails or is canceled, so the server records them as its last heartbeat details. An attempt that completes successfully drops details still held back.
+- A cancel, pause, or reset from the server arrives in the answer to a heartbeat, so a running activity that should notice it must heartbeat. Heartbeats are throttled to 80% of the heartbeat timeout, at most the worker's `max_heartbeat_throttle_interval` (60 seconds), and to its `default_heartbeat_throttle_interval` (30 seconds) without a heartbeat timeout, so calling `heartbeat` often is cheap. The worker throttles before the codecs and external storage: the first heartbeat of a window is sent at once, later ones in it only keep their details, and the latest are sent when the window ends, or before the completion of an attempt that fails or is canceled, so the server records them as its last heartbeat details. An attempt that completes successfully drops details still held back.
+- `ctx.cancelReason()` gives the primary reason (`canceled`, `paused`, `reset`, `timed_out`, `worker_shutdown`, or `not_found`); `ctx.cancellationDetails()` returns `activity.CancellationDetails` with every flag reported on the cancellation (`cancel_requested`, `paused`, `reset`, `timed_out`, `worker_shutdown`, `not_found`).
 - `heartbeat({})` sends no details; pass a struct for several values. `heartbeatDetails(T)` decodes the first detail, and returns `error.NoHeartbeatDetails` when the previous attempt left none (a first attempt, or one that never heartbeated or heartbeated with `{}`); `encodedHeartbeatDetails()` returns every payload undecoded.
-- Returning `error.Canceled` after a cancel reports the activity canceled; any other outcome is reported as usual. Without a cancel, `error.Canceled` is reported as a failure.
+- Returning `error.Canceled` after a cancel reports the activity canceled (or a retryable `ActivityPause` / `ActivityReset` failure when paused or reset without cancellation requested, which counts against the retry policy); any other outcome is reported as usual. Without a cancel, `error.Canceled` is reported as a failure.
 - A local activity (`info().is_local`) gets cancels straight from the worker, and its heartbeats are dropped.
 
 #### Worker shutdown
@@ -3267,7 +3313,8 @@ fn isStopping(ctx: *activity.Context) !bool {
 
 Notes:
 
-- `cancel` reaches the activities running at the time, from any thread; with none running it does nothing. An activity already canceled keeps its first reason.
+- `cancel` reaches the activities running at the time, from any thread; with none running it does nothing. It sets `ctx.cancellationDetails()` to `activity.CancellationDetails.fromReason(reason)`. An activity already canceled keeps its first reason and details.
+- `cancelWithDetails(reason, details)` is the same with explicit `activity.CancellationDetails`, for testing combined flags such as `paused` and `reset` reported together.
 - After `stopWorker`, every activity the environment runs, now or later, sees `isWorkerStopping()` true.
 
 Set `logger` to a `log.Sink`, such as a [`testing.LogRecorder`](#log-recorder)'s, to read or silence what the activity logs through `ctx.logger()`:
