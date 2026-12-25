@@ -68,18 +68,18 @@ pub fn messageTypeOf(p: Payload) ?[]const u8 {
 /// UnknownMessageType. Data that isn't binary/protobuf of that type is InvalidPayload.
 pub fn decode(arena: Allocator, p: Payload) DecodeError!Message {
     const message_type = messageTypeOf(p) orelse return error.UnknownMessageType;
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(SignalWithStartRequest)))
-        return .{ .signal_with_start_request = try decodeBinary(SignalWithStartRequest, arena, p) };
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(SignalWithStartResponse)))
-        return .{ .signal_with_start_response = try decodeBinary(SignalWithStartResponse, arena, p) };
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(OnCompleteRequest)))
-        return .{ .on_complete_request = try decodeBinary(OnCompleteRequest, arena, p) };
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(OnCompleteResponse)))
-        return .{ .on_complete_response = try decodeBinary(OnCompleteResponse, arena, p) };
+    const u = @typeInfo(Message).@"union";
+    inline for (u.field_names, u.field_types) |name, T| {
+        if (std.mem.eql(u8, message_type, converter.protoMessageType(T)))
+            return @unionInit(Message, name, try decodeBinary(T, arena, p));
+    }
     return error.UnknownMessageType;
 }
 
 fn decodeBinary(comptime T: type, arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!T {
+    if (messageTypeOf(p)) |t| {
+        if (!std.mem.eql(u8, t, converter.protoMessageType(T))) return error.InvalidPayload;
+    }
     const enc = converter.encodingOf(p) orelse return error.InvalidPayload;
     if (!std.mem.eql(u8, enc, converter.Encoding.proto_binary.text())) return error.InvalidPayload;
     @setEvalBranchQuota(comptime protobuf.evalBranchQuotaFor(T));
@@ -115,17 +115,11 @@ pub fn reencode(arena: Allocator, original: Payload, message: Message) error{Out
 
 /// The response of a completed operation, marked or not.
 pub fn decodeSignalWithStartResponse(arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!SignalWithStartResponse {
-    if (messageTypeOf(p)) |t| {
-        if (!std.mem.eql(u8, t, converter.protoMessageType(SignalWithStartResponse))) return error.InvalidPayload;
-    }
     return decodeBinary(SignalWithStartResponse, arena, p);
 }
 
 /// A completion notification's request payload, marked or not.
 pub fn decodeOnCompleteRequest(arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!OnCompleteRequest {
-    if (messageTypeOf(p)) |t| {
-        if (!std.mem.eql(u8, t, converter.protoMessageType(OnCompleteRequest))) return error.InvalidPayload;
-    }
     return decodeBinary(OnCompleteRequest, arena, p);
 }
 

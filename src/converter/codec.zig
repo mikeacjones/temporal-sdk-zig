@@ -398,7 +398,7 @@ fn ChainVisitorWith(comptime E: type) type {
             }
             var inner = v;
             inner.depth += 1;
-            const message = system.decode(v.arena, p) catch |err| switch (err) {
+            var message = system.decode(v.arena, p) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnknownMessageType => {
                     log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" has message type \"{s}\", which is not a Temporal system payload this SDK knows", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
@@ -410,27 +410,14 @@ fn ChainVisitorWith(comptime E: type) type {
                 },
             };
             switch (message) {
-                .signal_with_start_request => |request| {
-                    var req = request;
-                    const target = system.targetContext(v.context, &req);
+                .signal_with_start_request => |*req| {
+                    const target = system.targetContext(v.context, req);
                     inner.context = &target;
-                    try visitPayloadsWithErrors(E, system.SignalWithStartRequest, &req, v.arena, inner);
-                    return system.reencode(v.arena, p, .{ .signal_with_start_request = req });
+                    try visitPayloadsWithErrors(E, system.SignalWithStartRequest, req, v.arena, inner);
                 },
-                .signal_with_start_response => |response| {
-                    var resp = response;
-                    try visitPayloadsWithErrors(E, system.SignalWithStartResponse, &resp, v.arena, inner);
-                    return system.reencode(v.arena, p, .{ .signal_with_start_response = resp });
-                },
-                .on_complete_request => |request| {
-                    var req = request;
-                    try visitPayloadsWithErrors(E, system.OnCompleteRequest, &req, v.arena, inner);
-                    return system.reencode(v.arena, p, .{ .on_complete_request = req });
-                },
-                .on_complete_response => |response| {
-                    return system.reencode(v.arena, p, .{ .on_complete_response = response });
-                },
+                inline else => |*m| try visitPayloadsWithErrors(E, @TypeOf(m.*), m, v.arena, inner),
             }
+            return system.reencode(v.arena, p, message);
         }
     };
 }

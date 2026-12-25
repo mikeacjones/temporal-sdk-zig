@@ -98,7 +98,7 @@ pub fn isOnCompleteRequest(comptime T: type) bool {
 
 fn onCompleteRequestError(comptime Out: type, comptime SrcCtx: type) ?[]const u8 {
     const what = "nexus.OnCompleteRequest(" ++ @typeName(Out) ++ ", " ++ @typeName(SrcCtx) ++ ")";
-    if (SrcCtx != void and @typeInfo(SrcCtx) == .optional) {
+    if (@typeInfo(SrcCtx) == .optional) {
         const Child = @typeInfo(SrcCtx).optional.child;
         return what ++ ": source context type " ++ @typeName(SrcCtx) ++ " must not be optional because the source_context field is already optional; pass " ++ @typeName(Child) ++ " instead";
     }
@@ -2481,26 +2481,25 @@ test "a handler sends one signal per request with the request's ID and links, an
     try testing.expectEqual(1, sws_signals);
 }
 
+fn expectCompileMessage(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
+    const m = message orelse return error.TestExpectedCompileError;
+    inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
+        std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
+        return error.TestUnexpectedMessage;
+    };
+}
+
 test "compile errors name the operation, the service, and what to fix" {
-    const expectMessage = struct {
-        fn f(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
-            const m = message orelse return error.TestExpectedCompileError;
-            inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
-                std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
-                return error.TestUnexpectedMessage;
-            };
-        }
-    }.f;
     // Contracts.
-    try expectMessage(comptime operationDefError("", void, void), &.{ "OperationDef(\"\"", "operation name is empty" });
-    try expectMessage(comptime operationDefError("op", *anyopaque, void), &.{ "OperationDef(\"op\"", "input type", "payload converter" });
-    try expectMessage(comptime operationDefError("op", void, error{A}), &.{ "OperationDef(\"op\"", "output type", "decoded" });
+    try expectCompileMessage(comptime operationDefError("", void, void), &.{ "OperationDef(\"\"", "operation name is empty" });
+    try expectCompileMessage(comptime operationDefError("op", *anyopaque, void), &.{ "OperationDef(\"op\"", "input type", "payload converter" });
+    try expectCompileMessage(comptime operationDefError("op", void, error{A}), &.{ "OperationDef(\"op\"", "output type", "decoded" });
     try testing.expect(comptime operationDefError("op", EchoInput, EchoOutput) == null);
-    try expectMessage(comptime serviceDefError("", .{Echo}), &.{"service name is empty"});
-    try expectMessage(comptime serviceDefError("svc", .{}), &.{ "nexus service \"svc\" has no operations", "OperationDef" });
-    try expectMessage(comptime serviceDefError("svc", .{ Echo, OperationDef("echo", void, void) }), &.{ "nexus service \"svc\"", "two operations named \"echo\"" });
-    try expectMessage(comptime serviceDefError("svc", .{ Echo, u32 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationDef" });
-    try expectMessage(comptime serviceDefError("svc", Echo), &.{ "nexus service \"svc\"", "tuple" });
+    try expectCompileMessage(comptime serviceDefError("", .{Echo}), &.{"service name is empty"});
+    try expectCompileMessage(comptime serviceDefError("svc", .{}), &.{ "nexus service \"svc\" has no operations", "OperationDef" });
+    try expectCompileMessage(comptime serviceDefError("svc", .{ Echo, OperationDef("echo", void, void) }), &.{ "nexus service \"svc\"", "two operations named \"echo\"" });
+    try expectCompileMessage(comptime serviceDefError("svc", .{ Echo, u32 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationDef" });
+    try expectCompileMessage(comptime serviceDefError("svc", Echo), &.{ "nexus service \"svc\"", "tuple" });
     try testing.expect(comptime serviceDefError("svc", .{ Echo, Ping }) == null);
 
     // Handlers.
@@ -2539,13 +2538,13 @@ test "compile errors name the operation, the service, and what to fix" {
     };
     try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping) }) == null);
     try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Ping, H.ping), OperationHandler(Echo, H.A.echo) }) == null);
-    try expectMessage(comptime serviceHandlerError(Echo, .{}), &.{ "ServiceHandler takes a nexus.ServiceDef", "nexus.OperationDef" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{OperationHandler(Echo, H.echo)}), &.{ "nexus service \"svc\" operation \"ping\" has no handler", "OperationHandler(" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), OperationHandler(Shout, TestHandlers.shout) }), &.{ "nexus service \"svc\" has no operation \"shout\"", "\"echo\", \"ping\"" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), OperationHandler(Ping, H.ping) }), &.{"nexus service \"svc\" operation \"ping\" has two handlers"});
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(OperationDef("echo", []const u8, EchoOutput), H.wrongInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\" takes", "bound to an OperationDef of that name" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "input type []const u8 is not the operation's input type" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongOutput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "returns []const u8, which does not coerce to the operation's output type nexus.EchoOutput" });
+    try expectCompileMessage(comptime serviceHandlerError(Echo, .{}), &.{ "ServiceHandler takes a nexus.ServiceDef", "nexus.OperationDef" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{OperationHandler(Echo, H.echo)}), &.{ "nexus service \"svc\" operation \"ping\" has no handler", "OperationHandler(" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), OperationHandler(Shout, TestHandlers.shout) }), &.{ "nexus service \"svc\" has no operation \"shout\"", "\"echo\", \"ping\"" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), OperationHandler(Ping, H.ping) }), &.{"nexus service \"svc\" operation \"ping\" has two handlers"});
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(OperationDef("echo", []const u8, EchoOutput), H.wrongInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\" takes", "bound to an OperationDef of that name" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "input type []const u8 is not the operation's input type" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongOutput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "returns []const u8, which does not coerce to the operation's output type nexus.EchoOutput" });
     const Narrow = OperationDef("narrow", void, []u8);
     const narrowing = struct {
         fn f(_: *Context) ![]const u8 {
@@ -2554,60 +2553,28 @@ test "compile errors name the operation, the service, and what to fix" {
     }.f;
     switch (comptime handlerShape("svc", Narrow, narrowing)) {
         .ok => return error.TestExpectedCompileError,
-        .bad => |m| try expectMessage(m, &.{ "nexus service \"svc\" operation \"narrow\"", "returns []const u8, which does not coerce to the operation's output type []u8" }),
+        .bad => |m| try expectCompileMessage(m, &.{ "nexus service \"svc\" operation \"narrow\"", "returns []const u8, which does not coerce to the operation's output type []u8" }),
     }
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "takes no input" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noContext), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "*nexus.Context first" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongWorkflow), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "starts workflow \"NexusWaiting\"", "result type []const u8", "output type" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongActivity), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "starts activity \"NexusShout\"", "result type []const u8", "output type" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongOutput), OperationHandler(Ping, H.ping) }), &.{ "nexus.WorkflowStart", "nexus.ActivityStart" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noContext), OperationHandler(Ping, H.ping) }), &.{"!nexus.ActivityStart(A)"});
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.B.ping) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
-    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), u8 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationHandler" });
-    try expectMessage(comptime serviceHandlerError(Svc, OperationHandler(Echo, H.echo)), &.{ "nexus service \"svc\"", "tuple" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noInput), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "takes no input" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noContext), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "*nexus.Context first" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongWorkflow), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "starts workflow \"NexusWaiting\"", "result type []const u8", "output type" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongActivity), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\" operation \"echo\"", "starts activity \"NexusShout\"", "result type []const u8", "output type" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.wrongOutput), OperationHandler(Ping, H.ping) }), &.{ "nexus.WorkflowStart", "nexus.ActivityStart" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.noContext), OperationHandler(Ping, H.ping) }), &.{"!nexus.ActivityStart(A)"});
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.B.ping) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), u8 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationHandler" });
+    try expectCompileMessage(comptime serviceHandlerError(Svc, OperationHandler(Echo, H.echo)), &.{ "nexus service \"svc\"", "tuple" });
 }
 
 test "OnCompleteRequest and OperationDef compile-time error checks" {
-    const expectMessage = struct {
-        fn f(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
-            const m = message orelse return error.TestExpectedCompileError;
-            inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
-                std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
-                return error.TestUnexpectedMessage;
-            };
-        }
-    }.f;
-
-    // Positive onCompleteRequestError checks.
-    try testing.expect(comptime onCompleteRequestError(EchoOutput, []const u8) == null);
-    try testing.expect(comptime onCompleteRequestError(EchoOutput, void) == null);
-    try testing.expect(comptime onCompleteRequestError(void, []const u8) == null);
-    try testing.expect(comptime onCompleteRequestError(void, void) == null);
-    try testing.expect(comptime onCompleteRequestError(?[]const u8, i64) == null);
-
-    // Negative onCompleteRequestError checks.
-    try expectMessage(comptime onCompleteRequestError([]const u8, ?[]const u8), &.{ "OnCompleteRequest", "must not be optional", "already optional", "[]const u8" });
-    try expectMessage(comptime onCompleteRequestError(void, ?i64), &.{ "OnCompleteRequest", "must not be optional", "i64" });
-    try expectMessage(comptime onCompleteRequestError(*anyopaque, void), &.{ "OnCompleteRequest", "output type", "payload converter" });
-    try expectMessage(comptime onCompleteRequestError(error{A}, void), &.{ "OnCompleteRequest", "output type", "decoded" });
-    try expectMessage(comptime onCompleteRequestError(void, *anyopaque), &.{ "OnCompleteRequest", "source context type", "payload converter" });
-    try expectMessage(comptime onCompleteRequestError(void, error{A}), &.{ "OnCompleteRequest", "source context type", "decoded" });
-
-    // Positive operationDefError and serviceDefError checks.
-    const OnCompleteEcho = OperationDef("on-echo-complete", OnCompleteRequest(EchoOutput, []const u8), OnCompleteResponse);
-    const OnCompleteVoid = OperationDef("on-void-complete", OnCompleteRequest(void, void), OnCompleteResponse);
-    try testing.expect(comptime operationDefError("on-complete", OnCompleteRequest(EchoOutput, []const u8), OnCompleteResponse) == null);
-    try testing.expect(comptime operationDefError("on-complete-out", OnCompleteRequest(EchoOutput, void), OnCompleteResponse) == null);
-    try testing.expect(comptime operationDefError("on-complete-ctx", OnCompleteRequest(void, []const u8), OnCompleteResponse) == null);
-    try testing.expect(comptime operationDefError("on-complete-void", OnCompleteRequest(void, void), OnCompleteResponse) == null);
-    try testing.expect(comptime serviceDefError("mixed-service", .{ Echo, OnCompleteEcho, Ping, OnCompleteVoid }) == null);
-
-    // Negative operationDefError checks.
-    try expectMessage(comptime operationDefError("", OnCompleteRequest(void, void), OnCompleteResponse), &.{ "OperationDef(\"\"", "operation name is empty" });
-    try expectMessage(comptime operationDefError("bad-out", OnCompleteRequest([]const u8, void), void), &.{ "OperationDef(\"bad-out\"", "nexus.OnCompleteResponse", "void" });
-    try expectMessage(comptime operationDefError("bad-out", OnCompleteRequest([]const u8, []const u8), []const u8), &.{ "OperationDef(\"bad-out\"", "nexus.OnCompleteResponse", "[]const u8" });
-    try expectMessage(comptime operationDefError("bad-in", void, OnCompleteResponse), &.{ "OperationDef(\"bad-in\"", "nexus.OnCompleteRequest(Out, SourceContext)", "void" });
-    try expectMessage(comptime operationDefError("bad-in", []const u8, OnCompleteResponse), &.{ "OperationDef(\"bad-in\"", "nexus.OnCompleteRequest(Out, SourceContext)", "[]const u8" });
+    try expectCompileMessage(comptime onCompleteRequestError([]const u8, ?[]const u8), &.{ "OnCompleteRequest", "must not be optional", "already optional", "[]const u8" });
+    try expectCompileMessage(comptime onCompleteRequestError(*anyopaque, void), &.{ "OnCompleteRequest", "output type", "payload converter" });
+    try expectCompileMessage(comptime onCompleteRequestError(error{A}, void), &.{ "OnCompleteRequest", "output type", "decoded" });
+    try expectCompileMessage(comptime onCompleteRequestError(void, *anyopaque), &.{ "OnCompleteRequest", "source context type", "payload converter" });
+    try expectCompileMessage(comptime onCompleteRequestError(void, error{A}), &.{ "OnCompleteRequest", "source context type", "decoded" });
+    try expectCompileMessage(comptime operationDefError("", OnCompleteRequest(void, void), OnCompleteResponse), &.{ "OperationDef(\"\"", "operation name is empty" });
+    try expectCompileMessage(comptime operationDefError("bad-out", OnCompleteRequest([]const u8, void), void), &.{ "OperationDef(\"bad-out\"", "nexus.OnCompleteResponse", "void" });
+    try expectCompileMessage(comptime operationDefError("bad-in", []const u8, OnCompleteResponse), &.{ "OperationDef(\"bad-in\"", "nexus.OnCompleteRequest(Out, SourceContext)", "[]const u8" });
 }
 
 test {

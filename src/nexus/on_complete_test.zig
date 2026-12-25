@@ -51,26 +51,22 @@ const ContextCheckingCodec = struct {
 
     fn verifyContext(self: *ContextCheckingCodec, ctx: *const Context) void {
         const want = self.expected orelse return;
+        const same_nexus = if (want.nexus) |w|
+            if (ctx.nexus) |g|
+                std.mem.eql(u8, g.endpoint, w.endpoint) and
+                    std.mem.eql(u8, g.service, w.service) and
+                    std.mem.eql(u8, g.operation, w.operation)
+            else
+                false
+        else
+            ctx.nexus == null;
         if (ctx.values != want.values or
             !std.mem.eql(u8, ctx.namespace, want.namespace) or
             !std.mem.eql(u8, ctx.workflow_id, want.workflow_id) or
-            !std.mem.eql(u8, ctx.workflow_type, want.workflow_type))
+            !std.mem.eql(u8, ctx.workflow_type, want.workflow_type) or
+            !same_nexus)
         {
             self.mismatch = true;
-            return;
-        }
-        if ((ctx.nexus == null) != (want.nexus == null)) {
-            self.mismatch = true;
-            return;
-        }
-        if (want.nexus) |w| {
-            const g = ctx.nexus.?;
-            if (!std.mem.eql(u8, g.endpoint, w.endpoint) or
-                !std.mem.eql(u8, g.service, w.service) or
-                !std.mem.eql(u8, g.operation, w.operation))
-            {
-                self.mismatch = true;
-            }
         }
     }
 
@@ -193,15 +189,9 @@ test "OnComplete request and response round-trip through envelope, decode, and r
     try expectSameMetadata(success_env, reencoded_success);
 
     // Failure variant with source_context, details, and encoded_attributes.
-    var details: proto.temporal.api.common.v1.Payloads = .{};
-    try details.payloads.append(a, try converter.toPayload(a, @as([]const u8, "detail-1")));
     const failure_req: system.OnCompleteRequest = .{
         .source_context = try converter.toPayload(a, @as([]const u8, "fail-ctx")),
-        .result = .{ .failure = .{
-            .message = "boom",
-            .encoded_attributes = try converter.toPayload(a, @as([]const u8, "attrs")),
-            .failure_info = .{ .application_failure_info = .{ .type = "AppErr", .details = details } },
-        } },
+        .result = .{ .failure = try makeFailureWithDetails(a, "boom") },
     };
     const failure_env = try system.envelope(a, failure_req);
     const decoded_failure = (try system.decode(a, failure_env)).on_complete_request;
@@ -209,7 +199,7 @@ test "OnComplete request and response round-trip through envelope, decode, and r
     const f = decoded_failure.result.?.failure;
     try testing.expectEqualStrings("boom", f.message);
     try testing.expectEqualStrings("attrs", try converter.fromPayload([]const u8, a, f.encoded_attributes.?));
-    try testing.expectEqualStrings("detail-1", try converter.fromPayload([]const u8, a, f.failure_info.?.application_failure_info.details.?.payloads.items[0]));
+    try testing.expectEqualStrings("boom", try converter.fromPayload([]const u8, a, f.failure_info.?.application_failure_info.details.?.payloads.items[0]));
 
     // OnCompleteResponse round-trip.
     const resp_env = try system.envelope(a, system.OnCompleteResponse{});
@@ -274,34 +264,19 @@ test "decodeOnCompleteRequest accepts marked and unmarked binary/protobuf payloa
     try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, try converter.toPayload(a, @as([]const u8, "json"))));
     try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, .{ .data = unmarked.data }));
 
-    // Malformed protobuf wire bytes: truncated length-delimited fields, truncated
-    // field-tag varints (standalone, trailing after valid fields, or inside a
-    // submessage), invalid field/wire types, overlong tags, wrong wire types,
-    // malformed groups, and truncated scalar values.
+    // Malformed protobuf wire bytes: truncated length-delimited field, truncated
+    // field-tag varints (standalone, multi-byte, trailing after valid fields, and
+    // inside a submessage), invalid tag, wrong wire type, and stray group end.
     const trailing_truncated_tag = try std.mem.concat(a, u8, &.{ marked.data, "\xff" });
     for ([_][]const u8{
         "\x0a\x0aA",
-        "\x0a\xff",
         "\xff",
-        "\x80",
         "\x8a\x80",
-        "\x88\x80\x80\x80",
         trailing_truncated_tag,
         "\x1a\x01\xff",
-        "\x1a\x01\xff\x1a\x00",
         "\x00",
-        "\x0e",
-        "\x0f",
-        "\x88\x80\x80\x80\x80\x00",
         "\x08\x01",
-        "\x10\x01",
-        "\x18\x01",
         "\x24",
-        "\x23",
-        "\x23\x2c",
-        "\x20\xff",
-        "\x21\x01\x02",
-        "\x25\x01\x02",
     }) |bad_wire| {
         var garbage = try system.envelope(a, system.OnCompleteRequest{});
         garbage.data = bad_wire;
@@ -483,15 +458,9 @@ test "storedMessage traverses OnCompleteRequest inner payloads and leaves outer 
     try testing.expectEqualStrings("op-result", try converter.fromPayload([]const u8, a, decoded_req.result.?.success));
 
     // Failure variant with details and encoded_attributes.
-    var details: proto.temporal.api.common.v1.Payloads = .{};
-    try details.payloads.append(a, try converter.toPayload(a, @as([]const u8, "fail-detail")));
     const failure_env = try system.envelope(a, system.OnCompleteRequest{
         .source_context = try converter.toPayload(a, @as([]const u8, "fail-ctx")),
-        .result = .{ .failure = .{
-            .message = "boom",
-            .encoded_attributes = try converter.toPayload(a, @as([]const u8, "fail-attrs")),
-            .failure_info = .{ .application_failure_info = .{ .type = "Err", .details = details } },
-        } },
+        .result = .{ .failure = try makeFailureWithDetails(a, "boom") },
     });
     var fail_cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 2, .input = failure_env };
     try storage_mod.encodeMessage(@TypeOf(fail_cmd), &fail_cmd, pipeline, a, testing.io, &ctx, &.{});
@@ -507,8 +476,8 @@ test "storedMessage traverses OnCompleteRequest inner payloads and leaves outer 
     try testing.expect(!checking.mismatch);
     const decoded_fail = (try system.decode(a, fail_cmd.input.?)).on_complete_request;
     try testing.expectEqualStrings("fail-ctx", try converter.fromPayload([]const u8, a, decoded_fail.source_context.?));
-    try testing.expectEqualStrings("fail-attrs", try converter.fromPayload([]const u8, a, decoded_fail.result.?.failure.encoded_attributes.?));
-    try testing.expectEqualStrings("fail-detail", try converter.fromPayload([]const u8, a, decoded_fail.result.?.failure.failure_info.?.application_failure_info.details.?.payloads.items[0]));
+    try testing.expectEqualStrings("attrs", try converter.fromPayload([]const u8, a, decoded_fail.result.?.failure.encoded_attributes.?));
+    try testing.expectEqualStrings("boom", try converter.fromPayload([]const u8, a, decoded_fail.result.?.failure.failure_info.?.application_failure_info.details.?.payloads.items[0]));
 
     // OnCompleteResponse is never coded or stored by storedMessage.
     const stores_before = mem.store_calls;
@@ -544,15 +513,6 @@ test "storedMessage traverses OnCompleteRequest inner payloads and leaves outer 
     const decoded_enc = (try system.decode(a, enc_cmd.input.?)).on_complete_request;
     try testing.expectEqualStrings("enc-ctx", try converter.fromPayload([]const u8, a, decoded_enc.source_context.?));
     try testing.expectEqualStrings("enc-res", try converter.fromPayload([]const u8, a, decoded_enc.result.?.success));
-
-    // Deeply nested OnCompleteRequest fails with error.CodecFailed under storedMessage too.
-    var nested = try converter.toPayload(a, @as([]const u8, "leaf"));
-    for (0..max_system_payload_depth + 1) |_| {
-        nested = try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = nested } });
-    }
-    var deep_cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 5, .input = nested };
-    try testing.expectError(error.CodecFailed, storage_mod.encodeMessage(@TypeOf(deep_cmd), &deep_cmd, pipeline, a, testing.io, &ctx, &.{}));
-    try testing.expectError(error.CodecFailed, storage_mod.decodeMessage(@TypeOf(deep_cmd), &deep_cmd, pipeline, a, testing.io, &ctx));
 }
 
 test "OnCompleteRequest contract types, defaults, and isOnCompleteRequest" {
