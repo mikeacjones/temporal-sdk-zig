@@ -2938,11 +2938,6 @@ test "nexus: dynamic operations work via standalone client.executeNexusOperation
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var failure: ?client_mod.RpcFailure = null;
-    _ = env.client.callService(.workflow, "CountNexusOperationExecutions", a, .{ .namespace = env.client.namespace }, &failure) catch |err| {
-        std.log.warn("skipping: the dev server doesn't offer standalone Nexus operations (CountNexusOperationExecutions returned {t})", .{err});
-        return error.SkipZigTest;
-    };
     try env.registerWorkflow(GreetWorkflow);
     try env.registerNexusService(DynamicFixtures.AsyncHandler);
     const endpoint = try uniqueName(a, "zig-dyn-standalone");
