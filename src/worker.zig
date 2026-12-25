@@ -8307,9 +8307,10 @@ test "the workflow runner resolves stored payloads before the workflow and store
     const input = try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "stored input"))});
     try testing.expect(converter.isStorageReference(input[0]));
     const Activation = struct {
-        fn start(arena_: Allocator, run_id: []const u8, arg: converter.Payload) ![]const u8 {
+        fn start(arena_: Allocator, run_id: []const u8, arg: converter.Payload, header: ?converter.Payload) ![]const u8 {
             var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
             try init.arguments.append(arena_, arg);
+            if (header) |h| try init.headers.append(arena_, .{ .key = "trace", .value = h });
             var act: act_pb.WorkflowActivation = .{ .run_id = run_id, .timestamp = .{ .seconds = 1_700_000_000 } };
             try act.jobs.append(arena_, .{ .variant = .{ .initialize_workflow = init } });
             var bytes: Io.Writer.Allocating = .init(arena_);
@@ -8318,7 +8319,7 @@ test "the workflow runner resolves stored payloads before the workflow and store
         }
     };
 
-    const completion = (try runner.handle(try Activation.start(a, "run-1", input[0]), a, testing.io)).completion;
+    const completion = (try runner.handle(try Activation.start(a, "run-1", input[0], null), a, testing.io)).completion;
     const commands = completion.status.?.successful.commands.items;
     const result = commands[0].variant.?.complete_workflow_execution.result.?;
     try testing.expect(converter.isStorageReference(result));
@@ -8326,13 +8327,13 @@ test "the workflow runner resolves stored payloads before the workflow and store
     try testing.expectEqualStrings("stored input", try converter.fromPayload([]const u8, a, decoded[0]));
 
     memory.setFailing(testing.io, .{ .retrieve = true });
-    const not_retrieved = (try runner.handle(try Activation.start(a, "run-2", input[0]), a, testing.io)).completion;
+    const not_retrieved = (try runner.handle(try Activation.start(a, "run-2", input[0], null), a, testing.io)).completion;
     try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, not_retrieved.status.?.failed.force_cause);
     try testing.expectEqualStrings("ExternalStorageError", not_retrieved.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
     try testing.expectEqualStrings("retrieving the workflow activation's payloads from external storage failed: StorageFailed", not_retrieved.status.?.failed.failure.?.message);
 
     memory.setFailing(testing.io, .{ .store = true });
-    const not_stored = (try runner.handle(try Activation.start(a, "run-3", input[0]), a, testing.io)).completion;
+    const not_stored = (try runner.handle(try Activation.start(a, "run-3", input[0], null), a, testing.io)).completion;
     try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, not_stored.status.?.failed.force_cause);
     try testing.expectEqualStrings("ExternalStorageError", not_stored.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
     try testing.expectEqualStrings("storing the workflow activation completion's payloads in external storage failed: StorageFailed", not_stored.status.?.failed.failure.?.message);
@@ -8340,60 +8341,23 @@ test "the workflow runner resolves stored payloads before the workflow and store
     // Codec-encoded reference in both workflow argument and start header decodes cleanly, and
     // a header retrieval failure also reports WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE.
     memory.setFailing(testing.io, .{});
-    const encoded_ref = blk: {
-        var inner = input[0];
-        inner.external_payloads = .empty;
-        var p = (try converter.encodePayloads(&codecs, a, testing.io, &.{inner}))[0];
-        var md = try p.metadata.clone(a);
-        try md.append(a, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-        p.metadata = md;
-        p.external_payloads = input[0].external_payloads;
-        break :blk p;
-    };
-    const header_ref = blk: {
-        const plain = (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "hdr-value"))}))[0];
-        var inner = plain;
-        inner.external_payloads = .empty;
-        var p = (try converter.encodePayloads(&codecs, a, testing.io, &.{inner}))[0];
-        var md = try p.metadata.clone(a);
-        try md.append(a, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-        p.metadata = md;
-        p.external_payloads = plain.external_payloads;
-        break :blk p;
-    };
-    const start_with_hdr = blk: {
-        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
-        try init.arguments.append(a, encoded_ref);
-        try init.headers.append(a, .{ .key = "trace", .value = header_ref });
-        var act: act_pb.WorkflowActivation = .{ .run_id = "run-4", .timestamp = .{ .seconds = 1_700_000_000 } };
-        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
-        var bytes: Io.Writer.Allocating = .init(a);
-        try act.encode(&bytes.writer, a);
-        break :blk bytes.written();
-    };
-    const from_encoded = (try runner.handle(start_with_hdr, a, testing.io)).completion;
+    const encoded_ref = try payload_pass.testCodecEncodedRef(&codecs, a, testing.io, &.{}, input[0], true);
+    const plain_hdr = (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "hdr-value"))}))[0];
+    const header_ref = try payload_pass.testCodecEncodedRef(&codecs, a, testing.io, &.{}, plain_hdr, true);
+    const from_encoded = (try runner.handle(try Activation.start(a, "run-4", encoded_ref, header_ref), a, testing.io)).completion;
     const from_encoded_result = from_encoded.status.?.successful.commands.items[0].variant.?.complete_workflow_execution.result.?;
     const decoded_from_encoded = try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{from_encoded_result});
     try testing.expectEqualStrings("stored input", try converter.fromPayload([]const u8, a, decoded_from_encoded[0]));
 
     memory.setFailing(testing.io, .{ .retrieve = true });
-    const hdr_failed = (try runner.handle(blk: {
-        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
-        try init.arguments.append(a, try converter.toPayload(a, @as([]const u8, "inline")));
-        try init.headers.append(a, .{ .key = "trace", .value = header_ref });
-        var act: act_pb.WorkflowActivation = .{ .run_id = "run-5", .timestamp = .{ .seconds = 1_700_000_000 } };
-        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
-        var bytes: Io.Writer.Allocating = .init(a);
-        try act.encode(&bytes.writer, a);
-        break :blk bytes.written();
-    }, a, testing.io)).completion;
+    const hdr_failed = (try runner.handle(try Activation.start(a, "run-5", try converter.toPayload(a, @as([]const u8, "inline")), header_ref), a, testing.io)).completion;
     try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, hdr_failed.status.?.failed.force_cause);
     try testing.expectEqualStrings("ExternalStorageError", hdr_failed.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
 
     // Non-storage codec failure must NOT set EXTERNAL_STORAGE_FAILURE or ExternalStorageError.
     memory.setFailing(testing.io, .{});
     const corrupt_zlib = try converter.payloadWithEncoding(a, converter.ZlibCodec.encoding, "not-zlib");
-    const codec_failed = (try runner.handle(try Activation.start(a, "run-6", corrupt_zlib), a, testing.io)).completion;
+    const codec_failed = (try runner.handle(try Activation.start(a, "run-6", corrupt_zlib, null), a, testing.io)).completion;
     try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, codec_failed.status.?.failed.force_cause);
     try testing.expect(!std.mem.eql(u8, "ExternalStorageError", codec_failed.status.?.failed.failure.?.failure_info.?.application_failure_info.type));
 }
@@ -8506,14 +8470,7 @@ test "the workflow runner decodes codec-encoded storage references in signal, up
     const makeRef = struct {
         fn build(cs: []const converter.PayloadCodec, s: *const converter.ExternalStorage, arena_: Allocator, text: []const u8) !converter.Payload {
             const plain = (try converter.encodeStoredPayloads(cs, s, arena_, testing.io, &.{}, &.{try converter.toPayload(arena_, text)}))[0];
-            var inner = plain;
-            inner.external_payloads = .empty;
-            var encoded = (try converter.encodePayloads(cs, arena_, testing.io, &.{inner}))[0];
-            var md = try encoded.metadata.clone(arena_);
-            try md.append(arena_, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-            encoded.metadata = md;
-            encoded.external_payloads = plain.external_payloads;
-            return encoded;
+            return payload_pass.testCodecEncodedRef(cs, arena_, testing.io, &.{}, plain, true);
         }
     }.build;
 

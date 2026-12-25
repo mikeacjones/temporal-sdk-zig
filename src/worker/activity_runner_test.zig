@@ -1715,14 +1715,7 @@ test "an activity decodes codec-encoded storage references in input, header, and
     const makeRef = struct {
         fn build(cs: []const converter.PayloadCodec, s: *const converter.ExternalStorage, arena_: Allocator, text: []const u8) !converter.Payload {
             const plain = (try converter.encodeStoredPayloads(cs, s, arena_, testing.io, &.{}, &.{try converter.toPayload(arena_, text)}))[0];
-            var inner = plain;
-            inner.external_payloads = .empty;
-            var encoded = (try converter.encodePayloads(cs, arena_, testing.io, &.{inner}))[0];
-            var md = try encoded.metadata.clone(arena_);
-            try md.append(arena_, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-            encoded.metadata = md;
-            encoded.external_payloads = plain.external_payloads;
-            return encoded;
+            return @import("../converter/storage.zig").testCodecEncodedRef(cs, arena_, testing.io, &.{}, plain, true);
         }
     }.build;
 

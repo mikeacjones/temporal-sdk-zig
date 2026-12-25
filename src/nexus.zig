@@ -1799,42 +1799,29 @@ test "a Nexus handler decodes a codec-encoded storage reference input and passes
     const a = arena.allocator();
 
     const RecordingDriver = struct {
-        arena_: Allocator,
-        stored: std.ArrayList(Payload) = .empty,
+        inner: @import("testing.zig").MemoryStorageDriver,
         seen_namespace: []const u8 = "",
         seen_workflow_id: []const u8 = "unset",
         seen_activity_id: []const u8 = "unset",
 
         fn driver(d: *@This()) converter.StorageDriver {
-            return .{ .name = "rec", .driver_type = "rec", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+            return .{ .name = "memory", .driver_type = "memory", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
         }
-        fn store(ptr: *anyopaque, out_arena: Allocator, _: Io, context: *const converter.Context, payloads: []const Payload) converter.StorageError![]converter.StorageClaim {
+        fn store(ptr: *anyopaque, out_arena: Allocator, io_: Io, context: *const converter.Context, payloads: []const Payload) converter.StorageError![]converter.StorageClaim {
             const d: *@This() = @ptrCast(@alignCast(ptr));
             d.seen_namespace = context.namespace;
             d.seen_workflow_id = context.workflow_id;
             d.seen_activity_id = context.activity_id;
-            const claims = try out_arena.alloc(converter.StorageClaim, payloads.len);
-            for (payloads, claims) |p, *c| {
-                const entry = try out_arena.create(converter.StorageClaim.Entry);
-                entry.* = .{ .key = "i", .value = try out_arena.print("{d}", .{d.stored.items.len}) };
-                try d.stored.append(d.arena_, p);
-                c.* = .{ .data = entry[0..1] };
-            }
-            return claims;
+            return d.inner.driver().store(out_arena, io_, context, payloads);
         }
-        fn retrieve(ptr: *anyopaque, out_arena: Allocator, _: Io, claims: []const converter.StorageClaim) converter.StorageError![]Payload {
+        fn retrieve(ptr: *anyopaque, out_arena: Allocator, io_: Io, claims: []const converter.StorageClaim) converter.StorageError![]Payload {
             const d: *@This() = @ptrCast(@alignCast(ptr));
-            const out = try out_arena.alloc(Payload, claims.len);
-            for (claims, out) |c, *o| {
-                const idx = std.fmt.parseInt(usize, c.get("i") orelse return error.StorageFailed, 10) catch return error.StorageFailed;
-                if (idx >= d.stored.items.len) return error.StorageFailed;
-                o.* = d.stored.items[idx];
-            }
-            return out;
+            return d.inner.driver().retrieve(out_arena, io_, claims);
         }
     };
 
-    var rec: RecordingDriver = .{ .arena_ = a };
+    var rec: RecordingDriver = .{ .inner = .init(testing.allocator, .{}) };
+    defer rec.inner.deinit();
     const drivers = [_]converter.StorageDriver{rec.driver()};
     const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
     const zlib: converter.ZlibCodec = .{ .always_encode = true };
@@ -1849,13 +1836,7 @@ test "a Nexus handler decodes a codec-encoded storage reference input and passes
 
     // Codec-encoded reference input.
     const plain_ref = (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx.converterContext(), &.{try converter.toPayload(a, @as([]const u8, "Zig"))}))[0];
-    var inner = plain_ref;
-    inner.external_payloads = .empty;
-    var encoded_ref = (try converter.encodePayloadsWithContext(&codecs, a, testing.io, &ctx.converterContext(), &.{inner}))[0];
-    var md = try encoded_ref.metadata.clone(a);
-    try md.append(a, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-    encoded_ref.metadata = md;
-    encoded_ref.external_payloads = plain_ref.external_payloads;
+    const encoded_ref = try @import("converter/storage.zig").testCodecEncodedRef(&codecs, a, testing.io, &ctx.converterContext(), plain_ref, true);
 
     const result = reg.find("greet").?.start(&ctx, encoded_ref).succeeded.result;
     try testing.expect(converter.isStorageReference(result));

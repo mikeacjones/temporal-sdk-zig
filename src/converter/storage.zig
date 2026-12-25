@@ -237,19 +237,13 @@ pub fn isStorageReference(p: Payload) bool {
 }
 
 /// True when `p`'s metadata carries `__temporal_external_storage_reference: "true"`.
-pub fn hasStorageReferenceMetadata(p: Payload) bool {
+fn hasStorageReferenceMetadata(p: Payload) bool {
     var marked = false;
     for (p.metadata.items) |e| {
         if (std.mem.eql(u8, e.key, StorageReference.metadata_key))
             marked = std.mem.eql(u8, e.value, StorageReference.metadata_value);
     }
     return marked;
-}
-
-/// True when `p` is a codec-encoded external storage reference: marked with
-/// `__temporal_external_storage_reference: "true"` and not already a plain reference.
-pub fn isCodecEncodedStorageReference(p: Payload) bool {
-    return !isStorageReference(p) and hasStorageReferenceMetadata(p);
 }
 
 /// True when `p` is either a plain or codec-encoded external storage reference.
@@ -325,18 +319,16 @@ fn checkClaim(driver_name: []const u8, claim: StorageClaim, n: usize) StorageErr
 /// `external_payloads` when the decoded reference carries none.
 fn decodeEncodedReference(arena: Allocator, outer: Payload, decoded: Payload) error{ OutOfMemory, InvalidPayload }!StorageReference {
     var candidate = decoded;
-    if (candidate.external_payloads.items.len == 0 and outer.external_payloads.items.len > 0) {
-        candidate.external_payloads = outer.external_payloads;
-    }
+    if (candidate.external_payloads.items.len == 0) candidate.external_payloads = outer.external_payloads;
     return StorageReference.decode(arena, candidate);
 }
 
 /// Resolves plain and codec-encoded external storage references in `payloads`. Plain
 /// references (`isStorageReference`) are never passed to `codecs`; codec-encoded references
-/// (`isCodecEncodedStorageReference`) are decoded through `codecs` in reverse order with
-/// `context`, validated as `StorageReference` (preserving outer `external_payloads` when the
-/// decoded payload has none), and retrieved from their named drivers in first-seen driver
-/// order. Non-reference payloads are left unchanged.
+/// (marked with `__temporal_external_storage_reference="true"` and not already plain) are
+/// decoded through `codecs` in reverse order with `context`, validated as `StorageReference`
+/// (preserving outer `external_payloads` when the decoded payload has none), and retrieved
+/// from their named drivers in first-seen driver order. Non-reference payloads are unchanged.
 pub fn retrievePayloadsWithCodecs(
     codecs: []const PayloadCodec,
     storage: ?*const ExternalStorage,
@@ -354,50 +346,41 @@ pub fn retrievePayloadsWithCodecs(
         return error.StorageFailed;
     };
 
+    const refs = try arena.alloc(?StorageReference, payloads.len);
+    @memset(refs, null);
     var encoded_indexes: std.ArrayList(usize) = .empty;
     var encoded_payloads: std.ArrayList(Payload) = .empty;
     for (payloads[first..], first..) |p, i| {
-        if (isCodecEncodedStorageReference(p)) {
+        if (isStorageReference(p)) {
+            refs[i] = StorageReference.decode(arena, p) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPayload => {
+                    log.warn("external storage: payload {d} is marked as a {s} but its data is not one", .{ i, StorageReference.message_type });
+                    return error.StorageFailed;
+                },
+            };
+        } else if (hasStorageReferenceMetadata(p)) {
             try encoded_indexes.append(arena, i);
             try encoded_payloads.append(arena, p);
         }
     }
-    const decoded_refs: []const Payload = if (encoded_payloads.items.len > 0)
-        try codec.decodePayloadsWithContext(codecs, arena, io, context, encoded_payloads.items)
-    else
-        &.{};
-
-    const refs = try arena.alloc(?StorageReference, payloads.len);
-    @memset(refs, null);
-    for (payloads[first..], first..) |p, i| {
-        if (!isStorageReference(p)) continue;
-        refs[i] = StorageReference.decode(arena, p) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidPayload => {
-                log.warn("external storage: payload {d} is marked as a {s} but its data is not one", .{ i, StorageReference.message_type });
-                return error.StorageFailed;
-            },
-        };
-    }
-    for (encoded_indexes.items, decoded_refs) |i, decoded_payload| {
-        refs[i] = decodeEncodedReference(arena, payloads[i], decoded_payload) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidPayload => {
-                if (codecs.len == 0) {
-                    log.warn("external storage: payload {d} carries {s}=\"{s}\" as a codec-encoded external storage reference, but no payload codecs are configured to decode it", .{ i, StorageReference.metadata_key, StorageReference.metadata_value });
-                } else {
-                    log.warn("external storage: payload {d} carries {s}=\"{s}\" as a codec-encoded external storage reference, but decoding it with the configured codecs did not produce a valid {s} (encoding \"{s}\")", .{ i, StorageReference.metadata_key, StorageReference.metadata_value, StorageReference.message_type, converter.encodingOf(decoded_payload) orelse "none" });
-                }
-                return error.StorageFailed;
-            },
-        };
+    if (encoded_payloads.items.len > 0) {
+        const decoded_refs = try codec.decodePayloadsWithContext(codecs, arena, io, context, encoded_payloads.items);
+        for (encoded_indexes.items, decoded_refs) |i, decoded_payload| {
+            refs[i] = decodeEncodedReference(arena, payloads[i], decoded_payload) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPayload => {
+                    if (codecs.len == 0) {
+                        log.warn("external storage: payload {d} carries {s}=\"{s}\" as a codec-encoded external storage reference, but no payload codecs are configured to decode it", .{ i, StorageReference.metadata_key, StorageReference.metadata_value });
+                    } else {
+                        log.warn("external storage: payload {d} carries {s}=\"{s}\" as a codec-encoded external storage reference, but decoding it with the configured codecs did not produce a valid {s} (encoding \"{s}\")", .{ i, StorageReference.metadata_key, StorageReference.metadata_value, StorageReference.message_type, converter.encodingOf(decoded_payload) orelse "none" });
+                    }
+                    return error.StorageFailed;
+                },
+            };
+        }
     }
 
-    try retrieveRefs(s, arena, io, refs, out);
-    return out;
-}
-
-fn retrieveRefs(s: *const ExternalStorage, arena: Allocator, io: Io, refs: []const ?StorageReference, out: []Payload) StorageError!void {
     var done = try arena.alloc(bool, refs.len);
     @memset(done, false);
     var claims: std.ArrayList(StorageClaim) = .empty;
@@ -427,6 +410,7 @@ fn retrieveRefs(s: *const ExternalStorage, arena: Allocator, io: Io, refs: []con
         }
         for (indexes.items, retrieved) |j, p| out[j] = p;
     }
+    return out;
 }
 
 /// Experimental: the reverse of `storePayloads`: each reference is replaced by the payload
@@ -895,24 +879,24 @@ test "a reference sent out again is neither coded nor stored a second time" {
     try testing.expectEqualSlices(u8, first[0].data, request.input.?.payloads.items[0].data);
 }
 
-/// Encodes `plain_ref` with `codecs`, attaches `__temporal_external_storage_reference="true"`,
-/// and optionally moves `external_payloads` to the outer payload (clearing it from the inner
-/// payload before encoding, matching other SDKs' codec-encoded reference shape).
-fn makeCodecEncodedRef(
+/// Test helper: encodes `plain_ref` with `codecs`, attaches
+/// `__temporal_external_storage_reference="true"`, and optionally moves `external_payloads`
+/// to the outer payload (matching other SDKs' codec-encoded reference shape).
+pub fn testCodecEncodedRef(
     codecs: []const PayloadCodec,
-    a: Allocator,
+    arena: Allocator,
+    io: Io,
     context: *const Context,
     plain_ref: Payload,
     move_external_payloads_to_outer: bool,
-) !Payload {
+) CodecError!Payload {
     var inner = plain_ref;
-    const saved_ext = plain_ref.external_payloads;
     if (move_external_payloads_to_outer) inner.external_payloads = .empty;
-    var encoded = (try codec.encodePayloadsWithContext(codecs, a, testing.io, context, &.{inner}))[0];
-    var md = try encoded.metadata.clone(a);
-    try md.append(a, .{ .key = StorageReference.metadata_key, .value = "true" });
+    var encoded = (try codec.encodePayloadsWithContext(codecs, arena, io, context, &.{inner}))[0];
+    var md = try encoded.metadata.clone(arena);
+    try md.append(arena, .{ .key = StorageReference.metadata_key, .value = "true" });
     encoded.metadata = md;
-    if (move_external_payloads_to_outer) encoded.external_payloads = saved_ext;
+    if (move_external_payloads_to_outer) encoded.external_payloads = plain_ref.external_payloads;
     return encoded;
 }
 
@@ -983,10 +967,9 @@ test "codec-encoded storage references decode through multi-codec chain in rever
     try testing.expect(!hasStorageReferenceMetadata(plain_refs[0]));
 
     // Build a codec-encoded reference with outer external_payloads and empty inner external_payloads.
-    const encoded_ref = try makeCodecEncodedRef(&codecs, a, &ctx, plain_refs[0], true);
+    const encoded_ref = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, plain_refs[0], true);
     try testing.expect(!isStorageReference(encoded_ref));
     try testing.expect(hasStorageReferenceMetadata(encoded_ref));
-    try testing.expect(isCodecEncodedStorageReference(encoded_ref));
     try testing.expectEqualStrings("test/second", converter.encodingOf(encoded_ref).?);
     try testing.expectEqual(@as(usize, 1), encoded_ref.external_payloads.items.len);
 
@@ -1039,10 +1022,9 @@ test "mixed payload list decodes inline, plain ref, marked plain ref, and codec-
     try md.append(a, .{ .key = StorageReference.metadata_key, .value = "true" });
     marked_plain_ref.metadata = md;
     try testing.expect(isStorageReference(marked_plain_ref));
-    try testing.expect(!isCodecEncodedStorageReference(marked_plain_ref));
     // Codec-encoded reference.
     const ref_for_encode = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "from-encoded"))}))[0];
-    const encoded_ref = try makeCodecEncodedRef(&codecs, a, &ctx, ref_for_encode, true);
+    const encoded_ref = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, ref_for_encode, true);
 
     const mixed = [_]Payload{ inline_coded, plain_ref, encoded_ref, marked_plain_ref };
     const decoded = try decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &ctx, &mixed);
@@ -1085,7 +1067,7 @@ test "invalid or unconfigured codec-encoded references fail with error.StorageFa
     const ctx: Context = .{ .namespace = "ns", .workflow_id = "wf" };
 
     const plain_ref = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "v"))}))[0];
-    const encoded_ref = try makeCodecEncodedRef(&codecs, a, &ctx, plain_ref, true);
+    const encoded_ref = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, plain_ref, true);
 
     // No storage configured: both plain and codec-encoded refs fail with StorageFailed.
     try testing.expectError(error.StorageFailed, decodeStoredPayloads(&codecs, null, .resolve, a, testing.io, &ctx, &.{plain_ref}));
@@ -1103,12 +1085,12 @@ test "invalid or unconfigured codec-encoded references fail with error.StorageFa
     try testing.expectError(error.StorageFailed, decodeStoredPayloads(&.{other.codecValue()}, &storage, .resolve, a, testing.io, &ctx, &.{encoded_ref}));
 
     // Codec decodes marked payload to a plain json/plain string (not an ExternalStorageReference) -> StorageFailed.
-    const not_a_ref = try makeCodecEncodedRef(&codecs, a, &ctx, try converter.toPayload(a, @as([]const u8, "not a ref")), false);
+    const not_a_ref = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, try converter.toPayload(a, @as([]const u8, "not a ref")), false);
     try testing.expectError(error.StorageFailed, decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &ctx, &.{not_a_ref}));
 
     // Double-wrapped codec-encoded reference: decoding outer yields another marked non-plain
     // payload -> must fail with StorageFailed, never recurse.
-    const double_wrapped = try makeCodecEncodedRef(&codecs, a, &ctx, encoded_ref, false);
+    const double_wrapped = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, encoded_ref, false);
     try testing.expectError(error.StorageFailed, decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &ctx, &.{double_wrapped}));
     try testing.expectEqual(@as(usize, 0), t.retrieve_calls);
 }
@@ -1127,8 +1109,8 @@ test "decodeMessage resolves codec-encoded references in payload lists, header f
     // StartWorkflowExecutionRequest with codec-encoded ref in input and header.
     const stored_arg = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "arg-val"))}))[0];
     const stored_hdr = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "hdr-val"))}))[0];
-    const enc_arg = try makeCodecEncodedRef(&codecs, a, &ctx, stored_arg, true);
-    const enc_hdr = try makeCodecEncodedRef(&codecs, a, &ctx, stored_hdr, true);
+    const enc_arg = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, stored_arg, true);
+    const enc_hdr = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, stored_hdr, true);
 
     var request: proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest = .{ .workflow_id = "wf", .header = .{}, .input = .{} };
     try request.input.?.payloads.append(a, enc_arg);
@@ -1156,8 +1138,8 @@ test "decodeMessage resolves codec-encoded references in payload lists, header f
         .input = .{},
         .header = .{},
     };
-    try sws.input.?.payloads.append(a, try makeCodecEncodedRef(&codecs, a, &target_ctx, sys_arg_ref, true));
-    try sws.header.?.fields.append(a, .{ .key = "trace", .value = try makeCodecEncodedRef(&codecs, a, &target_ctx, sys_hdr_ref, true) });
+    try sws.input.?.payloads.append(a, try testCodecEncodedRef(&codecs, a, testing.io, &target_ctx, sys_arg_ref, true));
+    try sws.header.?.fields.append(a, .{ .key = "trace", .value = try testCodecEncodedRef(&codecs, a, testing.io, &target_ctx, sys_hdr_ref, true) });
     var command: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 1, .input = try system.envelope(a, sws) };
     try decodeMessage(@TypeOf(command), &command, pipeline, a, testing.io, &ctx);
     const decoded_sws = (try system.decode(a, command.input.?)).signal_with_start_request;

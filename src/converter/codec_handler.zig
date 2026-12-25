@@ -363,13 +363,7 @@ test "the codec handler resolves, preserves, and rejects codec-encoded external 
     // Produce a plain reference and a codec-encoded reference, plus an inline coded payload.
     const plain_ref = (try storage.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-plain"))}))[0];
     const inner_ref = (try storage.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-encoded"))}))[0];
-    var inner_no_ext = inner_ref;
-    inner_no_ext.external_payloads = .empty;
-    var encoded_ref = (try codec.encodePayloads(&codecs, a, testing.io, &.{inner_no_ext}))[0];
-    var md = try encoded_ref.metadata.clone(a);
-    try md.append(a, .{ .key = storage.StorageReference.metadata_key, .value = "true" });
-    encoded_ref.metadata = md;
-    encoded_ref.external_payloads = inner_ref.external_payloads;
+    const encoded_ref = try storage.testCodecEncodedRef(&codecs, a, testing.io, &.{}, inner_ref, true);
     const inline_coded = (try codec.encodePayloads(&codecs, a, testing.io, &.{try converter.toPayload(a, @as([]const u8, "inline"))}))[0];
 
     var mixed: Payloads = .{};
@@ -409,10 +403,7 @@ test "the codec handler resolves, preserves, and rejects codec-encoded external 
     try testing.expectEqual(@as(usize, 1), list.retrieves);
 
     // /decode with a marked payload whose decoded output is not a valid ExternalStorageReference -> 400.
-    var bad_marked = (try codec.encodePayloads(&codecs, a, testing.io, &.{try converter.toPayload(a, @as([]const u8, "not-a-ref"))}))[0];
-    var bad_md = try bad_marked.metadata.clone(a);
-    try bad_md.append(a, .{ .key = storage.StorageReference.metadata_key, .value = "true" });
-    bad_marked.metadata = bad_md;
+    const bad_marked = try storage.testCodecEncodedRef(&codecs, a, testing.io, &.{}, try converter.toPayload(a, @as([]const u8, "not-a-ref")), false);
     var bad_body: Payloads = .{};
     try bad_body.payloads.append(a, bad_marked);
     try testing.expect(std.mem.startsWith(u8, try exchange(h, a, try post(a, "/decode", try protojson.encode(a, bad_body))), "HTTP/1.1 400 "));

@@ -12350,22 +12350,9 @@ test "external storage resolves codec-encoded references in inputs, headers, his
     const a = arena.allocator();
 
     // Build codec-encoded external storage references for both workflow input and start header.
-    const makeRef = struct {
-        fn build(cs: []const converter.PayloadCodec, s: *const converter.ExternalStorage, arena_: Allocator, text: []const u8) !converter.Payload {
-            const plain = (try converter.encodeStoredPayloads(cs, s, arena_, testing.io, &.{}, &.{try converter.toPayload(arena_, text)}))[0];
-            var inner = plain;
-            inner.external_payloads = .empty;
-            var encoded = (try converter.encodePayloads(cs, arena_, testing.io, &.{inner}))[0];
-            var md = try encoded.metadata.clone(arena_);
-            try md.append(arena_, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
-            encoded.metadata = md;
-            encoded.external_payloads = plain.external_payloads;
-            return encoded;
-        }
-    }.build;
-
-    const encoded_arg_ref = try makeRef(&codecs, &storage, a, "secret-arg");
-    const encoded_hdr_ref = try makeRef(&codecs, &storage, a, "secret-hdr");
+    const storage_mod = @import("converter/storage.zig");
+    const encoded_arg_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &.{}, (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "secret-arg"))}))[0], true);
+    const encoded_hdr_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &.{}, (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "secret-hdr"))}))[0], true);
 
     // Start the workflow via a plain client (no codecs, no storage) injecting the raw
     // codec-encoded references as argument and start header.
@@ -12543,7 +12530,6 @@ test "StorageDriver.store receives client namespace on task-token activity heart
     const ContextRecordingDriver = struct {
         inner: MemoryStorageDriver,
         mutex: Io.Mutex = .init,
-        gpa: Allocator,
         /// Every context passed to store where workflow_id and activity_id were both empty.
         namespace_only_stores: usize = 0,
         saw_empty_namespace: bool = false,
@@ -12597,7 +12583,7 @@ test "StorageDriver.store receives client namespace on task-token activity heart
         const Wf = workflow.Def("AsyncTokenNsWf", wf);
     };
 
-    var rec: ContextRecordingDriver = .{ .inner = .init(testing.allocator, .{}), .gpa = testing.allocator };
+    var rec: ContextRecordingDriver = .{ .inner = .init(testing.allocator, .{}) };
     defer rec.inner.deinit();
     const drivers = [_]converter.StorageDriver{rec.driver()};
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
