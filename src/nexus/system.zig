@@ -9,6 +9,7 @@
 //! state, so it is safe on any thread.
 
 const std = @import("std");
+const protobuf = @import("protobuf");
 const proto = @import("../proto.zig");
 const converter = @import("../converter.zig");
 const Allocator = std.mem.Allocator;
@@ -81,12 +82,22 @@ pub fn decode(arena: Allocator, p: Payload) DecodeError!Message {
 fn decodeBinary(comptime T: type, arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!T {
     const enc = converter.encodingOf(p) orelse return error.InvalidPayload;
     if (!std.mem.eql(u8, enc, converter.Encoding.proto_binary.text())) return error.InvalidPayload;
+    @setEvalBranchQuota(comptime protobuf.evalBranchQuotaFor(T));
     // Decoded messages may borrow their input, so it is copied into the arena.
-    var reader: std.Io.Reader = .fixed(try arena.dupe(u8, p.data));
-    return T.decode(&reader, arena) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidPayload,
+    const data = try arena.dupe(u8, p.data);
+    errdefer arena.free(data);
+    var reader: std.Io.Reader = .fixed(data);
+    var result: T = undefined;
+    protobuf.internal_init(T, &result);
+    errdefer protobuf.deinit(arena, &result);
+    // Bound decoding to `data.len`: unbounded `T.decode` treats EndOfStream
+    // mid-tag as clean EOF instead of rejecting a truncated trailing tag.
+    const consumed = protobuf.wire.decodeMessage(&result, arena, &reader, .{ .bytes = data.len }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPayload,
     };
+    if (consumed != data.len) return error.InvalidPayload;
+    return result;
 }
 
 /// message encoded again, with original's metadata kept unchanged (mark, messageType,

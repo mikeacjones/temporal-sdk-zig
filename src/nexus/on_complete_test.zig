@@ -274,10 +274,43 @@ test "decodeOnCompleteRequest accepts marked and unmarked binary/protobuf payloa
     try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, try converter.toPayload(a, @as([]const u8, "json"))));
     try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, .{ .data = unmarked.data }));
 
-    // Malformed protobuf wire bytes.
-    var garbage = try system.envelope(a, system.OnCompleteRequest{});
-    garbage.data = "\x0a\x0aA";
-    try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, garbage));
+    // Malformed protobuf wire bytes: truncated length-delimited fields, truncated
+    // field-tag varints (standalone, trailing after valid fields, or inside a
+    // submessage), invalid field/wire types, overlong tags, wrong wire types,
+    // malformed groups, and truncated scalar values.
+    const trailing_truncated_tag = try std.mem.concat(a, u8, &.{ marked.data, "\xff" });
+    for ([_][]const u8{
+        "\x0a\x0aA",
+        "\x0a\xff",
+        "\xff",
+        "\x80",
+        "\x8a\x80",
+        "\x88\x80\x80\x80",
+        trailing_truncated_tag,
+        "\x1a\x01\xff",
+        "\x1a\x01\xff\x1a\x00",
+        "\x00",
+        "\x0e",
+        "\x0f",
+        "\x88\x80\x80\x80\x80\x00",
+        "\x08\x01",
+        "\x10\x01",
+        "\x18\x01",
+        "\x24",
+        "\x23",
+        "\x23\x2c",
+        "\x20\xff",
+        "\x21\x01\x02",
+        "\x25\x01\x02",
+    }) |bad_wire| {
+        var garbage = try system.envelope(a, system.OnCompleteRequest{});
+        garbage.data = bad_wire;
+        try testing.expectError(error.InvalidPayload, system.decodeOnCompleteRequest(a, garbage));
+        try testing.expectError(error.InvalidPayload, system.decode(a, garbage));
+    }
+    var bad_resp = try system.envelope(a, system.OnCompleteResponse{});
+    bad_resp.data = "\xff";
+    try testing.expectError(error.InvalidPayload, system.decode(a, bad_resp));
 }
 
 test "encodeMessage and decodeMessage traverse OnCompleteRequest inner payloads preserving context and envelope" {
