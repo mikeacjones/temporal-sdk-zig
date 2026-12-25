@@ -2729,7 +2729,13 @@ test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus
         defer r.deinit();
         const out = try a.print("{s} {s} {s}/act-contextual", .{ name, endpoint, svc });
         try testing.expectEqualStrings(out, try env.getResult(CallService, &r, a, null));
+        // The standalone activity's own StartActivityExecution input encode/decode has an empty
+        // workflow_id, whereas the caller workflow carries r.id.
+        const own = [_][]const u8{ r.id, "" };
+        try testing.expect((try recording.count(true, name, endpoint, svc, "act-contextual", &own)).nexus >= 1);
+        try testing.expect((try recording.count(false, name, endpoint, svc, "act-contextual", &own)).nexus >= 1);
         try testing.expect((try recording.count(true, out, endpoint, svc, "act-contextual", &.{r.id})).nexus >= 1);
+        try testing.expect((try recording.count(false, out, endpoint, svc, "act-contextual", &.{r.id})).nexus >= 1);
         const beat = try recording.count(true, try a.print("beat {s}", .{name}), endpoint, svc, "act-contextual", &.{});
         try testing.expect(beat.nexus >= 1);
         try testing.expectEqual(0, beat.other);
