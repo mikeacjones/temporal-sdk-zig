@@ -1,13 +1,15 @@
 //! The server's system Nexus endpoint, which workflow code reaches with an ordinary
 //! ScheduleNexusOperation command: the endpoint, service and operation names, and the
-//! envelope payload that carries a workflow service request or response as binary protobuf,
-//! marked `__temporal_system_payload: "true"`. The payload converter never converts the
-//! envelope itself; codecs see only the payloads inside it (see `converter/codec.zig`).
+//! envelope payload that carries a workflow service or notification service request or
+//! response as binary protobuf, marked `__temporal_system_payload: "true"`. The payload
+//! converter never converts the envelope itself; codecs see only the payloads inside it
+//! (see `converter/codec.zig`).
 //!
 //! Internal: nothing here is re-exported. Everything only reads its inputs and holds no
 //! state, so it is safe on any thread.
 
 const std = @import("std");
+const protobuf = @import("protobuf");
 const proto = @import("../proto.zig");
 const converter = @import("../converter.zig");
 const Allocator = std.mem.Allocator;
@@ -20,6 +22,8 @@ pub const mark_key = "__temporal_system_payload";
 pub const mark_value = "true";
 pub const SignalWithStartRequest = proto.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest;
 pub const SignalWithStartResponse = proto.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse;
+pub const OnCompleteRequest = proto.temporal.api.notificationservice.v1.OnCompleteRequest;
+pub const OnCompleteResponse = proto.temporal.api.notificationservice.v1.OnCompleteResponse;
 
 /// Whether p's metadata has mark_key == mark_value.
 pub fn isMarked(p: Payload) bool {
@@ -29,13 +33,14 @@ pub fn isMarked(p: Payload) bool {
     return false;
 }
 
-/// One payload of message (SignalWithStartRequest or SignalWithStartResponse; any other
-/// type is a compile error): binary/protobuf via converter.ProtoBinary, its messageType,
-/// and the mark. Memory from arena.
+/// One payload of message (`SignalWithStartRequest`, `SignalWithStartResponse`,
+/// `OnCompleteRequest`, or `OnCompleteResponse`; any other type is a compile error):
+/// binary/protobuf via `converter.ProtoBinary`, its `messageType`, and the mark. Memory
+/// from arena.
 pub fn envelope(arena: Allocator, message: anytype) error{OutOfMemory}!Payload {
     const T = @TypeOf(message);
-    if (T != SignalWithStartRequest and T != SignalWithStartResponse)
-        @compileError("a system Nexus envelope holds a SignalWithStartRequest or SignalWithStartResponse, not " ++ @typeName(T));
+    if (T != SignalWithStartRequest and T != SignalWithStartResponse and T != OnCompleteRequest and T != OnCompleteResponse)
+        @compileError("a system Nexus envelope holds a SignalWithStartRequest, SignalWithStartResponse, OnCompleteRequest, or OnCompleteResponse, not " ++ @typeName(T));
     var p = try (converter.ProtoBinary(T){ .message = message }).toPayload(arena);
     try p.metadata.append(arena, .{ .key = mark_key, .value = mark_value });
     return p;
@@ -45,6 +50,8 @@ pub fn envelope(arena: Allocator, message: anytype) error{OutOfMemory}!Payload {
 pub const Message = union(enum) {
     signal_with_start_request: SignalWithStartRequest,
     signal_with_start_response: SignalWithStartResponse,
+    on_complete_request: OnCompleteRequest,
+    on_complete_response: OnCompleteResponse,
 };
 
 pub const DecodeError = error{ OutOfMemory, InvalidPayload, UnknownMessageType };
@@ -61,22 +68,36 @@ pub fn messageTypeOf(p: Payload) ?[]const u8 {
 /// UnknownMessageType. Data that isn't binary/protobuf of that type is InvalidPayload.
 pub fn decode(arena: Allocator, p: Payload) DecodeError!Message {
     const message_type = messageTypeOf(p) orelse return error.UnknownMessageType;
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(SignalWithStartRequest)))
-        return .{ .signal_with_start_request = try decodeBinary(SignalWithStartRequest, arena, p) };
-    if (std.mem.eql(u8, message_type, converter.protoMessageType(SignalWithStartResponse)))
-        return .{ .signal_with_start_response = try decodeBinary(SignalWithStartResponse, arena, p) };
+    const u = @typeInfo(Message).@"union";
+    inline for (u.field_names, u.field_types) |name, T| {
+        if (std.mem.eql(u8, message_type, converter.protoMessageType(T)))
+            return @unionInit(Message, name, try decodeBinary(T, arena, p));
+    }
     return error.UnknownMessageType;
 }
 
 fn decodeBinary(comptime T: type, arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!T {
+    if (messageTypeOf(p)) |t| {
+        if (!std.mem.eql(u8, t, converter.protoMessageType(T))) return error.InvalidPayload;
+    }
     const enc = converter.encodingOf(p) orelse return error.InvalidPayload;
     if (!std.mem.eql(u8, enc, converter.Encoding.proto_binary.text())) return error.InvalidPayload;
+    @setEvalBranchQuota(comptime protobuf.evalBranchQuotaFor(T));
     // Decoded messages may borrow their input, so it is copied into the arena.
-    var reader: std.Io.Reader = .fixed(try arena.dupe(u8, p.data));
-    return T.decode(&reader, arena) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidPayload,
+    const data = try arena.dupe(u8, p.data);
+    errdefer arena.free(data);
+    var reader: std.Io.Reader = .fixed(data);
+    var result: T = undefined;
+    protobuf.internal_init(T, &result);
+    errdefer protobuf.deinit(arena, &result);
+    // Bound decoding to `data.len`: unbounded `T.decode` treats EndOfStream
+    // mid-tag as clean EOF instead of rejecting a truncated trailing tag.
+    const consumed = protobuf.wire.decodeMessage(&result, arena, &reader, .{ .bytes = data.len }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPayload,
     };
+    if (consumed != data.len) return error.InvalidPayload;
+    return result;
 }
 
 /// message encoded again, with original's metadata kept unchanged (mark, messageType,
@@ -94,10 +115,12 @@ pub fn reencode(arena: Allocator, original: Payload, message: Message) error{Out
 
 /// The response of a completed operation, marked or not.
 pub fn decodeSignalWithStartResponse(arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!SignalWithStartResponse {
-    if (messageTypeOf(p)) |t| {
-        if (!std.mem.eql(u8, t, converter.protoMessageType(SignalWithStartResponse))) return error.InvalidPayload;
-    }
     return decodeBinary(SignalWithStartResponse, arena, p);
+}
+
+/// A completion notification's request payload, marked or not.
+pub fn decodeOnCompleteRequest(arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!OnCompleteRequest {
+    return decodeBinary(OnCompleteRequest, arena, p);
 }
 
 /// The context the request's inner payloads are converted and coded with. All fields are

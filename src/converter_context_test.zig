@@ -858,4 +858,5 @@ test "a codec that refuses another context accepts a task token completion, fail
 
 test {
     _ = @import("worker/event_group_codec_test.zig");
+    _ = @import("nexus/on_complete_test.zig");
 }

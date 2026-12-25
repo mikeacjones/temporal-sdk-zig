@@ -255,8 +255,10 @@ fn checkCount(want: usize, got: []Payload, comptime what: []const u8) CodecError
 /// fields, which it leaves as they are. Memory comes from `arena`; `msg` may borrow memory it
 /// doesn't own, which is left unchanged. No codecs leaves `msg` as it is. A payload marked
 /// `__temporal_system_payload: "true"` (a system Nexus envelope) is not given to the codecs;
-/// the payloads inside it are, with the context of the workflow its request names. A marked
-/// payload of a message type the SDK doesn't know is `error.CodecFailed` (logged).
+/// instead, a `SignalWithStart` request's inner payloads are coded with the context of the
+/// workflow it names, an `OnComplete` request's inner payloads keep the caller's `context`,
+/// and envelopes without inner payloads leave the envelope bytes untouched. A marked payload
+/// of a message type the SDK doesn't know is `error.CodecFailed` (logged).
 pub fn encodeMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, arena: Allocator, io: Io, context: *const Context) CodecError!void {
     return encodeMessageWithHeaderFields(T, msg, codecs, arena, io, context, &.{});
 }
@@ -273,9 +275,11 @@ pub fn encodeMessageWithHeaderFields(comptime T: type, msg: *T, codecs: []const 
 
 /// Decodes every payload in the protobuf message `msg` with `codecs`, as `encodeMessage`, and
 /// every header field too, encoded or not: a codec passes through what it didn't encode. A
-/// payload marked `__temporal_system_payload: "true"` is not given to the codecs; the
-/// payloads inside it are, with the context of the workflow its request names. A marked
-/// payload of a message type the SDK doesn't know is `error.CodecFailed` (logged).
+/// payload marked `__temporal_system_payload: "true"` is not given to the codecs; instead, a
+/// `SignalWithStart` request's inner payloads are coded with the context of the workflow it
+/// names, an `OnComplete` request's inner payloads keep the caller's `context`, and envelopes
+/// without inner payloads leave the envelope bytes untouched. A marked payload of a message
+/// type the SDK doesn't know is `error.CodecFailed` (logged).
 pub fn decodeMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, arena: Allocator, io: Io, context: *const Context) CodecError!void {
     if (codecs.len == 0) return;
     return visitPayloads(T, msg, arena, ChainVisitor{ .codecs = codecs, .arena = arena, .io = io, .context = context, .encode = false });
@@ -388,7 +392,8 @@ fn ChainVisitorWith(comptime E: type) type {
 
         /// Codes the payloads inside the system Nexus envelope `p` and encodes it again with its
         /// metadata kept; the envelope's own bytes never reach a codec or a storage driver. A
-        /// request's payloads get the context of the workflow it names.
+        /// SignalWithStart request's payloads get the context of the workflow it names; an
+        /// OnComplete request's payloads keep `v.context`.
         fn visitSystemPayload(v: Self, p: Payload) E!Payload {
             const what = if (v.encode) "encoding" else "decoding";
             if (v.depth >= max_system_payload_depth) {
@@ -397,7 +402,7 @@ fn ChainVisitorWith(comptime E: type) type {
             }
             var inner = v;
             inner.depth += 1;
-            const message = system.decode(v.arena, p) catch |err| switch (err) {
+            var message = system.decode(v.arena, p) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnknownMessageType => {
                     log.warn("{s} payloads failed: a payload marked {s}: \"{s}\" has message type \"{s}\", which is not a Temporal system payload this SDK knows", .{ what, system.mark_key, system.mark_value, system.messageTypeOf(p) orelse "" });
@@ -409,19 +414,14 @@ fn ChainVisitorWith(comptime E: type) type {
                 },
             };
             switch (message) {
-                .signal_with_start_request => |request| {
-                    var req = request;
-                    const target = system.targetContext(v.context, &req);
+                .signal_with_start_request => |*req| {
+                    const target = system.targetContext(v.context, req);
                     inner.context = &target;
-                    try visitPayloadsWithErrors(E, system.SignalWithStartRequest, &req, v.arena, inner);
-                    return system.reencode(v.arena, p, .{ .signal_with_start_request = req });
+                    try visitPayloadsWithErrors(E, system.SignalWithStartRequest, req, v.arena, inner);
                 },
-                .signal_with_start_response => |response| {
-                    var resp = response;
-                    try visitPayloadsWithErrors(E, system.SignalWithStartResponse, &resp, v.arena, inner);
-                    return system.reencode(v.arena, p, .{ .signal_with_start_response = resp });
-                },
+                inline else => |*m| try visitPayloadsWithErrors(E, @TypeOf(m.*), m, v.arena, inner),
             }
+            return system.reencode(v.arena, p, message);
         }
     };
 }
