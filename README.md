@@ -3310,7 +3310,8 @@ fn isStopping(ctx: *activity.Context) !bool {
 
 Notes:
 
-- `cancel` reaches the activities running at the time, from any thread; with none running it does nothing. An activity already canceled keeps its first reason.
+- `cancel` reaches the activities running at the time, from any thread; with none running it does nothing. It sets `ctx.cancellationDetails()` to `activity.CancellationDetails.fromReason(reason)`. An activity already canceled keeps its first reason and details.
+- `cancelWithDetails(reason, details)` is the same with explicit `activity.CancellationDetails`, for testing combined flags such as `paused` and `reset` reported together.
 - After `stopWorker`, every activity the environment runs, now or later, sees `isWorkerStopping()` true.
 
 Set `logger` to a `log.Sink`, such as a [`testing.LogRecorder`](#log-recorder)'s, to read or silence what the activity logs through `ctx.logger()`:
