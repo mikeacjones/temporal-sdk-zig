@@ -288,7 +288,9 @@ pub const Context = struct {
 
     /// All flags the worker or server reported when canceling the activity, or null if it
     /// hasn't been canceled. Set atomically with `cancelReason` before the cancel reaches the
-    /// activity's `std.Io`.
+    /// activity's `std.Io`. This is a snapshot of the first cancel: later cancels do not
+    /// change it, so a cancel requested after a pause or reset arrived is not reflected in
+    /// `cancel_requested`.
     pub fn cancellationDetails(ctx: *const Context) ?CancellationDetails {
         const s = ctx.cancel_state_.load(.acquire);
         const r: u8 = @truncate(s);
