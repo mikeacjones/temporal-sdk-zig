@@ -315,6 +315,20 @@ fn checkClaim(driver_name: []const u8, claim: StorageClaim, n: usize) StorageErr
     }
 }
 
+/// Returns a copy of `p` with `__temporal_external_storage_reference` metadata entries
+/// removed, so payload codecs see the outer metadata they produced (and a `RemoteCodec`
+/// talking to a `CodecHandler` decodes the outer payload instead of treating it as an
+/// unresolved storage reference).
+fn stripStorageReferenceMetadata(arena: Allocator, p: Payload) error{OutOfMemory}!Payload {
+    var out = p;
+    var md: std.ArrayList(Payload.MetadataEntry) = .empty;
+    for (p.metadata.items) |e| {
+        if (!std.mem.eql(u8, e.key, StorageReference.metadata_key)) try md.append(arena, e);
+    }
+    out.metadata = md;
+    return out;
+}
+
 /// Decodes a codec-decoded reference payload, preserving the outer payload's
 /// `external_payloads` when the decoded reference carries none.
 fn decodeEncodedReference(arena: Allocator, outer: Payload, decoded: Payload) error{ OutOfMemory, InvalidPayload }!StorageReference {
@@ -325,10 +339,11 @@ fn decodeEncodedReference(arena: Allocator, outer: Payload, decoded: Payload) er
 
 /// Resolves plain and codec-encoded external storage references in `payloads`. Plain
 /// references (`isStorageReference`) are never passed to `codecs`; codec-encoded references
-/// (marked with `__temporal_external_storage_reference="true"` and not already plain) are
-/// decoded through `codecs` in reverse order with `context`, validated as `StorageReference`
-/// (preserving outer `external_payloads` when the decoded payload has none), and retrieved
-/// from their named drivers in first-seen driver order. Non-reference payloads are unchanged.
+/// (marked with `__temporal_external_storage_reference="true"` and not already plain) have
+/// the marker stripped before decoding through `codecs` in reverse order with `context`, are
+/// validated as `StorageReference` (preserving outer `external_payloads` when the decoded
+/// payload has none), and are retrieved from their named drivers in first-seen driver order.
+/// Non-reference payloads are unchanged.
 pub fn retrievePayloadsWithCodecs(
     codecs: []const PayloadCodec,
     storage: ?*const ExternalStorage,
@@ -361,7 +376,7 @@ pub fn retrievePayloadsWithCodecs(
             };
         } else if (hasStorageReferenceMetadata(p)) {
             try encoded_indexes.append(arena, i);
-            try encoded_payloads.append(arena, p);
+            try encoded_payloads.append(arena, try stripStorageReferenceMetadata(arena, p));
         }
     }
     if (encoded_payloads.items.len > 0) {
@@ -1145,4 +1160,56 @@ test "decodeMessage resolves codec-encoded references in payload lists, header f
     const decoded_sws = (try system.decode(a, command.input.?)).signal_with_start_request;
     try testing.expectEqualStrings("sys-arg", try textOf(a, decoded_sws.input.?.payloads.items[0]));
     try testing.expectEqualStrings("sys-hdr", try textOf(a, decoded_sws.header.?.fields.items[0].value.?));
+}
+
+test "retrievePayloadsWithCodecs strips the storage-reference marker before handing a payload to codecs" {
+    // Codec that refuses any payload carrying __temporal_external_storage_reference metadata
+    // on decode, matching how CodecHandler without external_storage rejects marked payloads
+    // and how an authenticated codec checks exact outer metadata.
+    const MarkerRejectingCodec = struct {
+        inner: ContextWrappingCodec = .{ .name = "test/strict" },
+
+        fn codecValue(c: *@This()) PayloadCodec {
+            return .{ .ptr = c, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+        }
+
+        fn encode(ptr: *anyopaque, arena_: Allocator, io_: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            return c.inner.codecValue().encodeWithContext(arena_, io_, context, payloads);
+        }
+
+        fn decode(ptr: *anyopaque, arena_: Allocator, io_: Io, context: *const Context, payloads: []const Payload) CodecError![]Payload {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            for (payloads) |p| {
+                for (p.metadata.items) |m| {
+                    if (std.mem.eql(u8, m.key, StorageReference.metadata_key)) return error.CodecFailed;
+                }
+            }
+            return c.inner.codecValue().decodeWithContext(arena_, io_, context, payloads);
+        }
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TestDriver = .{ .arena = a };
+    const storage: ExternalStorage = .{ .drivers = &.{t.driver()}, .payload_size_threshold = 0 };
+    var strict: MarkerRejectingCodec = .{};
+    const codecs = [_]PayloadCodec{strict.codecValue()};
+    const ctx: Context = .{ .namespace = "ns", .workflow_id = "wf-strip" };
+
+    const plain_ref = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "secret"))}))[0];
+    var encoded_ref = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, plain_ref, true);
+    // Add an earlier overridden marker entry to verify all entries with the marker key are stripped.
+    var md: std.ArrayList(Payload.MetadataEntry) = .empty;
+    try md.append(a, .{ .key = StorageReference.metadata_key, .value = "false" });
+    try md.appendSlice(a, encoded_ref.metadata.items);
+    encoded_ref.metadata = md;
+    const orig_md_len = encoded_ref.metadata.items.len;
+
+    const resolved = try decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &ctx, &.{encoded_ref});
+    try testing.expectEqualStrings("secret", try textOf(a, resolved[0]));
+    // Caller's input payload metadata was not mutated.
+    try testing.expectEqual(orig_md_len, encoded_ref.metadata.items.len);
+    try testing.expect(hasStorageReferenceMetadata(encoded_ref));
 }
