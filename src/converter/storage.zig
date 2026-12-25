@@ -1214,3 +1214,108 @@ test "retrievePayloadsWithCodecs strips the storage-reference marker before hand
     try testing.expectEqual(orig_md_len, encoded_ref.metadata.items.len);
     try testing.expect(hasStorageReferenceMetadata(encoded_ref));
 }
+
+test "storedMessage traverses OnCompleteRequest inner payloads and leaves outer envelope and OnCompleteResponse unstored" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: TestDriver = .{ .arena = a };
+    const storage: ExternalStorage = .{ .drivers = &.{t.driver()}, .payload_size_threshold = 0 };
+    var wrap: ContextWrappingCodec = .{ .name = "test/wrap" };
+    const codecs = [_]PayloadCodec{wrap.codecValue()};
+    const pipeline: Pipeline = .{ .codecs = &codecs, .storage = &storage };
+    const ctx: Context = .{
+        .namespace = "cb-ns",
+        .workflow_id = "cb-wf",
+        .nexus = .{ .endpoint = "ep", .service = "cb-svc", .operation = "on-complete" },
+    };
+
+    // Success variant with source_context.
+    const success_env = try system.envelope(a, system.OnCompleteRequest{
+        .source_context = try converter.toPayload(a, @as([]const u8, "src-ctx")),
+        .result = .{ .success = try converter.toPayload(a, @as([]const u8, "op-result")) },
+    });
+    var cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 1, .input = success_env };
+    try encodeMessage(@TypeOf(cmd), &cmd, pipeline, a, testing.io, &ctx, &.{});
+    try testing.expect(system.isMarked(cmd.input.?));
+    try testing.expect(!isStorageReference(cmd.input.?));
+    const stored_req = (try system.decode(a, cmd.input.?)).on_complete_request;
+    try testing.expect(isStorageReference(stored_req.source_context.?));
+    try testing.expect(isStorageReference(stored_req.result.?.success));
+
+    try decodeMessage(@TypeOf(cmd), &cmd, pipeline, a, testing.io, &ctx);
+    try testing.expect(system.isMarked(cmd.input.?));
+    const decoded_req = (try system.decode(a, cmd.input.?)).on_complete_request;
+    try testing.expectEqualStrings("src-ctx", try textOf(a, decoded_req.source_context.?));
+    try testing.expectEqualStrings("op-result", try textOf(a, decoded_req.result.?.success));
+    try testing.expectEqualStrings("cb-ns", wrap.last_namespace);
+    try testing.expectEqualStrings("cb-wf", wrap.last_workflow_id);
+
+    // Failure variant with details and encoded_attributes.
+    var details: proto.temporal.api.common.v1.Payloads = .{};
+    try details.payloads.append(a, try converter.toPayload(a, @as([]const u8, "fail-detail")));
+    const failure_env = try system.envelope(a, system.OnCompleteRequest{
+        .source_context = try converter.toPayload(a, @as([]const u8, "fail-ctx")),
+        .result = .{ .failure = .{
+            .message = "boom",
+            .encoded_attributes = try converter.toPayload(a, @as([]const u8, "fail-attrs")),
+            .failure_info = .{ .application_failure_info = .{ .type = "Err", .details = details } },
+        } },
+    });
+    var fail_cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 2, .input = failure_env };
+    try encodeMessage(@TypeOf(fail_cmd), &fail_cmd, pipeline, a, testing.io, &ctx, &.{});
+    try testing.expect(system.isMarked(fail_cmd.input.?));
+    try testing.expect(!isStorageReference(fail_cmd.input.?));
+    const stored_fail = (try system.decode(a, fail_cmd.input.?)).on_complete_request;
+    try testing.expect(isStorageReference(stored_fail.source_context.?));
+    try testing.expect(isStorageReference(stored_fail.result.?.failure.encoded_attributes.?));
+    try testing.expect(isStorageReference(stored_fail.result.?.failure.failure_info.?.application_failure_info.details.?.payloads.items[0]));
+
+    try decodeMessage(@TypeOf(fail_cmd), &fail_cmd, pipeline, a, testing.io, &ctx);
+    const decoded_fail = (try system.decode(a, fail_cmd.input.?)).on_complete_request;
+    try testing.expectEqualStrings("fail-ctx", try textOf(a, decoded_fail.source_context.?));
+    try testing.expectEqualStrings("fail-attrs", try textOf(a, decoded_fail.result.?.failure.encoded_attributes.?));
+    try testing.expectEqualStrings("fail-detail", try textOf(a, decoded_fail.result.?.failure.failure_info.?.application_failure_info.details.?.payloads.items[0]));
+
+    // OnCompleteResponse is never coded or stored by storedMessage.
+    const stores_before = t.store_calls;
+    const retrieves_before = t.retrieve_calls;
+    const decodes_before = wrap.decode_calls;
+    const resp_env = try system.envelope(a, system.OnCompleteResponse{});
+    var activation: proto.coresdk.workflow_activation.WorkflowActivation = .{ .run_id = "run" };
+    try activation.jobs.append(a, .{ .variant = .{ .resolve_nexus_operation = .{ .seq = 3, .result = .{ .status = .{ .completed = resp_env } } } } });
+    try encodeMessage(@TypeOf(activation), &activation, pipeline, a, testing.io, &ctx, &.{});
+    try testing.expectEqual(stores_before, t.store_calls);
+    const encoded_resp = activation.jobs.items[0].variant.?.resolve_nexus_operation.result.?.status.?.completed;
+    try testing.expect(system.isMarked(encoded_resp));
+    try testing.expect(!isStorageReference(encoded_resp));
+    try testing.expectEqualSlices(u8, resp_env.data, encoded_resp.data);
+
+    try decodeMessage(@TypeOf(activation), &activation, pipeline, a, testing.io, &ctx);
+    try testing.expectEqual(retrieves_before, t.retrieve_calls);
+    try testing.expectEqual(decodes_before, wrap.decode_calls);
+    const decoded_resp = activation.jobs.items[0].variant.?.resolve_nexus_operation.result.?.status.?.completed;
+    try testing.expect(system.isMarked(decoded_resp));
+    try testing.expectEqualSlices(u8, resp_env.data, decoded_resp.data);
+
+    // Codec-encoded storage references inside OnCompleteRequest resolve through decodeMessage.
+    const ctx_ref = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "enc-ctx"))}))[0];
+    const res_ref = (try encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx, &.{try converter.toPayload(a, @as([]const u8, "enc-res"))}))[0];
+    var enc_cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 4, .input = try system.envelope(a, system.OnCompleteRequest{
+        .source_context = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, ctx_ref, true),
+        .result = .{ .success = try testCodecEncodedRef(&codecs, a, testing.io, &ctx, res_ref, true) },
+    }) };
+    try decodeMessage(@TypeOf(enc_cmd), &enc_cmd, pipeline, a, testing.io, &ctx);
+    const decoded_enc = (try system.decode(a, enc_cmd.input.?)).on_complete_request;
+    try testing.expectEqualStrings("enc-ctx", try textOf(a, decoded_enc.source_context.?));
+    try testing.expectEqualStrings("enc-res", try textOf(a, decoded_enc.result.?.success));
+
+    // Deeply nested OnCompleteRequest fails with error.CodecFailed under storedMessage too.
+    var nested = try converter.toPayload(a, @as([]const u8, "leaf"));
+    for (0..9) |_| {
+        nested = try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = nested } });
+    }
+    var deep_cmd: proto.coresdk.workflow_commands.ScheduleNexusOperation = .{ .seq = 5, .input = nested };
+    try testing.expectError(error.CodecFailed, encodeMessage(@TypeOf(deep_cmd), &deep_cmd, pipeline, a, testing.io, &ctx, &.{}));
+    try testing.expectError(error.CodecFailed, decodeMessage(@TypeOf(deep_cmd), &deep_cmd, pipeline, a, testing.io, &ctx));
+}

@@ -57,6 +57,60 @@ pub const Header = client_mod.NexusHeader;
 
 // ---------------------------------------------------------------- contract
 
+/// Experimental: the input of a Nexus completion notification handler
+/// (`temporal.api.notificationservice.v1.OnCompleteRequest`). Use with
+/// `nexus.OperationDef(name, nexus.OnCompleteRequest(Out, Ctx), nexus.OnCompleteResponse)`.
+/// `Out` is the source operation's output type (`void` to ignore it); `SrcCtx` is the
+/// caller-supplied `source_context` type (`void` when none is expected). `SrcCtx` must not
+/// itself be an optional type (the `source_context` field is already optional).
+pub fn OnCompleteRequest(comptime Out: type, comptime SrcCtx: type) type {
+    if (comptime onCompleteRequestError(Out, SrcCtx)) |message| @compileError(message);
+    return struct {
+        pub const Output = Out;
+        pub const SourceContext = SrcCtx;
+        pub const Result = union(enum) {
+            success: Out,
+            failure: failure_mod.Failure,
+        };
+
+        /// The completed source operation's outcome: its decoded output or its failure
+        /// (after payload codecs, external storage, encoded failure attributes, and
+        /// `client.Options.failure_converter`).
+        result: Result,
+        /// The caller-supplied `source_context` from `Callback.NexusHandler`, or null when
+        /// omitted or `binary/null`. `void` when `SourceContext == void`.
+        source_context: if (SrcCtx == void) void else ?SrcCtx = if (SrcCtx == void) {} else null,
+    };
+}
+
+/// Experimental: the output of a Nexus completion notification handler
+/// (`temporal.api.notificationservice.v1.OnCompleteResponse`). Encoded as a system Nexus
+/// envelope without user codecs or external storage.
+pub const OnCompleteResponse = struct {};
+
+/// Whether `T` is a type produced by `OnCompleteRequest(Out, SrcCtx)`.
+pub fn isOnCompleteRequest(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Output") or !@hasDecl(T, "SourceContext")) return false;
+    if (@TypeOf(T.Output) != type or @TypeOf(T.SourceContext) != type) return false;
+    if (comptime onCompleteRequestError(T.Output, T.SourceContext) != null) return false;
+    return T == OnCompleteRequest(T.Output, T.SourceContext);
+}
+
+fn onCompleteRequestError(comptime Out: type, comptime SrcCtx: type) ?[]const u8 {
+    const what = "nexus.OnCompleteRequest(" ++ @typeName(Out) ++ ", " ++ @typeName(SrcCtx) ++ ")";
+    if (SrcCtx != void and @typeInfo(SrcCtx) == .optional) {
+        const Child = @typeInfo(SrcCtx).optional.child;
+        return what ++ ": source context type " ++ @typeName(SrcCtx) ++ " must not be optional because the source_context field is already optional; pass " ++ @typeName(Child) ++ " instead";
+    }
+    for ([_]type{ Out, SrcCtx }, [_][]const u8{ "output", "source context" }) |T, role| {
+        for ([_]converter.Direction{ .encode, .decode }) |direction| {
+            if (converter.unconvertibleType(T, direction)) |bad|
+                return what ++ ": the " ++ role ++ " type " ++ @typeName(T) ++ " can't be " ++ @tagName(direction) ++ "d by the payload converter (because of " ++ @typeName(bad) ++ ")";
+        }
+    }
+    return null;
+}
+
 /// Names an operation and its input and output types; either may be `void`. Both the
 /// handling worker (`OperationHandler`) and calling workflows use the result, so both sides
 /// are checked against one definition. An empty name, or an input or output type the payload
@@ -73,6 +127,13 @@ pub fn OperationDef(comptime name: []const u8, comptime In: type, comptime Out: 
 fn operationDefError(comptime name: []const u8, comptime In: type, comptime Out: type) ?[]const u8 {
     const what = "nexus.OperationDef(\"" ++ name ++ "\", " ++ @typeName(In) ++ ", " ++ @typeName(Out) ++ ")";
     if (name.len == 0) return what ++ ": the operation name is empty; name the operation";
+    if (isOnCompleteRequest(In)) {
+        if (Out != OnCompleteResponse)
+            return what ++ ": an operation taking nexus.OnCompleteRequest must have output type nexus.OnCompleteResponse, not " ++ @typeName(Out);
+        return null;
+    }
+    if (Out == OnCompleteResponse)
+        return what ++ ": an operation returning nexus.OnCompleteResponse must have input type nexus.OnCompleteRequest(Out, SourceContext), not " ++ @typeName(In);
     for ([_]type{ In, Out }, [_][]const u8{ "input", "output" }) |T, role| {
         for ([_]converter.Direction{ .encode, .decode }) |direction| {
             if (converter.unconvertibleType(T, direction)) |bad|
@@ -2504,6 +2565,122 @@ test "compile errors name the operation, the service, and what to fix" {
     try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.B.ping) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
     try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), u8 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationHandler" });
     try expectMessage(comptime serviceHandlerError(Svc, OperationHandler(Echo, H.echo)), &.{ "nexus service \"svc\"", "tuple" });
+}
+
+test "OnCompleteRequest contract types, defaults, and isOnCompleteRequest" {
+    const Both = OnCompleteRequest(EchoOutput, []const u8);
+    const OutOnly = OnCompleteRequest(EchoOutput, void);
+    const CtxOnly = OnCompleteRequest(void, []const u8);
+    const BothVoid = OnCompleteRequest(void, void);
+    const OptOut = OnCompleteRequest(?[]const u8, converter.Bytes);
+
+    try testing.expect(Both.Output == EchoOutput);
+    try testing.expect(Both.SourceContext == []const u8);
+    try testing.expect(@FieldType(Both, "source_context") == ?[]const u8);
+    const both_default: Both = .{ .result = .{ .success = .{ .message = "ok", .length = 2 } } };
+    try testing.expectEqual(@as(?[]const u8, null), both_default.source_context);
+    const both_with_ctx: Both = .{
+        .result = .{ .failure = .{ .message = "failed" } },
+        .source_context = "caller-id",
+    };
+    try testing.expectEqualStrings("caller-id", both_with_ctx.source_context.?);
+    try testing.expectEqualStrings("failed", both_with_ctx.result.failure.message);
+
+    try testing.expect(@FieldType(OutOnly, "source_context") == void);
+    const out_only: OutOnly = .{ .result = .{ .success = .{ .message = "hi", .length = 2 } } };
+    try testing.expectEqual({}, out_only.source_context);
+
+    try testing.expect(@FieldType(CtxOnly, "source_context") == ?[]const u8);
+    const ctx_only: CtxOnly = .{ .result = .success, .source_context = "ctx" };
+    try testing.expectEqualStrings("ctx", ctx_only.source_context.?);
+
+    try testing.expect(@FieldType(BothVoid, "source_context") == void);
+    const both_void: BothVoid = .{ .result = .success };
+    try testing.expectEqual({}, both_void.source_context);
+
+    try testing.expect(comptime isOnCompleteRequest(Both));
+    try testing.expect(comptime isOnCompleteRequest(OutOnly));
+    try testing.expect(comptime isOnCompleteRequest(CtxOnly));
+    try testing.expect(comptime isOnCompleteRequest(BothVoid));
+    try testing.expect(comptime isOnCompleteRequest(OptOut));
+
+    const LookalikeValid = struct {
+        pub const Output = EchoOutput;
+        pub const SourceContext = []const u8;
+    };
+    const LookalikeInvalid = struct {
+        pub const Output = *anyopaque;
+        pub const SourceContext = ?[]const u8;
+    };
+    const LookalikeNonType = struct {
+        pub const Output = 1;
+        pub const SourceContext = "x";
+    };
+    try testing.expect(!(comptime isOnCompleteRequest(OnCompleteResponse)));
+    try testing.expect(!(comptime isOnCompleteRequest(void)));
+    try testing.expect(!(comptime isOnCompleteRequest(EchoInput)));
+    try testing.expect(!(comptime isOnCompleteRequest(LookalikeValid)));
+    try testing.expect(!(comptime isOnCompleteRequest(LookalikeInvalid)));
+    try testing.expect(!(comptime isOnCompleteRequest(LookalikeNonType)));
+}
+
+test "OnCompleteRequest and OperationDef compile-time error checks" {
+    const expectMessage = struct {
+        fn f(comptime message: ?[]const u8, comptime parts: []const []const u8) !void {
+            const m = message orelse return error.TestExpectedCompileError;
+            inline for (parts) |part| if (std.mem.find(u8, m, part) == null) {
+                std.debug.print("message {s}\n  lacks {s}\n", .{ m, part });
+                return error.TestUnexpectedMessage;
+            };
+        }
+    }.f;
+
+    // Positive onCompleteRequestError checks.
+    try testing.expect(comptime onCompleteRequestError(EchoOutput, []const u8) == null);
+    try testing.expect(comptime onCompleteRequestError(EchoOutput, void) == null);
+    try testing.expect(comptime onCompleteRequestError(void, []const u8) == null);
+    try testing.expect(comptime onCompleteRequestError(void, void) == null);
+    try testing.expect(comptime onCompleteRequestError(?[]const u8, i64) == null);
+
+    // Negative onCompleteRequestError checks.
+    try expectMessage(comptime onCompleteRequestError([]const u8, ?[]const u8), &.{ "OnCompleteRequest", "must not be optional", "already optional", "[]const u8" });
+    try expectMessage(comptime onCompleteRequestError(void, ?i64), &.{ "OnCompleteRequest", "must not be optional", "i64" });
+    try expectMessage(comptime onCompleteRequestError(*anyopaque, void), &.{ "OnCompleteRequest", "output type", "payload converter" });
+    try expectMessage(comptime onCompleteRequestError(error{A}, void), &.{ "OnCompleteRequest", "output type", "decoded" });
+    try expectMessage(comptime onCompleteRequestError(void, *anyopaque), &.{ "OnCompleteRequest", "source context type", "payload converter" });
+    try expectMessage(comptime onCompleteRequestError(void, error{A}), &.{ "OnCompleteRequest", "source context type", "decoded" });
+
+    // Positive operationDefError checks.
+    try testing.expect(comptime operationDefError("on-complete", OnCompleteRequest(EchoOutput, []const u8), OnCompleteResponse) == null);
+    try testing.expect(comptime operationDefError("on-complete-out", OnCompleteRequest(EchoOutput, void), OnCompleteResponse) == null);
+    try testing.expect(comptime operationDefError("on-complete-ctx", OnCompleteRequest(void, []const u8), OnCompleteResponse) == null);
+    try testing.expect(comptime operationDefError("on-complete-void", OnCompleteRequest(void, void), OnCompleteResponse) == null);
+
+    // Negative operationDefError checks.
+    try expectMessage(comptime operationDefError("", OnCompleteRequest(void, void), OnCompleteResponse), &.{ "OperationDef(\"\"", "operation name is empty" });
+    try expectMessage(comptime operationDefError("bad-out", OnCompleteRequest([]const u8, void), void), &.{ "OperationDef(\"bad-out\"", "nexus.OnCompleteResponse", "void" });
+    try expectMessage(comptime operationDefError("bad-out", OnCompleteRequest([]const u8, []const u8), []const u8), &.{ "OperationDef(\"bad-out\"", "nexus.OnCompleteResponse", "[]const u8" });
+    try expectMessage(comptime operationDefError("bad-in", void, OnCompleteResponse), &.{ "OperationDef(\"bad-in\"", "nexus.OnCompleteRequest(Out, SourceContext)", "void" });
+    try expectMessage(comptime operationDefError("bad-in", []const u8, OnCompleteResponse), &.{ "OperationDef(\"bad-in\"", "nexus.OnCompleteRequest(Out, SourceContext)", "[]const u8" });
+}
+
+test "ServiceDef accepts OnComplete operations alongside regular operations" {
+    const OnCompleteEcho = OperationDef("on-echo-complete", OnCompleteRequest(EchoOutput, []const u8), OnCompleteResponse);
+    const OnCompleteVoid = OperationDef("on-void-complete", OnCompleteRequest(void, void), OnCompleteResponse);
+    try testing.expect(comptime serviceDefError("mixed-service", .{ Echo, OnCompleteEcho, Ping, OnCompleteVoid }) == null);
+
+    const MixedService = ServiceDef("mixed-service", .{ Echo, OnCompleteEcho, Ping, OnCompleteVoid });
+    try testing.expectEqualStrings("mixed-service", MixedService.service_name);
+    try testing.expectEqual(@as(usize, 4), MixedService.operation_defs.len);
+    try testing.expect(MixedService.hasOperation(Echo));
+    try testing.expect(MixedService.hasOperation(OnCompleteEcho));
+    try testing.expect(MixedService.hasOperation(Ping));
+    try testing.expect(MixedService.hasOperation(OnCompleteVoid));
+    try testing.expect(MixedService.operationNamed("on-echo-complete").? == OnCompleteEcho);
+    try testing.expect(MixedService.operationNamed("on-void-complete").? == OnCompleteVoid);
+    // Different OnCompleteRequest type arguments do not match.
+    const OtherOnComplete = OperationDef("on-echo-complete", OnCompleteRequest(EchoOutput, void), OnCompleteResponse);
+    try testing.expect(!MixedService.hasOperation(OtherOnComplete));
 }
 
 test {

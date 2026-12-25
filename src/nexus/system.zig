@@ -1,8 +1,9 @@
 //! The server's system Nexus endpoint, which workflow code reaches with an ordinary
 //! ScheduleNexusOperation command: the endpoint, service and operation names, and the
-//! envelope payload that carries a workflow service request or response as binary protobuf,
-//! marked `__temporal_system_payload: "true"`. The payload converter never converts the
-//! envelope itself; codecs see only the payloads inside it (see `converter/codec.zig`).
+//! envelope payload that carries a workflow service or notification service request or
+//! response as binary protobuf, marked `__temporal_system_payload: "true"`. The payload
+//! converter never converts the envelope itself; codecs see only the payloads inside it
+//! (see `converter/codec.zig`).
 //!
 //! Internal: nothing here is re-exported. Everything only reads its inputs and holds no
 //! state, so it is safe on any thread.
@@ -20,6 +21,8 @@ pub const mark_key = "__temporal_system_payload";
 pub const mark_value = "true";
 pub const SignalWithStartRequest = proto.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest;
 pub const SignalWithStartResponse = proto.temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse;
+pub const OnCompleteRequest = proto.temporal.api.notificationservice.v1.OnCompleteRequest;
+pub const OnCompleteResponse = proto.temporal.api.notificationservice.v1.OnCompleteResponse;
 
 /// Whether p's metadata has mark_key == mark_value.
 pub fn isMarked(p: Payload) bool {
@@ -29,13 +32,14 @@ pub fn isMarked(p: Payload) bool {
     return false;
 }
 
-/// One payload of message (SignalWithStartRequest or SignalWithStartResponse; any other
-/// type is a compile error): binary/protobuf via converter.ProtoBinary, its messageType,
-/// and the mark. Memory from arena.
+/// One payload of message (`SignalWithStartRequest`, `SignalWithStartResponse`,
+/// `OnCompleteRequest`, or `OnCompleteResponse`; any other type is a compile error):
+/// binary/protobuf via `converter.ProtoBinary`, its `messageType`, and the mark. Memory
+/// from arena.
 pub fn envelope(arena: Allocator, message: anytype) error{OutOfMemory}!Payload {
     const T = @TypeOf(message);
-    if (T != SignalWithStartRequest and T != SignalWithStartResponse)
-        @compileError("a system Nexus envelope holds a SignalWithStartRequest or SignalWithStartResponse, not " ++ @typeName(T));
+    if (T != SignalWithStartRequest and T != SignalWithStartResponse and T != OnCompleteRequest and T != OnCompleteResponse)
+        @compileError("a system Nexus envelope holds a SignalWithStartRequest, SignalWithStartResponse, OnCompleteRequest, or OnCompleteResponse, not " ++ @typeName(T));
     var p = try (converter.ProtoBinary(T){ .message = message }).toPayload(arena);
     try p.metadata.append(arena, .{ .key = mark_key, .value = mark_value });
     return p;
@@ -45,6 +49,8 @@ pub fn envelope(arena: Allocator, message: anytype) error{OutOfMemory}!Payload {
 pub const Message = union(enum) {
     signal_with_start_request: SignalWithStartRequest,
     signal_with_start_response: SignalWithStartResponse,
+    on_complete_request: OnCompleteRequest,
+    on_complete_response: OnCompleteResponse,
 };
 
 pub const DecodeError = error{ OutOfMemory, InvalidPayload, UnknownMessageType };
@@ -65,6 +71,10 @@ pub fn decode(arena: Allocator, p: Payload) DecodeError!Message {
         return .{ .signal_with_start_request = try decodeBinary(SignalWithStartRequest, arena, p) };
     if (std.mem.eql(u8, message_type, converter.protoMessageType(SignalWithStartResponse)))
         return .{ .signal_with_start_response = try decodeBinary(SignalWithStartResponse, arena, p) };
+    if (std.mem.eql(u8, message_type, converter.protoMessageType(OnCompleteRequest)))
+        return .{ .on_complete_request = try decodeBinary(OnCompleteRequest, arena, p) };
+    if (std.mem.eql(u8, message_type, converter.protoMessageType(OnCompleteResponse)))
+        return .{ .on_complete_response = try decodeBinary(OnCompleteResponse, arena, p) };
     return error.UnknownMessageType;
 }
 
@@ -98,6 +108,14 @@ pub fn decodeSignalWithStartResponse(arena: Allocator, p: Payload) error{ OutOfM
         if (!std.mem.eql(u8, t, converter.protoMessageType(SignalWithStartResponse))) return error.InvalidPayload;
     }
     return decodeBinary(SignalWithStartResponse, arena, p);
+}
+
+/// A completion notification's request payload, marked or not.
+pub fn decodeOnCompleteRequest(arena: Allocator, p: Payload) error{ OutOfMemory, InvalidPayload }!OnCompleteRequest {
+    if (messageTypeOf(p)) |t| {
+        if (!std.mem.eql(u8, t, converter.protoMessageType(OnCompleteRequest))) return error.InvalidPayload;
+    }
+    return decodeBinary(OnCompleteRequest, arena, p);
 }
 
 /// The context the request's inner payloads are converted and coded with. All fields are
@@ -230,4 +248,119 @@ test "targetContext names the request's target and keeps the base's values" {
     try testing.expectEqualStrings("target", target.workflow_id);
     try testing.expectEqualStrings("Target", target.workflow_type);
     try testing.expectEqualStrings("", targetContext(&base, &.{}).workflow_type);
+}
+
+test "OnComplete request and response round-trip through envelope, decode, and reencode" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Success variant with source_context.
+    const success_req: OnCompleteRequest = .{
+        .source_context = try converter.toPayload(a, @as([]const u8, "caller-ctx")),
+        .result = .{ .success = try converter.toPayload(a, @as(i64, 42)) },
+    };
+    const success_env = try envelope(a, success_req);
+    try testing.expectEqualStrings("binary/protobuf", converter.encodingOf(success_env).?);
+    try testing.expectEqualStrings("temporal.api.notificationservice.v1.OnCompleteRequest", messageTypeOf(success_env).?);
+    try testing.expect(isMarked(success_env));
+
+    const decoded_success = (try decode(a, success_env)).on_complete_request;
+    try testing.expectEqualStrings("caller-ctx", try converter.fromPayload([]const u8, a, decoded_success.source_context.?));
+    try testing.expectEqual(@as(i64, 42), try converter.fromPayload(i64, a, decoded_success.result.?.success));
+
+    const reencoded_success = try reencode(a, success_env, .{ .on_complete_request = decoded_success });
+    try testing.expectEqualSlices(u8, success_env.data, reencoded_success.data);
+    try testing.expectEqual(success_env.metadata.items.len, reencoded_success.metadata.items.len);
+    for (success_env.metadata.items, reencoded_success.metadata.items) |x, y| {
+        try testing.expectEqualStrings(x.key, y.key);
+        try testing.expectEqualStrings(x.value, y.value);
+    }
+
+    // Failure variant with source_context, details, and encoded_attributes.
+    var details: proto.temporal.api.common.v1.Payloads = .{};
+    try details.payloads.append(a, try converter.toPayload(a, @as([]const u8, "detail-1")));
+    const failure_req: OnCompleteRequest = .{
+        .source_context = try converter.toPayload(a, @as([]const u8, "fail-ctx")),
+        .result = .{ .failure = .{
+            .message = "boom",
+            .encoded_attributes = try converter.toPayload(a, @as([]const u8, "attrs")),
+            .failure_info = .{ .application_failure_info = .{ .type = "AppErr", .details = details } },
+        } },
+    };
+    const failure_env = try envelope(a, failure_req);
+    const decoded_failure = (try decode(a, failure_env)).on_complete_request;
+    try testing.expectEqualStrings("fail-ctx", try converter.fromPayload([]const u8, a, decoded_failure.source_context.?));
+    const f = decoded_failure.result.?.failure;
+    try testing.expectEqualStrings("boom", f.message);
+    try testing.expectEqualStrings("attrs", try converter.fromPayload([]const u8, a, f.encoded_attributes.?));
+    try testing.expectEqualStrings("detail-1", try converter.fromPayload([]const u8, a, f.failure_info.?.application_failure_info.details.?.payloads.items[0]));
+
+    // OnCompleteResponse round-trip.
+    const resp_env = try envelope(a, OnCompleteResponse{});
+    try testing.expectEqualStrings("binary/protobuf", converter.encodingOf(resp_env).?);
+    try testing.expectEqualStrings("temporal.api.notificationservice.v1.OnCompleteResponse", messageTypeOf(resp_env).?);
+    try testing.expect(isMarked(resp_env));
+    const decoded_resp = (try decode(a, resp_env)).on_complete_response;
+    const reencoded_resp = try reencode(a, resp_env, .{ .on_complete_response = decoded_resp });
+    try testing.expectEqualSlices(u8, resp_env.data, reencoded_resp.data);
+    try testing.expectEqual(resp_env.metadata.items.len, reencoded_resp.metadata.items.len);
+}
+
+test "decodeOnCompleteRequest accepts marked and unmarked binary/protobuf payloads and rejects invalid ones" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const req: OnCompleteRequest = .{
+        .source_context = try converter.toPayload(a, @as([]const u8, "ctx")),
+        .result = .{ .success = try converter.toPayload(a, @as([]const u8, "ok")) },
+    };
+
+    // Marked envelope with matching messageType.
+    const marked = try envelope(a, req);
+    try testing.expect(isMarked(marked));
+    const from_marked = try decodeOnCompleteRequest(a, marked);
+    try testing.expectEqualStrings("ctx", try converter.fromPayload([]const u8, a, from_marked.source_context.?));
+    try testing.expectEqualStrings("ok", try converter.fromPayload([]const u8, a, from_marked.result.?.success));
+
+    // Unmarked binary/protobuf with matching messageType.
+    const unmarked = try (converter.ProtoBinary(OnCompleteRequest){ .message = req }).toPayload(a);
+    try testing.expect(!isMarked(unmarked));
+    const from_unmarked = try decodeOnCompleteRequest(a, unmarked);
+    try testing.expectEqualStrings("ok", try converter.fromPayload([]const u8, a, from_unmarked.result.?.success));
+
+    // Unmarked binary/protobuf with omitted messageType.
+    const raw_bytes = try a.dupe(u8, unmarked.data);
+    const no_type = try converter.payloadWithEncoding(a, "binary/protobuf", raw_bytes);
+    try testing.expect(messageTypeOf(no_type) == null);
+    const from_no_type = try decodeOnCompleteRequest(a, no_type);
+    // Decoded bytes are duped into arena, so mutating the source buffer does not affect them.
+    @memset(raw_bytes, 0);
+    try testing.expectEqualStrings("ctx", try converter.fromPayload([]const u8, a, from_no_type.source_context.?));
+    try testing.expectEqualStrings("ok", try converter.fromPayload([]const u8, a, from_no_type.result.?.success));
+
+    // Marked binary/protobuf with omitted messageType.
+    var marked_no_type = try converter.payloadWithEncoding(a, "binary/protobuf", unmarked.data);
+    try marked_no_type.metadata.append(a, .{ .key = mark_key, .value = mark_value });
+    const from_marked_no_type = try decodeOnCompleteRequest(a, marked_no_type);
+    try testing.expectEqualStrings("ok", try converter.fromPayload([]const u8, a, from_marked_no_type.result.?.success));
+
+    // Mismatched messageType.
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, try envelope(a, OnCompleteResponse{})));
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, try envelope(a, SignalWithStartRequest{})));
+    var wrong_type = try converter.payloadWithEncoding(a, "binary/protobuf", unmarked.data);
+    try wrong_type.metadata.append(a, .{ .key = converter.message_type_key, .value = "temporal.api.common.v1.Payload" });
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, wrong_type));
+
+    // Non-binary/protobuf encodings (json/protobuf, json/plain, missing encoding).
+    const proto_json = try (converter.Proto(OnCompleteRequest, .{}){ .message = req }).toPayload(a);
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, proto_json));
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, try converter.toPayload(a, @as([]const u8, "json"))));
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, .{ .data = unmarked.data }));
+
+    // Malformed protobuf wire bytes.
+    var garbage = try envelope(a, OnCompleteRequest{});
+    garbage.data = "\x0a\x0aA";
+    try testing.expectError(error.InvalidPayload, decodeOnCompleteRequest(a, garbage));
 }
