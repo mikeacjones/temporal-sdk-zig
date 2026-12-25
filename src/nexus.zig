@@ -165,8 +165,16 @@ fn isServiceDef(comptime T: type) bool {
 /// its own.
 /// Strings in `options` and `args` must live until the handler's response has been sent, as
 /// `ctx.allocator()` memory does.
+fn isWorkflowDef(comptime W: type) bool {
+    return @typeInfo(W) == .@"struct" and @hasDecl(W, "workflow_name") and @hasDecl(W, "Args") and @hasDecl(W, "Result");
+}
+
+fn isActivityDef(comptime A: type) bool {
+    return @typeInfo(A) == .@"struct" and @hasDecl(A, "activity_name") and @hasDecl(A, "Args") and @hasDecl(A, "Result");
+}
+
 pub fn WorkflowStart(comptime W: type) type {
-    if (@typeInfo(W) != .@"struct" or !@hasDecl(W, "workflow_name") or !@hasDecl(W, "Args") or !@hasDecl(W, "Result"))
+    if (!isWorkflowDef(W))
         @compileError("nexus.WorkflowStart takes a temporal.workflow.Def, not " ++ @typeName(W));
     return struct {
         pub const Workflow = W;
@@ -194,7 +202,7 @@ pub fn WorkflowStart(comptime W: type) type {
 /// Strings in `options` and `args` must live until the handler's response has been sent, as
 /// `ctx.allocator()` memory does.
 pub fn ActivityStart(comptime A: type) type {
-    if (@typeInfo(A) != .@"struct" or !@hasDecl(A, "activity_name") or !@hasDecl(A, "Args") or !@hasDecl(A, "Result"))
+    if (!isActivityDef(A))
         @compileError("nexus.ActivityStart takes a temporal.activity.Def, not " ++ @typeName(A));
     return struct {
         pub const Activity = A;
@@ -207,7 +215,7 @@ fn isActivityStart(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Activity")) return false;
     if (@TypeOf(T.Activity) != type) return false;
     const A = T.Activity;
-    if (@typeInfo(A) != .@"struct" or !@hasDecl(A, "activity_name") or !@hasDecl(A, "Args") or !@hasDecl(A, "Result")) return false;
+    if (!isActivityDef(A)) return false;
     return T == ActivityStart(A);
 }
 
@@ -215,9 +223,101 @@ fn isWorkflowStart(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Workflow")) return false;
     if (@TypeOf(T.Workflow) != type) return false;
     const W = T.Workflow;
-    if (@typeInfo(W) != .@"struct" or !@hasDecl(W, "workflow_name") or !@hasDecl(W, "Args") or !@hasDecl(W, "Result")) return false;
+    if (!isWorkflowDef(W)) return false;
     return T == WorkflowStart(W);
 }
+
+fn checkTupleArgs(comptime caller: []const u8, comptime Args: type) void {
+    const info = @typeInfo(Args);
+    if (info != .@"struct" or !info.@"struct".is_tuple)
+        @compileError(caller ++ " takes a tuple of arguments, such as .{} or .{arg}, not " ++ @typeName(Args));
+}
+
+/// Experimental: may change or be removed without notice.
+/// What a dynamic Nexus operation handler returns: a synchronous payload (`.sync`), a
+/// workflow to start (`.workflow`), or a standalone activity to start (`.activity`).
+pub const DynamicResult = union(enum) {
+    sync: Payload,
+    workflow: Workflow,
+    activity: Activity,
+
+    /// Experimental: may change or be removed without notice.
+    /// A workflow for a dynamic operation to start; the operation completes when the workflow
+    /// closes, with its result.
+    pub const Workflow = struct {
+        workflow_type: []const u8,
+        options: client_mod.StartWorkflowOptions = .{},
+        args: []const Payload = &.{},
+    };
+
+    /// Experimental: may change or be removed without notice.
+    /// A standalone activity for a dynamic operation to start; the operation completes when
+    /// the activity closes, with its result.
+    pub const Activity = struct {
+        activity_type: []const u8,
+        options: client_mod.StartActivityOptions,
+        args: []const Payload = &.{},
+    };
+
+    /// Experimental: may change or be removed without notice.
+    /// Encodes `value` with `ctx.converterContext()` into `ctx.allocator()` memory as a
+    /// synchronous dynamic result.
+    pub fn syncValue(ctx: *Context, value: anytype) error{OutOfMemory}!DynamicResult {
+        return .{ .sync = try converter.toPayloadWithContext(ctx.arena, &ctx.converterContext(), value) };
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Builds a workflow-backed dynamic result for `W` (a `temporal.workflow.Def`) with
+    /// `options` and `args`, encoding `args` with the target workflow's converter context.
+    pub fn startWorkflow(ctx: *Context, comptime W: type, options: client_mod.StartWorkflowOptions, args: W.Args) error{OutOfMemory}!DynamicResult {
+        if (comptime !isWorkflowDef(W))
+            @compileError("nexus.DynamicResult.startWorkflow takes a temporal.workflow.Def, not " ++ @typeName(W));
+        return startWorkflowByName(ctx, W.workflow_name, options, args);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Builds a workflow-backed dynamic result for `workflow_type` with `options` and tuple
+    /// `args`, encoding `args` with the target workflow's converter context.
+    pub fn startWorkflowByName(ctx: *Context, workflow_type: []const u8, options: client_mod.StartWorkflowOptions, args: anytype) error{OutOfMemory}!DynamicResult {
+        checkTupleArgs("nexus.DynamicResult.startWorkflowByName", @TypeOf(args));
+        var opts = options;
+        if (opts.id.len == 0) opts.id = try requestId(ctx);
+        const conv_ctx: converter.Context = .{
+            .namespace = if (ctx.client_) |c| c.namespace else ctx.info_.namespace,
+            .values = opts.context orelse &ctx.propagated_,
+            .workflow_id = opts.id,
+            .workflow_type = workflow_type,
+        };
+        const payloads = try converter.toPayloadsWithContext(ctx.arena, &conv_ctx, args);
+        return .{ .workflow = .{ .workflow_type = workflow_type, .options = opts, .args = payloads.items } };
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Builds an activity-backed dynamic result for `A` (a `temporal.activity.Def`) with
+    /// `options` and `args`, encoding `args` with the target activity's converter context.
+    pub fn startActivity(ctx: *Context, comptime A: type, options: client_mod.StartActivityOptions, args: A.Args) error{OutOfMemory}!DynamicResult {
+        if (comptime !isActivityDef(A))
+            @compileError("nexus.DynamicResult.startActivity takes a temporal.activity.Def, not " ++ @typeName(A));
+        return startActivityByName(ctx, A.activity_name, options, args);
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Builds an activity-backed dynamic result for `activity_type` with `options` and tuple
+    /// `args`, encoding `args` with the target activity's converter context.
+    pub fn startActivityByName(ctx: *Context, activity_type: []const u8, options: client_mod.StartActivityOptions, args: anytype) error{OutOfMemory}!DynamicResult {
+        checkTupleArgs("nexus.DynamicResult.startActivityByName", @TypeOf(args));
+        var opts = options;
+        if (opts.id.len == 0) opts.id = try requestId(ctx);
+        const conv_ctx: converter.Context = .{
+            .namespace = if (ctx.client_) |c| c.namespace else ctx.info_.namespace,
+            .values = opts.context orelse &ctx.propagated_,
+            .activity_id = opts.id,
+            .activity_type = activity_type,
+        };
+        const payloads = try converter.toPayloadsWithContext(ctx.arena, &conv_ctx, args);
+        return .{ .activity = .{ .activity_type = activity_type, .options = opts, .args = payloads.items } };
+    }
+};
 
 /// Whether a synchronous handler's value of type `From` may stand for an output of type `To`.
 /// Zig has no comptime test of coercion, so this lists the coercions accepted: equal types,
@@ -307,6 +407,71 @@ fn isOperationHandler(comptime T: type) bool {
     return @hasDecl(T, "Operation") and @hasDecl(T, "function") and @TypeOf(T.Operation) == type and T == OperationHandler(T.Operation, T.function);
 }
 
+/// Experimental: may change or be removed without notice.
+/// Binds a fallback handler for any operation name not statically defined on a service, for
+/// `ServiceHandler`. `func` is
+///
+///     fn (ctx: *nexus.Context, input: converter.EncodedValue) !nexus.DynamicResult
+///
+/// or with a receiver pointer first, `fn (self: *T, ctx: *nexus.Context, input: converter.EncodedValue) !nexus.DynamicResult`
+/// (mutable or const single-item pointer to a struct); the return type may be an error union
+/// or plain `DynamicResult`. `ServiceHandler` accepts at most one `DynamicOperationHandler`
+/// alongside all static `OperationHandler`s.
+pub fn DynamicOperationHandler(comptime func: anytype) type {
+    return struct {
+        pub const function = func;
+    };
+}
+
+fn isDynamicOperationHandler(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    return !@hasDecl(T, "Operation") and @hasDecl(T, "function") and T == DynamicOperationHandler(T.function);
+}
+
+const DynamicShape = struct {
+    bound: bool,
+    Receiver: type,
+    Return: type,
+};
+
+fn dynamicHandlerShape(comptime service: []const u8, comptime func: anytype) union(enum) { ok: DynamicShape, bad: []const u8 } {
+    const what = "nexus service \"" ++ service ++ "\" dynamic operation";
+    const expected = "fn (ctx: *nexus.Context, input: converter.EncodedValue) !nexus.DynamicResult, optionally with a receiver pointer first";
+    const F = @TypeOf(func);
+    const f = switch (@typeInfo(F)) {
+        .@"fn" => |f| f,
+        else => return .{ .bad = what ++ ": the handler must be a function " ++ expected ++ ", not a " ++ @typeName(F) },
+    };
+    if (f.is_generic or f.return_type == null)
+        return .{ .bad = what ++ ": the handler must have concrete parameter and return types: " ++ expected };
+    const params = f.param_types;
+    for (params) |p| if (p == null)
+        return .{ .bad = what ++ ": the handler must have concrete parameter and return types: " ++ expected };
+    const bound = params.len >= 2 and params[0] != *Context and params[1] == *Context;
+    if (!bound and (params.len == 0 or params[0] != *Context))
+        return .{ .bad = what ++ ": the handler must take *nexus.Context first, or a receiver pointer and then *nexus.Context: " ++ expected };
+    var Receiver: type = void;
+    if (bound) switch (@typeInfo(params[0].?)) {
+        .pointer => |p| if (p.size == .one and @typeInfo(p.child) == .@"struct") {
+            Receiver = p.child;
+        } else return .{ .bad = what ++ ": the handler's receiver must be a pointer to a struct, not " ++ @typeName(params[0].?) },
+        else => return .{ .bad = what ++ ": the handler's receiver must be a pointer to a struct, not " ++ @typeName(params[0].?) },
+    };
+    const rest = params[if (bound) 2 else 1..];
+    if (rest.len != 1)
+        return .{ .bad = what ++ ": the handler takes one input parameter of type converter.EncodedValue; " ++ expected };
+    if (rest[0].? != converter.EncodedValue)
+        return .{ .bad = what ++ ": the handler's input type " ++ @typeName(rest[0].?) ++ " is not converter.EncodedValue; " ++ expected };
+    const Return = f.return_type.?;
+    const Value = switch (@typeInfo(Return)) {
+        .error_union => |eu| eu.payload,
+        else => Return,
+    };
+    if (Value != DynamicResult)
+        return .{ .bad = what ++ ": the handler returns " ++ @typeName(Value) ++ ", not nexus.DynamicResult; " ++ expected };
+    return .{ .ok = .{ .bound = bound, .Receiver = Receiver, .Return = Return } };
+}
+
 /// What a handler function looks like, worked out from its type.
 const Shape = struct {
     bound: bool,
@@ -367,21 +532,23 @@ fn handlerShape(comptime service: []const u8, comptime Op: type, comptime func: 
         .sync => if (!coercesTo(Value, Op.Output)) {
             return .{ .bad = what ++ ": the handler returns " ++ @typeName(Value) ++ ", which does not coerce to the operation's output type " ++ @typeName(Op.Output) ++ "; return that type or one that coerces to it, a nexus.WorkflowStart of a workflow with that result, or a nexus.ActivityStart of an activity with that result" };
         },
+        .dynamic => unreachable,
     }
     return .{ .ok = .{ .bound = bound, .takes_input = rest.len == 1, .Receiver = Receiver, .Return = Return, .Value = Value, .kind = kind } };
 }
 
 /// Binds every operation of `Service` (a `ServiceDef`) to a handler: `handlers` is a tuple
-/// of `OperationHandler` types, one per operation, in any order. The result is a type that
+/// of `OperationHandler` types, one per operation, in any order, plus at most one
+/// `DynamicOperationHandler` for operation names not in `Service`. The result is a type that
 /// workers register with `Worker.registerNexusService`, or with
 /// `Worker.registerNexusServiceWith` when handlers take a receiver.
 ///
 /// Compile errors, each naming the service and the operation: an operation with no handler,
-/// two handlers for one operation, a handler for an operation the service doesn't have (or
-/// with other input or output types than the service's operation of that name), a handler
-/// whose function doesn't fit its operation (see `OperationHandler`; a synchronous handler's
-/// return type must coerce to the operation's output type), and handlers taking receivers of
-/// different types.
+/// two handlers for one operation, more than one `DynamicOperationHandler`, a handler for an
+/// operation the service doesn't have (or with other input or output types than the service's
+/// operation of that name), a handler whose function doesn't fit its operation (see
+/// `OperationHandler` and `DynamicOperationHandler`; a synchronous handler's return type must
+/// coerce to the operation's output type), and handlers taking receivers of different types.
 pub fn ServiceHandler(comptime Service: type, comptime handlers: anytype) type {
     if (comptime serviceHandlerError(Service, handlers)) |message| @compileError(message);
     const service = Service.service_name;
@@ -394,6 +561,13 @@ pub fn ServiceHandler(comptime Service: type, comptime handlers: anytype) type {
         }
         break :ops list;
     };
+    const dyn_op: ?*const Operation = comptime blk: {
+        for (0..handlers.len) |i| if (isDynamicOperationHandler(handlers[i])) {
+            const Impl = DynamicImplementation(service, handlers[i].function);
+            break :blk &Operation{ .name = "", .kind = .dynamic, .start = &Impl.start, .cancel = &Impl.cancel };
+        };
+        break :blk null;
+    };
     const R = comptime receiverOf(Service, handlers);
     return struct {
         pub const ServiceDefinition = Service;
@@ -402,34 +576,88 @@ pub fn ServiceHandler(comptime Service: type, comptime handlers: anytype) type {
         pub const Receiver = R;
         /// The service's operations, in the order of `Service`.
         pub const operations: []const Operation = &ops;
+        /// Experimental: may change or be removed without notice.
+        /// Fallback dynamic operation handler for operation names not in `operations`, or null.
+        pub const dynamic_operation: ?*const Operation = dyn_op;
 
         /// The registration when no handler takes a receiver. Otherwise use `with`.
         pub const registered: Registered = if (R != void)
             @compileError("nexus service \"" ++ service ++ "\" has handlers taking *" ++ @typeName(R) ++ "; register it with registerNexusServiceWith and an instance")
         else
-            .{ .name = service, .operations = operations };
+            .{ .name = service, .operations = operations, .dynamic_operation = dynamic_operation };
 
         /// The registration binding the handlers that take a receiver to `receiver`, which
         /// must outlive the worker and be safe to use from several handlers at once.
         pub fn with(receiver: *Receiver) Registered {
-            return .{ .name = service, .operations = operations, .receiver = receiver };
+            return .{ .name = service, .operations = operations, .dynamic_operation = dynamic_operation, .receiver = receiver };
         }
     };
 }
 
+/// Experimental: may change or be removed without notice.
+/// Defines a Nexus service whose operations are all handled dynamically by `func` (see
+/// `DynamicOperationHandler` for the accepted function shapes). Register the result with
+/// `Worker.registerNexusService`, or with `Worker.registerNexusServiceWith` when `func` takes
+/// a receiver.
+pub fn DynamicServiceHandler(comptime name: []const u8, comptime func: anytype) type {
+    if (comptime dynamicServiceHandlerError(name, func)) |message| @compileError(message);
+    const shape = comptime dynamicHandlerShape(name, func).ok;
+    const Impl = DynamicImplementation(name, func);
+    const op: Operation = .{ .name = "", .kind = .dynamic, .start = &Impl.start, .cancel = &Impl.cancel };
+    return struct {
+        /// Experimental: may change or be removed without notice.
+        /// The service's name on the wire.
+        pub const service_name = name;
+        /// Experimental: may change or be removed without notice.
+        /// The type that the dynamic handler's receiver is bound to; `void` when it takes none.
+        pub const Receiver = shape.Receiver;
+        /// Experimental: may change or be removed without notice.
+        /// No static operations; every operation falls back to `dynamic_operation`.
+        pub const operations: []const Operation = &.{};
+        /// Experimental: may change or be removed without notice.
+        /// The service's dynamic operation handler.
+        pub const dynamic_operation: *const Operation = &op;
+
+        /// Experimental: may change or be removed without notice.
+        /// The registration when the handler takes no receiver. Otherwise use `with`.
+        pub const registered: Registered = if (Receiver != void)
+            @compileError("nexus service \"" ++ name ++ "\" has handlers taking *" ++ @typeName(Receiver) ++ "; register it with registerNexusServiceWith and an instance")
+        else
+            .{ .name = name, .operations = operations, .dynamic_operation = dynamic_operation };
+
+        /// Experimental: may change or be removed without notice.
+        /// The registration binding the dynamic handler's receiver to `receiver`, which must
+        /// outlive the worker and be safe to use from several handlers at once.
+        pub fn with(receiver: *Receiver) Registered {
+            return .{ .name = name, .operations = operations, .dynamic_operation = dynamic_operation, .receiver = receiver };
+        }
+    };
+}
+
+fn dynamicServiceHandlerError(comptime name: []const u8, comptime func: anytype) ?[]const u8 {
+    if (name.len == 0) return "nexus.DynamicServiceHandler: the service name is empty; name the service";
+    return switch (dynamicHandlerShape(name, func)) {
+        .ok => null,
+        .bad => |message| message,
+    };
+}
+
 fn handlerFor(comptime handlers: anytype, comptime op_name: []const u8) type {
-    for (0..handlers.len) |i| if (std.mem.eql(u8, handlers[i].Operation.operation_name, op_name)) return handlers[i];
+    for (0..handlers.len) |i| if (isOperationHandler(handlers[i]) and std.mem.eql(u8, handlers[i].Operation.operation_name, op_name)) return handlers[i];
     unreachable;
 }
 
 fn receiverOf(comptime Service: type, comptime handlers: anytype) type {
     var R: type = void;
-    for (0..handlers.len) |i| switch (handlerShape(Service.service_name, handlers[i].Operation, handlers[i].function)) {
-        .ok => |s| if (s.bound) {
-            R = s.Receiver;
-        },
-        .bad => unreachable,
-    };
+    for (0..handlers.len) |i| {
+        if (isDynamicOperationHandler(handlers[i])) {
+            const s = dynamicHandlerShape(Service.service_name, handlers[i].function).ok;
+            if (s.bound) R = s.Receiver;
+        } else {
+            const s = handlerShape(Service.service_name, handlers[i].Operation, handlers[i].function).ok;
+            if (s.bound) R = s.Receiver;
+        }
+    }
     return R;
 }
 
@@ -444,9 +672,24 @@ fn serviceHandlerError(comptime Service: type, comptime handlers: anytype) ?[]co
     };
     if (!tuple) return what ++ ": ServiceHandler takes a tuple of nexus.OperationHandler types, not " ++ @typeName(H);
     var receiver: ?struct { type, []const u8 } = null;
+    var dynamic_seen = false;
     for (@typeInfo(H).@"struct".field_types, 0..) |F, i| {
-        if (F != type or !isOperationHandler(handlers[i]))
-            return std.fmt.comptimePrint("{s}: element {d} of the handlers tuple is not a nexus.OperationHandler(Op, function) type", .{ what, i });
+        if (F != type or (!isOperationHandler(handlers[i]) and !isDynamicOperationHandler(handlers[i])))
+            return std.fmt.comptimePrint("{s}: element {d} of the handlers tuple is not a nexus.OperationHandler(Op, function) or nexus.DynamicOperationHandler(function) type", .{ what, i });
+        if (isDynamicOperationHandler(handlers[i])) {
+            if (dynamic_seen)
+                return what ++ " has more than one dynamic operation handler; bind at most one nexus.DynamicOperationHandler per service";
+            dynamic_seen = true;
+            switch (dynamicHandlerShape(service, handlers[i].function)) {
+                .bad => |message| return message,
+                .ok => |s| if (s.bound) {
+                    if (receiver) |r| if (r[0] != s.Receiver)
+                        return what ++ ": " ++ r[1] ++ "'s handler takes *" ++ @typeName(r[0]) ++ " and the dynamic operation's takes *" ++ @typeName(s.Receiver) ++ "; one service handler binds one receiver";
+                    receiver = .{ s.Receiver, "the dynamic operation" };
+                },
+            }
+            continue;
+        }
         const Op = handlers[i].Operation;
         if (!isOperationDef(Op))
             return std.fmt.comptimePrint("{s}: handler {d} names {s}, not a nexus.OperationDef", .{ what, i, @typeName(Op) });
@@ -459,20 +702,20 @@ fn serviceHandlerError(comptime Service: type, comptime handlers: anytype) ?[]co
         };
         if (D.Input != Op.Input or D.Output != Op.Output)
             return op_what ++ " takes " ++ @typeName(D.Input) ++ " and returns " ++ @typeName(D.Output) ++ ", but the handler is bound to an OperationDef of that name taking " ++ @typeName(Op.Input) ++ " and returning " ++ @typeName(Op.Output);
-        for (0..i) |j| if (std.mem.eql(u8, handlers[j].Operation.operation_name, op))
+        for (0..i) |j| if (isOperationHandler(handlers[j]) and std.mem.eql(u8, handlers[j].Operation.operation_name, op))
             return op_what ++ " has two handlers; bind each operation once";
         switch (handlerShape(service, Op, handlers[i].function)) {
             .bad => |message| return message,
             .ok => |s| if (s.bound) {
                 if (receiver) |r| if (r[0] != s.Receiver)
-                    return what ++ ": operation \"" ++ r[1] ++ "\"'s handler takes *" ++ @typeName(r[0]) ++ " and operation \"" ++ op ++ "\"'s takes *" ++ @typeName(s.Receiver) ++ "; one service handler binds one receiver";
-                receiver = .{ s.Receiver, op };
+                    return what ++ ": " ++ r[1] ++ "'s handler takes *" ++ @typeName(r[0]) ++ " and operation \"" ++ op ++ "\"'s takes *" ++ @typeName(s.Receiver) ++ "; one service handler binds one receiver";
+                receiver = .{ s.Receiver, "operation \"" ++ op ++ "\"" };
             },
         }
     }
     for (Service.operation_defs) |D| {
         const bound = for (0..handlers.len) |i| {
-            if (std.mem.eql(u8, handlers[i].Operation.operation_name, D.operation_name)) break true;
+            if (isOperationHandler(handlers[i]) and std.mem.eql(u8, handlers[i].Operation.operation_name, D.operation_name)) break true;
         } else false;
         if (!bound)
             return what ++ " operation \"" ++ D.operation_name ++ "\" has no handler; add nexus.OperationHandler(" ++ @typeName(D) ++ ", function) to the handlers";
@@ -711,6 +954,10 @@ pub const Context = struct {
     /// The failure behind the last outcome error (such as `error.UpdateFailed`) of a client
     /// wait given `allocator()`; `allocator()` is this slot's allocator over `arena`.
     outcome_: outcome.Slot = .{},
+    /// Cached UUID generated by `requestId` when `info_.request_id` is empty so
+    /// `DynamicResult.startWorkflow*`/`startActivity*`, `signalWorkflow*`, and dispatch
+    /// internals all observe the same request ID within one request.
+    generated_request_id_: ?[]const u8 = null,
 
     const not_canceled = std.math.maxInt(u8);
 
@@ -924,13 +1171,13 @@ pub const Context = struct {
     }
 
     /// The result for `err`, returned by the handler of `operation` in `service`.
-    fn errorResult(ctx: *Context, comptime service: []const u8, comptime operation: []const u8, err: anyerror) HandlerOutcome {
+    fn errorResult(ctx: *Context, service: []const u8, operation: []const u8, err: anyerror) HandlerOutcome {
         ctx.returned_error_ = err;
         if (ctx.pending) |p| switch (p) {
             .operation => |o| if (err == error.OperationFailed or err == error.OperationCanceled) return .{ .operation_error = o },
             .handler => |h| if (err == error.HandlerError) return .{ .handler_error = h },
         };
-        const what = "nexus operation \"" ++ operation ++ "\" of service \"" ++ service ++ "\" failed";
+        const what = ctx.arena.print("nexus operation \"{s}\" of service \"{s}\" failed", .{ operation, service }) catch "nexus operation failed";
         var e = plainError(ctx.arena, what, err);
         if (isOutcomeError(err)) if (ctx.outcome_.failureFor(err)) |f| {
             e.cause.?.cause = f;
@@ -1053,22 +1300,27 @@ pub const Operation = struct {
 
     /// `sync` finishes in its start; `workflow_run` starts a workflow and finishes when the
     /// workflow closes; `activity_run` starts a standalone activity and finishes when the
-    /// activity closes.
-    pub const Kind = enum { sync, workflow_run, activity_run };
+    /// activity closes; `dynamic` (experimental) decides per request at run time.
+    pub const Kind = enum { sync, workflow_run, activity_run, dynamic };
 };
 
 /// A service as a worker registers it; `operations` is static. Take it from
-/// `ServiceHandler(...).registered` or `.with(receiver)` rather than building one by hand:
-/// those set `receiver` whenever a handler takes one, and an operation whose handler takes a
-/// receiver must not be called with a null `receiver`.
+/// `ServiceHandler(...).registered`, `DynamicServiceHandler(...).registered`, or `.with(receiver)`
+/// rather than building one by hand: those set `receiver` whenever a handler takes one, and an
+/// operation whose handler takes a receiver must not be called with a null `receiver`.
 pub const Registered = struct {
     name: []const u8,
     operations: []const Operation,
+    /// Experimental: may change or be removed without notice.
+    /// Fallback operation handler invoked for any operation name not in `operations`.
+    dynamic_operation: ?*const Operation = null,
     receiver: ?*anyopaque = null,
 
-    /// The operation called `name`, bound to the receiver, or null.
+    /// The operation called `name`, bound to the receiver, or null. Static `operations` take
+    /// precedence over `dynamic_operation`.
     pub fn find(r: *const Registered, name: []const u8) ?BoundOperation {
         for (r.operations) |*op| if (std.mem.eql(u8, op.name, name)) return .{ .operation = op, .receiver = r.receiver };
+        if (r.dynamic_operation) |op| return .{ .operation = op, .receiver = r.receiver };
         return null;
     }
 };
@@ -1092,6 +1344,10 @@ pub const BoundOperation = struct {
 /// Why `Worker.nexusOperation` found nothing. Both are reported to the caller as a
 /// `not_found` handler error.
 pub const LookupError = error{ ServiceNotFound, OperationNotFound };
+
+fn operationWhat(a: Allocator, service: []const u8, operation: []const u8) []const u8 {
+    return a.print("nexus operation \"{s}\" of service \"{s}\"", .{ operation, service }) catch "nexus operation";
+}
 
 fn Implementation(comptime service: []const u8, comptime Op: type, comptime func: anytype) type {
     const shape = handlerShape(service, Op, func).ok;
@@ -1119,8 +1375,8 @@ fn Implementation(comptime service: []const u8, comptime Op: type, comptime func
                 }
             else
                 call(receiver, ctx, in);
-            if (comptime kind == .workflow_run) return startWorkflow(shape.Value.Workflow, what, ctx, value);
-            if (comptime kind == .activity_run) return startActivity(shape.Value.Activity, what, ctx, value);
+            if (comptime kind == .workflow_run) return startWorkflowInternal(what, ctx, shape.Value.Workflow.workflow_name, value.options, value.args);
+            if (comptime kind == .activity_run) return startActivityInternal(what, ctx, shape.Value.Activity.activity_name, value.options, value.args);
             return encodeOutput(ctx, value);
         }
 
@@ -1131,51 +1387,110 @@ fn Implementation(comptime service: []const u8, comptime Op: type, comptime func
         }
 
         fn encodeOutput(ctx: *Context, value: Op.Output) StartResult {
-            const a = ctx.arena;
-            const payload = converter.toPayloadWithContext(a, &ctx.converterContext(), value) catch return outOfMemory(what);
-            if (ctx.codecs.len == 0 and ctx.external_storage == null) return .{ .succeeded = .{ .result = payload, .links = ctx.response_links_.items } };
-            const storage = if (ctx.external_storage) |*s| s else null;
-            const encoded = converter.encodeStoredPayloads(ctx.codecs, storage, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| return .{ .handler_error = .{
-                .type = .internal,
-                .message = if (err == error.StorageFailed)
-                    what ++ ": storing its output in external storage failed: StorageFailed"
-                else
-                    a.print("{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": encoding its output with the client's codecs failed",
-            } };
-            return .{ .succeeded = .{ .result = encoded[0], .links = ctx.response_links_.items } };
+            const payload = converter.toPayloadWithContext(ctx.arena, &ctx.converterContext(), value) catch return outOfMemory(ctx.arena, what);
+            return encodeStoredOutput(what, ctx, payload);
         }
     };
 }
 
+fn DynamicImplementation(comptime service: []const u8, comptime func: anytype) type {
+    const shape = dynamicHandlerShape(service, func).ok;
+    return struct {
+        fn call(receiver: ?*anyopaque, ctx: *Context, input: converter.EncodedValue) shape.Return {
+            if (shape.bound) {
+                const r: @typeInfo(@TypeOf(func)).@"fn".param_types[0].? = @ptrCast(@alignCast(receiver.?));
+                return @call(.auto, func, .{ r, ctx, input });
+            }
+            return @call(.auto, func, .{ ctx, input });
+        }
+
+        fn start(receiver: ?*anyopaque, ctx: *Context, input: ?Payload) StartResult {
+            const what = operationWhat(ctx.arena, service, ctx.info_.operation);
+            var decoded: ?Payload = null;
+            if (input) |p| {
+                var failed: HandlerError = undefined;
+                decoded = decodeStoredInput(what, ctx, p, &failed) catch return .{ .handler_error = failed };
+            }
+            const conv_ctx = ctx.converterContext();
+            const encoded_input: converter.EncodedValue = .{ .payload = decoded, .context = &conv_ctx };
+            const result: DynamicResult = if (@typeInfo(shape.Return) == .error_union)
+                call(receiver, ctx, encoded_input) catch |err| return switch (ctx.errorResult(service, ctx.info_.operation, err)) {
+                    .operation_error => |e| .{ .operation_error = e },
+                    .handler_error => |e| .{ .handler_error = e },
+                }
+            else
+                call(receiver, ctx, encoded_input);
+            return switch (result) {
+                .sync => |payload| encodeStoredOutput(what, ctx, payload),
+                .workflow => |w| startWorkflowInternal(what, ctx, w.workflow_type, w.options, w.args),
+                .activity => |act| startActivityInternal(what, ctx, act.activity_type, act.options, act.args),
+            };
+        }
+
+        fn cancel(_: ?*anyopaque, ctx: *Context, token: []const u8) CancelResult {
+            const what = operationWhat(ctx.arena, service, ctx.info_.operation);
+            return cancelDynamic(what, ctx, token);
+        }
+    };
+}
+
+/// Resolves external storage and decodes wire codecs on `payload` using `ctx.converterContext()`.
+fn decodeStoredInput(what: []const u8, ctx: *Context, payload: Payload, failed: *HandlerError) error{Failed}!Payload {
+    if (ctx.codecs.len == 0 and ctx.external_storage == null) return payload;
+    const a = ctx.arena;
+    const storage = if (ctx.external_storage) |*s| s else null;
+    const decoded = converter.decodeStoredPayloads(ctx.codecs, storage, .resolve, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
+        failed.* = .{
+            .type = .internal,
+            .message = if (err == error.StorageFailed)
+                a.print("{s}: retrieving its input from external storage failed: StorageFailed", .{what}) catch "retrieving Nexus operation input from external storage failed: StorageFailed"
+            else
+                a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch "decoding Nexus operation input with the client's codecs failed",
+        };
+        return error.Failed;
+    };
+    return decoded[0];
+}
+
+/// Encodes a synchronous `payload` through `ctx.codecs` and `ctx.external_storage` using
+/// `ctx.converterContext()`.
+fn encodeStoredOutput(what: []const u8, ctx: *Context, payload: Payload) StartResult {
+    if (ctx.codecs.len == 0 and ctx.external_storage == null) return .{ .succeeded = .{ .result = payload, .links = ctx.response_links_.items } };
+    const a = ctx.arena;
+    const storage = if (ctx.external_storage) |*s| s else null;
+    const encoded = converter.encodeStoredPayloads(ctx.codecs, storage, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| return .{ .handler_error = .{
+        .type = .internal,
+        .message = if (err == error.StorageFailed)
+            a.print("{s}: storing its output in external storage failed: StorageFailed", .{what}) catch "storing Nexus operation output in external storage failed: StorageFailed"
+        else
+            a.print("{s}: encoding its output with the client's codecs failed: {t}", .{ what, err }) catch "encoding Nexus operation output with the client's codecs failed",
+    } };
+    return .{ .succeeded = .{ .result = encoded[0], .links = ctx.response_links_.items } };
+}
+
 /// Decodes `input` as `T`: through the context's codecs, then the payload converter. On
 /// failure, `failed` says why.
-fn decodeInput(comptime T: type, comptime what: []const u8, ctx: *Context, input: ?Payload, failed: *HandlerError) error{Failed}!T {
+fn decodeInput(comptime T: type, what: []const u8, ctx: *Context, input: ?Payload, failed: *HandlerError) error{Failed}!T {
     if (T == void) return {};
     const a = ctx.arena;
     var payload = input orelse {
         if (@typeInfo(T) == .optional) return null;
-        failed.* = .{ .type = .bad_request, .message = what ++ " takes an input of type " ++ @typeName(T) ++ ", but the request carries none", .retry = .non_retryable };
+        failed.* = .{
+            .type = .bad_request,
+            .message = a.print("{s} takes an input of type {s}, but the request carries none", .{ what, @typeName(T) }) catch "nexus operation takes an input, but the request carries none",
+            .retry = .non_retryable,
+        };
         return error.Failed;
     };
-    if (ctx.codecs.len > 0 or ctx.external_storage != null) {
-        const storage = if (ctx.external_storage) |*s| s else null;
-        const decoded = converter.decodeStoredPayloads(ctx.codecs, storage, .resolve, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
-            failed.* = .{ .type = .internal, .message = if (err == error.StorageFailed)
-                what ++ ": retrieving its input from external storage failed: StorageFailed"
-            else
-                a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch what ++ ": decoding its input with the client's codecs failed" };
-            return error.Failed;
-        };
-        payload = decoded[0];
-    }
+    payload = try decodeStoredInput(what, ctx, payload, failed);
     return converter.fromPayloadWithContext(T, a, &ctx.converterContext(), payload) catch |err| {
         if (err == error.OutOfMemory) {
-            failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its input" };
+            failed.* = .{ .type = .internal, .message = a.print("{s}: out of memory decoding its input", .{what}) catch "out of memory decoding Nexus operation input" };
             return error.Failed;
         }
         failed.* = .{
             .type = .bad_request,
-            .message = a.print("{s}: its input doesn't decode as {s}: {t} (encoding \"{s}\")", .{ what, @typeName(T), err, converter.encodingOf(payload) orelse "none" }) catch what ++ ": its input doesn't decode as " ++ @typeName(T),
+            .message = a.print("{s}: its input doesn't decode as {s}: {t} (encoding \"{s}\")", .{ what, @typeName(T), err, converter.encodingOf(payload) orelse "none" }) catch "nexus operation input doesn't decode",
             .retry = .non_retryable,
         };
         return error.Failed;
@@ -1188,34 +1503,39 @@ const token_header = "nexus-operation-token";
 /// The operation token's header name before server 1.27, which workflow-run callbacks carry too.
 const legacy_operation_id_header = "nexus-operation-id";
 
-/// Starts the workflow `start` describes for a workflow-run operation, and returns its
-/// operation token and a link to its start event.
-fn startWorkflow(comptime W: type, comptime what: []const u8, ctx: *Context, start: WorkflowStart(W)) StartResult {
+/// Starts `workflow_type` with `start_options` and `args` (either a comptime tuple or
+/// pre-encoded `[]const Payload`), returning its operation token and links.
+fn startWorkflowInternal(what: []const u8, ctx: *Context, workflow_type: []const u8, start_options: client_mod.StartWorkflowOptions, args: anytype) StartResult {
     const a = ctx.arena;
+    if (workflow_type.len == 0) return .{ .handler_error = .{
+        .type = .bad_request,
+        .message = a.print("{s} starts a workflow with an empty workflow_type; name the workflow", .{what}) catch "nexus operation starts a workflow with an empty workflow_type",
+        .retry = .non_retryable,
+    } };
     const c = ctx.client_ orelse return .{ .handler_error = .{
         .type = .internal,
-        .message = what ++ " starts workflow \"" ++ W.workflow_name ++ "\", but its context has no client to start it with",
+        .message = a.print("{s} starts workflow \"{s}\", but its context has no client to start it with", .{ what, workflow_type }) catch "nexus operation has no client to start its workflow with",
         .retry = .non_retryable,
     } };
     const i = &ctx.info_;
-    var options = start.options;
+    var options = start_options;
     if (options.context == null) options.context = &ctx.propagated_;
-    const request_id = requestId(ctx) catch return outOfMemory(what);
+    const request_id = requestId(ctx) catch return outOfMemory(a, what);
     if (options.id.len == 0) options.id = request_id;
     if (options.task_queue.len == 0) options.task_queue = i.task_queue;
-    const token = encodeWorkflowToken(a, c.namespace, options.id) catch return outOfMemory(what);
-    const headers = callbackHeaders(ctx, token, true) catch return outOfMemory(what);
+    const token = encodeWorkflowToken(a, c.namespace, options.id) catch return outOfMemory(a, what);
+    const headers = callbackHeaders(ctx, token, true) catch return outOfMemory(a, what);
 
     var rejected: ?client_mod.RpcRejection = null;
-    const started = c.startNexusWorkflow(a, W.workflow_name, options, start.args, .{
+    const started = c.startNexusWorkflow(a, workflow_type, options, args, .{
         .request_id = request_id,
         .callback_url = i.callback_url,
         .callback_headers = headers,
         .links = i.links,
         .nexus_context = ctx.converterContext().nexus,
         .rejection = &rejected,
-    }) catch |err| return .{ .handler_error = rpcError(a, what ++ ": starting workflow \"" ++ W.workflow_name ++ "\" failed", err, rejected) };
-    const links = startedLinks(ctx, started.link) catch return outOfMemory(what);
+    }) catch |err| return .{ .handler_error = rpcError(a, a.print("{s}: starting workflow \"{s}\" failed", .{ what, workflow_type }) catch "starting Nexus operation workflow failed", err, rejected) };
+    const links = startedLinks(ctx, started.link) catch return outOfMemory(a, what);
     return .{ .started = .{ .token = token, .links = links } };
 }
 
@@ -1242,41 +1562,47 @@ fn callbackHeaders(ctx: *Context, token: []const u8, legacy_operation_id: bool) 
     return headers.items;
 }
 
-/// The request's ID, or a fresh UUID for a context built without one.
+/// The request's ID, or a fresh UUID cached on `ctx` for a context built without one.
 fn requestId(ctx: *Context) error{OutOfMemory}![]const u8 {
     if (ctx.info_.request_id.len > 0) return ctx.info_.request_id;
-    return client_mod.uuid(ctx.arena, ctx.io_);
+    if (ctx.generated_request_id_) |id| return id;
+    const id = try client_mod.uuid(ctx.arena, ctx.io_);
+    ctx.generated_request_id_ = id;
+    return id;
 }
 
-fn outOfMemory(comptime what: []const u8) StartResult {
-    return .{ .handler_error = .{ .type = .internal, .message = what ++ ": out of memory" } };
+fn outOfMemory(a: Allocator, what: []const u8) StartResult {
+    return .{ .handler_error = .{
+        .type = .internal,
+        .message = a.print("{s}: out of memory", .{what}) catch "nexus operation: out of memory",
+    } };
 }
 
 /// Requests cancellation of the workflow a workflow-run operation's `token` names.
-fn cancelWorkflow(comptime what: []const u8, ctx: *Context, token: []const u8) CancelResult {
+fn cancelWorkflow(what: []const u8, ctx: *Context, token: []const u8) CancelResult {
     const a = ctx.arena;
     var why: []const u8 = "";
     const t = decodeWorkflowToken(a, token, &why) catch |err| return .{ .handler_error = switch (err) {
-        error.OutOfMemory => .{ .type = .internal, .message = what ++ ": out of memory decoding its operation token" },
+        error.OutOfMemory => .{ .type = .internal, .message = a.print("{s}: out of memory decoding its operation token", .{what}) catch "out of memory decoding Nexus operation token" },
         error.InvalidToken => .{
             .type = .bad_request,
-            .message = a.print("{s}: the operation token to cancel is not a workflow-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not a workflow-run token",
+            .message = a.print("{s}: the operation token to cancel is not a workflow-run token: {s}", .{ what, why }) catch "the operation token to cancel is not a workflow-run token",
             .retry = .non_retryable,
         },
     } };
     const c = ctx.client_ orelse return .{ .handler_error = .{
         .type = .internal,
-        .message = what ++ ": canceling its workflow needs a client, and its context has none",
+        .message = a.print("{s}: canceling its workflow needs a client, and its context has none", .{what}) catch "canceling Nexus operation workflow needs a client",
         .retry = .non_retryable,
     } };
     if (!std.mem.eql(u8, t.namespace, c.namespace)) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = a.print("{s}: the operation token names workflow \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.workflow_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
+        .message = a.print("{s}: the operation token names workflow \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.workflow_id, t.namespace, c.namespace }) catch "the operation token names another namespace",
         .retry = .non_retryable,
     } };
     var rejected: ?client_mod.RpcRejection = null;
     c.cancelNexusWorkflow(a, t.workflow_id, &rejected) catch |err|
-        return .{ .handler_error = rpcError(a, a.print("{s}: canceling workflow \"{s}\" failed", .{ what, t.workflow_id }) catch what ++ ": canceling its workflow failed", err, rejected) };
+        return .{ .handler_error = rpcError(a, a.print("{s}: canceling workflow \"{s}\" failed", .{ what, t.workflow_id }) catch "canceling Nexus operation workflow failed", err, rejected) };
     return .requested;
 }
 
@@ -1306,9 +1632,7 @@ fn decodeWorkflowToken(a: Allocator, token: []const u8, why: *[]const u8) error{
     return .{ .namespace = fields.ns, .workflow_id = wid };
 }
 
-/// The JSON fields of an operation token, checked to be of type `token_type` (named
-/// `type_name` in `why`) and version 0. `Fields` has `t`, `ns` and an optional `v`.
-fn parseToken(comptime Fields: type, a: Allocator, token: []const u8, comptime token_type: i64, comptime type_name: []const u8, why: *[]const u8) error{ OutOfMemory, InvalidToken }!Fields {
+fn parseTokenJson(comptime Fields: type, a: Allocator, token: []const u8, why: *[]const u8) error{ OutOfMemory, InvalidToken }!Fields {
     if (token.len == 0) {
         why.* = "the token is empty";
         return error.InvalidToken;
@@ -1323,20 +1647,62 @@ fn parseToken(comptime Fields: type, a: Allocator, token: []const u8, comptime t
         why.* = "it is not base64url";
         return error.InvalidToken;
     };
-    const fields = std.json.parseFromSliceLeaky(Fields, a, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| {
+    return std.json.parseFromSliceLeaky(Fields, a, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         why.* = "it is not a JSON object with an integer \"t\" and a string \"ns\"";
         return error.InvalidToken;
     };
+}
+
+fn checkTokenVersion(a: Allocator, version: ?i64, why: *[]const u8) error{InvalidToken}!void {
+    if (version) |v| if (v != 0) {
+        why.* = a.print("its version is {d}; this worker reads version 0", .{v}) catch "its version is not 0";
+        return error.InvalidToken;
+    };
+}
+
+/// The JSON fields of an operation token, checked to be of type `token_type` (named
+/// `type_name` in `why`) and version 0. `Fields` has `t`, `ns` and an optional `v`.
+fn parseToken(comptime Fields: type, a: Allocator, token: []const u8, comptime token_type: i64, comptime type_name: []const u8, why: *[]const u8) error{ OutOfMemory, InvalidToken }!Fields {
+    const fields = try parseTokenJson(Fields, a, token, why);
     if (fields.t != token_type) {
         why.* = a.print("its type is {d}, not {d} (" ++ type_name ++ ")", .{ fields.t, token_type }) catch "its type is not " ++ type_name;
         return error.InvalidToken;
     }
-    if (fields.v) |v| if (v != 0) {
-        why.* = a.print("its version is {d}; this worker reads version 0", .{v}) catch "its version is not 0";
-        return error.InvalidToken;
-    };
+    try checkTokenVersion(a, fields.v, why);
     return fields;
+}
+
+/// Dispatches cancellation of a dynamic operation by inspecting the token's type (`t`).
+fn cancelDynamic(what: []const u8, ctx: *Context, token: []const u8) CancelResult {
+    const a = ctx.arena;
+    const HeaderFields = struct { t: i64, ns: []const u8, v: ?i64 = null };
+    var why: []const u8 = "";
+    const fields = parseTokenJson(HeaderFields, a, token, &why) catch |err| return .{ .handler_error = switch (err) {
+        error.OutOfMemory => .{
+            .type = .internal,
+            .message = a.print("{s}: out of memory decoding its operation token", .{what}) catch "out of memory decoding Nexus operation token",
+        },
+        error.InvalidToken => .{
+            .type = .bad_request,
+            .message = a.print("{s}: the operation token to cancel is invalid: {s}", .{ what, why }) catch "the operation token to cancel is invalid",
+            .retry = .non_retryable,
+        },
+    } };
+    checkTokenVersion(a, fields.v, &why) catch return .{ .handler_error = .{
+        .type = .bad_request,
+        .message = a.print("{s}: the operation token to cancel is invalid: {s}", .{ what, why }) catch "the operation token to cancel is invalid",
+        .retry = .non_retryable,
+    } };
+    return switch (fields.t) {
+        workflow_token_type => cancelWorkflow(what, ctx, token),
+        activity_token_type => cancelActivity(what, ctx, token),
+        else => .{ .handler_error = .{
+            .type = .bad_request,
+            .message = a.print("{s}: the operation token to cancel has unknown type {d}; expected {d} (workflow run) or {d} (activity run)", .{ what, fields.t, workflow_token_type, activity_token_type }) catch "the operation token to cancel has an unknown type",
+            .retry = .non_retryable,
+        } },
+    };
 }
 
 fn encodeToken(a: Allocator, fields: anytype) error{OutOfMemory}![]const u8 {
@@ -1348,69 +1714,74 @@ fn encodeToken(a: Allocator, fields: anytype) error{OutOfMemory}![]const u8 {
 
 // ---------------------------------------------------------------- activity-run operations
 
-/// Starts the standalone activity `start` describes for an activity-run operation, and
-/// returns its operation token and a link to it.
-fn startActivity(comptime A: type, comptime what: []const u8, ctx: *Context, start: ActivityStart(A)) StartResult {
+/// Starts standalone activity `activity_type` with `start_options` and `args` (either a
+/// comptime tuple or pre-encoded `[]const Payload`), returning its operation token and links.
+fn startActivityInternal(what: []const u8, ctx: *Context, activity_type: []const u8, start_options: client_mod.StartActivityOptions, args: anytype) StartResult {
     const a = ctx.arena;
-    var options = start.options;
+    if (activity_type.len == 0) return .{ .handler_error = .{
+        .type = .bad_request,
+        .message = a.print("{s} starts an activity with an empty activity_type; name the activity", .{what}) catch "nexus operation starts an activity with an empty activity_type",
+        .retry = .non_retryable,
+    } };
+    var options = start_options;
     if (options.start_to_close_timeout == null and options.schedule_to_close_timeout == null) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = what ++ " starts activity \"" ++ A.activity_name ++ "\" without a timeout; set options.start_to_close_timeout or options.schedule_to_close_timeout of its nexus.ActivityStart",
+        .message = a.print("{s} starts activity \"{s}\" without a timeout; set options.start_to_close_timeout or options.schedule_to_close_timeout of its nexus.ActivityStart", .{ what, activity_type }) catch "nexus operation starts an activity without a timeout",
         .retry = .non_retryable,
     } };
     const c = ctx.client_ orelse return .{ .handler_error = .{
         .type = .internal,
-        .message = what ++ " starts activity \"" ++ A.activity_name ++ "\", but its context has no client to start it with",
+        .message = a.print("{s} starts activity \"{s}\", but its context has no client to start it with", .{ what, activity_type }) catch "nexus operation has no client to start its activity with",
         .retry = .non_retryable,
     } };
     const i = &ctx.info_;
     if (options.context == null) options.context = &ctx.propagated_;
-    const request_id = requestId(ctx) catch return outOfMemory(what);
+    const request_id = requestId(ctx) catch return outOfMemory(a, what);
     if (options.id.len == 0) options.id = request_id;
     if (options.task_queue.len == 0) options.task_queue = i.task_queue;
     // The run ID is not known before the start, so the callback's token names none.
-    const callback_token = encodeActivityToken(a, c.namespace, options.id, "") catch return outOfMemory(what);
-    const headers = callbackHeaders(ctx, callback_token, false) catch return outOfMemory(what);
+    const callback_token = encodeActivityToken(a, c.namespace, options.id, "") catch return outOfMemory(a, what);
+    const headers = callbackHeaders(ctx, callback_token, false) catch return outOfMemory(a, what);
 
     var rejected: ?client_mod.RpcRejection = null;
-    const started = c.startNexusActivity(a, A.activity_name, options, start.args, .{
+    const started = c.startNexusActivity(a, activity_type, options, args, .{
         .request_id = request_id,
         .callback_url = i.callback_url,
         .callback_headers = headers,
         .links = i.links,
         .nexus_context = ctx.converterContext().nexus,
         .rejection = &rejected,
-    }) catch |err| return .{ .handler_error = rpcError(a, what ++ ": starting activity \"" ++ A.activity_name ++ "\" failed", err, rejected) };
-    const token = encodeActivityToken(a, c.namespace, options.id, started.run_id) catch return outOfMemory(what);
-    const links = startedLinks(ctx, started.link) catch return outOfMemory(what);
+    }) catch |err| return .{ .handler_error = rpcError(a, a.print("{s}: starting activity \"{s}\" failed", .{ what, activity_type }) catch "starting Nexus operation activity failed", err, rejected) };
+    const token = encodeActivityToken(a, c.namespace, options.id, started.run_id) catch return outOfMemory(a, what);
+    const links = startedLinks(ctx, started.link) catch return outOfMemory(a, what);
     return .{ .started = .{ .token = token, .links = links } };
 }
 
 /// Requests cancellation of the activity an activity-run operation's `token` names.
-fn cancelActivity(comptime what: []const u8, ctx: *Context, token: []const u8) CancelResult {
+fn cancelActivity(what: []const u8, ctx: *Context, token: []const u8) CancelResult {
     const a = ctx.arena;
     var why: []const u8 = "";
     const t = decodeActivityToken(a, token, &why) catch |err| return .{ .handler_error = switch (err) {
-        error.OutOfMemory => .{ .type = .internal, .message = what ++ ": out of memory decoding its operation token" },
+        error.OutOfMemory => .{ .type = .internal, .message = a.print("{s}: out of memory decoding its operation token", .{what}) catch "out of memory decoding Nexus operation token" },
         error.InvalidToken => .{
             .type = .bad_request,
-            .message = a.print("{s}: the operation token to cancel is not an activity-run token: {s}", .{ what, why }) catch what ++ ": the operation token to cancel is not an activity-run token",
+            .message = a.print("{s}: the operation token to cancel is not an activity-run token: {s}", .{ what, why }) catch "the operation token to cancel is not an activity-run token",
             .retry = .non_retryable,
         },
     } };
     const c = ctx.client_ orelse return .{ .handler_error = .{
         .type = .internal,
-        .message = what ++ ": canceling its activity needs a client, and its context has none",
+        .message = a.print("{s}: canceling its activity needs a client, and its context has none", .{what}) catch "canceling Nexus operation activity needs a client",
         .retry = .non_retryable,
     } };
     if (!std.mem.eql(u8, t.namespace, c.namespace)) return .{ .handler_error = .{
         .type = .bad_request,
-        .message = a.print("{s}: the operation token names activity \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.activity_id, t.namespace, c.namespace }) catch what ++ ": the operation token names another namespace",
+        .message = a.print("{s}: the operation token names activity \"{s}\" in namespace \"{s}\", but this worker's client is in namespace \"{s}\"", .{ what, t.activity_id, t.namespace, c.namespace }) catch "the operation token names another namespace",
         .retry = .non_retryable,
     } };
     var rejected: ?client_mod.RpcRejection = null;
     c.cancelNexusActivity(a, t.activity_id, t.run_id, &rejected) catch |err|
-        return .{ .handler_error = rpcError(a, a.print("{s}: canceling activity \"{s}\" failed", .{ what, t.activity_id }) catch what ++ ": canceling its activity failed", err, rejected) };
+        return .{ .handler_error = rpcError(a, a.print("{s}: canceling activity \"{s}\" failed", .{ what, t.activity_id }) catch "canceling Nexus operation activity failed", err, rejected) };
     return .requested;
 }
 
@@ -2450,6 +2821,137 @@ test "compile errors name the operation, the service, and what to fix" {
     try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.B.ping) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
     try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), u8 }), &.{ "nexus service \"svc\"", "element 1", "not a nexus.OperationHandler" });
     try expectMessage(comptime serviceHandlerError(Svc, OperationHandler(Echo, H.echo)), &.{ "nexus service \"svc\"", "tuple" });
+
+    // Dynamic operation and service handlers.
+    const Dyn = struct {
+        fn ok(ctx: *Context, _: converter.EncodedValue) !DynamicResult {
+            return DynamicResult.syncValue(ctx, {});
+        }
+        fn plain(ctx: *Context, _: converter.EncodedValue) DynamicResult {
+            return .{ .sync = converter.toPayload(ctx.arena, {}) catch unreachable };
+        }
+        fn generic(_: *Context, _: anytype) !DynamicResult {
+            return error.Unused;
+        }
+        fn noInput(_: *Context) !DynamicResult {
+            return error.Unused;
+        }
+        fn extraInput(_: *Context, _: converter.EncodedValue, _: u32) !DynamicResult {
+            return error.Unused;
+        }
+        fn wrongInput(_: *Context, _: []const u8) !DynamicResult {
+            return error.Unused;
+        }
+        fn wrongReturn(_: *Context, _: converter.EncodedValue) ![]const u8 {
+            return "";
+        }
+        fn noContext(_: converter.EncodedValue) !DynamicResult {
+            return error.Unused;
+        }
+        fn badReceiver(_: *u32, _: *Context, _: converter.EncodedValue) !DynamicResult {
+            return error.Unused;
+        }
+        const RecvA = struct {
+            fn handle(_: *@This(), ctx: *Context, _: converter.EncodedValue) !DynamicResult {
+                return DynamicResult.syncValue(ctx, {});
+            }
+            fn handleConst(_: *const @This(), ctx: *Context, _: converter.EncodedValue) !DynamicResult {
+                return DynamicResult.syncValue(ctx, {});
+            }
+        };
+        const RecvB = struct {
+            fn handle(_: *@This(), ctx: *Context, _: converter.EncodedValue) !DynamicResult {
+                return DynamicResult.syncValue(ctx, {});
+            }
+        };
+    };
+
+    try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(Dyn.ok) }) == null);
+    try testing.expect(comptime serviceHandlerError(Svc, .{ DynamicOperationHandler(Dyn.plain), OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping) }) == null);
+    try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(struct {
+        fn f(_: *H.A, ctx: *Context, _: converter.EncodedValue) !DynamicResult {
+            return DynamicResult.syncValue(ctx, {});
+        }
+    }.f) }) == null);
+    try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(Dyn.RecvA.handle) }) == null);
+    try testing.expect(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(Dyn.RecvA.handleConst) }) == null);
+
+    // Reject >1 dynamic handler, missing static handlers even with dynamic, receiver mismatches.
+    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(Dyn.ok), DynamicOperationHandler(Dyn.plain) }), &.{ "nexus service \"svc\"", "has more than one dynamic operation handler", "nexus.DynamicOperationHandler" });
+    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), DynamicOperationHandler(Dyn.ok) }), &.{"nexus service \"svc\" operation \"ping\" has no handler"});
+    try expectMessage(comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.ping), DynamicOperationHandler(Dyn.RecvB.handle) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
+    try expectMessage(comptime serviceHandlerError(Svc, .{ DynamicOperationHandler(Dyn.RecvB.handle), OperationHandler(Echo, H.A.echo), OperationHandler(Ping, H.ping) }), &.{ "nexus service \"svc\"", "one service handler binds one receiver" });
+
+    // DynamicServiceHandler and dynamicHandlerShape validation.
+    try testing.expect(comptime dynamicServiceHandlerError("dyn-svc", Dyn.ok) == null);
+    try testing.expect(comptime dynamicServiceHandlerError("dyn-svc", Dyn.plain) == null);
+    try testing.expect(comptime dynamicServiceHandlerError("dyn-svc", Dyn.RecvA.handle) == null);
+    try testing.expect(comptime dynamicServiceHandlerError("dyn-svc", Dyn.RecvA.handleConst) == null);
+    try expectMessage(comptime dynamicServiceHandlerError("", Dyn.ok), &.{ "nexus.DynamicServiceHandler", "service name is empty" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", @as(u32, 1)), &.{ "nexus service \"dyn-svc\"", "must be a function" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.generic), &.{ "nexus service \"dyn-svc\"", "concrete parameter and return types" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.noInput), &.{ "nexus service \"dyn-svc\"", "converter.EncodedValue" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.extraInput), &.{ "nexus service \"dyn-svc\"", "converter.EncodedValue" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.wrongInput), &.{ "nexus service \"dyn-svc\"", "is not converter.EncodedValue" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.wrongReturn), &.{ "nexus service \"dyn-svc\"", "not nexus.DynamicResult" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.noContext), &.{ "nexus service \"dyn-svc\"", "*nexus.Context first" });
+    try expectMessage(comptime dynamicServiceHandlerError("dyn-svc", Dyn.badReceiver), &.{ "nexus service \"dyn-svc\"", "pointer to a struct" });
+}
+
+test "requestId caches generated UUID when info.request_id is empty, and returns info.request_id when set" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testContext(arena.allocator(), "op");
+    const first = try requestId(&ctx);
+    const second = try requestId(&ctx);
+    try testing.expect(first.len > 0);
+    try testing.expectEqualStrings(first, second);
+    try testing.expectEqual(first.ptr, second.ptr);
+
+    ctx.info_.request_id = "explicit-req-id";
+    try testing.expectEqualStrings("explicit-req-id", try requestId(&ctx));
+}
+
+test "cancelDynamic routes workflow and activity tokens and rejects malformed, unknown-type, and non-zero-version tokens" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testContext(a, "dyn-op");
+    const what = operationWhat(a, "dyn-svc", "dyn-op");
+
+    // Workflow token (t=1) routes to cancelWorkflow (fails on missing client with workflow wording).
+    const wf_tok = try encodeWorkflowToken(a, "default", "wf-1");
+    const wf_res = cancelDynamic(what, &ctx, wf_tok).handler_error;
+    try testing.expectEqual(HandlerErrorType.internal, wf_res.type);
+    try testing.expect(!wf_res.retryable());
+    try testing.expect(std.mem.find(u8, wf_res.message, "canceling its workflow needs a client") != null);
+    try testing.expect(std.mem.find(u8, wf_res.message, "dyn-op") != null);
+
+    // Activity token (t=2) routes to cancelActivity (fails on missing client with activity wording).
+    const act_tok = try encodeActivityToken(a, "default", "act-1", "run-1");
+    const act_res = cancelDynamic(what, &ctx, act_tok).handler_error;
+    try testing.expectEqual(HandlerErrorType.internal, act_res.type);
+    try testing.expect(!act_res.retryable());
+    try testing.expect(std.mem.find(u8, act_res.message, "canceling its activity needs a client") != null);
+    try testing.expect(std.mem.find(u8, act_res.message, "dyn-op") != null);
+
+    // Empty, malformed, unknown-type, and non-zero-version tokens fail as non-retryable bad_request.
+    const Case = struct { token: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .token = "", .expected = "the token is empty" },
+        .{ .token = "not base64!", .expected = "it is not base64url" },
+        .{ .token = try encodeBase64(a, "[1,2]"), .expected = "it is not a JSON object" },
+        .{ .token = try encodeBase64(a, "{\"t\":3,\"ns\":\"default\",\"wid\":\"w\"}"), .expected = "unknown type 3" },
+        .{ .token = try encodeBase64(a, "{\"t\":1,\"ns\":\"default\",\"wid\":\"w\",\"v\":1}"), .expected = "its version is 1" },
+        .{ .token = try encodeBase64(a, "{\"t\":1,\"ns\":\"default\"}"), .expected = "it names no workflow ID" },
+        .{ .token = try encodeBase64(a, "{\"t\":2,\"ns\":\"default\"}"), .expected = "it names no activity ID" },
+    }) |case| {
+        const bad = cancelDynamic(what, &ctx, case.token).handler_error;
+        try testing.expectEqual(HandlerErrorType.bad_request, bad.type);
+        try testing.expect(!bad.retryable());
+        try testing.expect(std.mem.find(u8, bad.message, "dyn-op") != null);
+        try testing.expect(std.mem.find(u8, bad.message, case.expected) != null);
+    }
 }
 
 test {

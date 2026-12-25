@@ -703,12 +703,12 @@ pub const WorkflowEnvironment = struct {
         return env.worker.registerDynamicActivityWith(Dynamic, receiver);
     }
 
-    /// Registers a Nexus service handler (`temporal.nexus.ServiceHandler`) on the
-    /// environment's worker, which then serves its operations to callers of an endpoint
-    /// routed to the environment's task queue (`createNexusEndpoint`). See
-    /// `Worker.registerNexusService`. Call it before the worker starts (the first workflow
-    /// the environment starts); returns `error.AlreadyRegistered` for a service name
-    /// registered already.
+    /// Registers a Nexus service handler (`temporal.nexus.ServiceHandler` or
+    /// `temporal.nexus.DynamicServiceHandler`) on the environment's worker, which then serves
+    /// its operations to callers of an endpoint routed to the environment's task queue
+    /// (`createNexusEndpoint`). See `Worker.registerNexusService`. Call it before the worker
+    /// starts (the first workflow the environment starts); returns `error.AlreadyRegistered`
+    /// for a service name registered already.
     pub fn registerNexusService(env: *WorkflowEnvironment, comptime Handler: type) worker_mod.Worker.RegisterNexusServiceError!void {
         return env.worker.registerNexusService(Handler);
     }

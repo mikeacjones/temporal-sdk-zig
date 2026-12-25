@@ -797,8 +797,9 @@ pub const Worker = struct {
         w.dynamic_activity = registered;
     }
 
-    /// Registers a Nexus service handler defined with `temporal.nexus.ServiceHandler`, under
-    /// its service's name. Use `registerNexusServiceWith` when its handlers take a receiver.
+    /// Registers a Nexus service handler defined with `temporal.nexus.ServiceHandler` or
+    /// `temporal.nexus.DynamicServiceHandler`, under its service's name. Use
+    /// `registerNexusServiceWith` when its handlers take a receiver.
     /// A service name already registered returns `error.AlreadyRegistered`. Call it before
     /// `run`, from the thread that owns the worker; `run` then polls the task queue's Nexus
     /// tasks and calls the handlers on the worker's Io, each request on a task of its own (see
@@ -808,9 +809,10 @@ pub const Worker = struct {
         return w.registerNexusServiceImpl(Handler.registered);
     }
 
-    /// Registers a Nexus service handler whose handlers take a receiver, bound to `receiver`.
-    /// The receiver must outlive the worker and be safe to use from several requests at once.
-    /// A service name already registered returns `error.AlreadyRegistered`.
+    /// Registers a Nexus service handler (`temporal.nexus.ServiceHandler` or
+    /// `temporal.nexus.DynamicServiceHandler`) whose handlers take a receiver, bound to
+    /// `receiver`. The receiver must outlive the worker and be safe to use from several
+    /// requests at once. A service name already registered returns `error.AlreadyRegistered`.
     pub fn registerNexusServiceWith(w: *Worker, comptime Handler: type, receiver: *Handler.Receiver) RegisterNexusServiceError!void {
         checkNexusHandler(Handler);
         return w.registerNexusServiceImpl(Handler.with(receiver));
@@ -821,7 +823,7 @@ pub const Worker = struct {
 
     fn checkNexusHandler(comptime Handler: type) void {
         if (@typeInfo(Handler) != .@"struct" or !@hasDecl(Handler, "service_name") or !@hasDecl(Handler, "operations") or !@hasDecl(Handler, "Receiver"))
-            @compileError("registerNexusService takes a temporal.nexus.ServiceHandler, not " ++ @typeName(Handler));
+            @compileError("registerNexusService takes a temporal.nexus.ServiceHandler or temporal.nexus.DynamicServiceHandler, not " ++ @typeName(Handler));
     }
 
     fn registerNexusServiceImpl(w: *Worker, registered: nexus.Registered) RegisterNexusServiceError!void {
