@@ -165,14 +165,6 @@ fn isServiceDef(comptime T: type) bool {
 /// its own.
 /// Strings in `options` and `args` must live until the handler's response has been sent, as
 /// `ctx.allocator()` memory does.
-fn isWorkflowDef(comptime W: type) bool {
-    return @typeInfo(W) == .@"struct" and @hasDecl(W, "workflow_name") and @hasDecl(W, "Args") and @hasDecl(W, "Result");
-}
-
-fn isActivityDef(comptime A: type) bool {
-    return @typeInfo(A) == .@"struct" and @hasDecl(A, "activity_name") and @hasDecl(A, "Args") and @hasDecl(A, "Result");
-}
-
 pub fn WorkflowStart(comptime W: type) type {
     if (!isWorkflowDef(W))
         @compileError("nexus.WorkflowStart takes a temporal.workflow.Def, not " ++ @typeName(W));
@@ -209,6 +201,14 @@ pub fn ActivityStart(comptime A: type) type {
         options: client_mod.StartActivityOptions,
         args: A.Args,
     };
+}
+
+fn isWorkflowDef(comptime W: type) bool {
+    return @typeInfo(W) == .@"struct" and @hasDecl(W, "workflow_name") and @hasDecl(W, "Args") and @hasDecl(W, "Result");
+}
+
+fn isActivityDef(comptime A: type) bool {
+    return @typeInfo(A) == .@"struct" and @hasDecl(A, "activity_name") and @hasDecl(A, "Args") and @hasDecl(A, "Result");
 }
 
 fn isActivityStart(comptime T: type) bool {
