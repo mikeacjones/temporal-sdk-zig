@@ -1628,7 +1628,7 @@ test "decodeMessage without external_storage performs no reference-scanning pass
     defer arena.deinit();
     const a = arena.allocator();
     var p = try converter.payloadWithEncoding(a, "test/unrecognized", "raw");
-    try p.metadata.append(a, .{ .key = storage.StorageReference.metadata_key, .value = "true" });
+    try p.metadata.append(a, .{ .key = storage.reference_metadata_key, .value = "true" });
     var req: proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest = .{ .workflow_id = "wf", .input = .{} };
     try req.input.?.payloads.append(a, p);
     // With storage == null, storage.decodeMessage uses codecs only and skips reference scanning.
