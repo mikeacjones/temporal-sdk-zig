@@ -2656,26 +2656,7 @@ pub const Client = struct {
     /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
     /// `error.RpcFailed`.
     pub fn pauseActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: PauseActivityTarget, options: PauseWorkflowActivityOptions) ActivityOperationError!void {
-        if (workflow_id.len == 0) {
-            c.sdkLog().print(.warn, "pausing an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
-            return error.InvalidOptions;
-        }
-        const activity_target: wfs.PauseActivityRequest.activity_union = switch (target) {
-            .id => |id| blk: {
-                if (id.len == 0) {
-                    c.sdkLog().print(.warn, "pausing an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .id = id };
-            },
-            .type => |t| blk: {
-                if (t.len == 0) {
-                    c.sdkLog().print(.warn, "pausing an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .type = t };
-            },
-        };
+        const activity_target = try c.activityTarget(wfs.PauseActivityRequest.activity_union, "pausing", workflow_id, target);
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2701,27 +2682,7 @@ pub const Client = struct {
     /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
     /// `error.RpcFailed`.
     pub fn unpauseActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: UnpauseActivityTarget, options: UnpauseWorkflowActivityOptions) ActivityOperationError!void {
-        if (workflow_id.len == 0) {
-            c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
-            return error.InvalidOptions;
-        }
-        const activity_target: wfs.UnpauseActivityRequest.activity_union = switch (target) {
-            .id => |id| blk: {
-                if (id.len == 0) {
-                    c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .id = id };
-            },
-            .type => |t| blk: {
-                if (t.len == 0) {
-                    c.sdkLog().print(.warn, "unpausing an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .type = t };
-            },
-            .all => .{ .unpause_all = true },
-        };
+        const activity_target = try c.activityTarget(wfs.UnpauseActivityRequest.activity_union, "unpausing", workflow_id, target);
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2769,27 +2730,7 @@ pub const Client = struct {
     /// activity returns `error.NotFound`. Server refusals are logged as warnings and return
     /// `error.RpcFailed`.
     pub fn resetActivity(c: *Client, workflow_id: []const u8, run_id: []const u8, target: ResetActivityTarget, options: ResetWorkflowActivityOptions) ActivityOperationError!void {
-        if (workflow_id.len == 0) {
-            c.sdkLog().print(.warn, "resetting an activity for workflow {f}: workflow_id is empty", .{log_mod.escaped(workflow_id)});
-            return error.InvalidOptions;
-        }
-        const activity_target: wfs.ResetActivityRequest.activity_union = switch (target) {
-            .id => |id| blk: {
-                if (id.len == 0) {
-                    c.sdkLog().print(.warn, "resetting an activity for workflow {f}: target activity id is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .id = id };
-            },
-            .type => |t| blk: {
-                if (t.len == 0) {
-                    c.sdkLog().print(.warn, "resetting an activity for workflow {f}: target activity type is empty", .{log_mod.escaped(workflow_id)});
-                    return error.InvalidOptions;
-                }
-                break :blk .{ .type = t };
-            },
-            .all => .{ .match_all = true },
-        };
+        const activity_target = try c.activityTarget(wfs.ResetActivityRequest.activity_union, "resetting", workflow_id, target);
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -2804,6 +2745,23 @@ pub const Client = struct {
             .activity = activity_target,
         };
         _ = try c.workflowChange(wfs.ResetActivityResponse, "ResetActivity", request, a, workflow_id);
+    }
+
+    fn activityTarget(c: *const Client, comptime Union: type, comptime verb: []const u8, workflow_id: []const u8, target: anytype) error{InvalidOptions}!Union {
+        if (workflow_id.len == 0) {
+            c.sdkLog().print(.warn, verb ++ " an activity: workflow_id is empty", .{});
+            return error.InvalidOptions;
+        }
+        return switch (target) {
+            inline else => |val, tag| if (comptime std.mem.eql(u8, @tagName(tag), "all"))
+                (if (comptime @hasField(Union, "unpause_all")) .{ .unpause_all = true } else .{ .match_all = true })
+            else if (val.len > 0)
+                @unionInit(Union, @tagName(tag), val)
+            else {
+                c.sdkLog().print(.warn, verb ++ " an activity for workflow {f}: target activity " ++ @tagName(tag) ++ " is empty", .{log_mod.escaped(workflow_id)});
+                return error.InvalidOptions;
+            },
+        };
     }
     // zlinter-enable no_deprecated
 

@@ -196,24 +196,18 @@ pub const CancellationDetails = struct {
 
     fn toBits(d: CancellationDetails) u8 {
         var bits: u8 = 0;
-        if (d.not_found) bits |= 1 << 0;
-        if (d.cancel_requested) bits |= 1 << 1;
-        if (d.paused) bits |= 1 << 2;
-        if (d.timed_out) bits |= 1 << 3;
-        if (d.worker_shutdown) bits |= 1 << 4;
-        if (d.reset) bits |= 1 << 5;
+        inline for (@typeInfo(CancellationDetails).@"struct".field_names, 0..) |name, i| {
+            if (@field(d, name)) bits |= @as(u8, 1) << i;
+        }
         return bits;
     }
 
     fn fromBits(bits: u8) CancellationDetails {
-        return .{
-            .not_found = (bits & (1 << 0)) != 0,
-            .cancel_requested = (bits & (1 << 1)) != 0,
-            .paused = (bits & (1 << 2)) != 0,
-            .timed_out = (bits & (1 << 3)) != 0,
-            .worker_shutdown = (bits & (1 << 4)) != 0,
-            .reset = (bits & (1 << 5)) != 0,
-        };
+        var d: CancellationDetails = .{};
+        inline for (@typeInfo(CancellationDetails).@"struct".field_names, 0..) |name, i| {
+            @field(d, name) = (bits & (@as(u8, 1) << i)) != 0;
+        }
+        return d;
     }
 };
 
@@ -293,8 +287,7 @@ pub const Context = struct {
     /// `cancel_requested`.
     pub fn cancellationDetails(ctx: *const Context) ?CancellationDetails {
         const s = ctx.cancel_state_.load(.acquire);
-        const r: u8 = @truncate(s);
-        return if (r == not_canceled) null else CancellationDetails.fromBits(@truncate(s >> 8));
+        return if (@as(u8, @truncate(s)) == not_canceled) null else .fromBits(@truncate(s >> 8));
     }
 
     /// Records why the activity is being canceled, before its task is canceled. The first
@@ -1197,7 +1190,9 @@ test "setCancel records all cancellation details flags atomically and first canc
         .worker_shutdown = true,
         .reset = true,
     };
-    try std.testing.expectEqual(all, CancellationDetails.fromBits(all.toBits()));
+    var all_ctx: Context = .{ .arena = std.testing.allocator, .io_ = std.testing.io, .info_ = undefined, .logger_ = .{} };
+    try std.testing.expect(all_ctx.setCancel(.reset, all));
+    try std.testing.expectEqual(all, all_ctx.cancellationDetails().?);
     for (std.enums.values(CancelReason)) |reason| {
         var c: Context = .{ .arena = std.testing.allocator, .io_ = std.testing.io, .info_ = undefined, .logger_ = .{} };
         try std.testing.expect(c.setCancelReason(reason));

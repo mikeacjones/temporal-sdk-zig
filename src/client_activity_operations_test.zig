@@ -24,7 +24,6 @@ const closed_port = "127.0.0.1:1";
 
 const Answer = struct {
     rpc: []const u8,
-    proto: []const u8 = "",
     status_code: u32 = 0,
     message: []const u8 = "",
 };
@@ -57,7 +56,7 @@ const ActivityOpsServer = struct {
         const answer = s.answers[index];
         if (!std.mem.eql(u8, req.rpc(), answer.rpc)) return req.respond(testing.allocator, .{ .status_code = 9, .message = "unexpected RPC method" });
         if (answer.status_code != 0) return req.respond(testing.allocator, .{ .status_code = answer.status_code, .message = answer.message });
-        req.respond(testing.allocator, .{ .proto = answer.proto });
+        req.respond(testing.allocator, .{});
     }
 
     fn callCount(s: *ActivityOpsServer) usize {
@@ -89,30 +88,21 @@ fn connectServer(c: *Client, server: *ActivityOpsServer) !void {
     c.shared.connection_mutex.unlock(testing.io);
 }
 
-fn encodeMessage(arena: Allocator, message: anytype) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try message.encode(&out.writer, arena);
-    return out.written();
-}
-
 // zlinter-disable no_deprecated - verifies workflow-activity PauseActivity/UnpauseActivity/ResetActivity protobuf requests and responses
 test "pauseActivity, unpauseActivity, and resetActivity send the expected protobuf requests" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const pause_resp = try encodeMessage(a, wfs.PauseActivityResponse{});
-    const unpause_resp = try encodeMessage(a, wfs.UnpauseActivityResponse{});
-    const reset_resp = try encodeMessage(a, wfs.ResetActivityResponse{});
     const answers = [_]Answer{
-        .{ .rpc = "PauseActivity", .proto = pause_resp },
-        .{ .rpc = "PauseActivity", .proto = pause_resp },
-        .{ .rpc = "UnpauseActivity", .proto = unpause_resp },
-        .{ .rpc = "UnpauseActivity", .proto = unpause_resp },
-        .{ .rpc = "UnpauseActivity", .proto = unpause_resp },
-        .{ .rpc = "ResetActivity", .proto = reset_resp },
-        .{ .rpc = "ResetActivity", .proto = reset_resp },
-        .{ .rpc = "ResetActivity", .proto = reset_resp },
+        .{ .rpc = "PauseActivity" },
+        .{ .rpc = "PauseActivity" },
+        .{ .rpc = "UnpauseActivity" },
+        .{ .rpc = "UnpauseActivity" },
+        .{ .rpc = "UnpauseActivity" },
+        .{ .rpc = "ResetActivity" },
+        .{ .rpc = "ResetActivity" },
+        .{ .rpc = "ResetActivity" },
     };
 
     var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -317,55 +307,36 @@ test "pauseActivity, unpauseActivity, and resetActivity map NotFound, RpcFailed 
     }
 }
 
+const patience: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } };
+
 const ActivityOpsFixtures = struct {
     var mutex: std.Io.Mutex = .init;
     var running_started: std.Io.Event = .unset;
-    var pause_seen: std.Io.Event = .unset;
-    var reset_seen: std.Io.Event = .unset;
     var cancel_seen: std.Io.Event = .unset;
     var allow_complete: std.atomic.Value(bool) = .init(false);
     var fail_before_attempt: std.atomic.Value(u32) = .init(1);
     var cancel_heartbeat_label: ?[]const u8 = null;
-    var cancel_reason_on_pause: ?activity_mod.CancelReason = null;
-    var cancel_details_on_pause: ?activity_mod.CancellationDetails = null;
-    var cancel_reason_on_reset: ?activity_mod.CancelReason = null;
-    var cancel_details_on_reset: ?activity_mod.CancellationDetails = null;
-    var heartbeat_after_reset: ?bool = null;
-    var heartbeat_value_after_reset: [32]u8 = undefined;
-    var heartbeat_value_len: usize = 0;
+    var cancel_reason: ?activity_mod.CancelReason = null;
+    var cancel_details: ?activity_mod.CancellationDetails = null;
 
     fn reset() void {
         running_started = .unset;
-        pause_seen = .unset;
-        reset_seen = .unset;
         cancel_seen = .unset;
         allow_complete.store(false, .release);
         fail_before_attempt.store(1, .release);
         cancel_heartbeat_label = null;
-        cancel_reason_on_pause = null;
-        cancel_details_on_pause = null;
-        cancel_reason_on_reset = null;
-        cancel_details_on_reset = null;
-        heartbeat_after_reset = null;
-        heartbeat_value_len = 0;
+        cancel_reason = null;
+        cancel_details = null;
     }
 
-    /// Completes immediately on attempt entry if `allow_complete` is set (recording any
-    /// incoming heartbeat details); otherwise fails attempts below `fail_before_attempt`, then
-    /// heartbeats every 50 ms until canceled (optionally recording a final
-    /// `cancel_heartbeat_label` heartbeat while cleaning up).
+    /// Completes immediately on attempt entry if `allow_complete` is set (returning any
+    /// incoming heartbeat detail in the result); otherwise fails attempts below
+    /// `fail_before_attempt`, then heartbeats every 50 ms until canceled (optionally
+    /// recording a final `cancel_heartbeat_label` heartbeat while cleaning up).
     fn work(ctx: *activity_mod.Context, label: []const u8) ![]const u8 {
         if (allow_complete.load(.acquire)) {
-            const hb_val: ?[]const u8 = if (ctx.hasHeartbeatDetails()) try ctx.heartbeatDetails([]const u8) else null;
-            mutex.lockUncancelable(ctx.io());
-            heartbeat_after_reset = hb_val != null;
-            if (hb_val) |v| {
-                const n = @min(v.len, heartbeat_value_after_reset.len);
-                @memcpy(heartbeat_value_after_reset[0..n], v[0..n]);
-                heartbeat_value_len = n;
-            }
-            mutex.unlock(ctx.io());
-            return ctx.allocator().print("done:{s}:attempt={d}", .{ label, ctx.info().attempt });
+            const hb: []const u8 = if (ctx.hasHeartbeatDetails()) try ctx.heartbeatDetails([]const u8) else "none";
+            return ctx.allocator().print("done:{s}:attempt={d}:hb={s}", .{ label, ctx.info().attempt, hb });
         }
         if (ctx.info().attempt < fail_before_attempt.load(.acquire)) return error.TransientFailure;
         ctx.heartbeat(label);
@@ -377,17 +348,8 @@ const ActivityOpsFixtures = struct {
                     const final_hb = blk: {
                         mutex.lockUncancelable(ctx.io());
                         defer mutex.unlock(ctx.io());
-                        const reason = ctx.cancelReason();
-                        const details = ctx.cancellationDetails();
-                        if (reason == .paused) {
-                            cancel_reason_on_pause = reason;
-                            cancel_details_on_pause = details;
-                            pause_seen.set(ctx.io());
-                        } else if (reason == .reset) {
-                            cancel_reason_on_reset = reason;
-                            cancel_details_on_reset = details;
-                            reset_seen.set(ctx.io());
-                        }
+                        cancel_reason = ctx.cancelReason();
+                        cancel_details = ctx.cancellationDetails();
                         cancel_seen.set(ctx.io());
                         break :blk cancel_heartbeat_label;
                     };
@@ -399,17 +361,7 @@ const ActivityOpsFixtures = struct {
     }
     const Work = activity_mod.Def("OpsWork", work);
 
-    fn runSingle(ctx: *workflow.Context, activity_id: []const u8, label: []const u8) ![]const u8 {
-        return ctx.executeActivity(Work, .{
-            .activity_id = activity_id,
-            .start_to_close_timeout = .fromSeconds(60),
-            .heartbeat_timeout = .fromSeconds(5),
-            .retry_policy = .{ .initial_interval = .fromMilliseconds(100), .backoff_coefficient = 1.0 },
-        }, .{label}).get();
-    }
-    const RunSingle = workflow.Def("OpsRunSingle", runSingle);
-
-    fn runSingleMaxAttempts(ctx: *workflow.Context, activity_id: []const u8, label: []const u8, max_attempts: i32) ![]const u8 {
+    fn runSingle(ctx: *workflow.Context, activity_id: []const u8, label: []const u8, max_attempts: i32) ![]const u8 {
         return ctx.executeActivity(Work, .{
             .activity_id = activity_id,
             .start_to_close_timeout = .fromSeconds(60),
@@ -421,7 +373,7 @@ const ActivityOpsFixtures = struct {
             },
         }, .{label}).get();
     }
-    const RunSingleMaxAttempts = workflow.Def("OpsRunSingleMaxAttempts", runSingleMaxAttempts);
+    const RunSingle = workflow.Def("OpsRunSingle", runSingle);
 };
 
 const PendingActivityWait = struct {
@@ -463,7 +415,6 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(ActivityOpsFixtures.RunSingle);
-    try env.registerWorkflow(ActivityOpsFixtures.RunSingleMaxAttempts);
     try env.registerActivity(ActivityOpsFixtures.Work);
     env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(200);
     env.worker.options.max_heartbeat_throttle_interval = .fromMilliseconds(200);
@@ -480,11 +431,11 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     //    heartbeat details.
     {
         ActivityOpsFixtures.fail_before_attempt.store(2, .release);
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-pause-reset", .task_queue = "" }, .{ "op-act-1", "progress-v1" });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-pause-reset", .task_queue = "" }, .{ "op-act-1", "progress-v1", @as(i32, 0) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         // Wait for the server to record attempt 2's first heartbeat.
         _ = try waitPendingActivity(c, run.id, run.run_id, "attempt 2 heartbeat", .{
             .min_attempt = 2,
@@ -492,11 +443,9 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         });
 
         try c.pauseActivity(run.id, run.run_id, .{ .id = "op-act-1" }, .{ .reason = "maintenance window" });
-        try ActivityOpsFixtures.pause_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
-        try testing.expectEqual(activity_mod.CancelReason.paused, ActivityOpsFixtures.cancel_reason_on_pause.?);
-        try testing.expect(ActivityOpsFixtures.cancel_details_on_pause.?.paused);
-        try testing.expect(!ActivityOpsFixtures.cancel_details_on_pause.?.reset);
-        try testing.expect(!ActivityOpsFixtures.cancel_details_on_pause.?.cancel_requested);
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        try testing.expectEqual(activity_mod.CancelReason.paused, ActivityOpsFixtures.cancel_reason.?);
+        try testing.expectEqual(activity_mod.CancellationDetails{ .paused = true }, ActivityOpsFixtures.cancel_details.?);
 
         // Wait until describeWorkflow reports the pending activity in paused state.
         const paused_attempt = try waitPendingActivity(c, run.id, run.run_id, "paused pending activity", .{
@@ -520,8 +469,7 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.unpauseActivity(run.id, run.run_id, .{ .id = "op-act-1" }, .{});
         const out = try run.get(a);
-        try testing.expectEqualStrings("done:progress-v1:attempt=1", out);
-        try testing.expectEqual(false, ActivityOpsFixtures.heartbeat_after_reset.?);
+        try testing.expectEqualStrings("done:progress-v1:attempt=1:hb=none", out);
     }
 
     // 2. Reset a RUNNING heartbeating activity (attempt 1) with reset_heartbeat = true:
@@ -532,22 +480,21 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "cleanup-ignored";
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-reset-running", .task_queue = "" }, .{ "op-act-2", "stale-hb" });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-reset-running", .task_queue = "" }, .{ "op-act-2", "stale-hb", @as(i32, 0) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         _ = try waitPendingActivity(c, run.id, run.run_id, "attempt 1 heartbeat", .{ .require_heartbeat = true });
 
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.resetActivity(run.id, run.run_id, .{ .id = "op-act-2" }, .{ .reset_heartbeat = true });
-        try ActivityOpsFixtures.reset_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
-        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason_on_reset.?);
-        try testing.expect(ActivityOpsFixtures.cancel_details_on_reset.?.reset);
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason.?);
+        try testing.expect(ActivityOpsFixtures.cancel_details.?.reset);
 
         const out = try run.get(a);
-        try testing.expectEqualStrings("done:stale-hb:attempt=2", out);
-        try testing.expectEqual(false, ActivityOpsFixtures.heartbeat_after_reset.?);
+        try testing.expectEqualStrings("done:stale-hb:attempt=2:hb=none", out);
     }
 
     // 3. Reset a RUNNING heartbeating activity (attempt 1) with reset_heartbeat = false:
@@ -556,22 +503,20 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "newest-hb";
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-reset-keep-hb", .task_queue = "" }, .{ "op-act-3", "old-hb" });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-reset-keep-hb", .task_queue = "" }, .{ "op-act-3", "old-hb", @as(i32, 0) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         _ = try waitPendingActivity(c, run.id, run.run_id, "attempt 1 heartbeat", .{ .require_heartbeat = true });
 
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.resetActivity(run.id, run.run_id, .{ .id = "op-act-3" }, .{ .reset_heartbeat = false });
-        try ActivityOpsFixtures.reset_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
-        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason_on_reset.?);
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason.?);
 
         const out = try run.get(a);
-        try testing.expectEqualStrings("done:old-hb:attempt=2", out);
-        try testing.expectEqual(true, ActivityOpsFixtures.heartbeat_after_reset.?);
-        try testing.expectEqualStrings("newest-hb", ActivityOpsFixtures.heartbeat_value_after_reset[0..ActivityOpsFixtures.heartbeat_value_len]);
+        try testing.expectEqualStrings("done:old-hb:attempt=2:hb=newest-hb", out);
     }
 
     // 4. Reset a RUNNING heartbeating activity (attempt 1) when retry_policy.maximum_attempts
@@ -579,17 +524,17 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     //    and the workflow fails with ActivityReset as the root cause.
     {
         ActivityOpsFixtures.reset();
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingleMaxAttempts, .{ .id = "wf-ops-reset-max-attempts", .task_queue = "" }, .{ "op-act-max1", "one-shot", 1 });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-reset-max-attempts", .task_queue = "" }, .{ "op-act-max1", "one-shot", @as(i32, 1) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         _ = try waitPendingActivity(c, run.id, run.run_id, "attempt 1 heartbeat", .{ .require_heartbeat = true });
 
         try c.resetActivity(run.id, run.run_id, .{ .id = "op-act-max1" }, .{});
-        try ActivityOpsFixtures.reset_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
-        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason_on_reset.?);
-        try testing.expect(ActivityOpsFixtures.cancel_details_on_reset.?.reset);
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason.?);
+        try testing.expect(ActivityOpsFixtures.cancel_details.?.reset);
 
         try testing.expectError(error.WorkflowFailed, run.get(a));
         const desc = try c.describeWorkflow(a, run.id, run.run_id);
@@ -605,29 +550,28 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "cleanup-ignored";
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-pause-and-reset", .task_queue = "" }, .{ "op-act-4", "before-pause-reset" });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-pause-and-reset", .task_queue = "" }, .{ "op-act-4", "before-pause-reset", @as(i32, 0) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         _ = try waitPendingActivity(c, run.id, run.run_id, "attempt 1 heartbeat", .{ .require_heartbeat = true });
 
         try c.pauseActivity(run.id, run.run_id, .{ .id = "op-act-4" }, .{ .reason = "combined" });
         try c.resetActivity(run.id, run.run_id, .{ .id = "op-act-4" }, .{ .reset_heartbeat = true, .keep_paused = true });
-        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
-        if (ActivityOpsFixtures.cancel_reason_on_reset != null) {
-            try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason_on_reset.?);
-            try testing.expect(ActivityOpsFixtures.cancel_details_on_reset.?.reset);
-            try testing.expect(ActivityOpsFixtures.cancel_details_on_reset.?.paused);
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        const saw_reset = ActivityOpsFixtures.cancel_reason == .reset;
+        if (saw_reset) {
+            try testing.expectEqual(activity_mod.CancellationDetails{ .paused = true, .reset = true }, ActivityOpsFixtures.cancel_details.?);
         } else {
-            try testing.expectEqual(activity_mod.CancelReason.paused, ActivityOpsFixtures.cancel_reason_on_pause.?);
-            try testing.expect(ActivityOpsFixtures.cancel_details_on_pause.?.paused);
+            try testing.expectEqual(activity_mod.CancelReason.paused, ActivityOpsFixtures.cancel_reason.?);
+            try testing.expect(ActivityOpsFixtures.cancel_details.?.paused);
         }
 
         const paused_attempt = try waitPendingActivity(c, run.id, run.run_id, "paused pending activity after pause+reset", .{
             .require_paused = true,
         });
-        if (ActivityOpsFixtures.cancel_reason_on_reset != null) {
+        if (saw_reset) {
             try testing.expectEqual(@as(i32, 2), paused_attempt);
         } else {
             try testing.expect(paused_attempt == 1 or paused_attempt == 2);
@@ -636,21 +580,21 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.unpauseActivity(run.id, run.run_id, .all, .{});
         const out = try run.get(a);
-        const expected = try a.print("done:before-pause-reset:attempt={d}", .{paused_attempt});
+        const expected = try a.print("done:before-pause-reset:attempt={d}:hb=none", .{paused_attempt});
         try testing.expectEqualStrings(expected, out);
-        try testing.expectEqual(false, ActivityOpsFixtures.heartbeat_after_reset.?);
     }
 
     // 6. Target by activity type (pause by type, unpause by type with reset_attempts).
     {
         ActivityOpsFixtures.reset();
-        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-by-type", .task_queue = "" }, .{ "op-act-5", "by-type" });
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-by-type", .task_queue = "" }, .{ "op-act-5", "by-type", @as(i32, 0) });
         defer run.deinit();
         errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
 
-        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, patience);
         try c.pauseActivity(run.id, run.run_id, .{ .type = ActivityOpsFixtures.Work.activity_name }, .{ .reason = "pause by type" });
-        try ActivityOpsFixtures.pause_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try ActivityOpsFixtures.cancel_seen.waitTimeout(testing.io, patience);
+        try testing.expectEqual(activity_mod.CancelReason.paused, ActivityOpsFixtures.cancel_reason.?);
         _ = try waitPendingActivity(c, run.id, run.run_id, "paused pending activity by type", .{
             .require_paused = true,
         });
@@ -663,7 +607,7 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.unpauseActivity(run.id, run.run_id, .{ .type = ActivityOpsFixtures.Work.activity_name }, .{ .reset_attempts = true });
         const out = try run.get(a);
-        try testing.expectEqualStrings("done:by-type:attempt=1", out);
+        try testing.expectEqualStrings("done:by-type:attempt=1:hb=by-type", out);
     }
 
     // 7. Unknown workflow returns error.NotFound for all three operations.
