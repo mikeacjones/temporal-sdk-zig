@@ -2446,7 +2446,7 @@ pub const WorkflowRunner = struct {
         r.encodeCompletionPayloads(&completion, inst, a, io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.CodecFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, try a.print("encoding the workflow activation completion's payloads with the client's codecs failed: {t}", .{err})) },
-            error.StorageFailed => return .{ .completion = try taskFailure(r.sdkLog(), a, act.run_id, "storing the workflow activation completion's payloads in external storage failed: StorageFailed") },
+            error.StorageFailed => return .{ .completion = try storageTaskFailure(r.sdkLog(), a, act.run_id, "storing the workflow activation completion's payloads in external storage failed: StorageFailed") },
         };
         const closing = if (r.workflow_completion_hook != null) try closingCommand(&completion, inst, a) else null;
         return .{ .completion = completion, .closing = closing };
@@ -2979,11 +2979,20 @@ fn runCodecContext(namespace: []const u8, inst: *const Instance) converter.Conte
     return .{ .values = &inst.propagated, .namespace = namespace, .workflow_id = inst.info.workflow_id, .workflow_type = inst.info.workflow_type };
 }
 
-/// The task failure for an activation whose payloads the codecs could not decode. The task
-/// fails and is retried; the workflow never sees undecoded payloads.
+/// The task failure for an activation whose payloads the codecs could not decode or external
+/// storage could not retrieve. The task fails and is retried; the workflow never sees
+/// undecoded or unresolved payloads.
 fn decodeFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, err: converter.StoredPayloadsError) !done_pb.WorkflowActivationCompletion {
-    if (err == error.StorageFailed) return taskFailure(sdk_log, a, run_id, "retrieving the workflow activation's payloads from external storage failed: StorageFailed");
+    if (err == error.StorageFailed) return storageTaskFailure(sdk_log, a, run_id, "retrieving the workflow activation's payloads from external storage failed: StorageFailed");
     return taskFailure(sdk_log, a, run_id, try a.print("decoding the workflow activation's payloads with the client's codecs failed: {t}", .{err}));
+}
+
+fn storageTaskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
+    sdk_log.print(.warn, "failing workflow task: {f}", .{log_mod.escaped(message)});
+    return .{ .run_id = run_id, .status = .{ .failed = .{
+        .failure = try failure_mod.application(a, .{ .message = message, .type = payload_pass.failure_type }),
+        .force_cause = .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+    } } };
 }
 
 fn taskFailure(sdk_log: log_mod.Logger, a: Allocator, run_id: []const u8, message: []const u8) !done_pb.WorkflowActivationCompletion {
@@ -3204,7 +3213,7 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .task_gpa = .{ .io = w.io, .backing = w.gpa },
         .arena = undefined,
         .polled = polled,
-        .ctx = .{ .arena = undefined, .io_ = w.io, .info_ = .{ .service = "", .operation = "" }, .logger_ = sink_logger, .client_ = w.client, .codecs = w.client.codecs, .external_storage = w.client.external_storage },
+        .ctx = .{ .arena = undefined, .io_ = w.io, .info_ = .{ .service = "", .operation = "", .namespace = w.client.namespace }, .logger_ = sink_logger, .client_ = w.client, .codecs = w.client.codecs, .external_storage = w.client.external_storage },
     };
     req.arena = .init(req.task_gpa.allocator());
     var keep = false;
@@ -3232,8 +3241,8 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
     // them; without memory for the fields it logs to the worker's sink without them.
     const info = &req.ctx.info_;
     if (req.request.variant) |v| switch (v) {
-        .start_operation => |s| info.* = .{ .service = s.service, .operation = s.operation },
-        .cancel_operation => |c| info.* = .{ .service = c.service, .operation = c.operation },
+        .start_operation => |s| info.* = .{ .service = s.service, .operation = s.operation, .namespace = w.client.namespace },
+        .cancel_operation => |c| info.* = .{ .service = c.service, .operation = c.operation, .namespace = w.client.namespace },
     };
     req.ctx.logger_ = sink_logger.with(req.arena.allocator(), .{
         .NexusService = info.service,
@@ -8318,11 +8327,251 @@ test "the workflow runner resolves stored payloads before the workflow and store
 
     memory.setFailing(testing.io, .{ .retrieve = true });
     const not_retrieved = (try runner.handle(try Activation.start(a, "run-2", input[0]), a, testing.io)).completion;
+    try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, not_retrieved.status.?.failed.force_cause);
+    try testing.expectEqualStrings("ExternalStorageError", not_retrieved.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
     try testing.expectEqualStrings("retrieving the workflow activation's payloads from external storage failed: StorageFailed", not_retrieved.status.?.failed.failure.?.message);
 
     memory.setFailing(testing.io, .{ .store = true });
     const not_stored = (try runner.handle(try Activation.start(a, "run-3", input[0]), a, testing.io)).completion;
+    try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, not_stored.status.?.failed.force_cause);
+    try testing.expectEqualStrings("ExternalStorageError", not_stored.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
     try testing.expectEqualStrings("storing the workflow activation completion's payloads in external storage failed: StorageFailed", not_stored.status.?.failed.failure.?.message);
+
+    // Codec-encoded reference in both workflow argument and start header decodes cleanly, and
+    // a header retrieval failure also reports WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE.
+    memory.setFailing(testing.io, .{});
+    const encoded_ref = blk: {
+        var inner = input[0];
+        inner.external_payloads = .empty;
+        var p = (try converter.encodePayloads(&codecs, a, testing.io, &.{inner}))[0];
+        var md = try p.metadata.clone(a);
+        try md.append(a, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
+        p.metadata = md;
+        p.external_payloads = input[0].external_payloads;
+        break :blk p;
+    };
+    const header_ref = blk: {
+        const plain = (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "hdr-value"))}))[0];
+        var inner = plain;
+        inner.external_payloads = .empty;
+        var p = (try converter.encodePayloads(&codecs, a, testing.io, &.{inner}))[0];
+        var md = try p.metadata.clone(a);
+        try md.append(a, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
+        p.metadata = md;
+        p.external_payloads = plain.external_payloads;
+        break :blk p;
+    };
+    const start_with_hdr = blk: {
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+        try init.arguments.append(a, encoded_ref);
+        try init.headers.append(a, .{ .key = "trace", .value = header_ref });
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-4", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try act.encode(&bytes.writer, a);
+        break :blk bytes.written();
+    };
+    const from_encoded = (try runner.handle(start_with_hdr, a, testing.io)).completion;
+    const from_encoded_result = from_encoded.status.?.successful.commands.items[0].variant.?.complete_workflow_execution.result.?;
+    const decoded_from_encoded = try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{from_encoded_result});
+    try testing.expectEqualStrings("stored input", try converter.fromPayload([]const u8, a, decoded_from_encoded[0]));
+
+    memory.setFailing(testing.io, .{ .retrieve = true });
+    const hdr_failed = (try runner.handle(blk: {
+        var init: act_pb.InitializeWorkflow = .{ .workflow_type = "Echo", .workflow_id = "wf-1", .randomness_seed = 7, .attempt = 1 };
+        try init.arguments.append(a, try converter.toPayload(a, @as([]const u8, "inline")));
+        try init.headers.append(a, .{ .key = "trace", .value = header_ref });
+        var act: act_pb.WorkflowActivation = .{ .run_id = "run-5", .timestamp = .{ .seconds = 1_700_000_000 } };
+        try act.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+        var bytes: Io.Writer.Allocating = .init(a);
+        try act.encode(&bytes.writer, a);
+        break :blk bytes.written();
+    }, a, testing.io)).completion;
+    try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, hdr_failed.status.?.failed.force_cause);
+    try testing.expectEqualStrings("ExternalStorageError", hdr_failed.status.?.failed.failure.?.failure_info.?.application_failure_info.type);
+
+    // Non-storage codec failure must NOT set EXTERNAL_STORAGE_FAILURE or ExternalStorageError.
+    memory.setFailing(testing.io, .{});
+    const corrupt_zlib = try converter.payloadWithEncoding(a, converter.ZlibCodec.encoding, "not-zlib");
+    const codec_failed = (try runner.handle(try Activation.start(a, "run-6", corrupt_zlib), a, testing.io)).completion;
+    try testing.expectEqual(.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, codec_failed.status.?.failed.force_cause);
+    try testing.expect(!std.mem.eql(u8, "ExternalStorageError", codec_failed.status.?.failed.failure.?.failure_info.?.application_failure_info.type));
+}
+
+test "the workflow runner decodes codec-encoded storage references in signal, update, and query headers" {
+    const HeaderEcho = struct {
+        const key = propagation.key([]const u8, "hdr");
+        const props = [_]propagation.ContextPropagator{propagation.HeaderPropagator(key).propagator};
+        seen: std.ArrayList([]const u8) = .empty,
+        start_hdr: []const u8 = "none",
+        alloc: Allocator = undefined,
+        done: bool = false,
+
+        pub fn init(self: *@This(), ctx: *workflow.Context) void {
+            self.alloc = ctx.allocator();
+            self.start_hdr = ctx.propagated().get(key) orelse "none";
+        }
+
+        fn ready(self: *@This()) bool {
+            return self.done;
+        }
+
+        pub fn run(self: *@This(), ctx: *workflow.Context) error{ Canceled, OutOfMemory }![]const u8 {
+            try ctx.await(self, ready);
+            return std.mem.join(ctx.allocator(), ",", self.seen.items);
+        }
+
+        pub fn onSignal(self: *@This(), arg: []const u8) error{OutOfMemory}!void {
+            try self.seen.append(self.alloc, try self.alloc.print("sig:{s}:{s}", .{ arg, self.start_hdr }));
+        }
+
+        pub fn onUpdate(self: *@This(), arg: []const u8) error{OutOfMemory}![]const u8 {
+            const entry = try self.alloc.print("upd:{s}:{s}", .{ arg, self.start_hdr });
+            try self.seen.append(self.alloc, entry);
+            self.done = true;
+            return entry;
+        }
+
+        pub fn onQuery(self: *@This(), arg: []const u8) error{OutOfMemory}![]const u8 {
+            return self.alloc.print("qry:{s}:{s}", .{ arg, self.start_hdr });
+        }
+
+        const Sig = workflow.SignalDef("sig", fn ([]const u8) void);
+        const Upd = workflow.UpdateDef("upd", fn ([]const u8) []const u8);
+        const Qry = workflow.QueryDef("qry", fn ([]const u8) []const u8);
+        pub const signals = .{ .onSignal = Sig };
+        pub const updates = .{ .onUpdate = Upd };
+        pub const queries = .{ .onQuery = Qry };
+        const Def = workflow.Def("HeaderEcho", @This());
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var workflows: std.StringHashMapUnmanaged(workflow.Registered) = .empty;
+    defer workflows.deinit(testing.allocator);
+    try workflows.put(testing.allocator, HeaderEcho.Def.workflow_name, HeaderEcho.Def.registered);
+
+    var memory: @import("testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+    const HeaderRecorder = struct {
+        arena_: Allocator,
+        sig_hdr: []const u8 = "",
+        qry_hdr: []const u8 = "",
+        upd_hdr: []const u8 = "",
+
+        pub fn interceptWorkflow(self: *@This(), _: *workflow.Context) error{OutOfMemory}!interceptor.Workflow {
+            return .{ .inbound = .{ .ptr = self, .vtable = &.{
+                .handleSignal = onSignal,
+                .handleQuery = onQuery,
+                .executeUpdate = onUpdate,
+            } } };
+        }
+        fn onSignal(ptr: *anyopaque, input: interceptor.HandleSignalInput, next: interceptor.WorkflowInbound.Next) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.sig_hdr = (try input.header.value([]const u8, self.arena_, "hdr")) orelse "missing";
+            return next.handleSignal(input);
+        }
+        fn onQuery(ptr: *anyopaque, input: interceptor.HandleQueryInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.qry_hdr = (try input.header.value([]const u8, self.arena_, "hdr")) orelse "missing";
+            return next.handleQuery(input);
+        }
+        fn onUpdate(ptr: *anyopaque, input: interceptor.UpdateInput, next: interceptor.WorkflowInbound.Next) anyerror!converter.Payload {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.upd_hdr = (try input.header.value([]const u8, self.arena_, "hdr")) orelse "missing";
+            return next.executeUpdate(input);
+        }
+    };
+    var recorder: HeaderRecorder = .{ .arena_ = a };
+    const interceptors = [_]interceptor.Worker{interceptor.Worker.from(HeaderRecorder, &recorder)};
+
+    var runner: WorkflowRunner = .{
+        .gpa = testing.allocator,
+        .workflows = &workflows,
+        .task_queue = "tq",
+        .namespace = "ns",
+        .stack_size = 256 * 1024,
+        .codecs = &codecs,
+        .external_storage = storage,
+        .propagators = &HeaderEcho.props,
+        .interceptors = &interceptors,
+    };
+    defer runner.deinit();
+
+    const makeRef = struct {
+        fn build(cs: []const converter.PayloadCodec, s: *const converter.ExternalStorage, arena_: Allocator, text: []const u8) !converter.Payload {
+            const plain = (try converter.encodeStoredPayloads(cs, s, arena_, testing.io, &.{}, &.{try converter.toPayload(arena_, text)}))[0];
+            var inner = plain;
+            inner.external_payloads = .empty;
+            var encoded = (try converter.encodePayloads(cs, arena_, testing.io, &.{inner}))[0];
+            var md = try encoded.metadata.clone(arena_);
+            try md.append(arena_, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
+            encoded.metadata = md;
+            encoded.external_payloads = plain.external_payloads;
+            return encoded;
+        }
+    }.build;
+
+    // Activation 1: initialize with codec-encoded start header.
+    var init: act_pb.InitializeWorkflow = .{ .workflow_type = "HeaderEcho", .workflow_id = "wf-h", .randomness_seed = 7, .attempt = 1 };
+    try init.headers.append(a, .{ .key = "hdr", .value = try makeRef(&codecs, &storage, a, "from-start") });
+    var act1: act_pb.WorkflowActivation = .{ .run_id = "run-hdr", .timestamp = .{ .seconds = 1_700_000_000 } };
+    try act1.jobs.append(a, .{ .variant = .{ .initialize_workflow = init } });
+    var bytes1: Io.Writer.Allocating = .init(a);
+    try act1.encode(&bytes1.writer, a);
+    const completion1 = (try runner.handle(bytes1.written(), a, testing.io)).completion;
+    try testing.expect(completion1.status.? == .successful);
+
+    // Activation 2: signal, query, and update each carrying codec-encoded references in both
+    // headers and arguments.
+    var sig: act_pb.SignalWorkflow = .{ .signal_name = "sig" };
+    try sig.input.append(a, try makeRef(&codecs, &storage, a, "s1"));
+    try sig.headers.append(a, .{ .key = "hdr", .value = try makeRef(&codecs, &storage, a, "from-sig") });
+    var qry: act_pb.QueryWorkflow = .{ .query_id = "q-1", .query_type = "qry" };
+    try qry.arguments.append(a, try makeRef(&codecs, &storage, a, "q1"));
+    try qry.headers.append(a, .{ .key = "hdr", .value = try makeRef(&codecs, &storage, a, "from-qry") });
+    var upd: act_pb.DoUpdate = .{ .id = "u-1", .protocol_instance_id = "p-1", .name = "upd" };
+    try upd.input.append(a, try makeRef(&codecs, &storage, a, "u1"));
+    try upd.headers.append(a, .{ .key = "hdr", .value = try makeRef(&codecs, &storage, a, "from-upd") });
+
+    var act2: act_pb.WorkflowActivation = .{ .run_id = "run-hdr", .timestamp = .{ .seconds = 1_700_000_001 } };
+    try act2.jobs.append(a, .{ .variant = .{ .signal_workflow = sig } });
+    try act2.jobs.append(a, .{ .variant = .{ .query_workflow = qry } });
+    try act2.jobs.append(a, .{ .variant = .{ .do_update = upd } });
+    var bytes2: Io.Writer.Allocating = .init(a);
+    try act2.encode(&bytes2.writer, a);
+
+    const completion = (try runner.handle(bytes2.written(), a, testing.io)).completion;
+    const cmds = completion.status.?.successful.commands.items;
+    var query_out: ?[]const u8 = null;
+    var update_out: ?[]const u8 = null;
+    var workflow_out: ?[]const u8 = null;
+    for (cmds) |cmd| switch (cmd.variant.?) {
+        .respond_to_query => |q| {
+            const p = (try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{q.variant.?.succeeded.response.?}))[0];
+            query_out = try converter.fromPayload([]const u8, a, p);
+        },
+        .update_response => |u| if (u.response.? == .completed) {
+            const p = (try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{u.response.?.completed}))[0];
+            update_out = try converter.fromPayload([]const u8, a, p);
+        },
+        .complete_workflow_execution => |c| {
+            const p = (try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{c.result.?}))[0];
+            workflow_out = try converter.fromPayload([]const u8, a, p);
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings("qry:q1:from-start", query_out.?);
+    try testing.expectEqualStrings("upd:u1:from-start", update_out.?);
+    try testing.expectEqualStrings("sig:s1:from-start,upd:u1:from-start", workflow_out.?);
+    try testing.expectEqualStrings("from-sig", recorder.sig_hdr);
+    try testing.expectEqualStrings("from-qry", recorder.qry_hdr);
+    try testing.expectEqualStrings("from-upd", recorder.upd_hdr);
 }
 
 test "the core is told the distinct driver types of the client's external storage, on session queues too" {

@@ -1516,7 +1516,7 @@ test "a standalone attempt's logs carry its activity fields and no empty workflo
     try testing.expectEqual(2, checked);
 }
 
-test "an attempt whose payloads external storage can't retrieve or store fails as PayloadStorageFailed" {
+test "an attempt whose payloads external storage can't retrieve or store fails with EXTERNAL_STORAGE_FAILURE and ExternalStorageError" {
     var h: Harness = undefined;
     try h.init(testing.allocator, testing.io);
     defer h.deinit();
@@ -1540,26 +1540,221 @@ test "an attempt whose payloads external storage can't retrieve or store fails a
     } } });
     h.queue.receive(unretrievable.task());
     h.queue.drain();
-    const retrieve = try expectFailed(try h.recorder.completion(1), "token-1", "PayloadStorageFailed", false);
+    const c1 = try h.recorder.completion(1);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, c1.result.?.status.?.failed.cause);
+    const retrieve = try expectFailed(c1, "token-1", "ExternalStorageError", false);
     try testing.expectEqualStrings("retrieving the input of activity act-1 from external storage failed: StorageFailed", retrieve.message);
     try testing.expectEqual(0, Probe.calls.load(.acquire));
 
+    // Activity input retrieval failure.
+    const input_refs = try a.alloc(converter.Payload, 1);
+    input_refs[0] = details[0];
+    const bad_input = try h.polled(.{ .task_token = "token-1b", .variant = .{ .start = .{
+        .activity_id = "act-1",
+        .activity_type = Probe.Done.activity_name,
+        .workflow_type = "Workflow",
+        .workflow_execution = .{ .workflow_id = "wf-1", .run_id = "run-1" },
+        .attempt = 1,
+        .input = .fromOwnedSlice(input_refs),
+    } } });
+    h.queue.receive(bad_input.task());
+    h.queue.drain();
+    const c1b = try h.recorder.completion(2);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, c1b.result.?.status.?.failed.cause);
+    _ = try expectFailed(c1b, "token-1b", "ExternalStorageError", false);
+
+    // Activity header retrieval failure.
+    var bad_headers: std.ArrayList(task_pb.Start.HeaderFieldsEntry) = .empty;
+    try bad_headers.append(a, .{ .key = "trace", .value = details[0] });
+    const bad_header = try h.polled(.{ .task_token = "token-1c", .variant = .{ .start = .{
+        .activity_id = "act-1",
+        .activity_type = Probe.Done.activity_name,
+        .workflow_type = "Workflow",
+        .workflow_execution = .{ .workflow_id = "wf-1", .run_id = "run-1" },
+        .attempt = 1,
+        .header_fields = bad_headers,
+    } } });
+    h.queue.receive(bad_header.task());
+    h.queue.drain();
+    const c1c = try h.recorder.completion(3);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, c1c.result.?.status.?.failed.cause);
+    _ = try expectFailed(c1c, "token-1c", "ExternalStorageError", false);
+
+    // Result storage failure.
     memory.setFailing(testing.io, .{ .store = true });
     const unstorable = try h.start("token-2", Probe.Done);
     h.queue.receive(unstorable.task());
     h.queue.drain();
-    const store = try expectFailed(try h.recorder.completion(2), "token-2", "PayloadStorageFailed", false);
+    const c2 = try h.recorder.completion(4);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, c2.result.?.status.?.failed.cause);
+    const store = try expectFailed(c2, "token-2", "ExternalStorageError", false);
     try testing.expectEqualStrings("storing the result of activity act-1 in external storage failed: StorageFailed", store.message);
+
+    // Failure-details storage failure (activity fails with details that cannot be stored).
+    const DetailFail = struct {
+        fn run(ctx: *activity.Context) !void {
+            const d = try converter.toPayload(ctx.allocator(), @as([]const u8, "detail-body"));
+            return ctx.fail(.{ .message = "boom", .type = "AppErr", .details = &.{d} });
+        }
+        const Def = activity.Def("DetailFail", run);
+    };
+    try h.activities.put(a, DetailFail.Def.activity_name, DetailFail.Def.registered);
+    const unstorable_fail = try h.start("token-2b", DetailFail.Def);
+    h.queue.receive(unstorable_fail.task());
+    h.queue.drain();
+    const c2b = try h.recorder.completion(5);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, c2b.result.?.status.?.failed.cause);
+    _ = try expectFailed(c2b, "token-2b", "ExternalStorageError", false);
+
+    // Ordinary application error (no payloads to store) must NOT set EXTERNAL_STORAGE_FAILURE.
+    const PlainFail = struct {
+        fn run(_: *activity.Context) !void {
+            return error.Boom;
+        }
+        const Def = activity.Def("PlainFail", run);
+    };
+    try h.activities.put(a, PlainFail.Def.activity_name, PlainFail.Def.registered);
+    const plain_fail = try h.start("token-2c", PlainFail.Def);
+    h.queue.receive(plain_fail.task());
+    h.queue.drain();
+    const c2c = try h.recorder.completion(6);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED, c2c.result.?.status.?.failed.cause);
+    _ = try expectFailed(c2c, "token-2c", "Boom", false);
+
+    // Non-storage codec failure must NOT set EXTERNAL_STORAGE_FAILURE or ExternalStorageError.
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+    h.runner.options.codecs = &codecs;
+    memory.setFailing(testing.io, .{});
+    const corrupt = try a.alloc(converter.Payload, 1);
+    corrupt[0] = try converter.payloadWithEncoding(a, converter.ZlibCodec.encoding, "not-zlib");
+    const bad_codec = try h.polled(.{ .task_token = "token-2d", .variant = .{ .start = .{
+        .activity_id = "act-1",
+        .activity_type = Probe.Done.activity_name,
+        .workflow_type = "Workflow",
+        .workflow_execution = .{ .workflow_id = "wf-1", .run_id = "run-1" },
+        .attempt = 1,
+        .input = .fromOwnedSlice(corrupt),
+    } } });
+    h.queue.receive(bad_codec.task());
+    h.queue.drain();
+    const c2d = try h.recorder.completion(7);
+    try testing.expectEqual(.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED, c2d.result.?.status.?.failed.cause);
+    _ = try expectFailed(c2d, "token-2d", "PayloadCodecFailed", false);
+    h.runner.options.codecs = &.{};
 
     // With the driver working, the result goes out as a reference.
     memory.setFailing(testing.io, .{});
     const stored = try h.start("token-3", Probe.Done);
     h.queue.receive(stored.task());
     h.queue.drain();
-    const completion = try h.recorder.completion(3);
+    const completion = try h.recorder.completion(8);
     const result = completion.result.?.status.?.completed.result.?;
     try testing.expect(converter.isStorageReference(result));
     try testing.expectEqual(@as(usize, 1), memory.count(testing.io));
+}
+
+test "an activity decodes codec-encoded storage references in input, header, and heartbeat details and passes namespace to store without workflow identity" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, testing.io);
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    // Driver that records the converter.Context passed to store (copied, since context is
+    // borrowed for the store call).
+    const RecordingDriver = struct {
+        inner: @import("../testing.zig").MemoryStorageDriver,
+        ns_buf: [64]u8 = undefined,
+        ns_len: usize = 0,
+        wf_buf: [64]u8 = undefined,
+        wf_len: usize = 0,
+        act_buf: [64]u8 = undefined,
+        act_len: usize = 0,
+        stored: bool = false,
+
+        fn driver(d: *@This()) converter.StorageDriver {
+            return .{ .name = "memory", .driver_type = "memory", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+        }
+        fn store(ptr: *anyopaque, arena_: Allocator, io_: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            d.ns_len = @min(context.namespace.len, d.ns_buf.len);
+            @memcpy(d.ns_buf[0..d.ns_len], context.namespace[0..d.ns_len]);
+            d.wf_len = @min(context.workflow_id.len, d.wf_buf.len);
+            @memcpy(d.wf_buf[0..d.wf_len], context.workflow_id[0..d.wf_len]);
+            d.act_len = @min(context.activity_id.len, d.act_buf.len);
+            @memcpy(d.act_buf[0..d.act_len], context.activity_id[0..d.act_len]);
+            d.stored = true;
+            return d.inner.driver().store(arena_, io_, context, payloads);
+        }
+        fn retrieve(ptr: *anyopaque, arena_: Allocator, io_: Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            return d.inner.driver().retrieve(arena_, io_, claims);
+        }
+    };
+
+    var rec: RecordingDriver = .{ .inner = .init(testing.allocator, .{}) };
+    defer rec.inner.deinit();
+    const drivers = [_]converter.StorageDriver{rec.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+    h.runner.options.namespace = "standalone-ns";
+    h.runner.options.codecs = &codecs;
+    h.runner.options.external_storage = storage;
+
+    const Inspect = struct {
+        fn run(ctx: *activity.Context, arg: []const u8) ![]const u8 {
+            const hdr = (try ctx.headers().value([]const u8, ctx.allocator(), "trace")) orelse "missing";
+            const hb = try ctx.heartbeatDetails([]const u8);
+            return ctx.allocator().print("{s}|{s}|{s}", .{ arg, hdr, hb });
+        }
+        const Def = activity.Def("InspectCodecRefs", run);
+    };
+    try h.activities.put(a, Inspect.Def.activity_name, Inspect.Def.registered);
+
+    const makeRef = struct {
+        fn build(cs: []const converter.PayloadCodec, s: *const converter.ExternalStorage, arena_: Allocator, text: []const u8) !converter.Payload {
+            const plain = (try converter.encodeStoredPayloads(cs, s, arena_, testing.io, &.{}, &.{try converter.toPayload(arena_, text)}))[0];
+            var inner = plain;
+            inner.external_payloads = .empty;
+            var encoded = (try converter.encodePayloads(cs, arena_, testing.io, &.{inner}))[0];
+            var md = try encoded.metadata.clone(arena_);
+            try md.append(arena_, .{ .key = converter.StorageReference.metadata_key, .value = "true" });
+            encoded.metadata = md;
+            encoded.external_payloads = plain.external_payloads;
+            return encoded;
+        }
+    }.build;
+
+    const input_slice = try a.alloc(converter.Payload, 1);
+    input_slice[0] = try makeRef(&codecs, &storage, a, "arg-v");
+    const hb_slice = try a.alloc(converter.Payload, 1);
+    hb_slice[0] = try makeRef(&codecs, &storage, a, "hb-v");
+    var headers: std.ArrayList(task_pb.Start.HeaderFieldsEntry) = .empty;
+    try headers.append(a, .{ .key = "trace", .value = try makeRef(&codecs, &storage, a, "hdr-v") });
+
+    // Standalone activity: no workflow_execution and empty workflow_type.
+    const polled = try h.polled(.{ .task_token = "token-standalone", .variant = .{ .start = .{
+        .activity_id = "standalone-act",
+        .activity_type = Inspect.Def.activity_name,
+        .attempt = 2,
+        .input = .fromOwnedSlice(input_slice),
+        .header_fields = headers,
+        .heartbeat_details = .fromOwnedSlice(hb_slice),
+    } } });
+    h.queue.receive(polled.task());
+    h.queue.drain();
+
+    const completion = try h.recorder.completion(1);
+    const result_ref = completion.result.?.status.?.completed.result.?;
+    try testing.expect(converter.isStorageReference(result_ref));
+    const decoded = try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &.{}, &.{result_ref});
+    try testing.expectEqualStrings("arg-v|hdr-v|hb-v", try converter.fromPayload([]const u8, a, decoded[0]));
+    // StorageDriver.store received the worker namespace even without workflow identity.
+    try testing.expect(rec.stored);
+    try testing.expectEqualStrings("standalone-ns", rec.ns_buf[0..rec.ns_len]);
+    try testing.expectEqualStrings("", rec.wf_buf[0..rec.wf_len]);
+    try testing.expectEqualStrings("standalone-act", rec.act_buf[0..rec.act_len]);
 }
 
 /// Activities that heartbeat `beat_count` times in a row, each time with details

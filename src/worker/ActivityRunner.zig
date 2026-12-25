@@ -573,14 +573,17 @@ fn finishActivity(q: *Queue, run: *RunningActivity, outcome: error{OutOfMemory}!
         if (err == error.OutOfMemory) return reportOutOfMemory(q, run);
         // Report a failure without the payloads that couldn't be encoded or stored.
         const stored = err == error.StorageFailed;
-        result = .{ .status = .{ .failed = .{ .failure = failure_mod.application(a, .{
-            .message = (if (stored)
-                a.print("storing the result of activity {s} in external storage failed: StorageFailed", .{run.start.activity_id})
-            else
-                a.print("encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err })) catch
-                return reportOutOfMemory(q, run),
-            .type = if (stored) "PayloadStorageFailed" else "PayloadCodecFailed",
-        }) catch return reportOutOfMemory(q, run) } } };
+        result = .{ .status = .{ .failed = .{
+            .failure = failure_mod.application(a, .{
+                .message = (if (stored)
+                    a.print("storing the result of activity {s} in external storage failed: StorageFailed", .{run.start.activity_id})
+                else
+                    a.print("encoding the result of activity {s} with the client's codecs failed: {t}", .{ run.start.activity_id, err })) catch
+                    return reportOutOfMemory(q, run),
+                .type = if (stored) payload_pass.failure_type else "PayloadCodecFailed",
+            }) catch return reportOutOfMemory(q, run),
+            .cause = if (stored) .ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE else .ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED,
+        } } };
     };
     var encoded: Io.Writer.Allocating = .init(a);
     (proto.coresdk.self.ActivityTaskCompletion{ .task_token = run.task_token, .result = result }).encode(&encoded.writer, a) catch
@@ -845,10 +848,13 @@ fn executeActivity(q: *Queue, run: *RunningActivity) !result_pb.ActivityExecutio
             .message = try a.print("decoding the input of activity {s} with the client's codecs failed: {t}", .{ start.activity_id, err }),
             .type = "PayloadCodecFailed",
         }) } } },
-        error.StorageFailed => return .{ .status = .{ .failed = .{ .failure = try failure_mod.application(a, .{
-            .message = try a.print("retrieving the input of activity {s} from external storage failed: StorageFailed", .{start.activity_id}),
-            .type = "PayloadStorageFailed",
-        }) } } },
+        error.StorageFailed => return .{ .status = .{ .failed = .{
+            .failure = try failure_mod.application(a, .{
+                .message = try a.print("retrieving the input of activity {s} from external storage failed: StorageFailed", .{start.activity_id}),
+                .type = payload_pass.failure_type,
+            }),
+            .cause = .ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+        } } },
     };
     // The payload converter sees what the codecs see, propagated values included.
     ctx.converter_context_ = run.codec_context;
