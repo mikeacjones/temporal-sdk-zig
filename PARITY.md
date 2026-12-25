@@ -213,7 +213,7 @@ Nexus is GA in Go, Java, and Python, and since August 2026 in TypeScript and .NE
 | Nexus serialization context: endpoint, service, and operation in the converter context (Nexus Per Endpoint Encryption, Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Payload codecs](README.md#payload-codecs), [Nexus](README.md#nexus), [nexus-serialization-context](samples/nexus-serialization-context) |
 | Temporal operation handlers: operations that start workflows or standalone activities and signal workflows through a Temporal client (Pre-release) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Activity-backed operations and signals](README.md#activity-backed-operations-and-signals), [nexus-messaging-temporal-operation](samples/nexus-messaging-temporal-operation), [nexus-standalone-activity](samples/nexus-standalone-activity) |
 | Standalone Nexus operations from a client (Public Preview, November 2026) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Standalone operations](README.md#standalone-operations), [nexus-standalone-operations](samples/nexus-standalone-operations) |
-| Dynamic Temporal Nexus operation handler (experimental) | Go, Python | pre-release | missing | #789. |
+| Dynamic Temporal Nexus operation handler (experimental) | Go, Python | pre-release | supported | [Dynamic operation handlers](README.md#dynamic-operation-handlers) |
 | Nexus handler completion notifications and callbacks for standalone Nexus operations (experimental) | Go, Python, TypeScript, .NET | pre-release | missing | #790. |
 
 ### Others

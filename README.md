@@ -90,6 +90,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Tracing](#tracing)
   - [Nexus](#nexus)
     - [Services and handlers](#services-and-handlers)
+    - [Dynamic operation handlers](#dynamic-operation-handlers)
     - [Calling operations from workflows](#calling-operations-from-workflows)
     - [Serving operations](#serving-operations)
     - [Standalone operations](#standalone-operations)
@@ -3912,6 +3913,73 @@ Notes:
 - Signals sent through `ctx.client()` carry their own request IDs: they aren't limited to one per request, and a retried request delivers them again.
 - The activity a handler starts, and the workflow it signals, carry links to the caller's scheduling event; the operation's response carries links to the started activity and to the signal, which the caller's history records. The server returns a link for a signal only when its signal backlinks are enabled (see the next note).
 - The dev server needs `testing.DevServer.standalone_activity_args` and `testing.DevServer.activity_callback_args` for activity-run operations, and `testing.DevServer.signal_link_args` for links to signals, all passed as `extra_args` (or `WorkflowEnvironment.Options.dev_server.extra_args`).
+
+#### Dynamic operation handlers
+
+Experimental: the names and behavior below may change. `nexus.DynamicOperationHandler` adds a per-service fallback inside `nexus.ServiceHandler` for operation names not listed in its `ServiceDef`, and `nexus.DynamicServiceHandler` defines a dynamic-only service with no `ServiceDef` at all.
+
+<!-- example: nexus-dynamic-operation -->
+```zig
+// A dynamic handler decides per request whether to complete synchronously, start a workflow,
+// or start a standalone activity.
+fn handleDynamic(ctx: *nexus.Context, input: temporal.converter.EncodedValue) !nexus.DynamicResult {
+    const op = ctx.info().operation;
+    if (std.mem.eql(u8, op, "raw")) {
+        const payload = input.payload orelse return nexus.DynamicResult.syncValue(ctx, {});
+        return .{ .sync = payload };
+    }
+    const name = if (input.hasValue()) try input.get([]const u8, ctx.allocator()) else "world";
+    if (std.mem.eql(u8, op, "greet-later")) {
+        return nexus.DynamicResult.startWorkflow(ctx, Greeting, .{}, .{name});
+    }
+    if (std.mem.eql(u8, op, "greet-by-name")) {
+        return nexus.DynamicResult.startWorkflowByName(ctx, "greeting", .{}, .{name});
+    }
+    if (std.mem.eql(u8, op, "compose-later")) {
+        return nexus.DynamicResult.startActivity(ctx, ComposeGreeting, .{
+            .task_queue = "",
+            .start_to_close_timeout = .fromSeconds(10),
+        }, .{name});
+    }
+    if (std.mem.eql(u8, op, "compose-by-name")) {
+        return nexus.DynamicResult.startActivityByName(ctx, "compose_greeting", .{
+            .task_queue = "",
+            .start_to_close_timeout = .fromSeconds(10),
+        }, .{name});
+    }
+    return nexus.DynamicResult.syncValue(ctx, try ctx.allocator().print("{s}: {s}", .{ op, name }));
+}
+
+// Static operations on GreetingService take precedence; any other operation falls back to handleDynamic.
+pub const GreetingWithFallbackHandler = nexus.ServiceHandler(GreetingService, .{
+    nexus.OperationHandler(Echo, echo),
+    nexus.OperationHandler(Greet, greet),
+    nexus.DynamicOperationHandler(handleDynamic),
+});
+
+// A dynamic-only service needs no ServiceDef and handles every operation name.
+pub const DynamicRoutingHandler = nexus.DynamicServiceHandler("dynamic-routing", handleDynamic);
+
+fn registerDynamicNexusServices(w: *temporal.worker.Worker) !void {
+    try w.registerWorkflow(Greeting);
+    try w.registerActivity(ComposeGreeting);
+    try w.registerNexusService(GreetingWithFallbackHandler);
+    try w.registerNexusService(DynamicRoutingHandler);
+}
+```
+
+Notes:
+
+- A dynamic handler is `fn (ctx: *nexus.Context, input: converter.EncodedValue) !nexus.DynamicResult` (or returns plain `nexus.DynamicResult`), optionally taking a receiver pointer (`*T` or `*const T`, pointer to a struct) first.
+- `nexus.ServiceHandler` accepts at most one `nexus.DynamicOperationHandler` alongside static `OperationHandler`s. Static `OperationHandler`s always take precedence for their operation names, and every operation in the `ServiceDef` still requires a static `OperationHandler`. Static and dynamic handlers in one service share a single receiver type (derived even if only the dynamic handler takes a receiver); register receiver-bound services with `Worker.registerNexusServiceWith` or `testing.WorkflowEnvironment.registerNexusServiceWith`.
+- `nexus.DynamicServiceHandler(name, func)` defines a dynamic-only service without a `ServiceDef`, handling every operation name sent to `name`. Register it with `Worker.registerNexusService` / `registerNexusServiceWith` or `testing.WorkflowEnvironment.registerNexusService` / `registerNexusServiceWith`. A dynamic handler is scoped to its own service and does not catch operations for other services.
+- Before the handler runs, wire codecs (`client.Options.codecs`) and external storage (`client.Options.external_storage`) decode the incoming payload using `ctx.converterContext()` (carrying the runtime endpoint, service, and operation name). Inside the handler, `input.get(T, ctx.allocator())` decodes the value with that runtime Nexus serialization context, `input.hasValue()` distinguishes absent input from a present payload (`get` returns `null` for an optional `T` and `error.WrongArgumentCount` otherwise when absent), and `input.payload` exposes the raw wire-decoded `converter.Payload` (or `null` when absent).
+- A dynamic handler returns `nexus.DynamicResult`, a union of `.sync` (`converter.Payload`), `.workflow` (`DynamicResult.Workflow`), and `.activity` (`DynamicResult.Activity`). Use the arena-backed constructors `DynamicResult.syncValue`, `DynamicResult.startWorkflow`, `DynamicResult.startWorkflowByName`, `DynamicResult.startActivity`, and `DynamicResult.startActivityByName` to encode values into `ctx.allocator()` memory (`syncValue` encodes with `ctx.converterContext()`, while `startWorkflow*` and `startActivity*` encode arguments with the target workflow or activity converter context and default an empty `options.id` to the Nexus request ID).
+- For raw payload passthrough on `.sync`, pass a `converter.RawValue` or `converter.Payload` to `DynamicResult.syncValue`, or return `.{ .sync = payload }` directly; wire codecs and external storage still apply to the `.sync` result using `ctx.converterContext()`.
+- When constructing a raw `DynamicResult` directly, all borrowed data — the `.sync` payload, `workflow_type` or `activity_type`, strings in `options`, and the `args` slice and its payloads — must live until the response has been sent, as `ctx.allocator()` memory does; never point `args` at a stack array literal.
+- An empty `workflow_type` or `activity_type`, or an `.activity` missing both `options.start_to_close_timeout` and `options.schedule_to_close_timeout`, fails the request before any RPC as a non-retryable `bad_request`.
+- Cancellation of a dynamic operation inspects the operation token's type (`t=1` cancels the started workflow, `t=2` cancels the started standalone activity); malformed or unknown tokens fail as a non-retryable `bad_request`.
+- `ctx.signalWorkflow` and `ctx.signalWithStartWorkflow` (and their `ByName` forms) work in dynamic handlers just as in static handlers, deduplicated by the request ID, and can be combined with `.sync`, `.workflow`, or `.activity` results. Callers without a shared `ServiceDef` call dynamic operations through `workflow.Context.executeNexusOperationByName` or `client.Client.executeNexusOperationByName`.
 
 #### Calling operations from workflows
 

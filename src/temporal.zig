@@ -77,6 +77,7 @@ test {
     _ = @import("client_test.zig");
     _ = @import("plugin_test.zig");
     _ = @import("nexus_test.zig");
+    _ = @import("nexus_dynamic_test.zig");
     _ = @import("failure_test.zig");
     _ = @import("debug_info_lock.zig");
     _ = @import("converter_context_test.zig");
