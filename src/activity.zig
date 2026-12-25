@@ -148,13 +148,18 @@ pub const CancelReason = enum(u8) {
     worker_shutdown,
     /// The activity was paused (`client.Client.pauseActivity` for a workflow activity, or
     /// `client.ActivityHandle.pause` for a standalone activity). The worker reports the
-    /// attempt's `error.Canceled` as a retryable failure of type `ActivityPause`, and the next
-    /// attempt runs once the activity is unpaused.
+    /// attempt's `error.Canceled` as a retryable failure of type `ActivityPause`, which
+    /// counts against the retry policy (pausing a running attempt that is the last
+    /// `maximum_attempts` allows fails the activity instead); otherwise the next attempt runs
+    /// once the activity is unpaused.
     paused,
     /// The activity was reset (`client.Client.resetActivity`). The worker reports the
-    /// attempt's `error.Canceled` as a retryable failure of type `ActivityReset`. On Temporal
-    /// Server 1.33.0, resetting a running retry attempt (`attempt >= 2`) reports `.not_found`
-    /// instead of `.reset`; see `client.Client.resetActivity`.
+    /// attempt's `error.Canceled` as a retryable failure of type `ActivityReset`, which
+    /// counts against the retry policy: the failure advances the reset counter so the next
+    /// attempt runs as attempt 2, and with no attempts left (`maximum_attempts == 1`) the
+    /// activity fails instead. On Temporal Server 1.33.0, resetting a running retry attempt
+    /// (`attempt >= 2`) reports `.not_found` instead of `.reset`; see
+    /// `client.Client.resetActivity`.
     reset,
 };
 

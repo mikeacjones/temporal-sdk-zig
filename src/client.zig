@@ -2645,7 +2645,11 @@ pub const Client = struct {
     /// `workflow_id` (run `run_id`, or the latest run when empty). While paused, no new
     /// attempt is scheduled until `unpauseActivity` or `resetActivity` runs, and a running
     /// heartbeating attempt learns of the pause as `std.Io` cancellation with
-    /// `ctx.cancelReason() == .paused` and `ctx.cancellationDetails().?.paused == true`.
+    /// `ctx.cancelReason() == .paused` and `ctx.cancellationDetails().?.paused == true`. Once
+    /// it returns `error.Canceled` (and cancellation was not also requested), the worker ends
+    /// the attempt as a retryable `ActivityPause` failure; that failure counts against the
+    /// retry policy, so pausing a running attempt that is the last `maximum_attempts` allows
+    /// fails the activity instead.
     ///
     /// An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions`
     /// (logged as a warning) before any call. An unknown workflow or no matching pending
@@ -2738,19 +2742,27 @@ pub const Client = struct {
     /// to 1, optionally clears recorded heartbeat details (`options.reset_heartbeat`), keeps
     /// a paused activity paused (`options.keep_paused`), spreads scheduling across
     /// `options.jitter`, or restores its original options
-    /// (`options.restore_original_options`). A running heartbeating attempt on attempt 1
-    /// learns of the reset on its next heartbeat as `std.Io` cancellation with
-    /// `ctx.cancelReason() == .reset` and `ctx.cancellationDetails().?.reset == true`.
+    /// (`options.restore_original_options`).
+    ///
+    /// A running heartbeating attempt on attempt 1 learns of the reset on its next heartbeat
+    /// as `std.Io` cancellation with `ctx.cancelReason() == .reset` and
+    /// `ctx.cancellationDetails().?.reset == true`. Once it returns `error.Canceled` (and
+    /// cancellation was not also requested), the worker ends that running attempt as an
+    /// `ActivityReset` failure that counts against the retry policy: the failure advances the
+    /// counter that was just reset, so the next attempt runs as attempt 2, and with no
+    /// attempts left (for example `retry_policy.maximum_attempts = 1`) the activity fails
+    /// instead. To reset to attempt 1 cleanly, pause the activity first with `pauseActivity`,
+    /// wait until `describeWorkflow` reports `state == .paused`, and then call `resetActivity`
+    /// (or unpause with `reset_attempts = true`).
     ///
     /// On Temporal Server 1.33.0, calling `resetActivity` while a retry attempt
     /// (`attempt >= 2`) is currently running immediately sets the pending attempt counter to
     /// 1 while the attempt is still started, so the worker's task-token heartbeat
     /// (`RecordActivityTaskHeartbeat`) no longer matches and receives `NotFound`
     /// (`ctx.cancelReason() == .not_found`, and the core skips completion until the attempt's
-    /// heartbeat or start-to-close timeout elapses). To reset a running retry attempt cleanly
-    /// without waiting for a timeout, pause it first with `pauseActivity` (which delivers
-    /// `.paused` on any attempt) and call `resetActivity` once `describeWorkflow` reports
-    /// `state == .paused`, or unpause with `reset_attempts = true`.
+    /// heartbeat or start-to-close timeout elapses). Pausing first, waiting for `.paused`,
+    /// and then resetting (or unpausing with `reset_attempts = true`) avoids that mismatch as
+    /// well.
     ///
     /// An empty `workflow_id` or an empty target `id`/`type` returns `error.InvalidOptions`
     /// (logged as a warning) before any call. An unknown workflow or no matching pending

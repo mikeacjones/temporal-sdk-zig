@@ -7,6 +7,7 @@ const std = @import("std");
 const activity_mod = @import("activity.zig");
 const bridge = @import("bridge.zig");
 const client_mod = @import("client.zig");
+const failure_mod = @import("failure.zig");
 const proto = @import("proto.zig");
 const testing_mod = @import("testing.zig");
 const workflow = @import("workflow.zig");
@@ -423,6 +424,20 @@ const ActivityOpsFixtures = struct {
         }, .{label}).get();
     }
     const RunSingle = workflow.Def("OpsRunSingle", runSingle);
+
+    fn runSingleMaxAttempts(ctx: *workflow.Context, activity_id: []const u8, label: []const u8, max_attempts: i32) ![]const u8 {
+        return ctx.executeActivity(Work, .{
+            .activity_id = activity_id,
+            .start_to_close_timeout = .fromSeconds(60),
+            .heartbeat_timeout = .fromSeconds(5),
+            .retry_policy = .{
+                .initial_interval = .fromMilliseconds(100),
+                .backoff_coefficient = 1.0,
+                .maximum_attempts = max_attempts,
+            },
+        }, .{label}).get();
+    }
+    const RunSingleMaxAttempts = workflow.Def("OpsRunSingleMaxAttempts", runSingleMaxAttempts);
 };
 
 test "dev server: workflow activity pause, reset (with keep_paused and reset_heartbeat), unpause, and targeting by type" {
@@ -430,6 +445,7 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
     try env.registerWorkflow(ActivityOpsFixtures.RunSingle);
+    try env.registerWorkflow(ActivityOpsFixtures.RunSingleMaxAttempts);
     try env.registerActivity(ActivityOpsFixtures.Work);
     env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(200);
     env.worker.options.max_heartbeat_throttle_interval = .fromMilliseconds(200);
@@ -496,8 +512,10 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
     }
 
     // 2. Reset a RUNNING heartbeating activity (attempt 1) with reset_heartbeat = true:
-    //    must observe .reset cancel reason & details and must NOT resurrect cleared heartbeat
-    //    details even when the attempt records a cleanup heartbeat on cancel.
+    //    must observe .reset cancel reason & details, advance to attempt 2 (because the
+    //    worker's ActivityReset failure counts against the retry policy), and must NOT
+    //    resurrect cleared heartbeat details even when the attempt records a cleanup
+    //    heartbeat on cancel.
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "cleanup-ignored";
@@ -519,13 +537,13 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         ActivityOpsFixtures.allow_complete.store(true, .release);
 
         const out = try run.get(a);
-        try testing.expect(std.mem.startsWith(u8, out, "done:stale-hb:attempt="));
+        try testing.expectEqualStrings("done:stale-hb:attempt=2", out);
         try testing.expectEqual(false, ActivityOpsFixtures.heartbeat_after_reset.?);
     }
 
     // 3. Reset a RUNNING heartbeating activity (attempt 1) with reset_heartbeat = false:
-    //    a throttled heartbeat recorded while cleaning up IS flushed (guarantee S4) and
-    //    delivered to the next attempt.
+    //    advances to attempt 2, and a throttled heartbeat recorded while cleaning up IS
+    //    flushed (guarantee S4) and delivered to the next attempt.
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "newest-hb";
@@ -546,14 +564,43 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         ActivityOpsFixtures.allow_complete.store(true, .release);
 
         const out = try run.get(a);
-        try testing.expect(std.mem.startsWith(u8, out, "done:old-hb:attempt="));
+        try testing.expectEqualStrings("done:old-hb:attempt=2", out);
         try testing.expectEqual(true, ActivityOpsFixtures.heartbeat_after_reset.?);
         try testing.expectEqualStrings("newest-hb", ActivityOpsFixtures.heartbeat_value_after_reset[0..ActivityOpsFixtures.heartbeat_value_len]);
     }
 
-    // 4. Combined pause + reset (with keep_paused + reset_heartbeat) on a running activity
-    //    delivers both .paused and .reset in cancellationDetails, keeps cleared details
-    //    cleared, and unpauses cleanly via `.all`.
+    // 4. Reset a RUNNING heartbeating activity (attempt 1) when retry_policy.maximum_attempts
+    //    is 1: the ActivityReset failure exhausts the retry policy, so no retry is scheduled
+    //    and the workflow fails with ActivityReset as the root cause.
+    {
+        ActivityOpsFixtures.reset();
+        var run = try env.startWorkflow(ActivityOpsFixtures.RunSingleMaxAttempts, .{ .id = "wf-ops-reset-max-attempts", .task_queue = "" }, .{ "op-act-max1", "one-shot", 1 });
+        defer run.deinit();
+        errdefer c.terminateWorkflow(run.id, run.run_id, "test failed") catch {};
+
+        try ActivityOpsFixtures.running_started.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        while (true) {
+            const desc = try c.describeWorkflow(a, run.id, run.run_id);
+            if (desc.pending_activities.len == 1 and desc.pending_activities[0].last_heartbeat_time != null) break;
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+        }
+
+        try c.resetActivity(run.id, run.run_id, .{ .id = "op-act-max1" }, .{});
+        try ActivityOpsFixtures.reset_seen.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+        try testing.expectEqual(activity_mod.CancelReason.reset, ActivityOpsFixtures.cancel_reason_on_reset.?);
+        try testing.expect(ActivityOpsFixtures.cancel_details_on_reset.?.reset);
+
+        try testing.expectError(error.WorkflowFailed, run.get(a));
+        const desc = try c.describeWorkflow(a, run.id, run.run_id);
+        try testing.expectEqual(@as(usize, 0), desc.pending_activities.len);
+        const fail = run.failure() orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("ActivityReset", failure_mod.applicationType(failure_mod.rootCause(fail).*) orelse "");
+    }
+
+    // 5. Combined pause + reset (with keep_paused + reset_heartbeat) on a running activity
+    //    delivers both .paused and .reset in cancellationDetails (or .paused if the pause
+    //    heartbeat landed first), keeps cleared details cleared, and unpauses cleanly via
+    //    `.all` at the paused attempt recorded in describeWorkflow.
     {
         ActivityOpsFixtures.reset();
         ActivityOpsFixtures.cancel_heartbeat_label = "cleanup-ignored";
@@ -580,20 +627,26 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
             try testing.expect(ActivityOpsFixtures.cancel_details_on_pause.?.paused);
         }
 
-        while (true) {
+        const paused_attempt: i32 = while (true) {
             const desc = try c.describeWorkflow(a, run.id, run.run_id);
-            if (desc.pending_activities.len == 1 and desc.pending_activities[0].state == .paused) break;
+            if (desc.pending_activities.len == 1 and desc.pending_activities[0].state == .paused) break desc.pending_activities[0].attempt;
             try testing.io.sleep(.fromMilliseconds(50), .awake);
+        };
+        if (ActivityOpsFixtures.cancel_reason_on_reset != null) {
+            try testing.expectEqual(@as(i32, 2), paused_attempt);
+        } else {
+            try testing.expect(paused_attempt == 1 or paused_attempt == 2);
         }
 
         ActivityOpsFixtures.allow_complete.store(true, .release);
         try c.unpauseActivity(run.id, run.run_id, .all, .{});
         const out = try run.get(a);
-        try testing.expect(std.mem.startsWith(u8, out, "done:before-pause-reset:attempt="));
+        const expected = try a.print("done:before-pause-reset:attempt={d}", .{paused_attempt});
+        try testing.expectEqualStrings(expected, out);
         try testing.expectEqual(false, ActivityOpsFixtures.heartbeat_after_reset.?);
     }
 
-    // 5. Target by activity type (pause by type, unpause by type with reset_attempts).
+    // 6. Target by activity type (pause by type, unpause by type with reset_attempts).
     {
         ActivityOpsFixtures.reset();
         var run = try env.startWorkflow(ActivityOpsFixtures.RunSingle, .{ .id = "wf-ops-by-type", .task_queue = "" }, .{ "op-act-5", "by-type" });
@@ -620,7 +673,7 @@ test "dev server: workflow activity pause, reset (with keep_paused and reset_hea
         try testing.expectEqualStrings("done:by-type:attempt=1", out);
     }
 
-    // 6. Unknown workflow returns error.NotFound for all three operations.
+    // 7. Unknown workflow returns error.NotFound for all three operations.
     try testing.expectError(error.NotFound, c.pauseActivity("no-such-workflow", "", .{ .id = "a" }, .{}));
     try testing.expectError(error.NotFound, c.unpauseActivity("no-such-workflow", "", .{ .id = "a" }, .{}));
     try testing.expectError(error.NotFound, c.resetActivity("no-such-workflow", "", .{ .id = "a" }, .{}));
