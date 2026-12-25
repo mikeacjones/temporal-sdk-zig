@@ -2011,6 +2011,15 @@ const DynamicFixtures = struct {
         sig_sws_calls: std.atomic.Value(u32) = .init(0),
         sig_wf_calls: std.atomic.Value(u32) = .init(0),
         sig_act_calls: std.atomic.Value(u32) = .init(0),
+        act_release: Io.Event = .unset,
+
+        /// Waits for `act_release` before returning so the standalone activity's completion
+        /// callback cannot record `NEXUS_OPERATION_STARTED` ahead of the handler's start
+        /// response (which carries the signal link).
+        fn gatedCompose(s: *SignalState, ctx: *activity.Context, name: []const u8) ![]const u8 {
+            try s.act_release.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
+            return ctx.allocator().print("Hello, {s}!", .{name});
+        }
 
         fn handle(s: *SignalState, ctx: *nexus.Context, input: converter.EncodedValue) !nexus.DynamicResult {
             const op = ctx.info().operation;
@@ -2032,21 +2041,24 @@ const DynamicFixtures = struct {
                 const attempt = s.sig_wf_calls.fetchAdd(1, .monotonic) + 1;
                 try ctx.signalWorkflow(Ping, target, "", .{"dyn-wf"});
                 if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "retry once" });
-                return nexus.DynamicResult.startWorkflow(ctx, GreetWorkflow, .{ .id = try a.print("dyn-sig-wf-{s}", .{target}) }, .{target});
+                // HoldWorkflow stays open until released so its completion callback cannot race
+                // ahead of the start response and omit the signal link on NEXUS_OPERATION_STARTED.
+                return nexus.DynamicResult.startWorkflow(ctx, HoldWorkflow, .{ .id = try a.print("dyn-sig-wf-{s}", .{target}) }, .{target});
             }
             if (std.mem.eql(u8, op, "sig-and-act")) {
                 const attempt = s.sig_act_calls.fetchAdd(1, .monotonic) + 1;
                 try ctx.signalWorkflow(Ping, target, "", .{"dyn-act"});
                 if (attempt == 1) return ctx.handlerError(.{ .type = .unavailable, .message = "retry once" });
-                return nexus.DynamicResult.startActivity(ctx, ActivityFixtures.Compose, .{
+                return nexus.DynamicResult.startActivity(ctx, GatedCompose, .{
                     .id = try a.print("dyn-sig-act-{s}", .{target}),
                     .task_queue = "",
-                    .start_to_close_timeout = .fromSeconds(30),
+                    .start_to_close_timeout = .fromSeconds(60),
                 }, .{target});
             }
             return ctx.handlerError(.{ .type = .not_found, .message = try a.print("unknown signal op {s}", .{op}) });
         }
     };
+    const GatedCompose = activity.Def("NexusTestDynGatedCompose", SignalState.gatedCompose);
     const SignalHandler = nexus.DynamicServiceHandler("zig-dynamic-signal-service", SignalState.handle);
 
     fn callTypedStruct(ctx: *workflow.Context, endpoint: []const u8, label: []const u8, count: u32) !TypedOutput {
@@ -2596,8 +2608,10 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
         .dev_server = .{ .extra_args = &(testing_mod.DevServer.standalone_activity_args ++ testing_mod.DevServer.activity_callback_args ++ testing_mod.DevServer.signal_link_args) },
     });
     defer env.deinit();
-    inline for (.{ CallService, PingTarget, GreetWorkflow }) |W| try env.registerWorkflow(W);
-    try env.registerActivity(ActivityFixtures.Compose);
+    // Runs before `env.deinit()` so an early failure never leaves `GatedCompose` blocked during shutdown.
+    defer state.act_release.set(testing.io);
+    inline for (.{ CallService, PingTarget, HoldWorkflow }) |W| try env.registerWorkflow(W);
+    try env.registerActivityWith(DynamicFixtures.GatedCompose, &state);
     try env.registerNexusServiceWith(DynamicFixtures.SignalHandler, &state);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2671,14 +2685,18 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
     // 3. signalWorkflow + .workflow async result across a retry: started event links to both workflow and signal.
     {
         const target = try uniqueName(a, "dyn-ping-wf");
+        const started_wf_id = try a.print("dyn-sig-wf-{s}", .{target});
         var t = try env.startWorkflow(PingTarget, .{ .id = target }, .{});
         defer t.deinit();
         var r = try env.startWorkflow(CallService, .{}, .{ endpoint, DynamicFixtures.SignalHandler.service_name, "sig-and-wf", target });
         defer r.deinit();
-        try testing.expectEqualStrings(try a.print("Hello, {s}", .{target}), try env.getResult(CallService, &r, a, null));
+        // Release the backing HoldWorkflow only after NEXUS_OPERATION_STARTED is recorded from
+        // the start response, so its completion callback cannot race ahead and omit the signal link.
+        _ = try waitForEvent(&env.client, r.id, r.run_id, .EVENT_TYPE_NEXUS_OPERATION_STARTED);
+        try env.client.signalWorkflow(Release, started_wf_id, "", .{});
+        try testing.expectEqualStrings(try a.print("released {s}", .{target}), try env.getResult(CallService, &r, a, null));
         try testing.expectEqual(2, state.sig_wf_calls.load(.monotonic));
 
-        const started_wf_id = try a.print("dyn-sig-wf-{s}", .{target});
         var saw_wf_link = false;
         var saw_sig_link = false;
         for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
@@ -2699,14 +2717,18 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
     // 4. signalWorkflow + .activity async result across a retry: started event links to both activity and signal.
     {
         const target = try uniqueName(a, "dyn-ping-act");
+        const started_act_id = try a.print("dyn-sig-act-{s}", .{target});
         var t = try env.startWorkflow(PingTarget, .{ .id = target }, .{});
         defer t.deinit();
         var r = try env.startWorkflow(CallService, .{}, .{ endpoint, DynamicFixtures.SignalHandler.service_name, "sig-and-act", target });
         defer r.deinit();
+        // Release GatedCompose only after NEXUS_OPERATION_STARTED is recorded from the start
+        // response, so its completion callback cannot race ahead and omit the signal link.
+        _ = try waitForEvent(&env.client, r.id, r.run_id, .EVENT_TYPE_NEXUS_OPERATION_STARTED);
+        state.act_release.set(testing.io);
         try testing.expectEqualStrings(try a.print("Hello, {s}!", .{target}), try env.getResult(CallService, &r, a, null));
         try testing.expectEqual(2, state.sig_act_calls.load(.monotonic));
 
-        const started_act_id = try a.print("dyn-sig-act-{s}", .{target});
         var saw_act_link = false;
         var saw_sig_link = false;
         for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
