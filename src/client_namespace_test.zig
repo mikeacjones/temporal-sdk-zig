@@ -41,10 +41,12 @@ fn startDevServer() !DevServer {
 }
 
 /// Starts a dev server for a test that moves running workers between two independent servers:
-/// Server 1.33+ enables `worker_poll_complete_on_shutdown` by default, so sdk-core does not
-/// cancel in-flight long polls locally on shutdown and relies on `ShutdownWorker` reaching the
-/// polled server. Reconnecting to a different server leaves pre-reconnect polls orphaned on
-/// the old server past sdk-core's 5 s permit timeout.
+/// on Server 1.33+ (`worker_poll_complete_on_shutdown`), sdk-core does not cancel in-flight
+/// long polls locally on shutdown and relies on `ShutdownWorker` reaching the polled server.
+/// Reconnecting running workers to a different server leaves pre-reconnect long polls open on
+/// the old server because `ShutdownWorker` reaches only the new server, so stopping them waits
+/// up to sdk-core's 5 s permit timeout and logs an sdk-core error (reconnecting to the same
+/// server completes polls on shutdown normally, tested with `startDevServer()`).
 fn startDevServerForReconnect() !DevServer {
     return DevServer.start(testing.allocator, testing.io, .{
         .extra_args = &.{
@@ -381,6 +383,47 @@ test "reconnect on either client sharing a connection moves the workers running 
     defer workers.stop();
     try first.reconnect(one.clientOptions().connectionOptions());
     try expectBothRun(&first, &second, arena, "moved-by-first");
+}
+
+test "reconnect on either client sharing a connection to the same server moves running workers and shuts down cleanly" {
+    // Default dev-server configuration (including Server 1.33+'s
+    // worker_poll_complete_on_shutdown): reconnecting to the same server lets ShutdownWorker
+    // complete the pre-reconnect polls on shutdown without hitting sdk-core's 5 s permit
+    // timeout or logging an error.
+    var server = try startDevServer();
+    defer server.stop(testing.io);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var first = try Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer first.close();
+    var second = try first.forNamespace(second_namespace);
+    defer second.close();
+
+    var workers: TwoWorkers = undefined;
+    try workers.start(&first, &second);
+    var stopped = false;
+    defer if (!stopped) workers.stop();
+
+    // Run once before reconnect so both workers have active long polls on the server.
+    try expectBothRun(&first, &second, arena, "before-reconnect");
+    const before = try first.currentConnection();
+    try second.reconnect(server.clientOptions().connectionOptions());
+    const after = try first.currentConnection();
+    try testing.expect(after.ptr != before.ptr);
+    try testing.expectEqual(after.ptr, (try second.currentConnection()).ptr);
+    try expectBothRun(&first, &second, arena, "after-reconnect");
+
+    stopped = true;
+    workers.first.stop();
+    workers.second.stop();
+    const first_res = workers.first_running.await(testing.io);
+    const second_res = workers.second_running.await(testing.io);
+    workers.first.deinit();
+    workers.second.deinit();
+    try first_res;
+    try second_res;
 }
 
 /// Counts the core's records (those with a `target` field) that a client's logger receives.

@@ -1692,7 +1692,13 @@ pub const Client = struct {
     /// started later use it too. The clients sharing this client's connection (see
     /// `forNamespace`) and their workers move with it. TLS files named by `options.tls` are
     /// read again, so this is how to rotate a client certificate: sdk-core can't change the
-    /// certificate of a live connection. The new connection is checked first; if that fails
+    /// certificate of a live connection. On Temporal Server 1.33+
+    /// (`worker_poll_complete_on_shutdown`), reconnecting running workers to a different server
+    /// leaves pre-reconnect long polls open on the old server because `ShutdownWorker` reaches
+    /// only the new server, so stopping those workers waits up to sdk-core's 5 s permit timeout
+    /// and logs an sdk-core error; reconnecting to the same server (for example to rotate
+    /// certificates or credentials) completes polls on shutdown normally. The new connection is
+    /// checked first; if that fails
     /// (`ConnectError`, logged as a warning), the client keeps the current one. The old
     /// connection is freed once no call or `acquireConnection` holds it: at once on an idle
     /// client, otherwise by the last `releaseConnection` (calls hold it until they return), or
