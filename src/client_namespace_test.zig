@@ -324,17 +324,15 @@ const TwoWorkers = struct {
         try t.second.waitUntilRunning();
     }
 
-    fn stop(t: *TwoWorkers) void {
+    fn stop(t: *TwoWorkers) worker_mod.Worker.RunError!void {
         t.first.stop();
         t.second.stop();
-        t.first_running.await(testing.io) catch {
-            // best-effort worker shutdown
-        };
-        t.second_running.await(testing.io) catch {
-            // best-effort worker shutdown
-        };
+        const first_res = t.first_running.await(testing.io);
+        const second_res = t.second_running.await(testing.io);
         t.first.deinit();
         t.second.deinit();
+        try first_res;
+        try second_res;
     }
 };
 
@@ -368,19 +366,16 @@ test "reconnect on either client sharing a connection moves the workers running 
     // Started on server one; the second client's reconnect moves both to server two.
     var workers: TwoWorkers = undefined;
     try workers.start(&first, &second);
-    second.reconnect(two.clientOptions().connectionOptions()) catch |err| {
-        workers.stop();
-        return err;
-    };
-    expectBothRun(&first, &second, arena, "moved-by-second") catch |err| {
-        workers.stop();
-        return err;
-    };
-    workers.stop();
+    {
+        errdefer workers.stop() catch {};
+        try second.reconnect(two.clientOptions().connectionOptions());
+        try expectBothRun(&first, &second, arena, "moved-by-second");
+    }
+    try workers.stop();
 
     // Started again, on server two; the first client's reconnect moves both to server one.
     try workers.start(&first, &second);
-    defer workers.stop();
+    defer workers.stop() catch {};
     try first.reconnect(one.clientOptions().connectionOptions());
     try expectBothRun(&first, &second, arena, "moved-by-first");
 }
@@ -403,27 +398,18 @@ test "reconnect on either client sharing a connection to the same server moves r
 
     var workers: TwoWorkers = undefined;
     try workers.start(&first, &second);
-    var stopped = false;
-    defer if (!stopped) workers.stop();
-
-    // Run once before reconnect so both workers have active long polls on the server.
-    try expectBothRun(&first, &second, arena, "before-reconnect");
-    const before = try first.currentConnection();
-    try second.reconnect(server.clientOptions().connectionOptions());
-    const after = try first.currentConnection();
-    try testing.expect(after.ptr != before.ptr);
-    try testing.expectEqual(after.ptr, (try second.currentConnection()).ptr);
-    try expectBothRun(&first, &second, arena, "after-reconnect");
-
-    stopped = true;
-    workers.first.stop();
-    workers.second.stop();
-    const first_res = workers.first_running.await(testing.io);
-    const second_res = workers.second_running.await(testing.io);
-    workers.first.deinit();
-    workers.second.deinit();
-    try first_res;
-    try second_res;
+    {
+        errdefer workers.stop() catch {};
+        // Run once before reconnect so both workers have active long polls on the server.
+        try expectBothRun(&first, &second, arena, "before-reconnect");
+        const before = try first.currentConnection();
+        try second.reconnect(server.clientOptions().connectionOptions());
+        const after = try first.currentConnection();
+        try testing.expect(after.ptr != before.ptr);
+        try testing.expectEqual(after.ptr, (try second.currentConnection()).ptr);
+        try expectBothRun(&first, &second, arena, "after-reconnect");
+    }
+    try workers.stop();
 }
 
 /// Counts the core's records (those with a `target` field) that a client's logger receives.
