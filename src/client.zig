@@ -1939,7 +1939,7 @@ pub const Client = struct {
             .workflow_id = id,
             .workflow_type = .{ .name = workflow_type },
             .task_queue = .{ .name = options.task_queue, .kind = .TASK_QUEUE_KIND_NORMAL },
-            .input = .{ .payloads = try converter.toPayloadsWithContext(a, &context, args) },
+            .input = .{ .payloads = try encodeInputPayloads(a, &context, args) },
             .workflow_execution_timeout = proto_time.durationToProto(options.execution_timeout),
             .workflow_run_timeout = proto_time.durationToProto(options.run_timeout),
             .workflow_task_timeout = proto_time.durationToProto(options.task_timeout),
@@ -1975,6 +1975,18 @@ pub const Client = struct {
         if (options.versioning_override) |o| request.versioning_override = o.toProto();
         if (options.priority) |p| request.priority = .{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight };
         return request;
+    }
+
+    /// Encodes `args` into payloads: pre-encoded `[]const converter.Payload` slices are
+    /// copied directly (for dynamic Nexus starts), while comptime tuples are encoded with
+    /// `context`.
+    fn encodeInputPayloads(a: Allocator, context: *const converter.Context, args: anytype) error{OutOfMemory}!std.ArrayList(converter.Payload) {
+        if (@TypeOf(args) == []const converter.Payload) {
+            var out: std.ArrayList(converter.Payload) = .empty;
+            try out.appendSlice(a, args);
+            return out;
+        }
+        return converter.toPayloadsWithContext(a, context, args);
     }
 
     fn protoRetryPolicy(a: Allocator, rp: workflow.RetryPolicy) error{OutOfMemory}!proto.temporal.api.common.v1.RetryPolicy {
@@ -3124,7 +3136,7 @@ pub const Client = struct {
             .schedule_to_start_timeout = proto_time.durationToProto(options.schedule_to_start_timeout),
             .start_to_close_timeout = proto_time.durationToProto(options.start_to_close_timeout),
             .heartbeat_timeout = proto_time.durationToProto(options.heartbeat_timeout),
-            .input = .{ .payloads = try converter.toPayloadsWithContext(a, &.{
+            .input = .{ .payloads = try encodeInputPayloads(a, &.{
                 .values = options.context orelse &.empty,
                 .namespace = c.namespace,
                 .activity_type = activity_type,
