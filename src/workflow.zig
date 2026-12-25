@@ -687,6 +687,9 @@ pub const ParentClosePolicy = enum { terminate, abandon, request_cancel };
 /// reaches the workflow function's coroutine, and from it every coroutine it waits on in
 /// `Future.await`, `Group.await` or `Select` (and so on down); a coroutine canceled while it
 /// waits in a child's `get` or `started` cancels that child as its `cancellation_type` says.
+/// Automatic child cancellation uses the default cancellation reason and does not implicitly
+/// inherit `Context.cancelReason()`; pass an explicit reason with
+/// `ChildWorkflowFuture.cancelWithOptions` or `Context.cancelExternalWorkflowWithOptions`.
 /// A child whose future no canceled coroutine is waiting on (one started and left, or awaited
 /// by a coroutine started with `io.async` that nothing awaits) is left running; call its
 /// future's `cancel` to cancel it, or rely on its `parent_close_policy`, which the server
@@ -1198,6 +1201,34 @@ pub const Context = struct {
     /// executing new commands.
     pub fn isReplaying(ctx: *const Context) bool {
         return ctx.instance.replaying;
+    }
+
+    /// The full cause string from the incoming `WorkflowExecutionCancelRequested` event, or
+    /// null if no workflow cancellation has arrived. An empty slice (`""`) means the workflow
+    /// was canceled with an empty cause, distinguishing it from an uncanceled run.
+    ///
+    /// For cancellations sent by another workflow (`cancelExternalWorkflow`,
+    /// `cancelExternalWorkflowWithOptions`, or a child canceled under
+    /// `.wait_cancellation_requested`), the server records a prefix naming the requesting run
+    /// in the cause, so the returned slice includes that prefix (it does not equal
+    /// `options.reason` verbatim) and is non-empty even when no reason was given. Default
+    /// child cancellation on `.try_cancel` or `.wait_cancellation_completed` carries the SDK's
+    /// default reason (`"the parent canceled the child workflow"`).
+    ///
+    /// The first cancellation request's cause wins if another arrives later. Local coroutine
+    /// cancellation (`Future.cancel`, `std.Io.Group.cancel`, `std.Io.Select.cancel`) and cache
+    /// eviction do not set it.
+    ///
+    /// Read-only and safe everywhere in the run: after `error.Canceled` is consumed in
+    /// post-cancel cleanup, inside `ctx.io().swapCancelProtection(.blocked)`, in signal and
+    /// update handlers, in update validators, and in query handlers (both while open and after
+    /// closing canceled). The slice lives as long as the run is cached.
+    ///
+    /// Automatic child cancellation when a coroutine waiting in `ChildWorkflowFuture.get` or
+    /// `started` is canceled does not implicitly inherit this reason; pass an explicit reason
+    /// with `ChildWorkflowFuture.cancelWithOptions` or `cancelExternalWorkflowWithOptions`.
+    pub fn cancelReason(ctx: *const Context) ?[]const u8 {
+        return ctx.instance.cancel_reason;
     }
 
     /// Workflow time: the time of the current workflow task, the same on replay. Equal to
@@ -1867,8 +1898,10 @@ pub const Context = struct {
         return ctx.cancelExternalWorkflowWithOptions(workflow_id, run_id, .{});
     }
 
-    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded as the cause on
-    /// the target's WorkflowExecutionCancelRequested event.
+    /// `cancelExternalWorkflow` with `options`: `options.reason` is recorded in the cause on
+    /// the target's `WorkflowExecutionCancelRequested` event after the server's prefix naming
+    /// the requesting run, and the target reads the full cause (prefix included) with
+    /// `cancelReason()`.
     pub fn cancelExternalWorkflowWithOptions(ctx: *Context, workflow_id: []const u8, run_id: []const u8, options: CancelExternalOptions) CancelExternalFuture {
         return ctx.instance.cancelExternalWorkflow(workflow_id, run_id, options);
     }
@@ -2632,7 +2665,8 @@ pub fn ChildWorkflowFuture(comptime T: type) type {
         /// Requests cancellation of the child, as its `cancellation_type` says; `get` then
         /// returns `error.ChildWorkflowFailed` with a canceled failure once the type reports
         /// the cancellation. Nothing else cancels a child no coroutine is waiting on (see
-        /// `ChildWorkflowOptions`).
+        /// `ChildWorkflowOptions`). Uses the default cancellation reason (does not inherit
+        /// `Context.cancelReason()`); see `cancelWithOptions` to pass an explicit reason.
         pub fn cancel(f: Self) void {
             const state = f.state catch return;
             f.ctx.instance.cancelChild(state);

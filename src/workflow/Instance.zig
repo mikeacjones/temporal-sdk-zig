@@ -224,6 +224,10 @@ failure_converter: ?converter.FailureConverter = null,
 /// memory.
 update_traces: std.ArrayList(UpdateTrace) = .empty,
 finished: bool = false,
+/// The reason carried by the first CancelWorkflow activation job received while the run
+/// wasn't finished, copied into the arena (`""` when canceled without a reason), or null if
+/// no workflow cancellation has arrived.
+cancel_reason: ?[]const u8 = null,
 /// Set by `destroy`: waits that ignore workflow cancellation (an activity's cancellation
 /// completing) end with error.Canceled instead, so every coroutine can exit.
 evicting: bool = false,
@@ -1227,7 +1231,10 @@ pub fn activate(inst: *Instance, act: *const act_pb.WorkflowActivation, out: All
                 => true,
                 else => false,
             }),
-            .cancel_workflow => if (!inst.finished) if (inst.root) |root| inst.wio.cancelTask(root),
+            .cancel_workflow => |c| if (!inst.finished) {
+                if (inst.cancel_reason == null) inst.cancel_reason = try inst.arena().dupe(u8, c.reason);
+                if (inst.root) |root| inst.wio.cancelTask(root);
+            },
             .remove_from_cache => {},
         }
     }

@@ -1,0 +1,1 @@
+`workflow.Context.cancelReason()` returns the incoming workflow cancellation reason (`?[]const u8`: `null` before cancellation, `""` if canceled without a reason, or the first cancellation request's reason), safe to read during post-cancel cleanup, inside `swapCancelProtection(.blocked)`, in signal/update handlers, in update validators, and in query handlers.
