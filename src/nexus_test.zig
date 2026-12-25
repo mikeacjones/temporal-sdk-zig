@@ -1901,17 +1901,13 @@ const DynamicFixtures = struct {
             }
             if (std.mem.eql(u8, op, "void-input")) {
                 try input.get(void, a);
-                if (try input.get(?[]const u8, a) != null) return error.TestUnexpectedResult;
+                try testing.expectEqual(@as(?[]const u8, null), try input.get(?[]const u8, a));
                 return nexus.DynamicResult.syncValue(ctx, @as([]const u8, "void-ok"));
             }
             if (std.mem.eql(u8, op, "absent-input")) {
-                if (input.hasValue()) return error.TestUnexpectedResult;
-                if (try input.get(?[]const u8, a) != null) return error.TestUnexpectedResult;
-                if (input.get([]const u8, a)) |_| {
-                    return error.TestUnexpectedResult;
-                } else |err| if (err != error.WrongArgumentCount) {
-                    return err;
-                }
+                try testing.expect(!input.hasValue());
+                try testing.expectEqual(@as(?[]const u8, null), try input.get(?[]const u8, a));
+                try testing.expectError(error.WrongArgumentCount, input.get([]const u8, a));
                 return nexus.DynamicResult.syncValue(ctx, @as([]const u8, "absent-ok"));
             }
             if (std.mem.eql(u8, op, "dyn-fail")) {
@@ -1962,9 +1958,7 @@ const DynamicFixtures = struct {
             return nexus.DynamicResult.startWorkflowByName(ctx, GreetWorkflow.workflow_name, .{}, .{text});
         }
         if (std.mem.eql(u8, op, "wf-raw-args")) {
-            const p = input.payload orelse return ctx.handlerError(.{ .type = .bad_request, .message = "missing payload" });
-            const args = try a.alloc(converter.Payload, 1);
-            args[0] = try p.dupe(a);
+            const args = try a.dupe(converter.Payload, &.{try input.payload.?.dupe(a)});
             return .{ .workflow = .{ .workflow_type = GreetWorkflow.workflow_name, .options = .{}, .args = args } };
         }
         if (std.mem.eql(u8, op, "wf-hold")) {
@@ -2105,42 +2099,30 @@ const DynamicFixtures = struct {
         }
     };
 
+    const AsyncTokenResult = struct { result: []const u8, token: []const u8 };
+
     /// Calls `operation` on `service` by name, returning its result and its operation token.
-    fn callAsyncWithToken(ctx: *workflow.Context, endpoint: []const u8, service: []const u8, operation: []const u8, input: []const u8) ![]const u8 {
+    fn callAsyncWithToken(ctx: *workflow.Context, endpoint: []const u8, service: []const u8, operation: []const u8, input: []const u8) !AsyncTokenResult {
         var options = call_options;
         options.endpoint = endpoint;
         const f = ctx.executeNexusOperationByName([]const u8, service, operation, options, input);
         const token = (try f.started()) orelse return error.StartedWithoutToken;
-        return ctx.allocator().print("{s}|token={s}", .{ try f.get(), token });
+        return .{ .result = try f.get(), .token = token };
     }
     const CallAsyncWithToken = workflow.Def("NexusTestDynCallAsyncWithToken", callAsyncWithToken);
 
-    /// Starts `wf-hold` on `AsyncHandler`, cancels once started, and returns how it ended.
-    fn cancelDynamicHold(ctx: *workflow.Context, endpoint: []const u8, hold_id: []const u8) ![]const u8 {
+    /// Starts `operation` on `AsyncHandler`, cancels once started (waiting for `CancelNow` when
+    /// `wait_signal` is true), and returns how it ended.
+    fn cancelDynamic(ctx: *workflow.Context, endpoint: []const u8, operation: []const u8, input: []const u8, wait_signal: bool) ![]const u8 {
         var options = call_options;
         options.endpoint = endpoint;
         options.cancellation_type = .wait_cancellation_completed;
-        const f = ctx.executeNexusOperationByName([]const u8, AsyncHandler.service_name, "wf-hold", options, hold_id);
-        _ = try f.started();
-        f.cancel();
-        const result = f.get() catch |err| switch (err) {
-            error.NexusOperationFailed => return ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
-            else => return err,
-        };
-        return ctx.allocator().print("completed: {s}", .{result});
-    }
-    const CancelDynamicHold = workflow.Def("NexusTestDynCancelHold", cancelDynamicHold);
-
-    /// Starts `act-beat` on `AsyncHandler`, waits for `CancelNow`, cancels it, and returns how it ended.
-    fn cancelDynamicBeat(ctx: *workflow.Context, endpoint: []const u8) ![]const u8 {
-        var options = call_options;
-        options.endpoint = endpoint;
         const latch = try ctx.allocator().create(Latch);
         latch.* = .{};
-        try ctx.setSignalHandler(CancelNow, latch, Latch.set);
-        const f = ctx.executeNexusOperationByName([]const u8, AsyncHandler.service_name, "act-beat", options, "beat");
+        if (wait_signal) try ctx.setSignalHandler(CancelNow, latch, Latch.set);
+        const f = ctx.executeNexusOperationByName([]const u8, AsyncHandler.service_name, operation, options, input);
         _ = try f.started();
-        try ctx.await(latch, Latch.isOpen);
+        if (wait_signal) try ctx.await(latch, Latch.isOpen);
         f.cancel();
         const result = f.get() catch |err| switch (err) {
             error.NexusOperationFailed => return ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
@@ -2148,79 +2130,47 @@ const DynamicFixtures = struct {
         };
         return ctx.allocator().print("completed: {s}", .{result});
     }
-    const CancelDynamicBeat = workflow.Def("NexusTestDynCancelBeat", cancelDynamicBeat);
-
-    /// Calls `operation` on `service` with an extra header `header_name: header_value`.
-    fn callServiceWithHeader(ctx: *workflow.Context, endpoint: []const u8, service: []const u8, operation: []const u8, input: []const u8, header_name: []const u8, header_value: []const u8) ![]const u8 {
-        var options = call_options;
-        options.endpoint = endpoint;
-        const headers = [_]nexus.Header{
-            .{ .name = "trace-id", .value = "abc" },
-            .{ .name = header_name, .value = header_value },
-        };
-        options.headers = &headers;
-        const f = ctx.executeNexusOperationByName([]const u8, service, operation, options, input);
-        return f.get() catch |err| switch (err) {
-            error.NexusOperationFailed => ctx.allocator().print("failed: {s}", .{try describe(ctx, f.failure())}),
-            else => err,
-        };
-    }
-    const CallServiceWithHeader = workflow.Def("NexusTestDynCallServiceWithHeader", callServiceWithHeader);
+    const CancelDynamic = workflow.Def("NexusTestDynCancel", cancelDynamic);
 
     /// Decodes a base64url Nexus operation token's `t` field (1 = workflow, 2 = activity).
     fn tokenType(a: std.mem.Allocator, token: []const u8) !i64 {
-        const decoder = std.base64.url_safe_no_pad.Decoder;
         const trimmed = std.mem.trimEnd(u8, token, "=");
-        const json = try a.alloc(u8, try decoder.calcSizeForSlice(trimmed));
-        try decoder.decode(json, trimmed);
-        const HeaderFields = struct { t: i64 };
-        const parsed = try std.json.parseFromSliceLeaky(HeaderFields, a, json, .{ .ignore_unknown_fields = true });
-        return parsed.t;
+        const json = try a.alloc(u8, try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(trimmed));
+        try std.base64.url_safe_no_pad.Decoder.decode(json, trimmed);
+        return (try std.json.parseFromSliceLeaky(struct { t: i64 }, a, json, .{ .ignore_unknown_fields = true })).t;
     }
 
-    /// Splits `"<result>|token=<token>"` returned by `CallAsyncWithToken`.
-    fn splitTokenResult(combined: []const u8) !struct { result: []const u8, token: []const u8 } {
-        const marker = "|token=";
-        const pos = std.mem.find(u8, combined, marker) orelse return error.TestExpectedToken;
-        return .{ .result = combined[0..pos], .token = combined[pos + marker.len ..] };
-    }
-
-    /// Captures log records carrying `DynOut`, along with their `NexusService` and `NexusOperation`.
-    const OutboundLogSink = struct {
-        mutex: Io.Mutex = .init,
-        arena: std.heap.ArenaAllocator = .init(testing.allocator),
-        lines: std.ArrayList([]const u8) = .empty,
-
-        fn sink(s: *OutboundLogSink) log.Sink {
-            return .{ .ptr = s, .vtable = &.{ .log = record } };
-        }
-
-        fn record(ptr: ?*anyopaque, _: log.Level, message: []const u8, fields: []const log.Field) void {
-            const s: *OutboundLogSink = @ptrCast(@alignCast(ptr.?));
-            var dyn_out: ?[]const u8 = null;
-            var svc: []const u8 = "";
-            var op: []const u8 = "";
-            for (fields) |f| {
-                if (std.mem.eql(u8, f.key, "DynOut")) dyn_out = f.value;
-                if (std.mem.eql(u8, f.key, "NexusService")) svc = f.value;
-                if (std.mem.eql(u8, f.key, "NexusOperation")) op = f.value;
+    fn countWorkflowLinks(history: proto.temporal.api.history.v1.History, event_type: EventType, workflow_id: []const u8) usize {
+        var n: usize = 0;
+        for (history.events.items) |event| {
+            if (event.event_type != event_type) continue;
+            for (event.links.items) |link| {
+                const l = link.variant orelse continue;
+                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, workflow_id)) n += 1;
             }
-            const tag = dyn_out orelse return;
-            s.mutex.lockUncancelable(testing.io);
-            defer s.mutex.unlock(testing.io);
-            const line = s.arena.allocator().print("{s} svc={s} op={s} dyn_out={s}", .{ message, svc, op, tag }) catch return;
-            s.lines.append(s.arena.allocator(), line) catch {
-                // void recorder; missing entries fail test assertions
-            };
         }
+        return n;
+    }
 
-        fn has(s: *OutboundLogSink, line: []const u8) bool {
-            s.mutex.lockUncancelable(testing.io);
-            defer s.mutex.unlock(testing.io);
-            for (s.lines.items) |l| if (std.mem.eql(u8, l, line)) return true;
-            return false;
-        }
-    };
+    /// Captures log records carrying `DynOut`, along with their `NexusService` and `NexusOperation`, into `seen`.
+    fn outboundLogSink(seen: *Seen) log.Sink {
+        return .{ .ptr = seen, .vtable = &.{ .log = struct {
+            fn record(ptr: ?*anyopaque, _: log.Level, message: []const u8, fields: []const log.Field) void {
+                var dyn_out: ?[]const u8 = null;
+                var svc: []const u8 = "";
+                var op: []const u8 = "";
+                for (fields) |f| {
+                    if (std.mem.eql(u8, f.key, "DynOut")) dyn_out = f.value;
+                    if (std.mem.eql(u8, f.key, "NexusService")) svc = f.value;
+                    if (std.mem.eql(u8, f.key, "NexusOperation")) op = f.value;
+                }
+                if (dyn_out) |tag| {
+                    const s: *Seen = @ptrCast(@alignCast(ptr.?));
+                    s.add("log {s} svc={s} op={s} dyn_out={s}", .{ message, svc, op, tag });
+                }
+            }
+        }.record } };
+    }
 
     /// Inbound + outbound interceptor for dynamic Nexus tests: records wire service/operation/payload,
     /// rewrites operation names into or out of the dynamic fallback, tags outbound logs, and wraps
@@ -2254,9 +2204,7 @@ const DynamicFixtures = struct {
                 var changed = input;
                 const a = r.ctx.allocator();
                 if (std.mem.eql(u8, input.operation, "static-echo")) {
-                    if (headerValue(input.headers, "x-rewrite")) |rw| if (std.mem.eql(u8, rw, "to-dynamic")) {
-                        changed.operation = "rerouted-dynamic";
-                    };
+                    changed.operation = "rerouted-dynamic";
                 } else if (std.mem.eql(u8, input.operation, "alias-static")) {
                     changed.operation = "static-echo";
                 }
@@ -2428,7 +2376,7 @@ test "nexus: dynamic synchronous operations support typed decode, raw passthroug
 test "nexus: dynamic workflow-run operations complete with links and cancel via t=1 tokens" {
     const env = try WorkflowEnvironment.start(testing.allocator, testing.io);
     defer env.deinit();
-    inline for (.{ DynamicFixtures.CallAsyncWithToken, DynamicFixtures.CancelDynamicHold, GreetWorkflow, HoldWorkflow }) |W| try env.registerWorkflow(W);
+    inline for (.{ DynamicFixtures.CallAsyncWithToken, DynamicFixtures.CancelDynamic, GreetWorkflow, HoldWorkflow }) |W| try env.registerWorkflow(W);
     try env.registerNexusService(DynamicFixtures.AsyncHandler);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2440,8 +2388,7 @@ test "nexus: dynamic workflow-run operations complete with links and cancel via 
     {
         var r = try env.startWorkflow(DynamicFixtures.CallAsyncWithToken, .{}, .{ endpoint, DynamicFixtures.AsyncHandler.service_name, "wf-typed", "Zig" });
         defer r.deinit();
-        const combined = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
-        const parts = try DynamicFixtures.splitTokenResult(combined);
+        const parts = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
         try testing.expectEqualStrings("Hello, Zig", parts.result);
         try testing.expectEqual(@as(i64, 1), try DynamicFixtures.tokenType(a, parts.token));
 
@@ -2476,8 +2423,7 @@ test "nexus: dynamic workflow-run operations complete with links and cancel via 
     for ([_][]const u8{ "wf-default", "wf-by-name", "wf-raw-args" }, [_][]const u8{ "Default", "ByName", "Raw" }) |op, name| {
         var r = try env.startWorkflow(DynamicFixtures.CallAsyncWithToken, .{}, .{ endpoint, DynamicFixtures.AsyncHandler.service_name, op, name });
         defer r.deinit();
-        const combined = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
-        const parts = try DynamicFixtures.splitTokenResult(combined);
+        const parts = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
         try testing.expectEqualStrings(try a.print("Hello, {s}", .{name}), parts.result);
         try testing.expectEqual(@as(i64, 1), try DynamicFixtures.tokenType(a, parts.token));
 
@@ -2493,13 +2439,13 @@ test "nexus: dynamic workflow-run operations complete with links and cancel via 
     // Canceling a running workflow-backed dynamic operation cancels the backing workflow and completes caller as canceled.
     {
         const hold_id = try uniqueName(a, "dyn-hold");
-        var r = try env.startWorkflow(DynamicFixtures.CancelDynamicHold, .{}, .{ endpoint, hold_id });
+        var r = try env.startWorkflow(DynamicFixtures.CancelDynamic, .{}, .{ endpoint, "wf-hold", hold_id, false });
         defer r.deinit();
         _ = try waitForEvent(&env.client, r.id, r.run_id, .EVENT_TYPE_NEXUS_OPERATION_STARTED);
         _ = try waitForEvent(&env.client, hold_id, "", .EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED);
         try testing.expectEqual(client_mod.WorkflowExecutionStatus.running, (try env.client.describeWorkflow(a, r.id, r.run_id)).status);
         try env.client.signalWorkflow(Release, hold_id, "", .{});
-        const result = try env.getResult(DynamicFixtures.CancelDynamicHold, &r, a, null);
+        const result = try env.getResult(DynamicFixtures.CancelDynamic, &r, a, null);
         try testing.expect(std.mem.startsWith(u8, result, "failed: "));
         try expectContains(result, "[canceled_failure_info]");
         var held = try env.client.getWorkflow([]const u8, hold_id, "");
@@ -2514,7 +2460,7 @@ test "nexus: dynamic activity-run operations complete with links, propagate fail
         .dev_server = .{ .extra_args = &(testing_mod.DevServer.standalone_activity_args ++ testing_mod.DevServer.activity_callback_args) },
     });
     defer env.deinit();
-    inline for (.{ CallService, DynamicFixtures.CallAsyncWithToken, DynamicFixtures.CancelDynamicBeat }) |W| try env.registerWorkflow(W);
+    inline for (.{ CallService, DynamicFixtures.CallAsyncWithToken, DynamicFixtures.CancelDynamic }) |W| try env.registerWorkflow(W);
     inline for (.{ ActivityFixtures.Compose, ActivityFixtures.Refuse, ActivityFixtures.Beat }) |A| try env.registerActivity(A);
     try env.registerNexusService(DynamicFixtures.AsyncHandler);
     env.worker.options.default_heartbeat_throttle_interval = .fromMilliseconds(100);
@@ -2529,8 +2475,7 @@ test "nexus: dynamic activity-run operations complete with links, propagate fail
         const name = try uniqueName(a, "Zig");
         var r = try env.startWorkflow(DynamicFixtures.CallAsyncWithToken, .{}, .{ endpoint, DynamicFixtures.AsyncHandler.service_name, "act-typed", name });
         defer r.deinit();
-        const combined = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
-        const parts = try DynamicFixtures.splitTokenResult(combined);
+        const parts = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
         try testing.expectEqualStrings(try a.print("Hello, {s}!", .{name}), parts.result);
         try testing.expectEqual(@as(i64, 2), try DynamicFixtures.tokenType(a, parts.token));
 
@@ -2567,8 +2512,7 @@ test "nexus: dynamic activity-run operations complete with links, propagate fail
         const name = try uniqueName(a, "ByName");
         var r = try env.startWorkflow(DynamicFixtures.CallAsyncWithToken, .{}, .{ endpoint, DynamicFixtures.AsyncHandler.service_name, "act-by-name", name });
         defer r.deinit();
-        const combined = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
-        const parts = try DynamicFixtures.splitTokenResult(combined);
+        const parts = try env.getResult(DynamicFixtures.CallAsyncWithToken, &r, a, null);
         try testing.expectEqualStrings(try a.print("Hello, {s}!", .{name}), parts.result);
         try testing.expectEqual(@as(i64, 2), try DynamicFixtures.tokenType(a, parts.token));
 
@@ -2591,11 +2535,11 @@ test "nexus: dynamic activity-run operations complete with links, propagate fail
 
     // Canceling a heartbeating activity-backed dynamic operation cancels the activity via its t=2 token.
     {
-        var r = try env.startWorkflow(DynamicFixtures.CancelDynamicBeat, .{}, .{endpoint});
+        var r = try env.startWorkflow(DynamicFixtures.CancelDynamic, .{}, .{ endpoint, "act-beat", "beat", true });
         defer r.deinit();
         try waitFor(&ActivityFixtures.beat_entered);
         try env.client.signalWorkflow(CancelNow, r.id, r.run_id, .{});
-        const result = try env.getResult(DynamicFixtures.CancelDynamicBeat, &r, a, null);
+        const result = try env.getResult(DynamicFixtures.CancelDynamic, &r, a, null);
         try testing.expect(std.mem.startsWith(u8, result, "failed: "));
         try expectContains(result, "[canceled_failure_info]");
         try testing.expect(ActivityFixtures.beat_canceled.isSet());
@@ -2639,16 +2583,7 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
             sig_back_linked = true;
         }
         try testing.expect(sig_back_linked);
-
-        var completed_links: usize = 0;
-        for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
-            if (event.event_type != .EVENT_TYPE_NEXUS_OPERATION_COMPLETED) continue;
-            for (event.links.items) |link| {
-                const l = link.variant orelse continue;
-                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, target)) completed_links += 1;
-            }
-        }
-        try testing.expectEqual(1, completed_links);
+        try testing.expectEqual(1, DynamicFixtures.countWorkflowLinks(try env.client.fetchHistory(a, r.id, r.run_id), .EVENT_TYPE_NEXUS_OPERATION_COMPLETED, target));
 
         try env.client.signalWorkflow(Release, target, "", .{});
         try testing.expectEqualStrings("pings=1", try env.getResult(PingTarget, &t, a, null));
@@ -2665,16 +2600,7 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
         const started_run = try env.client.describeWorkflow(a, id, "");
         try testing.expectEqualStrings(try a.print("started={} run={s} on attempt 2", .{ retry_reports_started, started_run.run_id }), result);
         try testing.expectEqual(2, state.sig_sws_calls.load(.monotonic));
-
-        var completed_links: usize = 0;
-        for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
-            if (event.event_type != .EVENT_TYPE_NEXUS_OPERATION_COMPLETED) continue;
-            for (event.links.items) |link| {
-                const l = link.variant orelse continue;
-                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, id)) completed_links += 1;
-            }
-        }
-        try testing.expectEqual(1, completed_links);
+        try testing.expectEqual(1, DynamicFixtures.countWorkflowLinks(try env.client.fetchHistory(a, r.id, r.run_id), .EVENT_TYPE_NEXUS_OPERATION_COMPLETED, id));
 
         try env.client.signalWorkflow(Release, id, "", .{});
         var started_wf = try env.client.getWorkflow([]const u8, id, "");
@@ -2697,18 +2623,9 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
         try testing.expectEqualStrings(try a.print("released {s}", .{target}), try env.getResult(CallService, &r, a, null));
         try testing.expectEqual(2, state.sig_wf_calls.load(.monotonic));
 
-        var saw_wf_link = false;
-        var saw_sig_link = false;
-        for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
-            if (event.event_type != .EVENT_TYPE_NEXUS_OPERATION_STARTED) continue;
-            for (event.links.items) |link| {
-                const l = link.variant orelse continue;
-                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, started_wf_id)) saw_wf_link = true;
-                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, target)) saw_sig_link = true;
-            }
-        }
-        try testing.expect(saw_wf_link);
-        try testing.expect(saw_sig_link);
+        const history = try env.client.fetchHistory(a, r.id, r.run_id);
+        try testing.expectEqual(1, DynamicFixtures.countWorkflowLinks(history, .EVENT_TYPE_NEXUS_OPERATION_STARTED, started_wf_id));
+        try testing.expectEqual(1, DynamicFixtures.countWorkflowLinks(history, .EVENT_TYPE_NEXUS_OPERATION_STARTED, target));
 
         try env.client.signalWorkflow(Release, target, "", .{});
         try testing.expectEqualStrings("pings=1", try env.getResult(PingTarget, &t, a, null));
@@ -2729,28 +2646,27 @@ test "nexus: dynamic handlers deliver deduplicated signals with links across ret
         try testing.expectEqualStrings(try a.print("Hello, {s}!", .{target}), try env.getResult(CallService, &r, a, null));
         try testing.expectEqual(2, state.sig_act_calls.load(.monotonic));
 
+        const history = try env.client.fetchHistory(a, r.id, r.run_id);
         var saw_act_link = false;
-        var saw_sig_link = false;
-        for ((try env.client.fetchHistory(a, r.id, r.run_id)).events.items) |event| {
+        for (history.events.items) |event| {
             if (event.event_type != .EVENT_TYPE_NEXUS_OPERATION_STARTED) continue;
             for (event.links.items) |link| {
                 const l = link.variant orelse continue;
                 if (l == .activity and std.mem.eql(u8, l.activity.activity_id, started_act_id)) saw_act_link = true;
-                if (l == .workflow_event and std.mem.eql(u8, l.workflow_event.workflow_id, target)) saw_sig_link = true;
             }
         }
         try testing.expect(saw_act_link);
-        try testing.expect(saw_sig_link);
+        try testing.expectEqual(1, DynamicFixtures.countWorkflowLinks(history, .EVENT_TYPE_NEXUS_OPERATION_STARTED, target));
 
         try env.client.signalWorkflow(Release, target, "", .{});
         try testing.expectEqualStrings("pings=1", try env.getResult(PingTarget, &t, a, null));
     }
 }
 
-test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus serialization context and replay cleanly" {
+test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus serialization context, decode under EndpointKeyCodec, and replay cleanly" {
     var recording: NexusRecordingCodec = .{};
     defer recording.deinit();
-    const codecs = [_]converter.PayloadCodec{recording.codec()};
+    const codecs = [_]converter.PayloadCodec{ recording.codec(), EndpointKeyCodec.codec() };
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
         .codecs = &codecs,
         .dev_server = .{
@@ -2780,6 +2696,7 @@ test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus
         try testing.expect((try recording.count(false, val, endpoint, svc, "sync-echo", &.{r.id})).nexus >= 1);
         try testing.expect((try recording.count(true, out, endpoint, svc, "sync-echo", &.{r.id})).nexus >= 1);
         try testing.expect((try recording.count(false, out, endpoint, svc, "sync-echo", &.{r.id})).nexus >= 1);
+        try testing.expect(try readHistoryByEvent(&env.client, r.id, r.run_id) > 0);
         try env.replayRun(r.id, r.run_id);
     }
 
@@ -2796,6 +2713,11 @@ test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus
         try testing.expect((try recording.count(false, name, endpoint, svc, "wf-typed", &own)).nexus >= 1);
         try testing.expect((try recording.count(true, out, endpoint, svc, "wf-typed", &.{r.id})).nexus >= 1);
         try testing.expect((try recording.count(false, out, endpoint, svc, "wf-typed", &own)).nexus >= 1);
+        try testing.expect(try readHistoryByEvent(&env.client, r.id, r.run_id) > 0);
+        try testing.expect(try readHistoryByEvent(&env.client, greet_id, "") > 0);
+        var greeted = try env.client.getWorkflow([]const u8, greet_id, "");
+        defer greeted.deinit();
+        try testing.expectEqualStrings(out, try greeted.get(a));
         try env.replayRun(greet_id, "");
         try env.replayRun(r.id, r.run_id);
     }
@@ -2811,64 +2733,6 @@ test "nexus: dynamic sync, workflow, and activity operations carry runtime Nexus
         const beat = try recording.count(true, try a.print("beat {s}", .{name}), endpoint, svc, "act-contextual", &.{});
         try testing.expect(beat.nexus >= 1);
         try testing.expectEqual(0, beat.other);
-        try env.replayRun(r.id, r.run_id);
-    }
-}
-
-test "nexus: dynamic operations under EndpointKeyCodec fetch histories page by page and replay cleanly" {
-    const codecs = [_]converter.PayloadCodec{EndpointKeyCodec.codec()};
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
-        .codecs = &codecs,
-        .dev_server = .{
-            .cli_version = testing_mod.DevServer.nexus_context_cli_version,
-            .extra_args = &(testing_mod.DevServer.standalone_activity_args ++ testing_mod.DevServer.activity_callback_args),
-        },
-    });
-    defer env.deinit();
-    inline for (.{ CallService, GreetWorkflow }) |W| try env.registerWorkflow(W);
-    try env.registerActivity(ActivityFixtures.Contextual);
-    try env.registerNexusService(DynamicFixtures.AsyncHandler);
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const endpoint = try uniqueName(a, "zig-dyn-key");
-    try env.createNexusEndpoint(endpoint, .{});
-    const svc = DynamicFixtures.AsyncHandler.service_name;
-
-    // Dynamic sync under EndpointKeyCodec.
-    {
-        var r = try env.startWorkflow(CallService, .{}, .{ endpoint, svc, "sync-echo", "secret" });
-        defer r.deinit();
-        try testing.expectEqualStrings("dyn-sync:secret", try env.getResult(CallService, &r, a, null));
-        try testing.expect(try readHistoryByEvent(&env.client, r.id, r.run_id) > 0);
-        try env.replayRun(r.id, r.run_id);
-    }
-
-    // Dynamic workflow-run under EndpointKeyCodec.
-    {
-        const name = try uniqueName(a, "Keyed");
-        var r = try env.startWorkflow(CallService, .{}, .{ endpoint, svc, "wf-typed", name });
-        defer r.deinit();
-        const expected = try a.print("Hello, {s}", .{name});
-        try testing.expectEqualStrings(expected, try env.getResult(CallService, &r, a, null));
-        try testing.expect(try readHistoryByEvent(&env.client, r.id, r.run_id) > 0);
-
-        const greet_id = try a.print("dyn-greet-{s}", .{name});
-        try testing.expect(try readHistoryByEvent(&env.client, greet_id, "") > 0);
-        var greeted = try env.client.getWorkflow([]const u8, greet_id, "");
-        defer greeted.deinit();
-        try testing.expectEqualStrings(expected, try greeted.get(a));
-        try env.replayRun(greet_id, "");
-        try env.replayRun(r.id, r.run_id);
-    }
-
-    // Dynamic activity-run under EndpointKeyCodec.
-    {
-        const name = try uniqueName(a, "KeyedAct");
-        var r = try env.startWorkflow(CallService, .{}, .{ endpoint, svc, "act-contextual", name });
-        defer r.deinit();
-        const expected = try a.print("{s} {s} {s}/act-contextual", .{ name, endpoint, svc });
-        try testing.expectEqualStrings(expected, try env.getResult(CallService, &r, a, null));
         try testing.expect(try readHistoryByEvent(&env.client, r.id, r.run_id) > 0);
         try env.replayRun(r.id, r.run_id);
     }
@@ -2878,8 +2742,6 @@ test "nexus: dynamic inbound interceptors rewrite routing and outbound logger an
     var mixed_state: DynamicFixtures.MixedState = .{ .prefix = "ix" };
     var seen: Seen = .{};
     defer seen.arena.deinit();
-    var log_sink: DynamicFixtures.OutboundLogSink = .{};
-    defer log_sink.arena.deinit();
     var recorder: testing_mod.MetricsRecorder = .init(testing.allocator);
     defer recorder.deinit();
     var dyn_ix: DynamicFixtures.DynamicInterceptor = .{ .seen = &seen };
@@ -2893,11 +2755,11 @@ test "nexus: dynamic inbound interceptors rewrite routing and outbound logger an
     {
         const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
             .worker_interceptors = &interceptors,
-            .logger = log_sink.sink(),
+            .logger = DynamicFixtures.outboundLogSink(&seen),
             .metrics = .{ .exporter = .{ .custom = recorder.handler() } },
         });
         defer env.deinit();
-        inline for (.{ CallService, DynamicFixtures.CallServiceWithHeader, DynamicFixtures.CancelDynamicHold, HoldWorkflow }) |W| try env.registerWorkflow(W);
+        inline for (.{ CallService, DynamicFixtures.CancelDynamic, HoldWorkflow }) |W| try env.registerWorkflow(W);
         try env.registerNexusServiceWith(DynamicFixtures.MixedHandler, &mixed_state);
         try env.registerNexusService(DynamicFixtures.AsyncHandler);
         endpoint = try uniqueName(a, "zig-dyn-ix");
@@ -2908,12 +2770,10 @@ test "nexus: dynamic inbound interceptors rewrite routing and outbound logger an
         try expectContains(direct, "ix/dynamic#1(static=0):hello op=zig-dynamic-mixed-service/dyn-direct");
         try expectContains(direct, "trace=abc+dyn ");
         try seen.expect("start zig-dynamic-mixed-service/dyn-direct payload=\"hello\"");
-        try testing.expect(log_sink.has("dynamic handled svc=zig-dynamic-mixed-service op=dyn-direct dyn_out=yes"));
+        try seen.expect("log dynamic handled svc=zig-dynamic-mixed-service op=dyn-direct dyn_out=yes");
 
         // 2. Inbound rewrites a static operation INTO the dynamic fallback.
-        const into_dyn = try env.executeWorkflow(DynamicFixtures.CallServiceWithHeader, .{
-            endpoint, DynamicFixtures.MixedService.service_name, "static-echo", "reroute", "x-rewrite", "to-dynamic",
-        }, a, null);
+        const into_dyn = try env.executeWorkflow(CallService, .{ endpoint, DynamicFixtures.MixedService.service_name, "static-echo", "reroute" }, a, null);
         try expectContains(into_dyn, "ix/dynamic#2(static=0):reroute op=zig-dynamic-mixed-service/rerouted-dynamic");
         try seen.expect("start zig-dynamic-mixed-service/static-echo payload=\"reroute\"");
         try testing.expectEqual(0, mixed_state.static_calls.load(.monotonic));
@@ -2928,12 +2788,12 @@ test "nexus: dynamic inbound interceptors rewrite routing and outbound logger an
 
         // 4. Inbound cancelOperation sees wire service/operation/token for a dynamic async operation.
         const hold_id = try uniqueName(a, "dyn-ix-hold");
-        var r_cancel = try env.startWorkflow(DynamicFixtures.CancelDynamicHold, .{}, .{ endpoint, hold_id });
+        var r_cancel = try env.startWorkflow(DynamicFixtures.CancelDynamic, .{}, .{ endpoint, "wf-hold", hold_id, false });
         defer r_cancel.deinit();
         _ = try waitForEvent(&env.client, r_cancel.id, r_cancel.run_id, .EVENT_TYPE_NEXUS_OPERATION_STARTED);
         _ = try waitForEvent(&env.client, hold_id, "", .EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED);
         try env.client.signalWorkflow(Release, hold_id, "", .{});
-        const cancel_out = try env.getResult(DynamicFixtures.CancelDynamicHold, &r_cancel, a, null);
+        const cancel_out = try env.getResult(DynamicFixtures.CancelDynamic, &r_cancel, a, null);
         try expectContains(cancel_out, "[canceled_failure_info]");
         try seen.expect(try a.print("start zig-dynamic-async-service/wf-hold payload=\"{s}\"", .{hold_id}));
         try seen.expect("cancel zig-dynamic-async-service/wf-hold token=true");
@@ -2966,36 +2826,21 @@ test "nexus: dynamic operations work via standalone client.executeNexusOperation
     try env.createNexusEndpoint(endpoint, .{});
     try env.startWorker();
 
-    // Dynamic synchronous operation via standalone client.
-    {
-        const op_id = try uniqueName(a, "standalone-dyn-sync");
-        var handle = try env.client.executeNexusOperationByName([]const u8, DynamicFixtures.AsyncHandler.service_name, "sync-echo", .{
+    for (
+        [_][]const u8{ "sync-echo", "wf-typed" },
+        [_][]const u8{ "direct", "Standalone" },
+        [_][]const u8{ "dyn-sync:direct", "Hello, Standalone" },
+    ) |op, input, expected| {
+        const op_id = try uniqueName(a, "standalone-dyn");
+        var handle = try env.client.executeNexusOperationByName([]const u8, DynamicFixtures.AsyncHandler.service_name, op, .{
             .id = op_id,
             .endpoint = endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
-        }, "direct");
+        }, input);
         defer handle.deinit();
-        try testing.expectEqualStrings("dyn-sync:direct", try handle.get(a));
+        try testing.expectEqualStrings(expected, try handle.get(a));
         const desc = try handle.describe(a);
-        try testing.expectEqualStrings("sync-echo", desc.operation);
-        try testing.expectEqualStrings(endpoint, desc.endpoint);
-    }
-
-    // Dynamic workflow-run operation via standalone client.
-    {
-        const op_id = try uniqueName(a, "standalone-dyn-wf");
-        var started = try env.client.executeNexusOperationByName([]const u8, DynamicFixtures.AsyncHandler.service_name, "wf-typed", .{
-            .id = op_id,
-            .endpoint = endpoint,
-            .schedule_to_close_timeout = .fromSeconds(60),
-        }, "Standalone");
-        defer started.deinit();
-
-        var handle = try env.client.getNexusOperationHandle([]const u8, op_id, "");
-        defer handle.deinit();
-        try testing.expectEqualStrings("Hello, Standalone", try handle.get(a));
-        const desc = try handle.describe(a);
-        try testing.expectEqualStrings("wf-typed", desc.operation);
+        try testing.expectEqualStrings(op, desc.operation);
         try testing.expectEqualStrings(endpoint, desc.endpoint);
     }
 }
