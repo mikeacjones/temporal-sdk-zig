@@ -647,7 +647,8 @@ test "workflows: a dynamic workflow continues as new under its own type" {
 fn greetUntilCanceled(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake) catch |err| switch (err) {
         error.Canceled => {
-            _ = try ctx.executeActivity(Greet, greet_options, .{"cleanup"}).get();
+            const reason = ctx.cancelReason() orelse "";
+            _ = try ctx.executeActivity(Greet, greet_options, .{if (reason.len > 0) reason else "cleanup"}).get();
             return error.Canceled; // the workflow ends canceled
         },
     };
@@ -660,7 +661,7 @@ const CleanupRecorder = struct {
     var greeted: std.atomic.Value(bool) = .init(false);
 
     fn greet(ctx: *activity.Context, name: []const u8) ![]const u8 {
-        if (std.mem.eql(u8, name, "cleanup")) greeted.store(true, .release);
+        if (std.mem.eql(u8, name, "party is over")) greeted.store(true, .release);
         return Greet.call(null, ctx, .{name});
     }
 };

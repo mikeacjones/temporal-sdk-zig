@@ -1323,7 +1323,7 @@ Notes:
   - `.abandon` reports it at once and sends no request, leaving the child running.
   - With any type, a child canceled before its start was sent is never started.
   - Under `.try_cancel` and `.wait_cancellation_completed` the core sends the request, to the run the child started with. After a continue-as-new, retry or cron run it lands on a closed run, the current run keeps running, and `.wait_cancellation_completed` then waits until the child's chain closes on its own, possibly forever. Use `.wait_cancellation_requested` for a child that may continue as new.
-- Canceling the parent cancels only the children a canceled coroutine is waiting on in `get` or `started`. The cancellation reaches the workflow function, and from it every coroutine it waits on in `Future.await`, `Group.await` or a `Select`. A child nobody waits on that way keeps running, and its `parent_close_policy` applies when the parent closes: by default the server terminates it. Call `future.cancel()` to cancel it with the parent.
+- Canceling the parent cancels only the children a canceled coroutine is waiting on in `get` or `started`. The cancellation reaches the workflow function, and from it every coroutine it waits on in `Future.await`, `Group.await` or a `Select`. A child nobody waits on that way keeps running, and its `parent_close_policy` applies when the parent closes: by default the server terminates it. Call `future.cancel()` to cancel it with the parent. Automatic child cancellation uses the default cancellation reason and does not implicitly inherit `ctx.cancelReason()`; call `future.cancelWithOptions` to send an explicit reason.
 - `static_summary` (a short single line) and `static_details` (longer text) describe the child; the UI and CLI show them on its started event. Each is sent as a JSON string payload through the worker's payload codecs, and empty sends none. They don't take part in replay.
 
 #### External workflows
@@ -1423,7 +1423,8 @@ A cancellation request reaches the workflow function as `error.Canceled` at its 
 fn greetUntilCanceled(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     ctx.io().sleep(.fromSeconds(24 * 60 * 60), .awake) catch |err| switch (err) {
         error.Canceled => {
-            _ = try ctx.executeActivity(Greet, greet_options, .{"cleanup"}).get();
+            const reason = ctx.cancelReason() orelse "";
+            _ = try ctx.executeActivity(Greet, greet_options, .{if (reason.len > 0) reason else "cleanup"}).get();
             return error.Canceled; // the workflow ends canceled
         },
     };
@@ -1435,8 +1436,10 @@ pub const GreetUntilCanceled = workflow.Def("greet_until_canceled", greetUntilCa
 Notes:
 - Delivering the cancellation consumes it, so cleanup can still run activities and timers.
 - Returning `error.Canceled` ends the workflow canceled; a result or another error completes or fails it.
+- `ctx.cancelReason()` returns `?[]const u8`: `null` before any workflow cancellation arrives, `""` if canceled without a reason, or the incoming reason string otherwise (first reason wins if another arrives later). Local coroutine cancellation (`Future.cancel`, `std.Io.Group.cancel`, `std.Io.Select.cancel`) and cache eviction do not set it. It is read-only and safe everywhere in the run — during post-cancel cleanup, inside `ctx.io().swapCancelProtection(.blocked)`, in signal and update handlers, in update validators, and in query handlers (while open and after the workflow closes canceled).
 - `ctx.io().swapCancelProtection(.blocked)` protects a section; `std.Io.recancel` re-arms a consumed cancellation.
 - A coroutine waiting in `Future.await` or `Group.await` passes the cancellation on to the coroutines it awaits, as `std.Io` specifies; if an awaited future finishes without consuming it, the awaiting coroutine's next cancelable wait gets it.
+- Automatic child cancellation when a coroutine waiting in `ChildWorkflowFuture.get` or `started` is canceled does not implicitly inherit `ctx.cancelReason()` (it keeps the default child cancellation reason); pass an explicit reason with `ChildWorkflowFuture.cancelWithOptions` or `ctx.cancelExternalWorkflowWithOptions`.
 
 #### Versioning and patching
 `workflow.Context.patched` keeps old and new code paths until runs on the old one are gone; `getVersion` does the same with version numbers.

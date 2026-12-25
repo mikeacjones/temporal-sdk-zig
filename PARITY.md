@@ -97,7 +97,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Continue-as-new by workflow name | all | GA | supported | [Continue-as-new](README.md#continue-as-new) |
 | Upgrade on continue-as-new (Public Preview) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Continue-as-new](README.md#continue-as-new) |
 | Cancellation, with cleanup that runs after the cancel | all | GA | supported | [Cancellation](README.md#cancellation), [cancellation](samples/cancellation) |
-| Workflow cancellation reason accessible inside the canceled workflow | Go, PHP | GA | partial | #786. Client.cancelWorkflow, Context.cancelExternalWorkflowWithOptions, and ChildWorkflowFuture.cancelWithOptions already send a reason. Missing: exposing the incoming CancelWorkflow.reason inside the canceled workflow. |
+| Workflow cancellation reason accessible inside the canceled workflow | Go, PHP | GA | supported | [Cancellation](README.md#cancellation) |
 | Shielding work from cancellation (cancellation scopes, non-cancellable sections) | Java, TypeScript, Python, .NET | GA | supported | [Cancellation](README.md#cancellation) |
 | Patching: patched and deprecated patches | Python, TypeScript, .NET, Ruby | GA | supported | [Versioning and patching](README.md#versioning-and-patching) |
 | Version numbers in code (get version) | Go, Java, PHP | GA | supported | [Versioning and patching](README.md#versioning-and-patching) |
