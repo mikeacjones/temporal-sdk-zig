@@ -169,7 +169,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | Payload size limits: a worker fails a task whose payloads are too large, and clients warn above a size | all | GA | supported | [Payload size limits](README.md#payload-size-limits) |
 | External payload storage (Public Preview) | all | pre-release | supported | [External payload storage](README.md#external-payload-storage) |
 | External payload storage drivers: S3 and GCS (experimental) | all | pre-release | missing | #52. S3 is offered by all seven official SDKs and GCS by Go, Java, Python, and TypeScript. |
-| Codec-encoded external storage reference reading and EXTERNAL_STORAGE_FAILURE reporting (experimental) | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | missing | #788. |
+| Codec-encoded external storage reference reading and EXTERNAL_STORAGE_FAILURE reporting (experimental) | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | supported | [External payload storage](README.md#external-payload-storage) |
 
 ### Testing
 

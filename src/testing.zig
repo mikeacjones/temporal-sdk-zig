@@ -12326,6 +12326,328 @@ test "external storage leaves a schedule's own memo inline, so the server's sche
     try testing.expectEqualStrings(owner, (try (try plain_handle.describe(a)).memoValue([]const u8, a, "owner")).?);
 }
 
+test "external storage resolves codec-encoded references in inputs, headers, history, and WorkflowReplayer" {
+    const CodecRefDefs = struct {
+        const HdrKey = propagation.key([]const u8, "hdr");
+        const RawHdrKey = propagation.key(converter.Payload, "hdr");
+        const props = [_]propagation.ContextPropagator{propagation.HeaderPropagator(HdrKey).propagator};
+        const RawHdrPropagator = struct {
+            const vtable: propagation.ContextPropagator.VTable = .{ .inject = inject, .extract = extract };
+            const propagator: propagation.ContextPropagator = .{ .ptr = null, .vtable = &vtable };
+            fn inject(_: ?*anyopaque, _: Allocator, values: *const propagation.Values, header: *converter.HeaderWriter) error{OutOfMemory}!void {
+                if (values.get(RawHdrKey)) |p| try header.put("hdr", p);
+            }
+            fn extract(_: ?*anyopaque, _: Allocator, _: converter.Header, _: *propagation.Values) converter.DecodeError!void {}
+        };
+        fn act(ctx: *activity.Context, text: []const u8) ![]const u8 {
+            const h = ctx.propagated().get(HdrKey) orelse "missing";
+            return ctx.allocator().print("ACT:{s}|{s}", .{ text, h });
+        }
+        const Act = activity.Def("CodecRefAct", act);
+
+        fn wf(ctx: *workflow.Context, text: []const u8) ![]const u8 {
+            const h = ctx.propagated().get(HdrKey) orelse "missing";
+            const a_out = try ctx.executeActivity(Act, .{ .start_to_close_timeout = .fromSeconds(10) }, .{text}).get();
+            return ctx.allocator().print("{s}|{s}|{s}", .{ text, h, a_out });
+        }
+        const Wf = workflow.Def("CodecRefWf", wf);
+
+        fn rawWf(_: *workflow.Context, _: converter.RawValue) ![]const u8 {
+            return "";
+        }
+        const RawWf = workflow.Def("CodecRefWf", rawWf);
+    };
+
+    var memory: MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .codecs = &codecs,
+        .external_storage = storage,
+        .propagators = &CodecRefDefs.props,
+    });
+    defer env.deinit();
+    try env.registerWorkflow(CodecRefDefs.Wf);
+    try env.registerActivity(CodecRefDefs.Act);
+    try env.startWorker();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build codec-encoded external storage references for both workflow input and start header.
+    const storage_mod = @import("converter/storage.zig");
+    const encoded_arg_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &.{}, (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "secret-arg"))}))[0], true);
+    const encoded_hdr_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &.{}, (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "secret-hdr"))}))[0], true);
+
+    // Start the workflow via a plain client (no codecs, no storage) injecting the raw
+    // codec-encoded references as argument and start header.
+    const raw_props = [_]propagation.ContextPropagator{CodecRefDefs.RawHdrPropagator.propagator};
+    var plain_opts = env.server.clientOptions();
+    plain_opts.propagators = &raw_props;
+    var plain = try client_mod.Client.connect(testing.allocator, testing.io, plain_opts);
+    defer plain.close();
+
+    var vals: propagation.Values = .init(a);
+    try vals.put(CodecRefDefs.RawHdrKey, encoded_hdr_ref);
+    var plain_run = try plain.executeWorkflow(CodecRefDefs.RawWf, .{ .task_queue = env.task_queue, .context = &vals }, .{converter.RawValue{ .payload = encoded_arg_ref }});
+    defer plain_run.deinit();
+
+    // Client with codecs + storage reads the decoded result and decoded history (including header).
+    var run = try env.client.getWorkflow([]const u8, plain_run.id, plain_run.run_id);
+    defer run.deinit();
+    const result = try run.get(a);
+    try testing.expectEqualStrings("secret-arg|secret-hdr|ACT:secret-arg|secret-hdr", result);
+
+    const decoded_history = try env.client.fetchHistory(a, plain_run.id, plain_run.run_id);
+    const started = decoded_history.events.items[0].attributes.?.workflow_execution_started_event_attributes;
+    try testing.expectEqualStrings("secret-arg", try converter.fromPayload([]const u8, a, started.input.?.payloads.items[0]));
+    const decoded_hdr = for (started.header.?.fields.items) |f| {
+        if (std.mem.eql(u8, f.key, "hdr")) break f.value.?;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("secret-hdr", try converter.fromPayload([]const u8, a, decoded_hdr));
+
+    // Raw history on the server still holds the codec-encoded references; WorkflowReplayer
+    // resolves them cleanly.
+    const raw_history = try plain.fetchHistory(a, plain_run.id, plain_run.run_id);
+    const raw_started = raw_history.events.items[0].attributes.?.workflow_execution_started_event_attributes;
+    try testing.expect(!converter.isStorageReference(raw_started.input.?.payloads.items[0]));
+    var replayer: WorkflowReplayer = .initWithOptions(testing.allocator, testing.io, .{
+        .namespace = env.client.namespace,
+        .task_queue = env.task_queue,
+        .codecs = &codecs,
+        .external_storage = storage,
+        .propagators = &CodecRefDefs.props,
+    });
+    defer replayer.deinit();
+    replayer.workflow_id = plain_run.id;
+    try replayer.registerWorkflow(CodecRefDefs.Wf);
+    try replayer.replayHistory(raw_history);
+}
+
+test "external storage failures report EXTERNAL_STORAGE_FAILURE cause and ExternalStorageError in dev-server history" {
+    // Driver that fails its first retrieve (triggering a workflow task failure that recovers on
+    // retry) and fails any store whose payload contains "act-result-boom" (triggering an
+    // activity task failure).
+    const FaultyDriver = struct {
+        inner: MemoryStorageDriver,
+        fail_first_retrieve: std.atomic.Value(bool) = .init(true),
+
+        fn driver(d: *@This()) converter.StorageDriver {
+            return .{ .name = "memory", .driver_type = "memory", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+        }
+        fn store(ptr: *anyopaque, arena_: Allocator, io_: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            for (payloads) |p| if (std.mem.find(u8, p.data, "act-result-boom") != null) return error.StorageFailed;
+            return d.inner.driver().store(arena_, io_, context, payloads);
+        }
+        fn retrieve(ptr: *anyopaque, arena_: Allocator, io_: Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            if (d.fail_first_retrieve.swap(false, .acq_rel)) return error.StorageFailed;
+            return d.inner.driver().retrieve(arena_, io_, claims);
+        }
+    };
+
+    const StorageCauseDefs = struct {
+        fn boomStore(_: *activity.Context) ![]const u8 {
+            return "act-result-boom";
+        }
+        const BoomStore = activity.Def("StorageFailAct", boomStore);
+
+        fn normalFail(_: *activity.Context) ![]const u8 {
+            return error.NormalAppErr;
+        }
+        const NormalFail = activity.Def("NormalFailAct", normalFail);
+
+        fn wf(ctx: *workflow.Context, input: []const u8) ![]const u8 {
+            const storage_err: []const u8 = if (ctx.executeActivity(BoomStore, .{
+                .start_to_close_timeout = .fromSeconds(10),
+                .retry_policy = .{ .maximum_attempts = 1 },
+            }, .{}).get()) |_| "unexpected-ok" else |_| "storage-failed";
+            const normal_err: []const u8 = if (ctx.executeActivity(NormalFail, .{
+                .start_to_close_timeout = .fromSeconds(10),
+                .retry_policy = .{ .maximum_attempts = 1 },
+            }, .{}).get()) |_| "unexpected-ok" else |_| "normal-failed";
+            return ctx.allocator().print("{s}|{s}|{s}", .{ input, storage_err, normal_err });
+        }
+        const Wf = workflow.Def("StorageCauseWf", wf);
+    };
+
+    var metrics_rec: MetricsRecorder = .init(testing.allocator);
+    defer metrics_rec.deinit();
+    var faulty: FaultyDriver = .{ .inner = .init(testing.allocator, .{}) };
+    defer faulty.inner.deinit();
+    const drivers = [_]converter.StorageDriver{faulty.driver()};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    {
+        const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+            .external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 },
+            .metrics = .{ .exporter = .{ .custom = metrics_rec.handler() } },
+        });
+        defer env.deinit();
+        try env.registerWorkflow(StorageCauseDefs.Wf);
+        try env.registerActivity(StorageCauseDefs.BoomStore);
+        try env.registerActivity(StorageCauseDefs.NormalFail);
+
+        var run = try env.startWorkflow(StorageCauseDefs.Wf, .{ .task_queue = "" }, .{"go"});
+        defer run.deinit();
+        const result = try env.getResult(StorageCauseDefs.Wf, &run, a, null);
+        try testing.expectEqualStrings("go|storage-failed|normal-failed", result);
+
+        var plain = try client_mod.Client.connect(testing.allocator, testing.io, env.server.clientOptions());
+        defer plain.close();
+        const raw = try plain.fetchHistory(a, run.id, run.run_id);
+
+        var saw_wft_storage_failure = false;
+        var saw_act_storage_failure = false;
+        var saw_act_normal_failure = false;
+        for (raw.events.items) |ev| switch (ev.attributes orelse continue) {
+            .workflow_task_failed_event_attributes => |f| {
+                if (f.cause == .WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE) {
+                    saw_wft_storage_failure = true;
+                    try testing.expectEqualStrings("ExternalStorageError", f.failure.?.failure_info.?.application_failure_info.type);
+                }
+            },
+            .activity_task_failed_event_attributes => |f| {
+                const app = f.failure.?.failure_info.?.application_failure_info;
+                if (std.mem.eql(u8, app.type, "ExternalStorageError")) {
+                    saw_act_storage_failure = true;
+                    // Older dev servers do not copy RespondActivityTaskFailedRequest.cause into
+                    // ActivityTaskFailedEventAttributes.cause yet; sdk-core's metric below
+                    // verifies that ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE reached it.
+                    try testing.expect(f.cause == .ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE or f.cause == .ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED);
+                    try testing.expect(!app.non_retryable);
+                } else if (std.mem.eql(u8, app.type, "NormalAppErr")) {
+                    saw_act_normal_failure = true;
+                    try testing.expect(f.cause != .ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE);
+                }
+            },
+            else => {},
+        };
+        try testing.expect(saw_wft_storage_failure);
+        try testing.expect(saw_act_storage_failure);
+        try testing.expect(saw_act_normal_failure);
+    }
+
+    // sdk-core translates ActivityTaskFailedCause::ExternalStorageFailure to
+    // failure_reason="ExternalStorageError" on temporal_activity_execution_failed.
+    const act_failed_metrics = try metrics_rec.recordsOf(a, "temporal_activity_execution_failed");
+    var saw_storage_metric = false;
+    var saw_normal_metric = false;
+    for (act_failed_metrics) |rec| {
+        const act_type = if (rec.get("activity_type")) |v| v.string else continue;
+        const reason = if (rec.get("failure_reason")) |v| v.string else continue;
+        if (std.mem.eql(u8, act_type, StorageCauseDefs.BoomStore.activity_name)) {
+            try testing.expectEqualStrings("ExternalStorageError", reason);
+            saw_storage_metric = true;
+        } else if (std.mem.eql(u8, act_type, StorageCauseDefs.NormalFail.activity_name)) {
+            try testing.expect(!std.mem.eql(u8, "ExternalStorageError", reason));
+            saw_normal_metric = true;
+        }
+    }
+    try testing.expect(saw_storage_metric);
+    try testing.expect(saw_normal_metric);
+}
+
+test "StorageDriver.store receives client namespace on task-token activity heartbeat and completion without full token identity" {
+    const ContextRecordingDriver = struct {
+        inner: MemoryStorageDriver,
+        mutex: Io.Mutex = .init,
+        /// Every context passed to store where workflow_id and activity_id were both empty.
+        namespace_only_stores: usize = 0,
+        saw_empty_namespace: bool = false,
+        last_namespace: [64]u8 = undefined,
+        last_namespace_len: usize = 0,
+
+        fn driver(d: *@This()) converter.StorageDriver {
+            return .{ .name = "memory", .driver_type = "memory", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+        }
+        fn store(ptr: *anyopaque, arena_: Allocator, io_: Io, context: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            d.mutex.lockUncancelable(io_);
+            if (context.namespace.len == 0) d.saw_empty_namespace = true;
+            if (context.workflow_id.len == 0 and context.workflow_type.len == 0 and context.activity_id.len == 0 and context.activity_type.len == 0) {
+                d.namespace_only_stores += 1;
+                const n = @min(context.namespace.len, d.last_namespace.len);
+                @memcpy(d.last_namespace[0..n], context.namespace[0..n]);
+                d.last_namespace_len = n;
+            }
+            d.mutex.unlock(io_);
+            return d.inner.driver().store(arena_, io_, context, payloads);
+        }
+        fn retrieve(ptr: *anyopaque, arena_: Allocator, io_: Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            return d.inner.driver().retrieve(arena_, io_, claims);
+        }
+    };
+
+    const AsyncBox = struct {
+        mutex: Io.Mutex = .init,
+        ready: Io.Event = .unset,
+        token: [512]u8 = undefined,
+        token_len: usize = 0,
+
+        fn capture(ctx: *activity.Context) ![]const u8 {
+            const box = current.?;
+            box.mutex.lockUncancelable(ctx.io());
+            const t = ctx.info().task_token;
+            @memcpy(box.token[0..t.len], t);
+            box.token_len = t.len;
+            box.mutex.unlock(ctx.io());
+            box.ready.set(ctx.io());
+            return ctx.completeAsync();
+        }
+        var current: ?*@This() = null;
+        const Capture = activity.Def("CaptureTokenAct", capture);
+
+        fn wf(ctx: *workflow.Context) ![]const u8 {
+            return ctx.executeActivity(Capture, .{ .start_to_close_timeout = .fromSeconds(30) }, .{}).get();
+        }
+        const Wf = workflow.Def("AsyncTokenNsWf", wf);
+    };
+
+    var rec: ContextRecordingDriver = .{ .inner = .init(testing.allocator, .{}) };
+    defer rec.inner.deinit();
+    const drivers = [_]converter.StorageDriver{rec.driver()};
+    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 },
+    });
+    defer env.deinit();
+    try env.registerWorkflow(AsyncBox.Wf);
+    try env.registerActivity(AsyncBox.Capture);
+
+    var box: AsyncBox = .{};
+    AsyncBox.current = &box;
+    defer AsyncBox.current = null;
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var run = try env.startWorkflow(AsyncBox.Wf, .{ .task_queue = "" }, .{});
+    defer run.deinit();
+    try box.ready.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+    const token = box.token[0..box.token_len];
+
+    // Both task-token heartbeat and task-token completion carry no workflow_type in the
+    // server's task token, so completionContext passes namespace alone to StorageDriver.store.
+    _ = try env.client.recordActivityHeartbeat(token, "hb-detail");
+    try env.client.completeActivity(token, "async-done");
+
+    const result = try env.getResult(AsyncBox.Wf, &run, a, null);
+    try testing.expectEqualStrings("async-done", result);
+    try testing.expect(!rec.saw_empty_namespace);
+    try testing.expect(rec.namespace_only_stores >= 2);
+    try testing.expectEqualStrings(env.client.namespace, rec.last_namespace[0..rec.last_namespace_len]);
+}
+
 const TimeSkippingFixtures = struct {
     fn dayLater(ctx: *workflow.Context, name: []const u8) ![]const u8 {
         try ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake);

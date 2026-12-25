@@ -286,8 +286,8 @@ const ChainVisitor = ChainVisitorWith(CodecError);
 
 /// Runs `encodeMessage`'s or `decodeMessage`'s pass over `msg` with external storage too:
 /// out, the codecs then `storage.storePayloads` per payload list (header fields are never
-/// stored); in, `storage.retrievePayloads` then the codecs. Used by `storage.encodeMessage` and
-/// `storage.decodeMessage`.
+/// stored); in, `storage.retrievePayloadsWithCodecs` then the codecs. Used by
+/// `storage.encodeMessage` and `storage.decodeMessage`.
 pub fn storedMessage(comptime T: type, msg: *T, codecs: []const PayloadCodec, external: *const storage.ExternalStorage, arena: Allocator, io: Io, context: *const Context, encode: bool, header_fields: []const []const u8) storage.StoredPayloadsError!void {
     return visitPayloadsWithErrors(storage.StoredPayloadsError, T, msg, arena, ChainVisitorWith(storage.StoredPayloadsError){
         .codecs = codecs,
@@ -326,8 +326,12 @@ fn ChainVisitorWith(comptime E: type) type {
         const max_system_payload_depth = 8;
 
         pub fn visit(v: Self, in: []const Payload) E![]Payload {
-            // In, references are resolved before anything else looks at the payloads.
-            const payloads = if (stores and !v.encode) try storage.retrievePayloads(v.storage, v.arena, v.io, in) else in;
+            // In, references (plain and codec-encoded) are resolved before anything else looks
+            // at the payloads.
+            const payloads = if (stores and !v.encode)
+                try storage.retrievePayloadsWithCodecs(v.codecs, v.storage, v.arena, v.io, v.context, in)
+            else
+                in;
             const any_marked = for (payloads) |p| {
                 if (system.isMarked(p)) break true;
             } else false;
@@ -366,9 +370,11 @@ fn ChainVisitorWith(comptime E: type) type {
 
         pub fn visitHeaderField(v: Self, name: []const u8, in: Payload) E!Payload {
             if (v.encode and std.sort.binarySearch([]const u8, v.header_fields, name, nameOrder) == null) return in;
-            // A header field is never stored, but one stored by another SDK is resolved.
-            const payload = if (stores and !v.encode and storage.isStorageReference(in))
-                (try storage.retrievePayloads(v.storage, v.arena, v.io, &.{in}))[0]
+            if (stores and v.encode and storage.isAnyStorageReference(in)) return in;
+            // A header field is never stored, but one stored by another SDK (plain or
+            // codec-encoded reference) is resolved.
+            const payload = if (stores and !v.encode and storage.isAnyStorageReference(in))
+                (try storage.retrievePayloadsWithCodecs(v.codecs, v.storage, v.arena, v.io, v.context, &.{in}))[0]
             else
                 in;
             if (system.isMarked(payload)) return v.visitSystemPayload(payload);
@@ -1615,4 +1621,17 @@ test "a codec missing a direction is incomplete and fails that direction with Co
     _ = try encode_only.encode(a, testing.io, &input);
     try testing.expectError(error.CodecFailed, encode_only.decode(a, testing.io, &input));
     try testing.expectError(error.CodecFailed, encode_only.decodeWithContext(a, testing.io, &context, &input));
+}
+
+test "decodeMessage without external_storage performs no reference-scanning pass" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try converter.payloadWithEncoding(a, "test/unrecognized", "raw");
+    try p.metadata.append(a, .{ .key = storage.reference_metadata_key, .value = "true" });
+    var req: proto.temporal.api.workflowservice.v1.StartWorkflowExecutionRequest = .{ .workflow_id = "wf", .input = .{} };
+    try req.input.?.payloads.append(a, p);
+    // With storage == null, storage.decodeMessage uses codecs only and skips reference scanning.
+    try storage.decodeMessage(@TypeOf(req), &req, .{}, a, testing.io, &.{});
+    try testing.expectEqualStrings("raw", req.input.?.payloads.items[0].data);
 }

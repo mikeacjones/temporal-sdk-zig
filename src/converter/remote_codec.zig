@@ -1695,3 +1695,47 @@ test "a remote codec decodes a complete gzip 200 sent with chunked transfer-enco
     try testing.expectEqual(@as(i64, 42), values[1]);
     try testing.expectEqual(@as(usize, 1), server.snapshot().requests.len);
 }
+
+test "a codec-encoded external storage reference resolves through RemoteCodec backed by codecHandler" {
+    const storage = @import("storage.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const server_codecs = [_]PayloadCodec{zlib.codec()};
+    var server: TestServer = undefined;
+    try server.start(.handler, &server_codecs);
+    defer server.stop();
+
+    var remote = try RemoteCodec.init(testing.allocator, testing.io, .{ .endpoint = server.endpoint("") });
+    defer remote.deinit();
+    const codecs = [_]PayloadCodec{remote.codec()};
+
+    var memory: @import("../testing.zig").MemoryStorageDriver = .init(testing.allocator, .{});
+    defer memory.deinit();
+    const drivers = [_]converter.StorageDriver{memory.driver()};
+    const ext: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+
+    const inline_coded = (try converter.encodePayloads(&codecs, a, testing.io, &.{try converter.toPayload(a, @as([]const u8, "inline"))}))[0];
+    const plain = (try converter.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-plain"))}))[0];
+    const inner = (try converter.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-encoded"))}))[0];
+    const marked = try storage.testCodecEncodedRef(&codecs, a, testing.io, &.{}, inner, true);
+
+    // Direct decode via RemoteCodec (without external storage) still fails with CodecFailed
+    // because codecHandler without external_storage answers 400 for marked references.
+    try testing.expectError(error.CodecFailed, converter.decodePayloads(&codecs, a, testing.io, &.{marked}));
+
+    // With external storage configured on the caller, mixed inline, plain, and codec-encoded
+    // references all resolve cleanly through RemoteCodec -> codecHandler.
+    const resolved = try converter.decodeStoredPayloads(&codecs, &ext, .resolve, a, testing.io, &.{}, &.{ inline_coded, plain, marked });
+    try testing.expectEqualStrings("inline", try converter.fromPayload([]const u8, a, resolved[0]));
+    try testing.expectEqualStrings("from-plain", try converter.fromPayload([]const u8, a, resolved[1]));
+    try testing.expectEqualStrings("from-encoded", try converter.fromPayload([]const u8, a, resolved[2]));
+
+    // Preserve mode leaves both plain and codec-encoded references untouched and decodes inline.
+    const preserved = try converter.decodeStoredPayloads(&codecs, &ext, .preserve, a, testing.io, &.{}, &.{ inline_coded, plain, marked });
+    try testing.expectEqualStrings("inline", try converter.fromPayload([]const u8, a, preserved[0]));
+    try testing.expectEqualSlices(u8, plain.data, preserved[1].data);
+    try testing.expectEqualSlices(u8, marked.data, preserved[2].data);
+}

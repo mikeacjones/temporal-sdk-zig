@@ -107,7 +107,7 @@ pub const CodecHandler = struct {
     }
 
     fn anyReference(payloads: []const converter.Payload) bool {
-        for (payloads) |p| if (storage.isStorageReference(p)) return true;
+        for (payloads) |p| if (storage.isAnyStorageReference(p)) return true;
         return false;
     }
 
@@ -348,4 +348,71 @@ test "the codec handler stores and retrieves with external storage, and preserve
     var bad: Payloads = .{};
     try bad.payloads.append(a, unknown);
     try testing.expect(std.mem.startsWith(u8, try exchange(h, a, try post(a, "/decode", try protojson.encode(a, bad))), "HTTP/1.1 400 "));
+}
+
+test "the codec handler resolves, preserves, and rejects codec-encoded external storage references" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: ListDriver = .{ .arena = a };
+    const zlib: codec.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+    const ext: storage.ExternalStorage = .{ .drivers = &.{list.driver()}, .payload_size_threshold = 0 };
+    const h = codecHandler(&codecs, .{ .external_storage = ext });
+
+    // Produce a plain reference and a codec-encoded reference, plus an inline coded payload.
+    const plain_ref = (try storage.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-plain"))}))[0];
+    const inner_ref = (try storage.encodeStoredPayloads(&codecs, &ext, a, testing.io, &.{}, &.{try converter.toPayload(a, @as([]const u8, "from-encoded"))}))[0];
+    const encoded_ref = try storage.testCodecEncodedRef(&codecs, a, testing.io, &.{}, inner_ref, true);
+    const inline_coded = (try codec.encodePayloads(&codecs, a, testing.io, &.{try converter.toPayload(a, @as([]const u8, "inline"))}))[0];
+
+    var mixed: Payloads = .{};
+    try mixed.payloads.appendSlice(a, &.{ inline_coded, plain_ref, encoded_ref });
+    const mixed_json = try protojson.encode(a, mixed);
+
+    // /decode?preserveStorageRefs=true keeps both plain and codec-encoded refs untouched and
+    // calls no driver, both with and without external_storage.
+    const preserved = try exchange(h, a, try post(a, "/decode?preserveStorageRefs=true", mixed_json));
+    try testing.expect(std.mem.startsWith(u8, preserved, "HTTP/1.1 200 OK\r\n"));
+    const preserved_list = (try protojson.decode(Payloads, a, bodyOf(preserved))).payloads.items;
+    try testing.expectEqualStrings("inline", try converter.fromPayload([]const u8, a, preserved_list[0]));
+    try testing.expectEqualSlices(u8, plain_ref.data, preserved_list[1].data);
+    try testing.expectEqualSlices(u8, encoded_ref.data, preserved_list[2].data);
+    try testing.expectEqual(@as(usize, 0), list.retrieves);
+
+    const no_storage = codecHandler(&codecs, .{});
+    const preserved_no_storage = try exchange(no_storage, a, try post(a, "/decode?preserveStorageRefs=true", mixed_json));
+    try testing.expect(std.mem.startsWith(u8, preserved_no_storage, "HTTP/1.1 200 OK\r\n"));
+    const preserved_no_storage_list = (try protojson.decode(Payloads, a, bodyOf(preserved_no_storage))).payloads.items;
+    try testing.expectEqualSlices(u8, encoded_ref.data, preserved_no_storage_list[2].data);
+
+    // /decode without external_storage (and without preserveStorageRefs=true) fails with 400
+    // for a codec-encoded reference alone (not just plain references).
+    var only_encoded_ref: Payloads = .{};
+    try only_encoded_ref.payloads.append(a, encoded_ref);
+    const only_encoded_json = try protojson.encode(a, only_encoded_ref);
+    try testing.expect(std.mem.startsWith(u8, try exchange(no_storage, a, try post(a, "/decode", only_encoded_json)), "HTTP/1.1 400 "));
+
+    // /decode with external_storage resolves mixed inline, plain ref, and codec-encoded ref.
+    const resolved = try exchange(h, a, try post(a, "/decode", mixed_json));
+    try testing.expect(std.mem.startsWith(u8, resolved, "HTTP/1.1 200 OK\r\n"));
+    const resolved_list = (try protojson.decode(Payloads, a, bodyOf(resolved))).payloads.items;
+    try testing.expectEqualStrings("inline", try converter.fromPayload([]const u8, a, resolved_list[0]));
+    try testing.expectEqualStrings("from-plain", try converter.fromPayload([]const u8, a, resolved_list[1]));
+    try testing.expectEqualStrings("from-encoded", try converter.fromPayload([]const u8, a, resolved_list[2]));
+    try testing.expectEqual(@as(usize, 1), list.retrieves);
+
+    // /decode with a marked payload whose decoded output is not a valid ExternalStorageReference -> 400.
+    const bad_marked = try storage.testCodecEncodedRef(&codecs, a, testing.io, &.{}, try converter.toPayload(a, @as([]const u8, "not-a-ref")), false);
+    var bad_body: Payloads = .{};
+    try bad_body.payloads.append(a, bad_marked);
+    try testing.expect(std.mem.startsWith(u8, try exchange(h, a, try post(a, "/decode", try protojson.encode(a, bad_body))), "HTTP/1.1 400 "));
+
+    // /encode with external_storage does not re-encode or re-store a marked reference.
+    const stored_before = list.stored.items.len;
+    const reencoded = try exchange(h, a, try post(a, "/encode", only_encoded_json));
+    try testing.expect(std.mem.startsWith(u8, reencoded, "HTTP/1.1 200 OK\r\n"));
+    try testing.expectEqual(stored_before, list.stored.items.len);
+    const reencoded_list = (try protojson.decode(Payloads, a, bodyOf(reencoded))).payloads.items;
+    try testing.expectEqualSlices(u8, encoded_ref.data, reencoded_list[0].data);
 }

@@ -1793,6 +1793,60 @@ test "the input and a synchronous result go through the context's codecs" {
     try testing.expectEqualStrings("\"Hello Zig\"", decoded.data);
 }
 
+test "a Nexus handler decodes a codec-encoded storage reference input and passes namespace to StorageDriver.store" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const RecordingDriver = struct {
+        inner: @import("testing.zig").MemoryStorageDriver,
+        seen_namespace: []const u8 = "",
+        seen_workflow_id: []const u8 = "unset",
+        seen_activity_id: []const u8 = "unset",
+
+        fn driver(d: *@This()) converter.StorageDriver {
+            return .{ .name = "memory", .driver_type = "memory", .ptr = d, .vtable = &.{ .store = store, .retrieve = retrieve } };
+        }
+        fn store(ptr: *anyopaque, out_arena: Allocator, io_: Io, context: *const converter.Context, payloads: []const Payload) converter.StorageError![]converter.StorageClaim {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            d.seen_namespace = context.namespace;
+            d.seen_workflow_id = context.workflow_id;
+            d.seen_activity_id = context.activity_id;
+            return d.inner.driver().store(out_arena, io_, context, payloads);
+        }
+        fn retrieve(ptr: *anyopaque, out_arena: Allocator, io_: Io, claims: []const converter.StorageClaim) converter.StorageError![]Payload {
+            const d: *@This() = @ptrCast(@alignCast(ptr));
+            return d.inner.driver().retrieve(out_arena, io_, claims);
+        }
+    };
+
+    var rec: RecordingDriver = .{ .inner = .init(testing.allocator, .{}) };
+    defer rec.inner.deinit();
+    const drivers = [_]converter.StorageDriver{rec.driver()};
+    const storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+    const zlib: converter.ZlibCodec = .{ .always_encode = true };
+    const codecs = [_]converter.PayloadCodec{zlib.codec()};
+    var greeter: TestHandlers.Greeter = .{ .greeting = "Hello" };
+    const reg = TestServiceHandler.with(&greeter);
+
+    var ctx = testContext(a, "greet");
+    ctx.info_.namespace = "nexus-ns";
+    ctx.codecs = &codecs;
+    ctx.external_storage = storage;
+
+    // Codec-encoded reference input.
+    const plain_ref = (try converter.encodeStoredPayloads(&codecs, &storage, a, testing.io, &ctx.converterContext(), &.{try converter.toPayload(a, @as([]const u8, "Zig"))}))[0];
+    const encoded_ref = try @import("converter/storage.zig").testCodecEncodedRef(&codecs, a, testing.io, &ctx.converterContext(), plain_ref, true);
+
+    const result = reg.find("greet").?.start(&ctx, encoded_ref).succeeded.result;
+    try testing.expect(converter.isStorageReference(result));
+    try testing.expectEqualStrings("nexus-ns", rec.seen_namespace);
+    try testing.expectEqualStrings("", rec.seen_workflow_id);
+    try testing.expectEqualStrings("", rec.seen_activity_id);
+    const decoded = (try converter.decodeStoredPayloads(&codecs, &storage, .resolve, a, testing.io, &ctx.converterContext(), &.{result}))[0];
+    try testing.expectEqualStrings("Hello Zig", try converter.fromPayload([]const u8, a, decoded));
+}
+
 /// A value whose payload, and whose decoded text, name the Nexus context it was converted
 /// with.
 const ContextNamed = struct {
