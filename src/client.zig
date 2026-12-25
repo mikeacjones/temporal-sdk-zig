@@ -2187,8 +2187,10 @@ pub const Client = struct {
     /// whichever run of the workflow is current; a closed base run stays as it was. Events
     /// after the reset point are reapplied to the new run as `options.reapply_exclude`
     /// allows, and the server applies `options.post_reset_operations` to the new run, in
-    /// order. Repeating a call with the same `request_id` deduplicates and returns the
-    /// existing reset run ID on Temporal Server 1.33 and later; older servers may reset again.
+    /// order. On Temporal Server 1.33 and later, repeating a call with the same `request_id`
+    /// returns the existing reset run ID while that run is still the workflow's current run;
+    /// after another reset or a continue-as-new it resets again. Older servers may always
+    /// reset again.
     ///
     /// With `options.target`, the reset point is found before the reset, with ordinary
     /// calls that retry as `describeWorkflow` and `historyIterator` do: `.first_workflow_task`
@@ -4115,7 +4117,7 @@ pub const Client = struct {
     /// The failures of `method` that are returned instead of retried, whatever the status.
     /// For a reset, every failure but the server's rate limiting: an attempt the server
     /// applied before the call failed would be applied again on older servers that don't
-    /// deduplicate resets.
+    /// deduplicate resets, or on 1.33+ if another run has since become current.
     fn noRetryOn(comptime method: []const u8) ?*const fn (u32, []const u8) bool {
         return if (comptime std.mem.eql(u8, method, "ResetWorkflowExecution")) resetMayHaveBeenApplied else null;
     }
@@ -5371,9 +5373,10 @@ pub const ResetOptions = struct {
     /// Recorded in the new run's history and in the terminated event of the run the reset
     /// terminates, if one was running.
     reason: []const u8 = "",
-    /// The request's ID, recorded by the server; empty generates a UUID. Repeating a call
-    /// with the same `request_id` deduplicates on Temporal Server 1.33 and later; older
-    /// servers may reset again.
+    /// The request's ID, recorded by the server; empty generates a UUID. On Temporal Server
+    /// 1.33 and later, repeating a call with the same `request_id` deduplicates only while the
+    /// run that reset created is still the workflow's current run; otherwise, and on older
+    /// servers, it may reset again.
     request_id: []const u8 = "",
     /// Which kinds of events recorded after the reset point are not reapplied to the new run.
     reapply_exclude: ResetReapplyExclude = .{},
