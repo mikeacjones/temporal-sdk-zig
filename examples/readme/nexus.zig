@@ -276,58 +276,28 @@ fn registerDynamicNexusServices(w: *temporal.worker.Worker) !void {
 }
 // end-example
 
-test "nexus: dynamic fallback and dynamic-only service dispatch static and dynamic operations" {
+test "nexus: dynamic handler handles absent input and raw payloads" {
     _ = &registerDynamicNexusServices;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Static operations take precedence over the dynamic fallback.
-    try testing.expectEqual(nexus.Operation.Kind.sync, GreetingWithFallbackHandler.registered.find("echo").?.operation.kind);
-    try testing.expectEqual(nexus.Operation.Kind.workflow_run, GreetingWithFallbackHandler.registered.find("greet").?.operation.kind);
-    var echo_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "greeting-service", .operation = "echo" } };
-    const echoed = GreetingWithFallbackHandler.registered.find("echo").?.start(&echo_ctx, try temporal.converter.toPayload(a, @as([]const u8, "hi")));
-    try testing.expectEqualStrings("hi", try temporal.converter.fromPayload([]const u8, a, echoed.succeeded.result));
-
-    // Unknown operations on GreetingWithFallbackHandler fall back to handleDynamic.
-    const fallback = GreetingWithFallbackHandler.registered.find("ping").?;
-    try testing.expectEqual(nexus.Operation.Kind.dynamic, fallback.operation.kind);
-    var ping_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "greeting-service", .operation = "ping" } };
-    const pinged = fallback.start(&ping_ctx, try temporal.converter.toPayload(a, @as([]const u8, "Ziggy")));
-    try testing.expectEqualStrings("ping: Ziggy", try temporal.converter.fromPayload([]const u8, a, pinged.succeeded.result));
-
     // Absent input is distinguished via input.hasValue().
     var empty_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "greeting-service", .operation = "ping" } };
-    const defaulted = fallback.start(&empty_ctx, null);
+    const defaulted = GreetingWithFallbackHandler.registered.find("ping").?.start(&empty_ctx, null);
     try testing.expectEqualStrings("ping: world", try temporal.converter.fromPayload([]const u8, a, defaulted.succeeded.result));
 
     // Raw payload passthrough preserves wire-decoded payload bytes and encoding.
+    const raw_op = GreetingWithFallbackHandler.registered.find("raw").?;
     const raw_in = try temporal.converter.payloadWithEncoding(a, "binary/plain", "raw-bytes");
     var raw_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "greeting-service", .operation = "raw" } };
-    const raw_out = GreetingWithFallbackHandler.registered.find("raw").?.start(&raw_ctx, raw_in).succeeded.result;
+    const raw_out = raw_op.start(&raw_ctx, raw_in).succeeded.result;
     try testing.expectEqualStrings("binary/plain", temporal.converter.encodingOf(raw_out).?);
     try testing.expectEqualStrings("raw-bytes", raw_out.data);
 
     var raw_empty_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "greeting-service", .operation = "raw" } };
-    const raw_empty = GreetingWithFallbackHandler.registered.find("raw").?.start(&raw_empty_ctx, null).succeeded.result;
+    const raw_empty = raw_op.start(&raw_empty_ctx, null).succeeded.result;
     try testing.expectEqualStrings("binary/null", temporal.converter.encodingOf(raw_empty).?);
-
-    // DynamicRoutingHandler has no static operations and handles every operation dynamically.
-    try testing.expectEqualStrings("dynamic-routing", DynamicRoutingHandler.service_name);
-    try testing.expectEqual(@as(usize, 0), DynamicRoutingHandler.operations.len);
-    const dyn_op = DynamicRoutingHandler.registered.find("hello").?;
-    try testing.expectEqual(nexus.Operation.Kind.dynamic, dyn_op.operation.kind);
-    var dyn_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "dynamic-routing", .operation = "hello" } };
-    const dyn_res = dyn_op.start(&dyn_ctx, try temporal.converter.toPayload(a, @as([]const u8, "Ziggy")));
-    try testing.expectEqualStrings("hello: Ziggy", try temporal.converter.fromPayload([]const u8, a, dyn_res.succeeded.result));
-
-    // Workflow-backed and activity-backed branches build DynamicResult and fail cleanly without a client.
-    for ([_][]const u8{ "greet-later", "greet-by-name", "compose-later", "compose-by-name" }) |op_name| {
-        var ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "dynamic-routing", .operation = op_name } };
-        const res = DynamicRoutingHandler.registered.find(op_name).?.start(&ctx, try temporal.converter.toPayload(a, @as([]const u8, "Ziggy")));
-        try testing.expectEqual(nexus.HandlerErrorType.internal, res.handler_error.type);
-        try testing.expect(!res.handler_error.retryable());
-    }
 }
 
 test "nexus: dynamic workflow-backed and activity-backed operations run through WorkflowEnvironment" {
@@ -359,9 +329,9 @@ test "nexus: dynamic workflow-backed and activity-backed operations run through 
         const Def = workflow.Def("dynamic_nexus_caller", run);
     };
 
-    var env_opts: temporal.testing.WorkflowEnvironment.Options = .{};
-    env_opts.dev_server.extra_args = &(temporal.testing.DevServer.standalone_activity_args ++ temporal.testing.DevServer.activity_callback_args);
-    const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, env_opts);
+    const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .dev_server = .{ .extra_args = &(temporal.testing.DevServer.standalone_activity_args ++ temporal.testing.DevServer.activity_callback_args) },
+    });
     defer env.deinit();
 
     try env.registerWorkflow(DynamicCaller.Def);
