@@ -40,6 +40,22 @@ fn startDevServer() !DevServer {
     return DevServer.start(testing.allocator, testing.io, .{ .extra_args = &.{ "--namespace", second_namespace } });
 }
 
+/// Starts a dev server for a test that moves running workers between two independent servers:
+/// on Server 1.33+ (`worker_poll_complete_on_shutdown`), sdk-core does not cancel in-flight
+/// long polls locally on shutdown and relies on `ShutdownWorker` reaching the polled server.
+/// Reconnecting running workers to a different server leaves pre-reconnect long polls open on
+/// the old server because `ShutdownWorker` reaches only the new server, so stopping them waits
+/// up to sdk-core's 5 s permit timeout and logs an sdk-core error (reconnecting to the same
+/// server completes polls on shutdown normally, tested with `startDevServer()`).
+fn startDevServerForReconnect() !DevServer {
+    return DevServer.start(testing.allocator, testing.io, .{
+        .extra_args = &.{
+            "--namespace",            second_namespace,
+            "--dynamic-config-value", "frontend.enableCancelWorkerPollsOnShutdown=false",
+        },
+    });
+}
+
 test "a client for another namespace shares the runtime and the connection and carries the client's settings" {
     var recorder: bridge.metric.TestRecorder = .init(testing.allocator);
     defer recorder.deinit();
@@ -308,17 +324,15 @@ const TwoWorkers = struct {
         try t.second.waitUntilRunning();
     }
 
-    fn stop(t: *TwoWorkers) void {
+    fn stop(t: *TwoWorkers) worker_mod.Worker.RunError!void {
         t.first.stop();
         t.second.stop();
-        t.first_running.await(testing.io) catch {
-            // best-effort worker shutdown
-        };
-        t.second_running.await(testing.io) catch {
-            // best-effort worker shutdown
-        };
+        const first_res = t.first_running.await(testing.io);
+        const second_res = t.second_running.await(testing.io);
         t.first.deinit();
         t.second.deinit();
+        try first_res;
+        try second_res;
     }
 };
 
@@ -336,9 +350,9 @@ fn expectBothRun(first: *Client, second: *Client, arena: std.mem.Allocator, id: 
 test "reconnect on either client sharing a connection moves the workers running on both" {
     // Two servers: a workflow started on the one a reconnect moved to completes only if the
     // workers moved, since they started on the other.
-    var one = try startDevServer();
+    var one = try startDevServerForReconnect();
     defer one.stop(testing.io);
-    var two = try startDevServer();
+    var two = try startDevServerForReconnect();
     defer two.stop(testing.io);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -352,21 +366,50 @@ test "reconnect on either client sharing a connection moves the workers running 
     // Started on server one; the second client's reconnect moves both to server two.
     var workers: TwoWorkers = undefined;
     try workers.start(&first, &second);
-    second.reconnect(two.clientOptions().connectionOptions()) catch |err| {
-        workers.stop();
-        return err;
-    };
-    expectBothRun(&first, &second, arena, "moved-by-second") catch |err| {
-        workers.stop();
-        return err;
-    };
-    workers.stop();
+    {
+        errdefer workers.stop() catch {};
+        try second.reconnect(two.clientOptions().connectionOptions());
+        try expectBothRun(&first, &second, arena, "moved-by-second");
+    }
+    try workers.stop();
 
     // Started again, on server two; the first client's reconnect moves both to server one.
     try workers.start(&first, &second);
-    defer workers.stop();
+    defer workers.stop() catch {};
     try first.reconnect(one.clientOptions().connectionOptions());
     try expectBothRun(&first, &second, arena, "moved-by-first");
+}
+
+test "reconnect on either client sharing a connection to the same server moves running workers and shuts down cleanly" {
+    // Default dev-server configuration (including Server 1.33+'s
+    // worker_poll_complete_on_shutdown): reconnecting to the same server lets ShutdownWorker
+    // complete the pre-reconnect polls on shutdown without hitting sdk-core's 5 s permit
+    // timeout or logging an error.
+    var server = try startDevServer();
+    defer server.stop(testing.io);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var first = try Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer first.close();
+    var second = try first.forNamespace(second_namespace);
+    defer second.close();
+
+    var workers: TwoWorkers = undefined;
+    try workers.start(&first, &second);
+    {
+        errdefer workers.stop() catch {};
+        // Run once before reconnect so both workers have active long polls on the server.
+        try expectBothRun(&first, &second, arena, "before-reconnect");
+        const before = try first.currentConnection();
+        try second.reconnect(server.clientOptions().connectionOptions());
+        const after = try first.currentConnection();
+        try testing.expect(after.ptr != before.ptr);
+        try testing.expectEqual(after.ptr, (try second.currentConnection()).ptr);
+        try expectBothRun(&first, &second, arena, "after-reconnect");
+    }
+    try workers.stop();
 }
 
 /// Counts the core's records (those with a `target` field) that a client's logger receives.
