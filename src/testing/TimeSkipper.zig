@@ -221,7 +221,9 @@ pub fn fastForwardWorkflow(
     else
         try client_mod.uuid(scratch, s.client.io);
 
-    _ = try s.client.updateWorkflowExecutionOptions(scratch, workflow_id, run_id, .{
+    var view_buf: client_mod.Client = undefined;
+    const scoped = try s.clientWithDeadline(deadline, &view_buf);
+    _ = scoped.client.updateWorkflowExecutionOptions(scratch, workflow_id, run_id, .{
         .time_skipping_config = .{
             .enabled = true,
             .fast_forward_config = .{
@@ -231,7 +233,7 @@ pub fn fastForwardWorkflow(
             .disable_propagation = options.disable_propagation,
             .max_session_skip_count = options.max_session_skip_count,
         },
-    });
+    }) catch |err| return mapDeadlineError(err, deadline, s.client.io);
 
     const remaining: ?Io.Duration = if (deadline) |d|
         d.remaining(s.client.io) orelse return error.TimedOut
@@ -273,22 +275,20 @@ pub fn pollWorkflowFastForward(
     const deadline = Deadline.init(s.client.io, options.timeout);
 
     while (true) {
-        const remaining: ?Io.Duration = if (deadline) |d|
-            d.remaining(s.client.io) orelse return error.TimedOut
-        else
-            null;
+        var view_buf: client_mod.Client = undefined;
+        const scoped = try s.clientWithDeadline(deadline, &view_buf);
 
         var scratch_state: std.heap.ArenaAllocator = .init(s.client.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
 
         var status: ?client_mod.PollTimeSkippingStatus = null;
-        const response = s.client.pollWorkflowExecutionTimeSkipping(
+        const response = scoped.client.pollWorkflowExecutionTimeSkipping(
             scratch,
             workflow_id,
             run_id,
             fast_forward_id,
-            remaining,
+            scoped.remaining,
             &status,
         ) catch |err| switch (err) {
             error.RpcFailed => {
@@ -315,6 +315,8 @@ pub fn pollWorkflowFastForward(
                         "polling time skipping for workflow {f} (fast_forward_id={f}) failed: {f} (gRPC status {d})",
                         .{ log_mod.escaped(workflow_id), log_mod.escaped(fast_forward_id), log_mod.escaped(st.message), st.code },
                     );
+                } else if (deadline) |d| {
+                    if (d.remaining(s.client.io) == null) return error.TimedOut;
                 }
                 return error.RpcFailed;
             },
@@ -397,9 +399,11 @@ pub fn fastForwardSchedule(
     else
         try client_mod.uuid(scratch, s.client.io);
 
-    var handle = try s.client.getScheduleHandle(schedule_id);
+    var view_buf: client_mod.Client = undefined;
+    const scoped = try s.clientWithDeadline(deadline, &view_buf);
+    var handle = try scoped.client.getScheduleHandle(schedule_id);
     defer handle.deinit();
-    try handle.setTimeSkippingConfig(.{
+    handle.setTimeSkippingConfig(.{
         .enabled = true,
         .fast_forward_config = .{
             .id = ff_id,
@@ -407,7 +411,7 @@ pub fn fastForwardSchedule(
         },
         .disable_propagation = options.disable_propagation,
         .max_session_skip_count = options.max_session_skip_count,
-    });
+    }) catch |err| return mapDeadlineError(err, deadline, s.client.io);
 
     const remaining: ?Io.Duration = if (deadline) |d|
         d.remaining(s.client.io) orelse return error.TimedOut
@@ -459,15 +463,15 @@ pub fn pollScheduleFastForward(
     defer handle.deinit();
 
     while (true) {
-        if (deadline) |d| {
-            if (d.remaining(s.client.io) == null) return error.TimedOut;
-        }
+        var view_buf: client_mod.Client = undefined;
+        const scoped = try s.clientWithDeadline(deadline, &view_buf);
 
         var scratch_state: std.heap.ArenaAllocator = .init(s.client.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
 
-        const desc = try handle.describe(scratch);
+        const desc_handle: client_mod.ScheduleHandle = .{ .client = scoped.client, .id = handle.id };
+        const desc = desc_handle.describe(scratch) catch |err| return mapDeadlineError(err, deadline, s.client.io);
         const ts = desc.info.time_skipping_info orelse {
             const reason = try scratch.print(
                 "schedule \"{s}\" has no time_skipping_info; server may not have Time Skipping v2 enabled",
@@ -553,6 +557,46 @@ pub fn scheduleInfo(s: TimeSkipper, arena: Allocator, schedule_id: []const u8) c
 
 fn sdkLog(s: TimeSkipper) log_mod.Logger {
     return .{ .sink = s.client.logger };
+}
+
+/// Returns a client handle bounded by `deadline`, preserving any `RpcOptions` already set on
+/// `s.client`. When `deadline` is set, initializes `view_buf` with a `withRpcOptions` view
+/// whose timeout is the remaining deadline (rounded up to whole milliseconds so sdk-core's
+/// millisecond truncation does not fire before `Deadline.remaining` elapses), clamped to any
+/// tighter timeout already on `s.client.rpc_options`.
+fn clientWithDeadline(
+    s: TimeSkipper,
+    deadline: ?Deadline,
+    view_buf: *client_mod.Client,
+) error{ TimedOut, InvalidOptions }!struct { client: *client_mod.Client, remaining: ?Io.Duration } {
+    const d = deadline orelse return .{ .client = s.client, .remaining = null };
+    const rem = d.remaining(s.client.io) orelse return error.TimedOut;
+    const call_timeout = ceilMilliseconds(rem);
+    var opts = s.client.rpc_options orelse client_mod.RpcOptions{};
+    opts.timeout = if (opts.timeout) |existing|
+        if (existing.nanoseconds < call_timeout.nanoseconds) existing else call_timeout
+    else
+        call_timeout;
+    view_buf.* = try s.client.withRpcOptions(opts);
+    return .{ .client = view_buf, .remaining = call_timeout };
+}
+
+/// Maps `error.RpcFailed` to `error.TimedOut` once the caller's overall deadline has elapsed.
+fn mapDeadlineError(err: anytype, deadline: ?Deadline, io: Io) FastForwardError {
+    if (err == error.RpcFailed) {
+        if (deadline) |d| {
+            if (d.remaining(io) == null) return error.TimedOut;
+        }
+    }
+    return err;
+}
+
+fn ceilMilliseconds(d: Io.Duration) Io.Duration {
+    if (d.nanoseconds <= 0) return d;
+    const rem = @rem(d.nanoseconds, std.time.ns_per_ms);
+    if (rem == 0) return d;
+    const add = std.time.ns_per_ms - rem;
+    return .{ .nanoseconds = std.math.add(i96, d.nanoseconds, add) catch std.math.maxInt(i96) };
 }
 
 fn recordFailure(

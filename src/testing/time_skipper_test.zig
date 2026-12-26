@@ -36,6 +36,8 @@ const Answer = struct {
 const RecordedCall = struct {
     rpc: []const u8,
     proto: []const u8,
+    grpc_timeout: ?[]const u8 = null,
+    custom_header: ?[]const u8 = null,
 };
 
 /// Serves a connection's RPCs in-process via `GrpcOverride`, answering `GetSystemInfo`
@@ -113,8 +115,22 @@ const WireServer = struct {
         const a = s.record_arena.allocator();
         const rpc_copy = a.dupe(u8, req.rpc()) catch return false;
         const proto_copy = a.dupe(u8, req.proto()) catch return false;
-        s.calls.append(a, .{ .rpc = rpc_copy, .proto = proto_copy }) catch return false;
+        const grpc_timeout = if (req.header("grpc-timeout")) |v| (a.dupe(u8, v) catch return false) else null;
+        const custom_header = if (req.header("x-ts-view")) |v| (a.dupe(u8, v) catch return false) else null;
+        s.calls.append(a, .{
+            .rpc = rpc_copy,
+            .proto = proto_copy,
+            .grpc_timeout = grpc_timeout,
+            .custom_header = custom_header,
+        }) catch return false;
         return true;
+    }
+
+    fn call(s: *WireServer, index: usize) !RecordedCall {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        if (index >= s.calls.items.len) return error.TestUnexpectedResult;
+        return s.calls.items[index];
     }
 
     fn callCount(s: *WireServer) usize {
@@ -124,11 +140,8 @@ const WireServer = struct {
     }
 
     fn decode(s: *WireServer, comptime Request: type, arena: Allocator, index: usize) !Request {
-        s.mutex.lockUncancelable(testing.io);
-        const recorded = if (index < s.calls.items.len) s.calls.items[index] else null;
-        s.mutex.unlock(testing.io);
-        const call = recorded orelse return error.TestUnexpectedResult;
-        var reader: Io.Reader = .fixed(call.proto);
+        const rec = try s.call(index);
+        var reader: Io.Reader = .fixed(rec.proto);
         return Request.decode(&reader, arena);
     }
 };
@@ -1043,4 +1056,124 @@ test "TimeSkipper workflowInfo and scheduleInfo return lifted TimeSkippingInfo o
     try testing.expectEqualStrings("run-info", wf_req.execution.?.run_id);
     const sched_req = try server.decode(wfs.DescribeScheduleRequest, sa, 2);
     try testing.expectEqualStrings("sched-info", sched_req.schedule_id);
+}
+
+fn parseGrpcTimeoutMicros(header: []const u8) !u64 {
+    if (header.len < 2) return error.InvalidResponse;
+    const unit = header[header.len - 1];
+    const value = try std.fmt.parseInt(u64, header[0 .. header.len - 1], 10);
+    return switch (unit) {
+        'n' => value / 1_000,
+        'u' => value,
+        'm' => value * 1_000,
+        'S' => value * 1_000_000,
+        'M' => value * 60 * 1_000_000,
+        'H' => value * 3600 * 1_000_000,
+        else => error.InvalidResponse,
+    };
+}
+
+test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves view options, and maps post-deadline RpcFailed to TimedOut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base_sched = try baseScheduleProto(a);
+
+    const late: Io.Duration = .fromMilliseconds(40);
+    const short_timeout: Io.Duration = .fromMilliseconds(15);
+    const long_timeout: Io.Duration = .fromSeconds(5);
+
+    const upd_resp = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{});
+    const poll_completed = try encodeProto(a, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-ok",
+            .has_completed = true,
+        },
+    });
+    const sched_completed = try encodeScheduleDescribe(a, base_sched, .{
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-ok",
+            .has_completed = true,
+        },
+    });
+
+    const answers = [_]Answer{
+        // 0..4: overall timeout expires during each RPC -> error.TimedOut.
+        .{ .rpc = "DescribeSchedule", .status_code = 1, .message = "Timeout expired", .delay = late },
+        .{ .rpc = "DescribeSchedule", .status_code = 4, .message = "deadline exceeded", .delay = late },
+        .{ .rpc = "PatchSchedule", .status_code = 4, .message = "deadline exceeded", .delay = late },
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 4, .message = "deadline exceeded", .delay = late },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "deadline exceeded", .delay = late },
+        // 5..7: non-timeout errors before deadline -> preserve error.RpcFailed; NOT_FOUND past deadline -> error.NotFound.
+        .{ .rpc = "DescribeSchedule", .status_code = 9, .message = "precondition failed" },
+        .{ .rpc = "PatchSchedule", .status_code = 12, .message = "unimplemented" },
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 5, .message = "missing", .delay = late },
+        // 8..10: without options.timeout, deadline/cancel errors stay error.RpcFailed.
+        .{ .rpc = "DescribeSchedule", .status_code = 4, .message = "deadline exceeded" },
+        .{ .rpc = "PatchSchedule", .status_code = 4, .message = "deadline exceeded" },
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 4, .message = "deadline exceeded" },
+        // 11..14: client view metadata and bounded grpc-timeout flow through update/poll/patch/describe.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+    };
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{});
+    defer c.close();
+    const sk = TimeSkipper.init(&c);
+
+    // 0..4: post-deadline RpcFailed maps to error.TimedOut across every fast-forward/poll method.
+    try testing.expectError(error.TimedOut, sk.pollScheduleFastForward(a, "s", "ff", .{ .timeout = short_timeout }, null));
+    try testing.expectError(error.TimedOut, sk.pollScheduleFastForward(a, "s", "ff", .{ .timeout = short_timeout }, null));
+    try testing.expectError(error.TimedOut, sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{ .timeout = short_timeout }, null));
+    try testing.expectError(error.TimedOut, sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{ .timeout = short_timeout }, null));
+    try testing.expectError(error.TimedOut, sk.pollWorkflowFastForward(a, "w", "", "ff", .{ .timeout = short_timeout }, null));
+
+    for (0..5) |i| {
+        const rec = try server.call(i);
+        const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
+        try testing.expect(timeout_us > 0);
+        try testing.expect(timeout_us <= 15_000);
+    }
+
+    // 5..7: errors before deadline or NOT_FOUND are not swallowed as TimedOut.
+    try testing.expectError(error.RpcFailed, sk.pollScheduleFastForward(a, "s", "ff", .{ .timeout = long_timeout }, null));
+    try testing.expectError(error.RpcFailed, sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{ .timeout = long_timeout }, null));
+    try testing.expectError(error.NotFound, sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{ .timeout = short_timeout }, null));
+
+    // 8..10: null timeout leaves RpcFailed intact.
+    try testing.expectError(error.RpcFailed, sk.pollScheduleFastForward(a, "s", "ff", .{}, null));
+    try testing.expectError(error.RpcFailed, sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{}, null));
+    try testing.expectError(error.RpcFailed, sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{}, null));
+
+    // 11..14: existing withRpcOptions metadata is preserved while grpc-timeout is bounded by options.timeout.
+    var view = try c.withRpcOptions(.{
+        .timeout = .fromSeconds(30),
+        .metadata = &.{.{ .key = "x-ts-view", .value = "kept" }},
+    });
+    defer view.close();
+    const view_sk = TimeSkipper.init(&view);
+
+    _ = try view_sk.fastForwardWorkflow(a, "w-view", "", .fromSeconds(60), .{
+        .fast_forward_id = "ff-ok",
+        .timeout = .fromMilliseconds(250),
+    }, null);
+    _ = try view_sk.fastForwardSchedule(a, "s-view", .fromSeconds(60), .{
+        .fast_forward_id = "ff-ok",
+        .timeout = .fromMilliseconds(250),
+    }, null);
+
+    try testing.expectEqual(@as(usize, 15), server.callCount());
+    for (11..15) |i| {
+        const rec = try server.call(i);
+        try testing.expectEqualStrings("kept", rec.custom_header.?);
+        const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
+        try testing.expect(timeout_us > 0);
+        try testing.expect(timeout_us <= 250_000);
+    }
 }
