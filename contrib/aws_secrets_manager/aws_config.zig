@@ -40,8 +40,6 @@ pub fn validateEndpointUrl(url: []const u8) error{InvalidEndpoint}!std.Uri {
     if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
         return error.InvalidEndpoint;
     }
-    const has_host = if (uri.host) |h| !h.isEmpty() else false;
-    if (!has_host) return error.InvalidEndpoint;
 
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
     _ = std.Io.net.HostName.fromUri(uri, &host_buffer) catch return error.InvalidEndpoint;
@@ -77,7 +75,6 @@ pub fn validateCredentials(creds: Credentials) error{InvalidCredentials}!void {
 
 /// Parses a Lambda extension port number as strict ASCII decimal in `1..=65535`.
 pub fn parseLambdaPort(text: []const u8) error{InvalidPort}!u16 {
-    if (text.len == 0) return error.InvalidPort;
     for (text) |c| {
         if (c < '0' or c > '9') return error.InvalidPort;
     }
@@ -104,24 +101,13 @@ pub fn validateRegion(region: []const u8) error{InvalidRegion}!void {
 /// malformed ARNs.
 pub fn regionFromArn(secret_id: []const u8) ?[]const u8 {
     var iter = std.mem.splitScalar(u8, secret_id, ':');
-    const arn_prefix = iter.next() orelse return null;
-    if (!std.mem.eql(u8, arn_prefix, "arn")) return null;
-
-    const partition = iter.next() orelse return null;
-    if (partition.len == 0) return null;
-
-    const service = iter.next() orelse return null;
-    if (!std.mem.eql(u8, service, "secretsmanager")) return null;
-
+    if (!std.mem.eql(u8, iter.next() orelse return null, "arn")) return null;
+    if ((iter.next() orelse return null).len == 0) return null; // partition
+    if (!std.mem.eql(u8, iter.next() orelse return null, "secretsmanager")) return null;
     const region = iter.next() orelse return null;
     validateRegion(region) catch return null;
-
-    const account = iter.next() orelse return null;
-    if (account.len == 0) return null;
-
-    const resource_type = iter.next() orelse return null;
-    if (!std.mem.eql(u8, resource_type, "secret")) return null;
-
+    if ((iter.next() orelse return null).len == 0) return null; // account
+    if (!std.mem.eql(u8, iter.next() orelse return null, "secret")) return null;
     if (iter.rest().len == 0) return null;
     return region;
 }
@@ -147,11 +133,8 @@ pub fn parseIniProfileKey(
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
-        const line_no_crlf = if (std.mem.endsWith(u8, raw_line, "\r"))
-            raw_line[0 .. raw_line.len - 1]
-        else
-            raw_line;
-        const trimmed = std.mem.trim(u8, line_no_crlf, " \t");
+        const line = std.mem.cutSuffix(u8, raw_line, "\r") orelse raw_line;
+        const trimmed = std.mem.trim(u8, line, " \t");
         if (trimmed.len == 0 or trimmed[0] == '#' or trimmed[0] == ';') continue;
 
         if (trimmed[0] == '[') {
@@ -160,11 +143,10 @@ pub fn parseIniProfileKey(
         }
         if (!in_matching_section) continue;
 
-        const eq_idx = std.mem.findScalar(u8, trimmed, '=') orelse continue;
-        const k = std.mem.trim(u8, trimmed[0..eq_idx], " \t");
-        if (!std.mem.eql(u8, k, key)) continue;
+        const k_raw, const v_raw = std.mem.cutScalar(u8, trimmed, '=') orelse continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, k_raw, " \t"), key)) continue;
 
-        const v = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t");
+        const v = std.mem.trim(u8, v_raw, " \t");
         validateNoCrLf(v) catch return error.InvalidIniValue;
         found = v;
     }
@@ -173,24 +155,22 @@ pub fn parseIniProfileKey(
 }
 
 fn matchIniSectionHeader(trimmed_line: []const u8, profile: []const u8, kind: IniFileKind) bool {
-    const close_idx = std.mem.findScalar(u8, trimmed_line, ']') orelse return false;
-    const trailing = std.mem.trim(u8, trimmed_line[close_idx + 1 ..], " \t");
+    const header_raw, const trailing_raw = std.mem.cutScalar(u8, trimmed_line[1..], ']') orelse return false;
+    const trailing = std.mem.trim(u8, trailing_raw, " \t");
     if (trailing.len > 0 and trailing[0] != '#' and trailing[0] != ';') return false;
 
-    const header = std.mem.trim(u8, trimmed_line[1..close_idx], " \t");
+    const header = std.mem.trim(u8, header_raw, " \t");
     return switch (kind) {
         .credentials => std.mem.eql(u8, header, profile),
         .config => blk: {
             if (std.mem.eql(u8, profile, "default") and std.mem.eql(u8, header, "default")) {
                 break :blk true;
             }
-            if (!std.mem.startsWith(u8, header, "profile")) break :blk false;
-            const after_prefix = header["profile".len..];
+            const after_prefix = std.mem.cutPrefix(u8, header, "profile") orelse break :blk false;
             if (after_prefix.len == 0 or (after_prefix[0] != ' ' and after_prefix[0] != '\t')) {
                 break :blk false;
             }
-            const name = std.mem.trim(u8, after_prefix, " \t");
-            break :blk std.mem.eql(u8, name, profile);
+            break :blk std.mem.eql(u8, std.mem.trim(u8, after_prefix, " \t"), profile);
         },
     };
 }
@@ -217,35 +197,23 @@ pub fn resolveCredentials(
     explicit: ?Credentials,
     env: EnvLookup,
 ) ResolveCredentialsError!?Credentials {
-    if (explicit) |creds| {
-        try validateCredentials(creds);
-        return try dupeCredentials(arena, creds);
-    }
+    if (explicit) |creds| return try validateAndDupeCredentials(arena, creds);
 
     const env_key_id = env.get("AWS_ACCESS_KEY_ID") orelse "";
     const env_secret = env.get("AWS_SECRET_ACCESS_KEY") orelse "";
     if (env_key_id.len > 0 or env_secret.len > 0) {
-        if (env_key_id.len == 0 or env_secret.len == 0) {
-            return error.IncompleteEnvCredentials;
-        }
-        const env_token = env.get("AWS_SESSION_TOKEN") orelse "";
-        const creds: Credentials = .{
+        if (env_key_id.len == 0 or env_secret.len == 0) return error.IncompleteEnvCredentials;
+        return try validateAndDupeCredentials(arena, .{
             .access_key_id = env_key_id,
             .secret_access_key = env_secret,
-            .session_token = env_token,
-        };
-        try validateCredentials(creds);
-        return try dupeCredentials(arena, creds);
+            .session_token = env.get("AWS_SESSION_TOKEN") orelse "",
+        });
     }
 
-    const path = (try resolveAwsFilePath(arena, env, "AWS_SHARED_CREDENTIALS_FILE", "credentials")) orelse return null;
-    defer arena.free(path);
-
-    const content = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_aws_ini_bytes)) catch |err| switch (err) {
-        error.FileNotFound => return null,
+    const content = (readAwsIniFile(arena, io, env, "AWS_SHARED_CREDENTIALS_FILE", "credentials") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CredentialsFileReadFailed,
-    };
+        error.ReadFailed => return error.CredentialsFileReadFailed,
+    }) orelse return null;
     defer arena.free(content);
 
     const profile = resolveProfile(env);
@@ -259,13 +227,11 @@ pub fn resolveCredentials(
     if (file_key_id.len == 0 and file_secret.len == 0) return null;
     if (file_key_id.len == 0 or file_secret.len == 0) return error.IncompleteFileCredentials;
 
-    const creds: Credentials = .{
+    return try validateAndDupeCredentials(arena, .{
         .access_key_id = file_key_id,
         .secret_access_key = file_secret,
         .session_token = file_token,
-    };
-    try validateCredentials(creds);
-    return try dupeCredentials(arena, creds);
+    });
 }
 
 pub const ResolveRegionError = error{
@@ -291,41 +257,25 @@ pub fn resolveRegion(
     secret_id: []const u8,
     env: EnvLookup,
 ) ResolveRegionError!?[]const u8 {
-    for ([_][]const u8{ explicit_region, env_ext_region, toml_region }) |candidate| {
-        if (candidate.len > 0) {
-            try validateRegion(candidate);
-            return try arena.dupe(u8, candidate);
-        }
+    if (nonEmpty(explicit_region) orelse
+        nonEmpty(env_ext_region) orelse
+        nonEmpty(toml_region) orelse
+        regionFromArn(secret_id) orelse
+        nonEmpty(env.get("AWS_REGION")) orelse
+        nonEmpty(env.get("AWS_DEFAULT_REGION"))) |region|
+    {
+        try validateRegion(region);
+        return try arena.dupe(u8, region);
     }
 
-    if (regionFromArn(secret_id)) |arn_region| {
-        try validateRegion(arn_region);
-        return try arena.dupe(u8, arn_region);
-    }
-
-    if (nonEmpty(env.get("AWS_REGION"))) |env_region| {
-        try validateRegion(env_region);
-        return try arena.dupe(u8, env_region);
-    }
-    if (nonEmpty(env.get("AWS_DEFAULT_REGION"))) |env_default_region| {
-        try validateRegion(env_default_region);
-        return try arena.dupe(u8, env_default_region);
-    }
-
-    const path = (try resolveAwsFilePath(arena, env, "AWS_CONFIG_FILE", "config")) orelse return null;
-    defer arena.free(path);
-
-    const content = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_aws_ini_bytes)) catch |err| switch (err) {
-        error.FileNotFound => return null,
+    const content = (readAwsIniFile(arena, io, env, "AWS_CONFIG_FILE", "config") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.ConfigFileReadFailed,
-    };
+        error.ReadFailed => return error.ConfigFileReadFailed,
+    }) orelse return null;
     defer arena.free(content);
 
-    const profile = resolveProfile(env);
-    const file_region = (parseIniProfileKey(content, profile, "region", .config) catch
+    const file_region = nonEmpty(parseIniProfileKey(content, resolveProfile(env), "region", .config) catch
         return error.InvalidRegion) orelse return null;
-    if (file_region.len == 0) return null;
 
     try validateRegion(file_region);
     return try arena.dupe(u8, file_region);
@@ -349,20 +299,30 @@ fn resolveProfile(env: EnvLookup) []const u8 {
         "default";
 }
 
-fn resolveAwsFilePath(
+fn readAwsIniFile(
     arena: Allocator,
+    io: std.Io,
     env: EnvLookup,
     override_var: []const u8,
     default_filename: []const u8,
-) error{OutOfMemory}!?[]u8 {
-    if (nonEmpty(env.get(override_var))) |override_path| {
-        return try arena.dupe(u8, override_path);
-    }
-    const home = nonEmpty(env.get("HOME")) orelse nonEmpty(env.get("USERPROFILE")) orelse return null;
-    return try std.Io.Dir.path.join(arena, &.{ home, ".aws", default_filename });
+) error{ OutOfMemory, ReadFailed }!?[]u8 {
+    const path = if (nonEmpty(env.get(override_var))) |override_path|
+        try arena.dupe(u8, override_path)
+    else blk: {
+        const home = nonEmpty(env.get("HOME")) orelse nonEmpty(env.get("USERPROFILE")) orelse return null;
+        break :blk try std.Io.Dir.path.join(arena, &.{ home, ".aws", default_filename });
+    };
+    defer arena.free(path);
+
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_aws_ini_bytes)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReadFailed,
+    };
 }
 
-fn dupeCredentials(arena: Allocator, creds: Credentials) error{OutOfMemory}!Credentials {
+fn validateAndDupeCredentials(arena: Allocator, creds: Credentials) error{ OutOfMemory, InvalidCredentials }!Credentials {
+    try validateCredentials(creds);
     const key_id = try arena.dupe(u8, creds.access_key_id);
     errdefer arena.free(key_id);
     const secret = try arena.dupe(u8, creds.secret_access_key);

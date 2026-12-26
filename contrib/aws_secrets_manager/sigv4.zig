@@ -22,36 +22,22 @@ pub fn formatAmzDate(unix_seconds: i64) error{InvalidTimestamp}!AmzDate {
         return error.InvalidTimestamp;
     }
 
-    const secs_u64: u64 = @intCast(unix_seconds);
-    const days: u64 = secs_u64 / 86_400;
-    const secs_of_day: u64 = secs_u64 % 86_400;
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(unix_seconds) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
 
-    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
-    const z = days + 719_468;
-    const era = z / 146_097;
-    const doe = z - era * 146_097;
-    const yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const mp = (5 * doy + 2) / 153;
-    const day = doy - (153 * mp + 2) / 5 + 1;
-    const month = if (mp < 10) mp + 3 else mp - 9;
-    const year = y + @intFromBool(month <= 2);
-
-    const hour = secs_of_day / 3600;
-    const minute = (secs_of_day % 3600) / 60;
-    const second = secs_of_day % 60;
-
-    var result: AmzDate = .{
-        .full = undefined,
-        .date = undefined,
-    };
-    _ = std.mem.print(&result.date, "{d:0>4}{d:0>2}{d:0>2}", .{ year, month, day }) catch unreachable;
+    var result: AmzDate = .{ .full = undefined, .date = undefined };
+    _ = std.mem.print(&result.date, "{d:0>4}{d:0>2}{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+    }) catch unreachable;
     _ = std.mem.print(&result.full, "{s}T{d:0>2}{d:0>2}{d:0>2}Z", .{
         result.date,
-        hour,
-        minute,
-        second,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
     }) catch unreachable;
     return result;
 }
@@ -175,24 +161,15 @@ pub fn signGetSecretValue(allocator: Allocator, params: SignRequestParams) error
     const canonical_hash_hex = std.fmt.bytesToHex(canonical_digest, .lower);
 
     // 2. Derive the SigV4 signing key: kDate -> kRegion -> kService -> kSigning.
-    var k_date: [HmacSha256.mac_length]u8 = undefined;
-    deriveKDate(&k_date, params.credentials.secret_access_key, &params.amz_date.date);
-    defer std.crypto.secureZero(u8, &k_date);
-
-    var k_region: [HmacSha256.mac_length]u8 = undefined;
-    HmacSha256.create(&k_region, params.region, &k_date);
-    defer std.crypto.secureZero(u8, &k_region);
-
-    var k_service: [HmacSha256.mac_length]u8 = undefined;
-    HmacSha256.create(&k_service, params.service, &k_region);
-    defer std.crypto.secureZero(u8, &k_service);
-
-    var k_signing: [HmacSha256.mac_length]u8 = undefined;
-    HmacSha256.create(&k_signing, "aws4_request", &k_service);
-    defer std.crypto.secureZero(u8, &k_signing);
+    var signing_key: [HmacSha256.mac_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &signing_key);
+    deriveKDate(&signing_key, params.credentials.secret_access_key, &params.amz_date.date);
+    for ([_][]const u8{ params.region, params.service, "aws4_request" }) |step| {
+        HmacSha256.create(&signing_key, step, &signing_key);
+    }
 
     // 3. Compute Signature = HMAC-SHA256(kSigning, StringToSign).
-    var sig_mac = HmacSha256.init(&k_signing);
+    var sig_mac = HmacSha256.init(&signing_key);
     sig_mac.update("AWS4-HMAC-SHA256\n");
     sig_mac.update(&params.amz_date.full);
     sig_mac.update("\n");

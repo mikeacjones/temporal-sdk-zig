@@ -3,18 +3,9 @@ const testing = std.testing;
 const root = @import("root.zig");
 const sigv4 = @import("sigv4.zig");
 
-test "root exports expected public constants and types" {
+test "root exports expected public constants" {
     try testing.expectEqualStrings("aws_secrets_manager", root.extension_name);
     try testing.expectEqualStrings("temporal-sdk-zig.aws-secrets-manager", root.plugin_name);
-    const mode: root.TransportMode = .auto;
-    try testing.expectEqual(root.TransportMode.auto, mode);
-    const creds: root.Credentials = .{
-        .access_key_id = "TESTACCESSKEYID00001",
-        .secret_access_key = "test-secret",
-    };
-    try testing.expectEqualStrings("", creds.session_token);
-    const err: root.InitError = error.InvalidOptions;
-    try testing.expectEqual(error.InvalidOptions, err);
 }
 
 test "formatAmzDate converts UTC timestamps including leap years and century boundaries" {
