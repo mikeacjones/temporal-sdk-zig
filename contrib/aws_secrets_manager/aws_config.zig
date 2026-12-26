@@ -33,7 +33,7 @@ pub const EnvLookup = union(enum) {
 /// Parses and validates an HTTP/HTTPS endpoint URL:
 /// - scheme must be lowercase `"http"` or `"https"`
 /// - non-empty host accepted by `std.Io.net.HostName.fromUri`
-/// - no query string or fragment
+/// - no userinfo, query string, or fragment
 /// - path bytes must be visible ASCII (`0x21..=0x7e`)
 pub fn validateEndpointUrl(url: []const u8) error{InvalidEndpoint}!std.Uri {
     const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
@@ -46,7 +46,9 @@ pub fn validateEndpointUrl(url: []const u8) error{InvalidEndpoint}!std.Uri {
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
     _ = std.Io.net.HostName.fromUri(uri, &host_buffer) catch return error.InvalidEndpoint;
 
-    if (uri.query != null or uri.fragment != null) return error.InvalidEndpoint;
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) {
+        return error.InvalidEndpoint;
+    }
 
     const path = switch (uri.path) {
         .raw, .percent_encoded => |p| p,

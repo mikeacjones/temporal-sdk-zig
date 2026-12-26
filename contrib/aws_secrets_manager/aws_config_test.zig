@@ -38,7 +38,7 @@ test "validateEndpointUrl accepts valid http and https endpoints" {
     }
 }
 
-test "validateEndpointUrl rejects invalid schemes, hosts, queries, fragments, and paths" {
+test "validateEndpointUrl rejects invalid schemes, hosts, userinfo, queries, fragments, and paths" {
     const invalid = [_][]const u8{
         "",
         "not-a-url",
@@ -54,6 +54,10 @@ test "validateEndpointUrl rejects invalid schemes, hosts, queries, fragments, an
         "http://bad_host.example.com",
         "http://-leading-dash.example.com",
         "http://double..dot.example.com",
+        "https://user:pass@example.com",
+        "https://user@example.com",
+        "https://:pass@example.com",
+        "https://@example.com",
         "https://example.com?secretId=foo",
         "https://example.com/path?x=1",
         "https://example.com#section",
