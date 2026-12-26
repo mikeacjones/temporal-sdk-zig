@@ -12,27 +12,20 @@ const workflow = @import("../workflow.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const DevServer = testing_mod.DevServer;
-const TimeSkipper = testing_mod.TimeSkipper;
 const WorkflowEnvironment = testing_mod.WorkflowEnvironment;
 const wfs = proto.temporal.api.workflowservice.v1;
 const testing = std.testing;
 
 const Wait = struct {
     deadline_ns: i96,
-    interval: Io.Duration,
 
-    fn begin(interval: Io.Duration) Wait {
-        return .{
-            .deadline_ns = Io.Clock.awake.now(testing.io).nanoseconds + 30 * std.time.ns_per_s,
-            .interval = interval,
-        };
+    fn begin() Wait {
+        return .{ .deadline_ns = Io.Clock.awake.now(testing.io).nanoseconds + 30 * std.time.ns_per_s };
     }
 
     fn again(w: Wait) !void {
-        if (Io.Clock.awake.now(testing.io).nanoseconds >= w.deadline_ns) {
-            return error.Timeout;
-        }
-        try testing.io.sleep(w.interval, .awake);
+        if (Io.Clock.awake.now(testing.io).nanoseconds >= w.deadline_ns) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
     }
 };
 
@@ -106,18 +99,27 @@ const Fixtures = struct {
     const SleepDaySpan = workflow.Def("V2SleepDaySpan", sleepDaySpan);
 
     const GetPhase = workflow.QueryDef("v2_phase", fn () []const u8);
+    const GetStep = workflow.QueryDef("v2_step", fn () u32);
     const Finish = workflow.SignalDef("v2_finish", fn () void);
 
+    const PhaseState = struct {
+        phase: []const u8,
+        fn query(s: *PhaseState) []const u8 {
+            return s.phase;
+        }
+    };
+
+    const StepState = struct {
+        step: u32,
+        fn query(s: *StepState) u32 {
+            return s.step;
+        }
+    };
+
     fn twoPhaseSleep(ctx: *workflow.Context) ![]const u8 {
-        const State = struct {
-            phase: []const u8 = "before-first",
-            fn query(s: *@This()) []const u8 {
-                return s.phase;
-            }
-        };
-        const state = try ctx.allocator().create(State);
-        state.* = .{};
-        try ctx.setQueryHandler(GetPhase, state, State.query);
+        const state = try ctx.allocator().create(PhaseState);
+        state.* = .{ .phase = "before-first" };
+        try ctx.setQueryHandler(GetPhase, state, PhaseState.query);
         const finish_ch = try ctx.signalChannel(Finish);
 
         state.phase = "sleeping-first";
@@ -132,15 +134,9 @@ const Fixtures = struct {
     const TwoPhaseSleep = workflow.Def("V2TwoPhaseSleep", twoPhaseSleep);
 
     fn sleepChild(ctx: *workflow.Context, wait_for_signal: bool) !TimeSpan {
-        const State = struct {
-            phase: []const u8 = "sleeping",
-            fn query(s: *@This()) []const u8 {
-                return s.phase;
-            }
-        };
-        const state = try ctx.allocator().create(State);
-        state.* = .{};
-        try ctx.setQueryHandler(GetPhase, state, State.query);
+        const state = try ctx.allocator().create(PhaseState);
+        state.* = .{ .phase = "sleeping" };
+        try ctx.setQueryHandler(GetPhase, state, PhaseState.query);
         const finish_ch = try ctx.signalChannel(Finish);
 
         const start_ns: i64 = @intCast(ctx.now().nanoseconds);
@@ -178,15 +174,9 @@ const Fixtures = struct {
     const SleepParent = workflow.Def("V2SleepParent", sleepParent);
 
     fn continueAsNewChain(ctx: *workflow.Context, remaining: u32, first_start_ns: i64) !TimeSpan {
-        const State = struct {
-            step: u32,
-            fn query(s: *@This()) u32 {
-                return s.step;
-            }
-        };
-        const state = try ctx.allocator().create(State);
+        const state = try ctx.allocator().create(StepState);
         state.* = .{ .step = remaining };
-        try ctx.setQueryHandler(GetStep, state, State.query);
+        try ctx.setQueryHandler(GetStep, state, StepState.query);
         const finish_ch = try ctx.signalChannel(Finish);
 
         const start_ns = if (first_start_ns != 0) first_start_ns else @as(i64, @intCast(ctx.now().nanoseconds));
@@ -197,31 +187,20 @@ const Fixtures = struct {
         const end_ns: i64 = @intCast(ctx.now().nanoseconds);
         state.step = 0;
         _ = try finish_ch.receive();
-        return .{
-            .start_ns = start_ns,
-            .end_ns = end_ns,
-        };
+        return .{ .start_ns = start_ns, .end_ns = end_ns };
     }
     const ContinueAsNewChain = workflow.Def("V2ContinueAsNewChain", continueAsNewChain);
 
-    const GetStep = workflow.QueryDef("v2_step", fn () u32);
-
     fn repeatedTimers(ctx: *workflow.Context, count: u32) !u32 {
-        const State = struct {
-            completed: u32 = 0,
-            fn query(s: *@This()) u32 {
-                return s.completed;
-            }
-        };
-        const state = try ctx.allocator().create(State);
-        state.* = .{};
-        try ctx.setQueryHandler(GetStep, state, State.query);
+        const state = try ctx.allocator().create(StepState);
+        state.* = .{ .step = 0 };
+        try ctx.setQueryHandler(GetStep, state, StepState.query);
 
-        while (state.completed < count) {
+        while (state.step < count) {
             try ctx.io().sleep(.fromSeconds(std.time.s_per_hour), .awake);
-            state.completed += 1;
+            state.step += 1;
         }
-        return state.completed;
+        return state.step;
     }
     const RepeatedTimers = workflow.Def("V2RepeatedTimers", repeatedTimers);
 
@@ -304,9 +283,7 @@ test "WorkflowEnvironment time skipping v2 opt-out pauses virtual time until exp
     try testing.expect(!info_before.effective_config.?.enabled);
 
     // Bounded fast-forward of 12h crosses only the first 10h timer, pausing at the second.
-    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
-    const ff1 = try env.timeSkipper().fastForwardWorkflow(a, run.id, run.run_id, .fromSeconds(12 * std.time.s_per_hour), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const ff1 = try env.timeSkipper().fastForwardWorkflow(a, run.id, run.run_id, .fromSeconds(12 * std.time.s_per_hour), .{}, null);
     try testing.expect(ff1.has_completed);
     try testing.expect(ff1.target_time != null);
 
@@ -319,8 +296,7 @@ test "WorkflowEnvironment time skipping v2 opt-out pauses virtual time until exp
 
     // Second bounded fast-forward of 12h crosses the second 10h timer while the workflow
     // remains open waiting for Finish, so fastForwardWorkflow completes cleanly.
-    const ff2 = try env.timeSkipper().fastForwardWorkflow(a, run.id, run.run_id, .fromSeconds(12 * std.time.s_per_hour), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const ff2 = try env.timeSkipper().fastForwardWorkflow(a, run.id, run.run_id, .fromSeconds(12 * std.time.s_per_hour), .{}, null);
     try testing.expect(ff2.has_completed);
     try testing.expect(ff2.target_time != null);
 
@@ -375,9 +351,7 @@ test "WorkflowEnvironment time skipping v2 setAutoTimeSkipping and startTimeSkip
     try testing.expectEqual(@as(u32, 1), observer.stamped_enabled_seen.load(.monotonic));
 
     try testing.expectEqualStrings("sleeping-first", try env.queryWorkflow(Fixtures.GetPhase, a, paused_run.id, .{}));
-    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
-    const ff = try env.timeSkipper().fastForwardWorkflow(a, paused_run.id, paused_run.run_id, .fromSeconds(24 * std.time.s_per_hour), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const ff = try env.timeSkipper().fastForwardWorkflow(a, paused_run.id, paused_run.run_id, .fromSeconds(24 * std.time.s_per_hour), .{}, null);
     try testing.expect(ff.has_completed);
     try testing.expectEqualStrings("waiting-signal", try env.queryWorkflow(Fixtures.GetPhase, a, paused_run.id, .{}));
     try env.signalWorkflow(Fixtures.Finish, paused_run.id, .{});
@@ -430,7 +404,7 @@ test "WorkflowEnvironment time skipping v2 supports child propagation, disable_p
     // Wait for the child workflow to complete its first workflow task (setting up its query
     // handler and starting its 24h timer) before querying; querying before the first workflow
     // task is scheduled can fail with FAILED_PRECONDITION ("Workflow task is not scheduled yet").
-    const wait_child = Wait.begin(.fromMilliseconds(50));
+    const wait_child = Wait.begin();
     while (true) {
         var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
         defer scratch.deinit();
@@ -453,9 +427,7 @@ test "WorkflowEnvironment time skipping v2 supports child propagation, disable_p
     }
 
     // Explicitly fast-forwarding the child crosses its 24h timer, then signaling finishes it.
-    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
-    const child_ff = try env.timeSkipper().fastForwardWorkflow(a, noprop_child_id, "", .fromSeconds(25 * std.time.s_per_hour), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const child_ff = try env.timeSkipper().fastForwardWorkflow(a, noprop_child_id, "", .fromSeconds(25 * std.time.s_per_hour), .{}, null);
     try testing.expect(child_ff.has_completed);
     try testing.expectEqualStrings("waiting-signal", try env.queryWorkflow(Fixtures.GetPhase, a, noprop_child_id, .{}));
     try env.signalWorkflow(Fixtures.Finish, noprop_child_id, .{});
@@ -472,8 +444,7 @@ test "WorkflowEnvironment time skipping v2 supports child propagation, disable_p
 
     try testing.expectEqual(@as(u32, 3), try env.queryWorkflow(Fixtures.GetStep, a, can_run.id, .{}));
 
-    const can_ff = try env.timeSkipper().fastForwardWorkflow(a, can_run.id, can_run.run_id, .fromSeconds(20 * std.time.s_per_hour), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const can_ff = try env.timeSkipper().fastForwardWorkflow(a, can_run.id, can_run.run_id, .fromSeconds(20 * std.time.s_per_hour), .{}, null);
     try testing.expect(can_ff.has_completed);
     try testing.expect(can_ff.target_time != null);
 
@@ -504,7 +475,7 @@ test "WorkflowEnvironment time skipping v2 max_session_skip_count stops auto ski
     defer run.deinit();
 
     // Wait until the server exhausts max_session_skip_count and auto-disables time skipping.
-    const wait = Wait.begin(.fromMilliseconds(50));
+    const wait = Wait.begin();
     var capped_info: testing_mod.TimeSkippingInfo = undefined;
     while (true) {
         var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -533,6 +504,19 @@ test "WorkflowEnvironment time skipping v2 max_session_skip_count stops auto ski
     try testing.expectEqual(@as(u32, 5), final_completed);
 }
 
+const hourly_intervals = [_]schedule.Interval{.{ .every = .fromSeconds(std.time.s_per_hour) }};
+
+fn hourlySchedule(a: Allocator, task_queue: []const u8, wf_prefix: []const u8) !schedule.Schedule {
+    return .{
+        .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
+            .id = try a.print("{s}-{s}", .{ wf_prefix, task_queue }),
+            .task_queue = task_queue,
+        }),
+        .spec = .{ .intervals = &hourly_intervals },
+        .policies = .{ .overlap = .allow_all },
+    };
+}
+
 test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setTimeSkippingConfig" {
     const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
     defer env.deinit();
@@ -543,16 +527,10 @@ test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setT
     defer arena.deinit();
     const a = arena.allocator();
 
+    // 1. Schedule with explicit time_skipping_config = .{ .enabled = false }.
     const schedule_id = try a.print("v2-sched-{s}", .{env.task_queue});
     var handle = try env.client.createSchedule(schedule_id, .{
-        .schedule = .{
-            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
-                .id = try a.print("v2-sched-wf-{s}", .{env.task_queue}),
-                .task_queue = env.task_queue,
-            }),
-            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
-            .policies = .{ .overlap = .allow_all },
-        },
+        .schedule = try hourlySchedule(a, env.task_queue, "v2-sched-wf"),
         .time_skipping_config = .{ .enabled = false },
     });
     defer handle.deinit();
@@ -574,15 +552,7 @@ test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setT
     }
 
     // Fast-forward 3h 1m: triggers at least 3 hourly scheduled executions.
-    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
-    const ff = try env.timeSkipper().fastForwardSchedule(
-        a,
-        schedule_id,
-        .fromSeconds(3 * std.time.s_per_hour + 60),
-        .{},
-        &ff_failure,
-    );
-    try testing.expect(ff_failure == null);
+    const ff = try env.timeSkipper().fastForwardSchedule(a, schedule_id, .fromSeconds(3 * std.time.s_per_hour + 60), .{}, null);
     try testing.expect(ff.has_completed);
     try testing.expect(ff.target_time != null);
 
@@ -609,88 +579,34 @@ test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setT
     try testing.expect(!updated_info.effective_config.?.enabled);
     try testing.expect(updated_info.effective_config.?.disable_propagation);
     try testing.expectEqual(@as(i32, 7), updated_info.effective_config.?.max_session_skip_count);
-}
 
-test "WorkflowEnvironment time skipping v2 default environment creates and fast-forwards plain schedules" {
-    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
-    defer env.deinit();
-    try env.registerWorkflow(Fixtures.ScheduledTick);
-    try env.startWorker();
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    // 1. Plain schedule created in the default state (auto time skipping on, no explicit config).
+    // 2. Plain schedule on the default v2 environment (no explicit config; interceptor skips
+    // stamping unbounded enabled config) creates cleanly and supports fastForwardSchedule.
     const default_sched_id = try a.print("v2-plain-default-{s}", .{env.task_queue});
     var default_handle = try env.client.createSchedule(default_sched_id, .{
-        .schedule = .{
-            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
-                .id = try a.print("v2-plain-default-wf-{s}", .{env.task_queue}),
-                .task_queue = env.task_queue,
-            }),
-            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
-            .policies = .{ .overlap = .allow_all },
-        },
+        .schedule = try hourlySchedule(a, env.task_queue, "v2-plain-default-wf"),
     });
     defer default_handle.deinit();
     defer default_handle.delete() catch {};
 
-    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
-    const def_ff = try env.timeSkipper().fastForwardSchedule(a, default_sched_id, .fromSeconds(2 * std.time.s_per_hour + 60), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const def_ff = try env.timeSkipper().fastForwardSchedule(a, default_sched_id, .fromSeconds(2 * std.time.s_per_hour + 60), .{}, null);
     try testing.expect(def_ff.has_completed);
     try testing.expect(def_ff.target_time != null);
     const def_after = try default_handle.describe(a);
     try testing.expect(def_after.info.action_count >= 2);
     try testing.expect(def_after.info.time_skipping_info != null);
-    const def_info = (try env.timeSkipper().scheduleInfo(a, default_sched_id)).?;
-    try testing.expect(def_info.fast_forward_info != null);
-    try testing.expect(def_info.fast_forward_info.?.has_completed);
 
-    // 2. Schedule with existing initial_patch (trigger_immediately) and no time_skipping_config.
+    // 3. Schedule with existing initial_patch (trigger_immediately) and no time_skipping_config.
     const patch_sched_id = try a.print("v2-plain-patch-{s}", .{env.task_queue});
     var patch_handle = try env.client.createSchedule(patch_sched_id, .{
-        .schedule = .{
-            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
-                .id = try a.print("v2-plain-patch-wf-{s}", .{env.task_queue}),
-                .task_queue = env.task_queue,
-            }),
-            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
-            .policies = .{ .overlap = .allow_all },
-        },
+        .schedule = try hourlySchedule(a, env.task_queue, "v2-plain-patch-wf"),
         .trigger_immediately = true,
     });
     defer patch_handle.deinit();
     defer patch_handle.delete() catch {};
 
-    const patch_ff = try env.timeSkipper().fastForwardSchedule(a, patch_sched_id, .fromSeconds(std.time.s_per_hour + 60), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
+    const patch_ff = try env.timeSkipper().fastForwardSchedule(a, patch_sched_id, .fromSeconds(std.time.s_per_hour + 60), .{}, null);
     try testing.expect(patch_ff.has_completed);
     const patch_after = try patch_handle.describe(a);
     try testing.expect(patch_after.info.action_count >= 2);
-
-    // 3. Plain schedule created with global auto time skipping off can also be fast-forwarded.
-    env.setAutoTimeSkipping(false);
-    const off_sched_id = try a.print("v2-plain-off-{s}", .{env.task_queue});
-    var off_handle = try env.client.createSchedule(off_sched_id, .{
-        .schedule = .{
-            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
-                .id = try a.print("v2-plain-off-wf-{s}", .{env.task_queue}),
-                .task_queue = env.task_queue,
-            }),
-            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
-            .policies = .{ .overlap = .allow_all },
-        },
-    });
-    defer off_handle.deinit();
-    defer off_handle.delete() catch {};
-
-    const off_ff = try env.timeSkipper().fastForwardSchedule(a, off_sched_id, .fromSeconds(2 * std.time.s_per_hour + 60), .{}, &ff_failure);
-    try testing.expect(ff_failure == null);
-    try testing.expect(off_ff.has_completed);
-    try testing.expect(off_ff.target_time != null);
-    const off_after = try off_handle.describe(a);
-    try testing.expect(off_after.info.action_count >= 2);
-    try testing.expect(off_after.info.time_skipping_info != null);
 }

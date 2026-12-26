@@ -556,19 +556,19 @@ pub const WorkflowEnvironment = struct {
     /// Starts the environment on a dev server. Allocated so the worker's pointer to the
     /// client stays valid. Free with `deinit`.
     pub fn start(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
-        return create(gpa, io, .dev, false, .{});
+        return create(gpa, io, .dev, .{});
     }
 
     /// `start` with options. `test_server` is for the time-skipping test server only: one
     /// that isn't all defaults returns `error.InvalidOptions` before any server starts.
     pub fn startWithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startWithOptions", "test_server", "startTimeSkippingWithOptions", options.test_server);
-        return create(gpa, io, .dev, false, options);
+        return create(gpa, io, .dev, options);
     }
 
     /// Starts the environment on the time-skipping test server. Free with `deinit`.
     pub fn startTimeSkipping(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
-        return create(gpa, io, .time_skipping, false, .{});
+        return create(gpa, io, .time_skipping, .{});
     }
 
     /// `startTimeSkipping` with options: `test_server` for the server, and the client's
@@ -578,7 +578,7 @@ pub const WorkflowEnvironment = struct {
     /// any server starts.
     pub fn startTimeSkippingWithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startTimeSkippingWithOptions", "dev_server", "startWithOptions", options.dev_server);
-        return create(gpa, io, .time_skipping, false, options);
+        return create(gpa, io, .time_skipping, options);
     }
 
     /// Experimental: starts the environment on a dev server with Time Skipping v2 enabled
@@ -588,7 +588,7 @@ pub const WorkflowEnvironment = struct {
     /// remain wall-clock operations, while per-execution virtual clocks are inspected and
     /// advanced through `env.timeSkipper()`. Free with `deinit`.
     pub fn startTimeSkippingV2(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
-        return create(gpa, io, .dev, true, .{});
+        return create(gpa, io, .dev_time_skipping_v2, .{});
     }
 
     /// Experimental: `startTimeSkippingV2` with options. `dev_server` configures the dev
@@ -600,7 +600,7 @@ pub const WorkflowEnvironment = struct {
     /// defaults returns `error.InvalidOptions` before any server starts.
     pub fn startTimeSkippingV2WithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startTimeSkippingV2WithOptions", "test_server", "startTimeSkippingWithOptions", options.test_server);
-        return create(gpa, io, .dev, true, options);
+        return create(gpa, io, .dev_time_skipping_v2, options);
     }
 
     /// Experimental: returns a non-owning `TimeSkipper` bound to this environment's client.
@@ -655,9 +655,9 @@ pub const WorkflowEnvironment = struct {
     }
 
     /// The servers an environment starts for itself.
-    const OwnServer = enum { dev, time_skipping };
+    const OwnServer = enum { dev, dev_time_skipping_v2, time_skipping };
 
-    fn create(gpa: Allocator, io: Io, kind: OwnServer, time_skipping_v2: bool, options: Options) StartError!*WorkflowEnvironment {
+    fn create(gpa: Allocator, io: Io, kind: OwnServer, options: Options) StartError!*WorkflowEnvironment {
         const env = try gpa.create(WorkflowEnvironment);
         errdefer gpa.destroy(env);
         env.gpa = gpa;
@@ -669,21 +669,20 @@ pub const WorkflowEnvironment = struct {
         env.time_skipping_interceptor = null;
         env.owned_interceptors = null;
         var client_options = switch (kind) {
-            .dev => blk: {
+            .dev, .dev_time_skipping_v2 => blk: {
                 var dev_options = options.dev_server;
                 var joined_args: ?[][]const u8 = null;
                 defer if (joined_args) |a| gpa.free(a);
-                if (time_skipping_v2) {
+                if (kind == .dev_time_skipping_v2) {
                     if (dev_options.existing_path.len == 0 and std.mem.eql(u8, dev_options.cli_version, "default")) {
                         dev_options.cli_version = DevServer.time_skipping_cli_version;
                     }
-                    if (!hasArg(dev_options.extra_args, DevServer.time_skipping_args[0])) {
-                        if (dev_options.extra_args.len == 0) {
-                            dev_options.extra_args = &DevServer.time_skipping_args;
-                        } else {
-                            joined_args = try std.mem.concat(gpa, []const u8, &.{ dev_options.extra_args, &DevServer.time_skipping_args });
-                            dev_options.extra_args = joined_args.?;
-                        }
+                    const has_flag = for (dev_options.extra_args) |arg| {
+                        if (std.mem.eql(u8, arg, DevServer.time_skipping_args[0])) break true;
+                    } else false;
+                    if (!has_flag) {
+                        joined_args = if (dev_options.extra_args.len == 0) null else try std.mem.concat(gpa, []const u8, &.{ dev_options.extra_args, &DevServer.time_skipping_args });
+                        dev_options.extra_args = joined_args orelse &DevServer.time_skipping_args;
                     }
                 }
                 const own = options.dev_server.search_attributes;
@@ -708,7 +707,7 @@ pub const WorkflowEnvironment = struct {
         client_options.worker_interceptors = options.worker_interceptors;
         client_options.metrics = options.metrics;
         errdefer if (env.owned_interceptors) |ic| gpa.free(ic);
-        if (time_skipping_v2) {
+        if (kind == .dev_time_skipping_v2) {
             env.time_skipping_interceptor = TimeSkippingInterceptor.init(.{ .enabled = true });
             const ic = try gpa.alloc(interceptor.Client, 1 + options.interceptors.len);
             ic[0] = env.time_skipping_interceptor.?.interceptor();
@@ -725,13 +724,6 @@ pub const WorkflowEnvironment = struct {
         errdefer env.client.close();
         try env.initWorker();
         return env;
-    }
-
-    fn hasArg(args: []const []const u8, flag: []const u8) bool {
-        for (args) |arg| {
-            if (std.mem.eql(u8, arg, flag)) return true;
-        }
-        return false;
     }
 
     /// Sets `task_queue` to a fresh one and `worker` to a worker on it.
@@ -6780,7 +6772,7 @@ test "WorkflowEnvironment.getResultWithOptions: without following runs it stops 
         var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
         defer watch.deinit();
         const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
-        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{ .worker_interceptors = &interceptors });
+        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{ .worker_interceptors = &interceptors });
         defer env.deinit();
         try env.registerWorkflow(ChainFixtures.SleepThenContinue);
         try env.registerWorkflow(Fixtures.Queryable);
@@ -9205,7 +9197,7 @@ test "WorkflowEnvironment: a RawValue passes byte for byte through a workflow, a
 const env_kinds = [_]WorkflowEnvironment.OwnServer{ .dev, .time_skipping };
 
 fn startEnv(kind: WorkflowEnvironment.OwnServer) !*WorkflowEnvironment {
-    return WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{});
+    return WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{});
 }
 
 /// Whether the run's history has a fired timer.
@@ -14590,7 +14582,7 @@ test "WorkflowEnvironment.getResultWithOptions: without following runs a run han
         var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
         defer watch.deinit();
         const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
-        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{ .worker_interceptors = &interceptors });
+        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{ .worker_interceptors = &interceptors });
         defer env.deinit();
         try env.registerWorkflow(ChainFixtures.SleepThenContinue);
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);

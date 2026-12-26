@@ -421,12 +421,7 @@ test "TimeSkipper Interceptor stamps CreateScheduleRequest for bounded or disabl
 
     for (configs) |cfg| {
         const expected_pb: ?common.TimeSkippingConfig = cfg.toProto();
-        const answers = [_]Answer{
-            .{ .rpc = "CreateSchedule" },
-            .{ .rpc = "CreateSchedule" },
-            .{ .rpc = "CreateSchedule" },
-            .{ .rpc = "CreateSchedule" },
-        };
+        const answers: [4]Answer = @splat(.{ .rpc = "CreateSchedule" });
         var ic = TimeSkippingInterceptor.init(cfg);
         const interceptors = [_]interceptor_mod.Client{ic.interceptor()};
 
