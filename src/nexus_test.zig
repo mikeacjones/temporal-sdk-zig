@@ -3723,11 +3723,12 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
         .task_queue = env.task_queue,
         .source_context = &ctx2,
     });
-    const hold_desc = try env.client.describeWorkflow(a, hold_id, "");
+    const linked_id = try uniqueName(a, "cb-conflict-linked");
+    const linked_run_id = "01947c00-0000-7000-8000-000000000001";
     const extra_link: nexus.Link = .{ .variant = .{ .workflow_event = .{
         .namespace = "default",
-        .workflow_id = hold_id,
-        .run_id = hold_desc.run_id,
+        .workflow_id = linked_id,
+        .run_id = linked_run_id,
         .reference = .{ .event_ref = .{ .event_id = 1, .event_type = .EVENT_TYPE_WORKFLOW_EXECUTION_STARTED } },
     } } };
     var handle2 = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.WfHold, .{
@@ -3778,7 +3779,12 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
     var saw_attached_link = false;
     for (desc.raw.links.items) |link| {
         const v = link.variant orelse continue;
-        if (v == .workflow_event and std.mem.eql(u8, v.workflow_event.workflow_id, hold_id)) saw_attached_link = true;
+        if (v == .workflow_event and
+            std.mem.eql(u8, v.workflow_event.workflow_id, linked_id) and
+            std.mem.eql(u8, v.workflow_event.run_id, linked_run_id))
+        {
+            saw_attached_link = true;
+        }
     }
     try testing.expect(saw_attached_link);
 }
