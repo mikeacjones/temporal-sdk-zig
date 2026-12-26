@@ -143,3 +143,7 @@ test "validateApiKeyUtf8 accepts valid UTF-8 and rejects invalid byte sequences"
         try testing.expectError(error.InvalidApiKeyUtf8, payload.validateApiKeyUtf8(bytes));
     }
 }
+
+test {
+    _ = @import("transport_test.zig");
+}
