@@ -177,7 +177,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 |---------|------|-------|-----|-------|
 | Test environment on a local dev server | Go, Java, Python, TypeScript, .NET, Ruby | GA | supported | [Workflow environment](README.md#workflow-environment) |
 | Time-skipping test environment | Java, Python, TypeScript, .NET | GA | supported | [Time skipping](README.md#time-skipping) |
-| Time skipping v2: per-execution virtual clock for workflows and schedules (experimental) | Go, Python | pre-release | missing | #791. |
+| Time skipping v2: per-execution virtual clock for workflows and schedules (experimental) | Go, Python | pre-release | supported | [Time skipping v2 (experimental)](README.md#time-skipping-v2-experimental) |
 | Activity test doubles in workflow tests | all | GA | supported | [Workflow environment](README.md#workflow-environment) |
 | Activity test environment | Go, Java, Python, TypeScript, .NET, Ruby | GA | supported | [Activity environment](README.md#activity-environment) |
 | Test environment on an existing server or client | Java, Python, TypeScript, .NET, Ruby | GA | supported | [Workflow environment](README.md#workflow-environment) |
