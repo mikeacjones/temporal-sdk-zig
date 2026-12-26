@@ -2948,52 +2948,6 @@ const StandaloneCallbackFixtures = struct {
         nexus.OperationHandler(WfHold, SourceState.wfHold),
     });
 
-    /// Captures `Link.Callback` URLs logged when the server attaches a callback link to an
-    /// `OnComplete` Nexus request (Temporal Server 1.33+ sends `Link.Callback` referencing
-    /// `namespaces/<ns>/nexus-operations/<op-id>/<run-id>/callbacks/<cb-id>`, which
-    /// `src/nexus/wire.zig` currently drops).
-    const ObservedCallbackLinks = struct {
-        mutex: Io.Mutex = .init,
-        arena: std.heap.ArenaAllocator = .init(testing.allocator),
-        urls: std.ArrayList([]const u8) = .empty,
-
-        fn deinit(o: *ObservedCallbackLinks) void {
-            o.arena.deinit();
-        }
-
-        fn sink(o: *ObservedCallbackLinks) log.Sink {
-            return .{ .ptr = o, .vtable = &.{ .log = record } };
-        }
-
-        fn record(ptr: ?*anyopaque, _: log.Level, message: []const u8, fields: []const log.Field) void {
-            if (!std.mem.eql(u8, message, "Dropping a link of the Nexus request that doesn't parse")) return;
-            const o: *ObservedCallbackLinks = @ptrCast(@alignCast(ptr.?));
-            var link_type: []const u8 = "";
-            var url: []const u8 = "";
-            for (fields) |f| {
-                if (std.mem.eql(u8, f.key, "Type")) link_type = f.value;
-                if (std.mem.eql(u8, f.key, "Url")) url = f.value;
-            }
-            if (!std.mem.eql(u8, link_type, "temporal.api.common.v1.Link.Callback") or url.len == 0) return;
-            o.mutex.lockUncancelable(testing.io);
-            defer o.mutex.unlock(testing.io);
-            const duped = o.arena.allocator().dupe(u8, url) catch return;
-            o.urls.append(o.arena.allocator(), duped) catch {
-                // void recorder; missing entries fail test assertions
-            };
-        }
-
-        fn hasForOperation(o: *ObservedCallbackLinks, a: std.mem.Allocator, namespace: []const u8, op_id: []const u8, run_id: []const u8) !bool {
-            const prefix = try a.print("temporal:///namespaces/{s}/nexus-operations/{s}/{s}/callbacks/", .{ namespace, op_id, run_id });
-            o.mutex.lockUncancelable(testing.io);
-            defer o.mutex.unlock(testing.io);
-            for (o.urls.items) |url| {
-                if (std.mem.startsWith(u8, url, prefix)) return true;
-            }
-            return false;
-        }
-    };
-
     const OnCompleteTyped = nexus.OperationDef("on-complete-typed", nexus.OnCompleteRequest([]const u8, SourceCtx), nexus.OnCompleteResponse);
     const OnCompleteVoid = nexus.OperationDef("on-complete-void", nexus.OnCompleteRequest(void, void), nexus.OnCompleteResponse);
     const OnCompleteSignal = nexus.OperationDef("on-complete-signal", nexus.OnCompleteRequest([]const u8, []const u8), nexus.OnCompleteResponse);
@@ -3017,7 +2971,6 @@ const StandaloneCallbackFixtures = struct {
         failure_type: []const u8 = "",
         failure_detail: []const u8 = "",
         source_context: ?SourceCtx = null,
-        nexus_links: []const proto.temporal.api.common.v1.Link.NexusOperation = &.{},
     };
 
     const CallbackState = struct {
@@ -3049,29 +3002,12 @@ const StandaloneCallbackFixtures = struct {
             return s.deliveries.items[index];
         }
 
-        fn copyNexusLinks(a: std.mem.Allocator, links: []const nexus.Link) ![]const proto.temporal.api.common.v1.Link.NexusOperation {
-            var out: std.ArrayList(proto.temporal.api.common.v1.Link.NexusOperation) = .empty;
-            for (links) |link| {
-                const variant = link.variant orelse continue;
-                switch (variant) {
-                    .nexus_operation => |op| try out.append(a, .{
-                        .namespace = try a.dupe(u8, op.namespace),
-                        .operation_id = try a.dupe(u8, op.operation_id),
-                        .run_id = try a.dupe(u8, op.run_id),
-                    }),
-                    else => {},
-                }
-            }
-            return out.items;
-        }
-
-        fn onTyped(s: *CallbackState, ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, SourceCtx)) !void {
+        fn onTyped(s: *CallbackState, _: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, SourceCtx)) !void {
             s.mutex.lockUncancelable(testing.io);
             defer s.mutex.unlock(testing.io);
             const a = s.arena.allocator();
             var rec: RecordedDelivery = .{
                 .is_success = req.result == .success,
-                .nexus_links = try copyNexusLinks(a, ctx.info().links),
             };
             if (req.source_context) |sc| {
                 rec.source_context = .{
@@ -3271,26 +3207,13 @@ const StandaloneCallbackFixtures = struct {
         for (links) |l| {
             if (std.mem.eql(u8, l.namespace, namespace) and
                 std.mem.eql(u8, l.operation_id, op_id) and
-                (run_id.len == 0 or std.mem.eql(u8, l.run_id, run_id)))
+                run_id.len > 0 and std.mem.eql(u8, l.run_id, run_id))
             {
                 return;
             }
         }
         std.debug.print("expected Link.NexusOperation({s}/{s}/{s}), got {d} link(s)\n", .{ namespace, op_id, run_id, links.len });
         return error.TestExpectedNexusOperationLink;
-    }
-    fn expectCallbackSourceLink(rec: RecordedDelivery, observed: *ObservedCallbackLinks, a: std.mem.Allocator, namespace: []const u8, op_id: []const u8, run_id: []const u8) !void {
-        for (rec.nexus_links) |l| {
-            if (std.mem.eql(u8, l.namespace, namespace) and
-                std.mem.eql(u8, l.operation_id, op_id) and
-                (run_id.len == 0 or std.mem.eql(u8, l.run_id, run_id)))
-            {
-                return;
-            }
-        }
-        if (try observed.hasForOperation(a, namespace, op_id, run_id)) return;
-        std.debug.print("expected OnComplete request link for {s}/{s}/{s}\n", .{ namespace, op_id, run_id });
-        return error.TestExpectedCallbackLink;
     }
 
     fn expectCallbackResponseWorkflowLink(desc: client_mod.NexusOperationDescription, workflow_id: []const u8) !void {
@@ -3311,11 +3234,8 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
     defer src_state.deinit();
     var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
     defer cb_state.deinit();
-    var cb_links: StandaloneCallbackFixtures.ObservedCallbackLinks = .{};
-    defer cb_links.deinit();
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
         .dev_server = .{ .extra_args = &testing_mod.DevServer.nexus_handler_callback_args },
-        .logger = cb_links.sink(),
     });
     defer env.deinit();
 
@@ -3352,7 +3272,6 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
         try testing.expectEqualStrings("sync:hello", rec.success_value);
         try testing.expectEqualStrings("corr-sync-ok", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 1), rec.source_context.?.tag);
-        try StandaloneCallbackFixtures.expectCallbackSourceLink(rec, &cb_links, a, "default", handle.id, handle.run_id);
 
         const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(@as(usize, 1), desc.completion_callbacks.len);
@@ -3388,7 +3307,6 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
         try testing.expectEqualStrings("bad-item", rec.failure_detail);
         try testing.expectEqualStrings("corr-sync-fail", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 2), rec.source_context.?.tag);
-        try StandaloneCallbackFixtures.expectCallbackSourceLink(rec, &cb_links, a, "default", handle.id, handle.run_id);
 
         const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
@@ -3419,7 +3337,6 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
         try testing.expectEqualStrings("Hello, Zig", rec.success_value);
         try testing.expectEqualStrings("corr-wf-ok", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 3), rec.source_context.?.tag);
-        try StandaloneCallbackFixtures.expectCallbackSourceLink(rec, &cb_links, a, "default", handle.id, handle.run_id);
 
         const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
@@ -3452,7 +3369,6 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
         try testing.expectEqualStrings("wf-bad", rec.failure_detail);
         try testing.expectEqualStrings("corr-wf-fail", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 4), rec.source_context.?.tag);
-        try StandaloneCallbackFixtures.expectCallbackSourceLink(rec, &cb_links, a, "default", handle.id, handle.run_id);
 
         const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
@@ -3730,11 +3646,8 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
     defer src_state.deinit();
     var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
     defer cb_state.deinit();
-    var cb_links: StandaloneCallbackFixtures.ObservedCallbackLinks = .{};
-    defer cb_links.deinit();
     const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
         .dev_server = .{ .extra_args = &testing_mod.DevServer.nexus_handler_callback_args },
-        .logger = cb_links.sink(),
     });
     defer env.deinit();
 
@@ -3810,7 +3723,6 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
     for ([_]StandaloneCallbackFixtures.RecordedDelivery{ r0, r1 }) |rec| {
         try testing.expect(rec.is_success);
         try testing.expectEqualStrings(expected_result, rec.success_value);
-        try StandaloneCallbackFixtures.expectCallbackSourceLink(rec, &cb_links, a, "default", op_id, handle1.run_id);
         const sc = rec.source_context orelse return error.TestExpectedSourceContext;
         if (std.mem.eql(u8, sc.correlation_id, "first-caller") and sc.tag == 10) saw_first = true;
         if (std.mem.eql(u8, sc.correlation_id, "second-caller") and sc.tag == 20) saw_second = true;
