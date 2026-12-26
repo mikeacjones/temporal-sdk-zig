@@ -180,13 +180,25 @@ pub const Runner = struct {
 
         const owned_client = options.client == null;
         const client_ptr: *temporal.client.Client = if (options.client) |borrowed| blk: {
-            if (!hasPluginName(borrowed.plugins, metadata_mod.id_plugin_name) and
-                !hasPluginName(worker_opts.plugins, metadata_mod.id_plugin_name))
-            {
+            if (hasPluginName(borrowed.plugins, metadata_mod.id_plugin_name)) {
+                if (options.worker_options.identity.len == 0 and
+                    meta.identity.len > 0 and
+                    !std.mem.eql(u8, borrowed.identity, meta.identity))
+                {
+                    worker_opts.identity = try arena.dupe(u8, borrowed.identity);
+                }
+            } else if (!hasPluginName(worker_opts.plugins, metadata_mod.id_plugin_name)) {
                 worker_opts.plugins = try appendPlugin(arena, worker_opts.plugins, id_plugin.plugin());
             }
             break :blk borrowed;
         } else blk: {
+            io.checkCancel() catch {
+                // `init` cannot return Canceled: keep the request for the caller's next
+                // cancelation point and skip connecting.
+                io.recancel();
+                return error.ConnectFailed;
+            };
+
             var client_arena: std.heap.ArenaAllocator = .init(gpa);
             defer client_arena.deinit();
             const ca = client_arena.allocator();
@@ -207,8 +219,21 @@ pub const Runner = struct {
                 error.OutOfMemory => error.OutOfMemory,
                 error.InvalidOptions => error.InvalidOptions,
                 error.RuntimeInitFailed => error.RuntimeInitFailed,
-                error.ConnectFailed, error.Canceled => error.ConnectFailed,
+                error.ConnectFailed => error.ConnectFailed,
+                error.Canceled => {
+                    // `init` cannot return Canceled: keep the request for the caller's next
+                    // cancelation point.
+                    io.recancel();
+                    return error.ConnectFailed;
+                },
             };
+            errdefer ptr.close();
+
+            if (options.worker_options.identity.len == 0) {
+                if (client_opts.identity.len > 0 or (meta.identity.len > 0 and !std.mem.eql(u8, ptr.identity, meta.identity))) {
+                    worker_opts.identity = try arena.dupe(u8, ptr.identity);
+                }
+            }
             break :blk ptr;
         };
 
@@ -318,8 +343,8 @@ pub const Runner = struct {
 /// Experimental: may change or be removed without notice.
 /// Validates Cloud Run options and produces the resolved `temporal.worker.Options`, applying
 /// `graceful_shutdown_period`, optional Worker Deployment versioning (`deployment_version` or
-/// `deployment_name` + `meta.revision`), and default worker identity from `meta.identity`
-/// when unset.
+/// `deployment_name` + `meta.revision`), and default worker identity from an explicit
+/// `client_options.identity` (when `client` is null) or `meta.identity` when unset.
 pub fn resolveWorkerOptions(
     arena: Allocator,
     options: Options,
@@ -369,8 +394,16 @@ pub fn resolveWorkerOptions(
     var worker_opts = options.worker_options;
     worker_opts.graceful_shutdown_period = options.graceful_shutdown_period;
 
-    if (worker_opts.identity.len == 0 and meta.identity.len > 0) {
-        worker_opts.identity = try arena.dupe(u8, meta.identity);
+    if (worker_opts.identity.len == 0) {
+        const client_identity = if (options.client == null)
+            if (options.client_options) |co| co.identity else ""
+        else
+            "";
+        if (client_identity.len > 0) {
+            worker_opts.identity = try arena.dupe(u8, client_identity);
+        } else if (meta.identity.len > 0) {
+            worker_opts.identity = try arena.dupe(u8, meta.identity);
+        }
     }
 
     if (options.deployment_version) |dv| {

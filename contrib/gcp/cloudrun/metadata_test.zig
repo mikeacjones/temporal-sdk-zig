@@ -447,3 +447,50 @@ test "IdPlugin sets empty client and worker identity without clobbering caller-s
     defer explicit_client.close();
     try testing.expectEqualStrings("custom-client-id", explicit_client.identity);
 }
+
+test "resolveMetadata re-arms task cancellation when canceled during metadata query" {
+    var server: MockMetadataServer = undefined;
+    try server.start(.silent);
+    defer server.stop();
+
+    var env = try makeEnv(&.{
+        .{ "K_REVISION", "rev-cancel" },
+        .{ "CLOUD_RUN_WORKER_POOL", "pool-cancel" },
+    });
+    defer env.deinit();
+
+    const TaskResult = struct {
+        instance_id_empty: bool = false,
+        identity_matches_fallback: bool = false,
+        cancel_preserved: bool = false,
+    };
+
+    const Task = struct {
+        fn run(io: Io, env_map: *const std.process.Environ.Map, url: []const u8) error{OutOfMemory}!TaskResult {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+
+            const meta = try cloudrun.resolveMetadata(arena.allocator(), io, .{
+                .env = env_map,
+                .query_metadata_server = true,
+                .metadata_url = url,
+                .metadata_timeout = .fromSeconds(30),
+            });
+
+            const cancel_preserved = if (io.checkCancel()) |_| false else |err| err == error.Canceled;
+            return .{
+                .instance_id_empty = meta.instance_id.len == 0,
+                .identity_matches_fallback = std.mem.eql(u8, meta.identity, "pool-cancel@rev-cancel"),
+                .cancel_preserved = cancel_preserved,
+            };
+        }
+    };
+
+    var future = try testing.io.concurrent(Task.run, .{ testing.io, &env, server.url() });
+    try server.received.wait(testing.io);
+    const result = try future.cancel(testing.io);
+
+    try testing.expect(result.instance_id_empty);
+    try testing.expect(result.identity_matches_fallback);
+    try testing.expect(result.cancel_preserved);
+}

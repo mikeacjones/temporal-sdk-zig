@@ -378,7 +378,11 @@ fn fetchMetadataInstanceId(
         timed_out = true;
         switch (err) {
             error.Timeout => log.debug("cloudrun metadata query timed out after {f}; falling back to environment metadata", .{clamped_timeout}),
-            error.Canceled => {},
+            error.Canceled => {
+                // `resolveMetadata` cannot return Canceled: keep the request for the caller's
+                // next cancelation point now that `future.cancel(io)` has completed.
+                io.recancel();
+            },
         }
     };
     if (!timed_out) future.await(io);

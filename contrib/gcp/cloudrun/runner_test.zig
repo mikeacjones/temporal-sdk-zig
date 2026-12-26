@@ -178,6 +178,27 @@ test "resolveWorkerOptions applies Cloud Run defaults, identity, and deployment 
         try testing.expectEqualStrings("explicit-worker", resolved.identity);
     }
 
+    // Explicit client_options.identity is inherited by the worker instead of meta.identity.
+    {
+        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .client_options = .{ .identity = "custom-client-id" },
+        }, meta);
+        try testing.expectEqualStrings("custom-client-id", resolved.identity);
+    }
+
+    // Explicit worker_options.identity still takes precedence over client_options.identity.
+    {
+        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .client_options = .{ .identity = "custom-client-id" },
+            .worker_options = .{ .identity = "custom-worker-id" },
+        }, meta);
+        try testing.expectEqualStrings("custom-worker-id", resolved.identity);
+    }
+
     // deployment_name resolves build_id from K_REVISION with default .pinned behavior.
     {
         const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
@@ -775,4 +796,247 @@ test "worker errors NothingRegistered and ValidationFailed are logged and return
         }
         try testing.expect(saw_msg);
     }
+}
+
+fn historyTaskIdentities(
+    arena: Allocator,
+    client: *temporal.client.Client,
+    workflow_id: []const u8,
+    run_id: []const u8,
+) temporal.client.HistoryError!struct { workflow_task: ?[]const u8, activity_task: ?[]const u8 } {
+    const hist = try client.fetchHistory(arena, workflow_id, run_id);
+    var wf_identity: ?[]const u8 = null;
+    var act_identity: ?[]const u8 = null;
+    for (hist.events.items) |ev| {
+        const attrs = ev.attributes orelse continue;
+        switch (ev.event_type) {
+            .EVENT_TYPE_WORKFLOW_TASK_COMPLETED => switch (attrs) {
+                .workflow_task_completed_event_attributes => |a| {
+                    if (a.identity.len > 0) wf_identity = a.identity;
+                },
+                else => {},
+            },
+            .EVENT_TYPE_ACTIVITY_TASK_COMPLETED => switch (attrs) {
+                .activity_task_completed_event_attributes => |a| {
+                    if (a.identity.len > 0) act_identity = a.identity;
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return .{ .workflow_task = wf_identity, .activity_task = act_identity };
+}
+
+test "Runner preserves explicit client identity on worker for client_options and load_options extensions" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var caller = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer caller.close();
+
+    // Case 1: Explicit client_options.identity is preserved on both client and worker tasks.
+    {
+        var env = try makeEnv(&.{.{ "K_REVISION", "rev-1" }});
+        defer env.deinit();
+
+        var client_opts = server.clientOptions();
+        client_opts.identity = "custom-client-id";
+
+        var stop_handle = cloudrun.StopHandle.init();
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-explicit-client-id-tq",
+            .registrar = BasicWorkflow.registrar,
+            .client_options = client_opts,
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+            .stop_handle = &stop_handle,
+        });
+        defer runner.deinit();
+
+        try testing.expectEqualStrings("custom-client-id", runner.client.identity);
+        try testing.expectEqualStrings("custom-client-id", runner.worker_options.identity);
+
+        var running = try testing.io.concurrent(runRunnerTask, .{&runner});
+        var stopped = false;
+        defer if (!stopped) {
+            stop_handle.stop();
+            running.await(testing.io) catch {};
+        };
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+
+        var wf = try caller.executeWorkflow(BasicWorkflow.Workflow, .{
+            .id = "cloudrun-explicit-client-id-wf",
+            .task_queue = "cloudrun-explicit-client-id-tq",
+        }, .{"explicit"});
+        defer wf.deinit();
+
+        try testing.expectEqualStrings("hello explicit", try wf.get(arena.allocator()));
+
+        const ids = try historyTaskIdentities(arena.allocator(), &caller, wf.id, wf.run_id);
+        try testing.expectEqualStrings("custom-client-id", ids.workflow_task orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings("custom-client-id", ids.activity_task orelse return error.TestUnexpectedResult);
+
+        stop_handle.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+
+    // Case 2: Client identity set by a load_options ConfigExtension is preserved on both client and worker tasks.
+    {
+        const IdentityExt = struct {
+            fn apply(_: ?*anyopaque, input: temporal.client.ConfigExtensionInput, options: *temporal.client.Options) anyerror!void {
+                options.identity = try input.arena.dupe(u8, "ext-client-id");
+            }
+        };
+
+        var env = try makeEnv(&.{
+            .{ "TEMPORAL_ADDRESS", server.clientOptions().host_port },
+            .{ "TEMPORAL_NAMESPACE", server.namespace },
+            .{ "K_REVISION", "rev-1" },
+        });
+        defer env.deinit();
+
+        const extensions = [_]temporal.client.ConfigExtension{
+            .{ .name = "custom_identity", .apply = IdentityExt.apply },
+        };
+
+        var stop_handle = cloudrun.StopHandle.init();
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-ext-client-id-tq",
+            .registrar = BasicWorkflow.registrar,
+            .load_options = .{
+                .disable_file = true,
+                .env = &env,
+                .extensions = &extensions,
+            },
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+            .stop_handle = &stop_handle,
+        });
+        defer runner.deinit();
+
+        try testing.expectEqualStrings("ext-client-id", runner.client.identity);
+        try testing.expectEqualStrings("ext-client-id", runner.worker_options.identity);
+
+        var running = try testing.io.concurrent(runRunnerTask, .{&runner});
+        var stopped = false;
+        defer if (!stopped) {
+            stop_handle.stop();
+            running.await(testing.io) catch {};
+        };
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+
+        var wf = try caller.executeWorkflow(BasicWorkflow.Workflow, .{
+            .id = "cloudrun-ext-client-id-wf",
+            .task_queue = "cloudrun-ext-client-id-tq",
+        }, .{"extension"});
+        defer wf.deinit();
+
+        try testing.expectEqualStrings("hello extension", try wf.get(arena.allocator()));
+
+        const ids = try historyTaskIdentities(arena.allocator(), &caller, wf.id, wf.run_id);
+        try testing.expectEqualStrings("ext-client-id", ids.workflow_task orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings("ext-client-id", ids.activity_task orelse return error.TestUnexpectedResult);
+
+        stop_handle.stop();
+        stopped = true;
+        try running.await(testing.io);
+    }
+}
+
+test "Runner.init preserves task cancellation when canceled during metadata query" {
+    const SilentServer = struct {
+        io: Io,
+        listener: Io.net.Server,
+        serving: Io.Future(void) = undefined,
+        received: Io.Event = .unset,
+        release: Io.Event = .unset,
+        url_buf: [96]u8 = undefined,
+
+        fn start(s: *@This()) (Io.net.IpAddress.ListenError || Io.ConcurrentError)!void {
+            const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            s.* = .{
+                .io = testing.io,
+                .listener = try addr.listen(testing.io, .{ .reuse_address = true }),
+            };
+            errdefer s.listener.deinit(s.io);
+            s.serving = try s.io.concurrent(serve, .{s});
+        }
+
+        fn stop(s: *@This()) void {
+            s.release.set(s.io);
+            s.serving.cancel(s.io);
+            s.listener.deinit(s.io);
+        }
+
+        fn url(s: *@This()) []const u8 {
+            return std.mem.print(&s.url_buf, "http://127.0.0.1:{d}/computeMetadata/v1/instance/id", .{
+                s.listener.socket.address.getPort(),
+            }) catch unreachable;
+        }
+
+        fn serve(s: *@This()) void {
+            const stream = s.listener.accept(s.io) catch return;
+            defer stream.close(s.io);
+            var recv_buf: [1024]u8 = undefined;
+            var send_buf: [1024]u8 = undefined;
+            var r = stream.reader(s.io, &recv_buf);
+            var w = stream.writer(s.io, &send_buf);
+            var srv = std.http.Server.init(&r.interface, &w.interface);
+            _ = srv.receiveHead() catch return;
+            s.received.set(s.io);
+            s.release.wait(s.io) catch return;
+        }
+    };
+
+    var server: SilentServer = undefined;
+    try server.start();
+    defer server.stop();
+
+    var env = try makeEnv(&.{.{ "K_REVISION", "rev-cancel-init" }});
+    defer env.deinit();
+
+    const Outcome = struct {
+        init_err: ?cloudrun.InitError = null,
+        cancel_preserved: bool = false,
+    };
+
+    const Task = struct {
+        fn run(io: Io, env_map: *const std.process.Environ.Map, url: []const u8) Outcome {
+            var outcome: Outcome = .{};
+            if (cloudrun.Runner.init(testing.allocator, io, .{
+                .task_queue = "cloudrun-cancel-init-tq",
+                .registrar = noop_registrar,
+                .client_options = .{
+                    .host_port = "127.0.0.1:1",
+                    .core_log_level = null,
+                },
+                .identity_options = .{
+                    .env = env_map,
+                    .query_metadata_server = true,
+                    .metadata_url = url,
+                    .metadata_timeout = .fromSeconds(30),
+                },
+            })) |runner_val| {
+                var r = runner_val;
+                r.deinit();
+            } else |err| {
+                outcome.init_err = err;
+            }
+            outcome.cancel_preserved = if (io.checkCancel()) |_| false else |err| err == error.Canceled;
+            return outcome;
+        }
+    };
+
+    var future = try testing.io.concurrent(Task.run, .{ testing.io, &env, server.url() });
+    try server.received.wait(testing.io);
+    const outcome = future.cancel(testing.io);
+
+    try testing.expectEqual(@as(?cloudrun.InitError, error.ConnectFailed), outcome.init_err);
+    try testing.expect(outcome.cancel_preserved);
 }
