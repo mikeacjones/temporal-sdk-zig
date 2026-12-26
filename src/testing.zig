@@ -123,6 +123,13 @@ pub const DevServer = struct {
     /// Nexus handler's response then carries (`nexus.Context.signalWorkflow`).
     pub const signal_link_args = [_][]const u8{ "--dynamic-config-value", "history.enableCHASMSignalBacklinks=true" };
 
+    /// Experimental: `extra_args` that enable `NexusHandler` completion callbacks on
+    /// standalone Nexus operations (`client.NexusCompletionCallback`), which the dev server
+    /// leaves off by default.
+    pub const nexus_handler_callback_args = [_][]const u8{
+        "--dynamic-config-value", "nexusoperation.enabledCallbackKinds=[\"nexusHandler\"]",
+    };
+
     /// Experimental: a `cli_version` whose dev server supports Time Skipping v2
     /// (`--enable-time-skipping` and CHASM schedule time skipping). This is the GitHub
     /// release tag of `v1.10.4-time-skipping`; stable releases do not yet include it.
