@@ -142,14 +142,11 @@ test "time skipping v2 FastForwardConfig round-trips and returns null without du
         .duration = .fromNanoseconds(5 * std.time.ns_per_s + 250_000_000),
     };
     const pb = cfg.toProto();
-    try testing.expectEqualStrings("ff-123", pb.id);
-    try testing.expectEqual(@as(i64, 5), pb.duration.?.seconds);
-    try testing.expectEqual(@as(i32, 250_000_000), pb.duration.?.nanos);
-
-    const lifted = FastForwardConfig.fromProto(pb).?;
-    try testing.expectEqualStrings("ff-123", lifted.id);
-    try testing.expectEqual(cfg.duration, lifted.duration);
-
+    try testing.expectEqualDeep(common.FastForwardConfig{
+        .id = "ff-123",
+        .duration = .{ .seconds = 5, .nanos = 250_000_000 },
+    }, pb);
+    try testing.expectEqualDeep(@as(?FastForwardConfig, cfg), FastForwardConfig.fromProto(pb));
     try testing.expectEqual(@as(?FastForwardConfig, null), FastForwardConfig.fromProto(.{ .id = "missing-duration", .duration = null }));
 }
 
@@ -164,46 +161,35 @@ test "time skipping v2 TimeSkippingConfig round-trips populated and default fiel
         .max_session_skip_count = 42,
     };
     const pb = populated.toProto();
-    try testing.expect(pb.enabled);
-    try testing.expect(pb.disable_propagation);
-    try testing.expectEqual(@as(i32, 42), pb.max_session_skip_count);
-    try testing.expectEqualStrings("ff-advance", pb.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 3600), pb.fast_forward_config.?.duration.?.seconds);
-
-    const back = TimeSkippingConfig.fromProto(pb);
-    try testing.expect(back.enabled);
-    try testing.expect(back.disable_propagation);
-    try testing.expectEqual(@as(i32, 42), back.max_session_skip_count);
-    try testing.expectEqualStrings("ff-advance", back.fast_forward_config.?.id);
-    try testing.expectEqual(Io.Duration.fromSeconds(3600), back.fast_forward_config.?.duration);
-
-    const defaults = TimeSkippingConfig.fromProto((TimeSkippingConfig{}).toProto());
-    try testing.expect(!defaults.enabled);
-    try testing.expectEqual(@as(?FastForwardConfig, null), defaults.fast_forward_config);
-    try testing.expect(!defaults.disable_propagation);
-    try testing.expectEqual(@as(i32, 0), defaults.max_session_skip_count);
+    try testing.expectEqualDeep(common.TimeSkippingConfig{
+        .enabled = true,
+        .fast_forward_config = .{ .id = "ff-advance", .duration = .{ .seconds = 3600, .nanos = 0 } },
+        .disable_propagation = true,
+        .max_session_skip_count = 42,
+    }, pb);
+    try testing.expectEqualDeep(populated, TimeSkippingConfig.fromProto(pb));
+    try testing.expectEqualDeep(TimeSkippingConfig{}, TimeSkippingConfig.fromProto((TimeSkippingConfig{}).toProto()));
 
     // A proto FastForwardConfig without a duration lifts as null inside TimeSkippingConfig.
-    const no_duration = TimeSkippingConfig.fromProto(.{
+    try testing.expectEqualDeep(TimeSkippingConfig{ .enabled = true }, TimeSkippingConfig.fromProto(.{
         .enabled = true,
         .fast_forward_config = .{ .id = "incomplete", .duration = null },
-    });
-    try testing.expect(no_duration.enabled);
-    try testing.expectEqual(@as(?FastForwardConfig, null), no_duration.fast_forward_config);
+    }));
 }
 
 test "time skipping v2 TimeSkippingFastForwardInfo lifts proto fields and dupes id into caller arena" {
-    const raw: common.TimeSkippingFastForwardInfo = .{
+    const lifted = TimeSkippingFastForwardInfo.fromProto(.{
         .fast_forward_duration = .{ .seconds = 90, .nanos = 500_000_000 },
         .fast_forward_id = "ff-456",
         .target_time = .{ .seconds = 1_750_000_000, .nanos = 123 },
         .has_completed = true,
-    };
-    const lifted = TimeSkippingFastForwardInfo.fromProto(raw);
-    try testing.expectEqual(@as(?Io.Duration, .fromNanoseconds(90 * std.time.ns_per_s + 500_000_000)), lifted.fast_forward_duration);
-    try testing.expectEqualStrings("ff-456", lifted.fast_forward_id);
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_750_000_000 * std.time.ns_per_s + 123)), lifted.target_time);
-    try testing.expect(lifted.has_completed);
+    });
+    try testing.expectEqualDeep(TimeSkippingFastForwardInfo{
+        .fast_forward_duration = .fromNanoseconds(90 * std.time.ns_per_s + 500_000_000),
+        .fast_forward_id = "ff-456",
+        .target_time = .fromNanoseconds(1_750_000_000 * std.time.ns_per_s + 123),
+        .has_completed = true,
+    }, lifted);
 
     // Dupe into a separate arena backed by std.testing.allocator and release the source buffer first.
     const source_buf = try testing.allocator.dupe(u8, "ff-owned-source");
@@ -217,21 +203,17 @@ test "time skipping v2 TimeSkippingFastForwardInfo lifts proto fields and dupes 
     @memset(source_buf, 'x');
     testing.allocator.free(source_buf);
 
-    try testing.expectEqualStrings("ff-owned-source", copied.fast_forward_id);
-    try testing.expectEqual(lifted.fast_forward_duration, copied.fast_forward_duration);
-    try testing.expectEqual(lifted.target_time, copied.target_time);
-    try testing.expectEqual(lifted.has_completed, copied.has_completed);
-
-    // Default/null proto fields lift cleanly.
-    const empty = TimeSkippingFastForwardInfo.fromProto(.{});
-    try testing.expectEqual(@as(?Io.Duration, null), empty.fast_forward_duration);
-    try testing.expectEqualStrings("", empty.fast_forward_id);
-    try testing.expectEqual(@as(?Io.Timestamp, null), empty.target_time);
-    try testing.expect(!empty.has_completed);
+    try testing.expectEqualDeep(TimeSkippingFastForwardInfo{
+        .fast_forward_duration = lifted.fast_forward_duration,
+        .fast_forward_id = "ff-owned-source",
+        .target_time = lifted.target_time,
+        .has_completed = true,
+    }, copied);
+    try testing.expectEqualDeep(TimeSkippingFastForwardInfo{}, TimeSkippingFastForwardInfo.fromProto(.{}));
 }
 
 test "time skipping v2 TimeSkippingInfo lifts populated and default proto fields" {
-    const raw: common.TimeSkippingInfo = .{
+    const info = TimeSkippingInfo.fromProto(.{
         .current_time = .{ .seconds = 1_760_000_000, .nanos = 42 },
         .effective_config = .{
             .enabled = true,
@@ -249,28 +231,22 @@ test "time skipping v2 TimeSkippingInfo lifts populated and default proto fields
             .has_completed = false,
         },
         .current_session_skip_count = 7,
-    };
-
-    const info = TimeSkippingInfo.fromProto(raw);
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_760_000_000 * std.time.ns_per_s + 42)), info.current_time);
-    try testing.expectEqual(@as(i32, 7), info.current_session_skip_count);
-
-    const cfg = info.effective_config.?;
-    try testing.expect(cfg.enabled);
-    try testing.expect(cfg.disable_propagation);
-    try testing.expectEqual(@as(i32, 25), cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-info", cfg.fast_forward_config.?.id);
-    try testing.expectEqual(Io.Duration.fromSeconds(120), cfg.fast_forward_config.?.duration);
-
-    const ff = info.fast_forward_info.?;
-    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(120)), ff.fast_forward_duration);
-    try testing.expectEqualStrings("ff-info", ff.fast_forward_id);
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_760_000_120 * std.time.ns_per_s + 42)), ff.target_time);
-    try testing.expect(!ff.has_completed);
-
-    const empty = TimeSkippingInfo.fromProto(.{});
-    try testing.expectEqual(@as(?Io.Timestamp, null), empty.current_time);
-    try testing.expectEqual(@as(?TimeSkippingConfig, null), empty.effective_config);
-    try testing.expectEqual(@as(?TimeSkippingFastForwardInfo, null), empty.fast_forward_info);
-    try testing.expectEqual(@as(i32, 0), empty.current_session_skip_count);
+    });
+    try testing.expectEqualDeep(TimeSkippingInfo{
+        .current_time = .fromNanoseconds(1_760_000_000 * std.time.ns_per_s + 42),
+        .effective_config = .{
+            .enabled = true,
+            .fast_forward_config = .{ .id = "ff-info", .duration = .fromSeconds(120) },
+            .disable_propagation = true,
+            .max_session_skip_count = 25,
+        },
+        .fast_forward_info = .{
+            .fast_forward_duration = .fromSeconds(120),
+            .fast_forward_id = "ff-info",
+            .target_time = .fromNanoseconds(1_760_000_120 * std.time.ns_per_s + 42),
+            .has_completed = false,
+        },
+        .current_session_skip_count = 7,
+    }, info);
+    try testing.expectEqualDeep(TimeSkippingInfo{}, TimeSkippingInfo.fromProto(.{}));
 }

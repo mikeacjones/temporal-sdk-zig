@@ -37,20 +37,45 @@ const Answer = struct {
 };
 
 const RecordedCall = struct {
-    rpc: []const u8,
     proto: []const u8,
     grpc_timeout: ?[]const u8 = null,
     custom_header: ?[]const u8 = null,
 };
 
 /// Serves a connection's RPCs in-process via `GrpcOverride`, answering `GetSystemInfo`
-/// automatically and recording each request's method, wire bytes, and relevant headers.
+/// automatically and recording each request's wire bytes and relevant headers.
 const WireServer = struct {
     answers: []const Answer,
-    record_arena: Allocator,
+    record_arena: std.heap.ArenaAllocator = .init(testing.allocator),
     calls: std.ArrayList(RecordedCall) = .empty,
     mutex: Io.Mutex = .init,
     override: bridge.Connection.GrpcOverride = .{ .handle = handle },
+
+    fn deinit(s: *WireServer) void {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        s.record_arena.deinit();
+    }
+
+    fn connect(s: *WireServer, rpc_timeout: ?Io.Duration) !Client {
+        var c = try Client.init(testing.allocator, testing.io, .{
+            .host_port = closed_port,
+            .core_log_level = null,
+            .rpc_timeout = rpc_timeout,
+        });
+        errdefer c.close();
+        s.override.ctx = s;
+        const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, .{
+            .target_url = "http://" ++ closed_port,
+            .identity = c.identity,
+            .grpc_override = &s.override,
+            .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
+        }, null);
+        c.shared.connection_mutex.lockUncancelable(testing.io);
+        c.shared.connection = conn;
+        c.shared.connection_mutex.unlock(testing.io);
+        return c;
+    }
 
     fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
         const s: *WireServer = @ptrCast(@alignCast(ctx.?));
@@ -68,12 +93,11 @@ const WireServer = struct {
     }
 
     fn recordLocked(s: *WireServer, req: GrpcRequest) bool {
-        const rpc_copy = s.record_arena.dupe(u8, req.rpc()) catch return false;
-        const proto_copy = s.record_arena.dupe(u8, req.proto()) catch return false;
-        const grpc_timeout = if (req.header("grpc-timeout")) |v| (s.record_arena.dupe(u8, v) catch return false) else null;
-        const custom_header = if (req.header("x-ts-view")) |v| (s.record_arena.dupe(u8, v) catch return false) else null;
-        s.calls.append(s.record_arena, .{
-            .rpc = rpc_copy,
+        const a = s.record_arena.allocator();
+        const proto_copy = a.dupe(u8, req.proto()) catch return false;
+        const grpc_timeout = if (req.header("grpc-timeout")) |v| (a.dupe(u8, v) catch return false) else null;
+        const custom_header = if (req.header("x-ts-view")) |v| (a.dupe(u8, v) catch return false) else null;
+        s.calls.append(a, .{
             .proto = proto_copy,
             .grpc_timeout = grpc_timeout,
             .custom_header = custom_header,
@@ -105,19 +129,6 @@ fn encodeProto(arena: Allocator, msg: anytype) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
     try msg.encode(&out.writer, arena);
     return out.written();
-}
-
-fn connectServer(c: *Client, server: *WireServer) !void {
-    server.override.ctx = server;
-    const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, .{
-        .target_url = "http://" ++ closed_port,
-        .identity = c.identity,
-        .grpc_override = &server.override,
-        .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
-    }, null);
-    c.shared.connection_mutex.lockUncancelable(testing.io);
-    c.shared.connection = conn;
-    c.shared.connection_mutex.unlock(testing.io);
 }
 
 const Fixtures = struct {
@@ -153,16 +164,10 @@ test "time skipping v2 start, signal-with-start, and update-with-start propagate
         .{ .rpc = "ExecuteMultiOperation", .proto = try encodeProto(a, wfs.ExecuteMultiOperationResponse{ .responses = multi_responses }) },
     };
 
-    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    var server: WireServer = .{ .answers = &answers, .record_arena = record_arena.allocator() };
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer {
-        c.close();
-        server.mutex.lockUncancelable(testing.io);
-        defer server.mutex.unlock(testing.io);
-        record_arena.deinit();
-    }
-    try connectServer(&c, &server);
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(null);
+    defer c.close();
 
     const ts_cfg: client_mod.TimeSkippingConfig = .{
         .enabled = true,
@@ -204,34 +209,25 @@ test "time skipping v2 start, signal-with-start, and update-with-start propagate
 
     try testing.expectEqual(@as(usize, 4), server.callCount());
 
+    const want_pb: ?common.TimeSkippingConfig = .{
+        .enabled = true,
+        .fast_forward_config = .{ .id = "ff-start-1", .duration = .{ .seconds = 30, .nanos = 500_000_000 } },
+        .disable_propagation = true,
+        .max_session_skip_count = 15,
+    };
+
     const start_req = try server.decode(wfs.StartWorkflowExecutionRequest, a, 0);
-    const start_cfg = start_req.time_skipping_config.?;
-    try testing.expect(start_cfg.enabled);
-    try testing.expect(start_cfg.disable_propagation);
-    try testing.expectEqual(@as(i32, 15), start_cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-start-1", start_cfg.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 30), start_cfg.fast_forward_config.?.duration.?.seconds);
-    try testing.expectEqual(@as(i32, 500_000_000), start_cfg.fast_forward_config.?.duration.?.nanos);
+    try testing.expectEqualDeep(want_pb, start_req.time_skipping_config);
 
     const plain_req = try server.decode(wfs.StartWorkflowExecutionRequest, a, 1);
     try testing.expectEqual(@as(?common.TimeSkippingConfig, null), plain_req.time_skipping_config);
 
     const sws_req = try server.decode(wfs.SignalWithStartWorkflowExecutionRequest, a, 2);
-    const sws_cfg = sws_req.time_skipping_config.?;
-    try testing.expect(sws_cfg.enabled);
-    try testing.expect(sws_cfg.disable_propagation);
-    try testing.expectEqual(@as(i32, 15), sws_cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-start-1", sws_cfg.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 30), sws_cfg.fast_forward_config.?.duration.?.seconds);
+    try testing.expectEqualDeep(want_pb, sws_req.time_skipping_config);
 
     const multi_req = try server.decode(wfs.ExecuteMultiOperationRequest, a, 3);
     try testing.expectEqual(@as(usize, 2), multi_req.operations.items.len);
-    const embedded_cfg = multi_req.operations.items[0].operation.?.start_workflow.time_skipping_config.?;
-    try testing.expect(embedded_cfg.enabled);
-    try testing.expect(embedded_cfg.disable_propagation);
-    try testing.expectEqual(@as(i32, 15), embedded_cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-start-1", embedded_cfg.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 30), embedded_cfg.fast_forward_config.?.duration.?.seconds);
+    try testing.expectEqualDeep(want_pb, multi_req.operations.items[0].operation.?.start_workflow.time_skipping_config);
 }
 
 test "time skipping v2 updateWorkflowExecutionOptions sends whole-field mask, lifts response, and rejects empty changes" {
@@ -239,18 +235,14 @@ test "time skipping v2 updateWorkflowExecutionOptions sends whole-field mask, li
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
+    const want_pb: common.TimeSkippingConfig = .{
+        .enabled = true,
+        .fast_forward_config = .{ .id = "ff-upd", .duration = .{ .seconds = 60, .nanos = 0 } },
+        .disable_propagation = false,
+        .max_session_skip_count = 50,
+    };
     const resp_set = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{
-        .workflow_execution_options = .{
-            .time_skipping_config = .{
-                .enabled = true,
-                .fast_forward_config = .{
-                    .id = "ff-upd",
-                    .duration = .{ .seconds = 60, .nanos = 0 },
-                },
-                .disable_propagation = false,
-                .max_session_skip_count = 50,
-            },
-        },
+        .workflow_execution_options = .{ .time_skipping_config = want_pb },
     });
     const resp_empty = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{
         .workflow_execution_options = .{},
@@ -261,16 +253,10 @@ test "time skipping v2 updateWorkflowExecutionOptions sends whole-field mask, li
         .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = resp_empty },
     };
 
-    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    var server: WireServer = .{ .answers = &answers, .record_arena = record_arena.allocator() };
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer {
-        c.close();
-        server.mutex.lockUncancelable(testing.io);
-        defer server.mutex.unlock(testing.io);
-        record_arena.deinit();
-    }
-    try connectServer(&c, &server);
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(null);
+    defer c.close();
 
     // All-null changes must still be rejected before any RPC is sent.
     try testing.expectError(error.InvalidOptions, c.updateWorkflowExecutionOptions(a, "wf-opts", "", .{}));
@@ -287,18 +273,13 @@ test "time skipping v2 updateWorkflowExecutionOptions sends whole-field mask, li
     const req0 = try server.decode(wfs.UpdateWorkflowExecutionOptionsRequest, a, 0);
     try testing.expectEqual(@as(usize, 1), req0.update_mask.?.paths.items.len);
     try testing.expectEqualStrings("time_skipping_config", req0.update_mask.?.paths.items[0]);
-    const sent_cfg = req0.workflow_execution_options.?.time_skipping_config.?;
-    try testing.expect(sent_cfg.enabled);
-    try testing.expectEqual(@as(i32, 50), sent_cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-upd", sent_cfg.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 60), sent_cfg.fast_forward_config.?.duration.?.seconds);
-
-    const lifted = updated.time_skipping_config.?;
-    try testing.expect(lifted.enabled);
-    try testing.expect(!lifted.disable_propagation);
-    try testing.expectEqual(@as(i32, 50), lifted.max_session_skip_count);
-    try testing.expectEqualStrings("ff-upd", lifted.fast_forward_config.?.id);
-    try testing.expectEqual(Io.Duration.fromSeconds(60), lifted.fast_forward_config.?.duration);
+    try testing.expectEqualDeep(@as(?common.TimeSkippingConfig, want_pb), req0.workflow_execution_options.?.time_skipping_config);
+    try testing.expectEqualDeep(@as(?client_mod.TimeSkippingConfig, .{
+        .enabled = true,
+        .fast_forward_config = .{ .id = "ff-upd", .duration = .fromSeconds(60) },
+        .disable_propagation = false,
+        .max_session_skip_count = 50,
+    }), updated.time_skipping_config);
 
     const cleared = try c.updateWorkflowExecutionOptions(a, "wf-opts", "run-1", .{
         .time_skipping_config = .{ .enabled = false },
@@ -353,28 +334,27 @@ test "time skipping v2 describeWorkflow lifts workflow_extended_info.time_skippi
         .{ .rpc = "DescribeWorkflowExecution", .proto = resp_no_ts },
     };
 
-    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    var server: WireServer = .{ .answers = &answers, .record_arena = record_arena.allocator() };
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer {
-        c.close();
-        server.mutex.lockUncancelable(testing.io);
-        defer server.mutex.unlock(testing.io);
-        record_arena.deinit();
-    }
-    try connectServer(&c, &server);
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(null);
+    defer c.close();
 
     const desc0 = try c.describeWorkflow(a, "wf-desc", "run-desc");
-    const ts = desc0.time_skipping_info.?;
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_770_000_000 * std.time.ns_per_s + 500)), ts.current_time);
-    try testing.expectEqual(@as(i32, 3), ts.current_session_skip_count);
-    try testing.expect(ts.effective_config.?.enabled);
-    try testing.expect(ts.effective_config.?.disable_propagation);
-    try testing.expectEqual(@as(i32, 80), ts.effective_config.?.max_session_skip_count);
-    try testing.expectEqualStrings("ff-desc-1", ts.fast_forward_info.?.fast_forward_id);
-    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(300)), ts.fast_forward_info.?.fast_forward_duration);
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_770_000_300 * std.time.ns_per_s + 500)), ts.fast_forward_info.?.target_time);
-    try testing.expect(ts.fast_forward_info.?.has_completed);
+    try testing.expectEqualDeep(@as(?client_mod.TimeSkippingInfo, .{
+        .current_time = .fromNanoseconds(1_770_000_000 * std.time.ns_per_s + 500),
+        .effective_config = .{
+            .enabled = true,
+            .disable_propagation = true,
+            .max_session_skip_count = 80,
+        },
+        .fast_forward_info = .{
+            .fast_forward_duration = .fromSeconds(300),
+            .fast_forward_id = "ff-desc-1",
+            .target_time = .fromNanoseconds(1_770_000_300 * std.time.ns_per_s + 500),
+            .has_completed = true,
+        },
+        .current_session_skip_count = 3,
+    }), desc0.time_skipping_info);
 
     const desc1 = try c.describeWorkflow(a, "wf-desc", "run-desc");
     try testing.expectEqual(@as(?client_mod.TimeSkippingInfo, null), desc1.time_skipping_info);
@@ -414,20 +394,10 @@ test "time skipping v2 pollWorkflowExecutionTimeSkipping respects timeouts, vali
         .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "no status_out" },
     };
 
-    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    var server: WireServer = .{ .answers = &answers, .record_arena = record_arena.allocator() };
-    var c = try Client.init(testing.allocator, testing.io, .{
-        .host_port = closed_port,
-        .core_log_level = null,
-        .rpc_timeout = .fromSeconds(4),
-    });
-    defer {
-        c.close();
-        server.mutex.lockUncancelable(testing.io);
-        defer server.mutex.unlock(testing.io);
-        record_arena.deinit();
-    }
-    try connectServer(&c, &server);
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.fromSeconds(4));
+    defer c.close();
 
     // Validation failures clear status_out and never hit the server.
     var status: ?client_mod.PollTimeSkippingStatus = .{ .code = 99, .message = "stale" };
@@ -511,10 +481,11 @@ test "time skipping v2 schedule create, setTimeSkippingConfig, and describe wire
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const base_sched_pb = try (schedule.Schedule{
+    const sched: schedule.Schedule = .{
         .action = try schedule.startWorkflow(a, Fixtures.DummyWf, .{}, .{ .id = "wf-sched", .task_queue = "tq" }),
         .spec = .{ .intervals = &.{.{ .every = .fromSeconds(60) }} },
-    }).toProto(a, null);
+    };
+    const base_sched_pb = try sched.toProto(a, null);
 
     const desc_with_ts = try encodeProto(a, wfs.DescribeScheduleResponse{
         .schedule = base_sched_pb,
@@ -551,24 +522,20 @@ test "time skipping v2 schedule create, setTimeSkippingConfig, and describe wire
         .{ .rpc = "DescribeSchedule", .proto = desc_without_ts },
     };
 
-    var record_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    var server: WireServer = .{ .answers = &answers, .record_arena = record_arena.allocator() };
-    var c = try Client.init(testing.allocator, testing.io, .{ .host_port = closed_port, .core_log_level = null });
-    defer {
-        c.close();
-        server.mutex.lockUncancelable(testing.io);
-        defer server.mutex.unlock(testing.io);
-        record_arena.deinit();
-    }
-    try connectServer(&c, &server);
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(null);
+    defer c.close();
 
-    const sched: schedule.Schedule = .{
-        .action = try schedule.startWorkflow(a, Fixtures.DummyWf, .{}, .{ .id = "wf-sched", .task_queue = "tq" }),
-        .spec = .{ .intervals = &.{.{ .every = .fromSeconds(60) }} },
-    };
     const ts_cfg: client_mod.TimeSkippingConfig = .{
         .enabled = true,
         .fast_forward_config = .{ .id = "ff-sched-init", .duration = .fromSeconds(180) },
+        .disable_propagation = true,
+        .max_session_skip_count = 20,
+    };
+    const want_init_pb: ?common.TimeSkippingConfig = .{
+        .enabled = true,
+        .fast_forward_config = .{ .id = "ff-sched-init", .duration = .{ .seconds = 180, .nanos = 0 } },
         .disable_propagation = true,
         .max_session_skip_count = 20,
     };
@@ -583,12 +550,7 @@ test "time skipping v2 schedule create, setTimeSkippingConfig, and describe wire
     const patch0 = create0.initial_patch.?;
     try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.TriggerImmediatelyRequest, null), patch0.trigger_immediately);
     try testing.expectEqual(@as(usize, 0), patch0.backfill_request.items.len);
-    const cfg0 = patch0.time_skipping_config.?;
-    try testing.expect(cfg0.enabled);
-    try testing.expect(cfg0.disable_propagation);
-    try testing.expectEqual(@as(i32, 20), cfg0.max_session_skip_count);
-    try testing.expectEqualStrings("ff-sched-init", cfg0.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 180), cfg0.fast_forward_config.?.duration.?.seconds);
+    try testing.expectEqualDeep(want_init_pb, patch0.time_skipping_config);
 
     // 1: CreateSchedule with time_skipping_config alongside trigger_immediately and backfill.
     var h1 = try c.createSchedule("sched-ts-combined", .{
@@ -605,8 +567,7 @@ test "time skipping v2 schedule create, setTimeSkippingConfig, and describe wire
     const patch1 = create1.initial_patch.?;
     try testing.expect(patch1.trigger_immediately != null);
     try testing.expectEqual(@as(usize, 1), patch1.backfill_request.items.len);
-    try testing.expect(patch1.time_skipping_config.?.enabled);
-    try testing.expectEqualStrings("ff-sched-init", patch1.time_skipping_config.?.fast_forward_config.?.id);
+    try testing.expectEqualDeep(want_init_pb, patch1.time_skipping_config);
 
     // 2: CreateSchedule without initial_patch fields leaves initial_patch null.
     var h2 = try c.createSchedule("sched-plain", .{ .schedule = sched });
@@ -624,25 +585,30 @@ test "time skipping v2 schedule create, setTimeSkippingConfig, and describe wire
     const patch_req = try server.decode(wfs.PatchScheduleRequest, a, 3);
     try testing.expectEqualStrings("default", patch_req.namespace);
     try testing.expectEqualStrings("sched-ts-only", patch_req.schedule_id);
-    const patched_cfg = patch_req.patch.?.time_skipping_config.?;
-    try testing.expect(!patched_cfg.enabled);
-    try testing.expect(!patched_cfg.disable_propagation);
-    try testing.expectEqual(@as(i32, 10), patched_cfg.max_session_skip_count);
-    try testing.expectEqualStrings("ff-sched-patch", patched_cfg.fast_forward_config.?.id);
-    try testing.expectEqual(@as(i64, 600), patched_cfg.fast_forward_config.?.duration.?.seconds);
+    try testing.expectEqualDeep(@as(?common.TimeSkippingConfig, .{
+        .enabled = false,
+        .fast_forward_config = .{ .id = "ff-sched-patch", .duration = .{ .seconds = 600, .nanos = 0 } },
+        .disable_propagation = false,
+        .max_session_skip_count = 10,
+    }), patch_req.patch.?.time_skipping_config);
 
     // 4: ScheduleHandle.describe lifts schedule.Info.time_skipping_info when present.
     const desc0 = try h0.describe(a);
-    const ts_info = desc0.info.time_skipping_info.?;
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_790_000_000 * std.time.ns_per_s)), ts_info.current_time);
-    try testing.expectEqual(@as(i32, 4), ts_info.current_session_skip_count);
-    try testing.expect(ts_info.effective_config.?.enabled);
-    try testing.expect(ts_info.effective_config.?.disable_propagation);
-    try testing.expectEqual(@as(i32, 33), ts_info.effective_config.?.max_session_skip_count);
-    try testing.expectEqualStrings("ff-sched-1", ts_info.fast_forward_info.?.fast_forward_id);
-    try testing.expectEqual(@as(?Io.Duration, .fromSeconds(600)), ts_info.fast_forward_info.?.fast_forward_duration);
-    try testing.expectEqual(@as(?Io.Timestamp, .fromNanoseconds(1_790_000_600 * std.time.ns_per_s)), ts_info.fast_forward_info.?.target_time);
-    try testing.expect(!ts_info.fast_forward_info.?.has_completed);
+    try testing.expectEqualDeep(@as(?client_mod.TimeSkippingInfo, .{
+        .current_time = .fromNanoseconds(1_790_000_000 * std.time.ns_per_s),
+        .effective_config = .{
+            .enabled = true,
+            .disable_propagation = true,
+            .max_session_skip_count = 33,
+        },
+        .fast_forward_info = .{
+            .fast_forward_duration = .fromSeconds(600),
+            .fast_forward_id = "ff-sched-1",
+            .target_time = .fromNanoseconds(1_790_000_600 * std.time.ns_per_s),
+            .has_completed = false,
+        },
+        .current_session_skip_count = 4,
+    }), desc0.info.time_skipping_info);
 
     // 5: ScheduleHandle.describe returns null time_skipping_info when absent.
     const desc1 = try h0.describe(a);
