@@ -365,17 +365,17 @@ test "TimeSkipper Interceptor stamps unset requests, preserves explicit configs,
 
     try testing.expectEqual(@as(usize, 14), server.callCount());
 
-    // Verify 0..4 stamped.
+    // Verify 0..2 stamped; 3..4 unstamped because default_cfg has enabled=true without
+    // fast_forward_config (which Temporal rejects on CreateSchedule).
     try testing.expectEqualDeep(default_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 0)).time_skipping_config);
     try testing.expectEqualDeep(default_pb, (try server.decode(wfs.SignalWithStartWorkflowExecutionRequest, a, 1)).time_skipping_config);
     try testing.expectEqualDeep(default_pb, (try server.decode(wfs.ExecuteMultiOperationRequest, a, 2)).operations.items[0].operation.?.start_workflow.time_skipping_config);
     const req3 = try server.decode(wfs.CreateScheduleRequest, a, 3);
-    try testing.expectEqualDeep(default_pb, req3.initial_patch.?.time_skipping_config);
-    try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.TriggerImmediatelyRequest, null), req3.initial_patch.?.trigger_immediately);
+    try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.SchedulePatch, null), req3.initial_patch);
     const req4 = try server.decode(wfs.CreateScheduleRequest, a, 4);
     try testing.expect(req4.initial_patch.?.trigger_immediately != null);
     try testing.expectEqual(@as(usize, 1), req4.initial_patch.?.backfill_request.items.len);
-    try testing.expectEqualDeep(default_pb, req4.initial_patch.?.time_skipping_config);
+    try testing.expectEqual(@as(?common.TimeSkippingConfig, null), req4.initial_patch.?.time_skipping_config);
 
     // Verify 5..8 preserved explicit configs.
     try testing.expectEqualDeep(explicit_off_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 5)).time_skipping_config);
@@ -391,6 +391,75 @@ test "TimeSkipper Interceptor stamps unset requests, preserves explicit configs,
 
     // Verify 13 stamped again.
     try testing.expectEqualDeep(default_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 13)).time_skipping_config);
+}
+
+test "TimeSkipper Interceptor stamps CreateScheduleRequest for bounded or disabled configs and preserves explicit configs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const sched: schedule.Schedule = .{
+        .action = try schedule.startWorkflow(a, Fixtures.DummyWf, .{}, .{ .id = "wf-s", .task_queue = "tq" }),
+        .spec = .{ .intervals = &.{.{ .every = .fromSeconds(60) }} },
+    };
+
+    const configs = [_]testing_mod.TimeSkippingConfig{
+        .{
+            .enabled = true,
+            .fast_forward_config = .{ .id = "ff-sched-default", .duration = .fromSeconds(3600) },
+            .disable_propagation = true,
+            .max_session_skip_count = 15,
+        },
+        .{
+            .enabled = false,
+            .disable_propagation = true,
+            .max_session_skip_count = 9,
+        },
+    };
+    const explicit_off: testing_mod.TimeSkippingConfig = .{ .enabled = false };
+    const explicit_off_pb: ?common.TimeSkippingConfig = explicit_off.toProto();
+
+    for (configs) |cfg| {
+        const expected_pb: ?common.TimeSkippingConfig = cfg.toProto();
+        const answers: [4]Answer = @splat(.{ .rpc = "CreateSchedule" });
+        var ic = TimeSkippingInterceptor.init(cfg);
+        const interceptors = [_]interceptor_mod.Client{ic.interceptor()};
+
+        var server: WireServer = .{ .answers = &answers };
+        defer server.deinit();
+        var c = try server.connect(.{ .interceptors = &interceptors });
+        defer c.close();
+
+        var s0 = try c.createSchedule("sched-null-patch", .{ .schedule = sched });
+        defer s0.deinit();
+        var s1 = try c.createSchedule("sched-existing-patch", .{
+            .schedule = sched,
+            .trigger_immediately = true,
+            .backfill = &.{.{
+                .start = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s),
+                .end = .fromNanoseconds(1_700_003_600 * std.time.ns_per_s),
+            }},
+        });
+        defer s1.deinit();
+        var s2 = try c.createSchedule("sched-explicit-off", .{ .schedule = sched, .time_skipping_config = explicit_off });
+        defer s2.deinit();
+        ic.setEnabled(false);
+        var s3 = try c.createSchedule("sched-disabled", .{ .schedule = sched });
+        defer s3.deinit();
+
+        try testing.expectEqual(@as(usize, 4), server.callCount());
+        const req0 = try server.decode(wfs.CreateScheduleRequest, a, 0);
+        try testing.expectEqualDeep(expected_pb, req0.initial_patch.?.time_skipping_config);
+        try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.TriggerImmediatelyRequest, null), req0.initial_patch.?.trigger_immediately);
+        const req1 = try server.decode(wfs.CreateScheduleRequest, a, 1);
+        try testing.expect(req1.initial_patch.?.trigger_immediately != null);
+        try testing.expectEqual(@as(usize, 1), req1.initial_patch.?.backfill_request.items.len);
+        try testing.expectEqualDeep(expected_pb, req1.initial_patch.?.time_skipping_config);
+        const req2 = try server.decode(wfs.CreateScheduleRequest, a, 2);
+        try testing.expectEqualDeep(explicit_off_pb, req2.initial_patch.?.time_skipping_config);
+        const req3 = try server.decode(wfs.CreateScheduleRequest, a, 3);
+        try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.SchedulePatch, null), req3.initial_patch);
+    }
 }
 
 test "TimeSkipper fastForwardWorkflow generates UUID, sends caller run_id on update and empty run_id on poll, retries without growing caller arena" {

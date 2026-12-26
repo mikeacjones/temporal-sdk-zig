@@ -45,7 +45,8 @@ const log = std.log.scoped(.temporal);
 /// state on workflows and schedules.
 pub const TimeSkipper = @import("testing/TimeSkipper.zig");
 /// Experimental: client interceptor that stamps a default `TimeSkippingConfig` onto outgoing
-/// workflow starts and schedule creation requests when none was set.
+/// workflow starts (and onto schedule creation requests when the default config is valid for a
+/// schedule) when none was set.
 pub const TimeSkippingInterceptor = TimeSkipper.Interceptor;
 /// Experimental: per-execution or schedule Time Skipping v2 configuration.
 pub const TimeSkippingConfig = client_mod.TimeSkippingConfig;
@@ -129,6 +130,14 @@ pub const DevServer = struct {
     pub const nexus_handler_callback_args = [_][]const u8{
         "--dynamic-config-value", "nexusoperation.enabledCallbackKinds=[\"nexusHandler\"]",
     };
+
+    /// Experimental: a `cli_version` whose dev server supports Time Skipping v2
+    /// (`--enable-time-skipping` and CHASM schedule time skipping). This is the GitHub
+    /// release tag of `v1.10.4-time-skipping`; stable releases do not yet include it.
+    pub const time_skipping_cli_version = "v1.10.4";
+
+    /// Experimental: `extra_args` that enable per-execution Time Skipping v2 on a dev server.
+    pub const time_skipping_args = [_][]const u8{"--enable-time-skipping"};
 
     /// What `start` returns:
     /// - `InvalidOptions`: an option was rejected, such as a `startup_timeout` that isn't
@@ -453,6 +462,13 @@ pub const WorkflowEnvironment = struct {
     /// The awaits `getResult` has in progress on the time-skipping server, which decide when
     /// the server's time lock is held.
     time_lock: TimeLock = .{},
+    /// Owned Time Skipping v2 client interceptor created by `startTimeSkippingV2*`; null for
+    /// all other environments. `WorkflowEnvironment` is heap-allocated and never moves, so
+    /// `owned_interceptors[0]` borrows this field safely until `client.close()` completes.
+    time_skipping_interceptor: ?TimeSkippingInterceptor = null,
+    /// Owned interceptor slice `[time_skipping_interceptor, ...options.interceptors]` passed
+    /// to `client` by `startTimeSkippingV2*`. Freed in `deinit` after `client.close()`.
+    owned_interceptors: ?[]interceptor.Client = null,
 
     /// Who holds the time-skipping server's time lock (src/testing/TimeLock.zig).
     const TimeLock = @import("testing/TimeLock.zig");
@@ -481,7 +497,8 @@ pub const WorkflowEnvironment = struct {
     };
 
     pub const Options = struct {
-        /// Options of the dev server `start` and `startWithOptions` run, such as
+        /// Options of the dev server `start`, `startWithOptions`, `startTimeSkippingV2`, and
+        /// `startTimeSkippingV2WithOptions` run, such as
         /// `.extra_args = &DevServer.standalone_activity_args` or
         /// `.cli_version = DevServer.nexus_context_cli_version`. The environment registers
         /// `custom_search_attributes` as well as `dev_server.search_attributes`, which must not
@@ -491,7 +508,8 @@ pub const WorkflowEnvironment = struct {
         dev_server: DevServer.Options = .{},
         /// Options of the time-skipping test server `startTimeSkipping` and
         /// `startTimeSkippingWithOptions` run. Borrowed like `dev_server`. `startWithOptions`
-        /// returns `error.InvalidOptions` unless every field has its default.
+        /// and `startTimeSkippingV2WithOptions` return `error.InvalidOptions` unless every
+        /// field has its default.
         test_server: TestServer.Options = .{},
         /// The client's payload codecs (`client.Options.codecs`), which its worker and the
         /// replay of each finished workflow use too. Borrowed: they must outlive the
@@ -528,11 +546,11 @@ pub const WorkflowEnvironment = struct {
         metrics: ?metrics_mod.Options = null,
     };
 
-    /// What `start`, `startWithOptions`, `startTimeSkipping` and
-    /// `startTimeSkippingWithOptions` return: the server's `DevServer.StartError`, or the
-    /// client's `client.ConnectError` (`ConnectFailed` when the client couldn't reach the
-    /// server; `Canceled` is in the client's set, though a connection made here waits
-    /// without cancellation).
+    /// What `start`, `startWithOptions`, `startTimeSkipping`, `startTimeSkippingWithOptions`,
+    /// `startTimeSkippingV2`, and `startTimeSkippingV2WithOptions` return: the server's
+    /// `DevServer.StartError`, or the client's `client.ConnectError` (`ConnectFailed` when
+    /// the client couldn't reach the server; `Canceled` is in the client's set, though a
+    /// connection made here waits without cancellation).
     pub const StartError = DevServer.StartError || client_mod.ConnectError;
 
     /// Starts the environment on a dev server. Allocated so the worker's pointer to the
@@ -561,6 +579,45 @@ pub const WorkflowEnvironment = struct {
     pub fn startTimeSkippingWithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
         try expectDefault("startTimeSkippingWithOptions", "dev_server", "startWithOptions", options.dev_server);
         return create(gpa, io, .time_skipping, options);
+    }
+
+    /// Experimental: starts the environment on a dev server with Time Skipping v2 enabled
+    /// (`DevServer.time_skipping_cli_version` and `--enable-time-skipping`) and installs an
+    /// owned `TimeSkippingInterceptor` defaulting to `.{ .enabled = true }`. Unlike v1
+    /// (`startTimeSkipping`), there is no global server clock: `env.sleep` and `env.now`
+    /// remain wall-clock operations, while per-execution virtual clocks are inspected and
+    /// advanced through `env.timeSkipper()`. Free with `deinit`.
+    pub fn startTimeSkippingV2(gpa: Allocator, io: Io) StartError!*WorkflowEnvironment {
+        return create(gpa, io, .dev_time_skipping_v2, .{});
+    }
+
+    /// Experimental: `startTimeSkippingV2` with options. `dev_server` configures the dev
+    /// server (defaulting `cli_version` to `DevServer.time_skipping_cli_version` when
+    /// `existing_path` is empty and `cli_version` is `"default"`, and appending
+    /// `--enable-time-skipping` unless already present in `extra_args`). Caller
+    /// `interceptors` are composed after the environment's `TimeSkippingInterceptor`.
+    /// `test_server` is for the v1 time-skipping test server only: one that isn't all
+    /// defaults returns `error.InvalidOptions` before any server starts.
+    pub fn startTimeSkippingV2WithOptions(gpa: Allocator, io: Io, options: Options) StartError!*WorkflowEnvironment {
+        try expectDefault("startTimeSkippingV2WithOptions", "test_server", "startTimeSkippingWithOptions", options.test_server);
+        return create(gpa, io, .dev_time_skipping_v2, options);
+    }
+
+    /// Experimental: returns a non-owning `TimeSkipper` bound to this environment's client.
+    /// Usable on any `WorkflowEnvironment` (including `start`, `startTimeSkippingV2`, and
+    /// `fromClient`). The returned `TimeSkipper` borrows `env.client` and must not outlive
+    /// `env`.
+    pub fn timeSkipper(env: *WorkflowEnvironment) TimeSkipper {
+        return TimeSkipper.init(&env.client);
+    }
+
+    /// Experimental: enables or disables default Time Skipping v2 stamping on outgoing
+    /// workflow starts when this environment was created with `startTimeSkippingV2` or
+    /// `startTimeSkippingV2WithOptions` (schedules require a bounded `fast_forward_config` when
+    /// enabled and are driven via `timeSkipper().fastForwardSchedule`). No-op on other
+    /// environments.
+    pub fn setAutoTimeSkipping(env: *WorkflowEnvironment, enabled: bool) void {
+        if (env.time_skipping_interceptor) |*ic| ic.setEnabled(enabled);
     }
 
     /// Returns `error.InvalidOptions`, with a warning naming the first field that differs,
@@ -598,7 +655,7 @@ pub const WorkflowEnvironment = struct {
     }
 
     /// The servers an environment starts for itself.
-    const OwnServer = enum { dev, time_skipping };
+    const OwnServer = enum { dev, dev_time_skipping_v2, time_skipping };
 
     fn create(gpa: Allocator, io: Io, kind: OwnServer, options: Options) StartError!*WorkflowEnvironment {
         const env = try gpa.create(WorkflowEnvironment);
@@ -609,9 +666,25 @@ pub const WorkflowEnvironment = struct {
         env.next_id = 0;
         env.time_lock_lost = false;
         env.time_lock = .{};
+        env.time_skipping_interceptor = null;
+        env.owned_interceptors = null;
         var client_options = switch (kind) {
-            .dev => blk: {
+            .dev, .dev_time_skipping_v2 => blk: {
                 var dev_options = options.dev_server;
+                var joined_args: ?[][]const u8 = null;
+                defer if (joined_args) |a| gpa.free(a);
+                if (kind == .dev_time_skipping_v2) {
+                    if (dev_options.existing_path.len == 0 and std.mem.eql(u8, dev_options.cli_version, "default")) {
+                        dev_options.cli_version = DevServer.time_skipping_cli_version;
+                    }
+                    const has_flag = for (dev_options.extra_args) |arg| {
+                        if (std.mem.eql(u8, arg, DevServer.time_skipping_args[0])) break true;
+                    } else false;
+                    if (!has_flag) {
+                        joined_args = if (dev_options.extra_args.len == 0) null else try std.mem.concat(gpa, []const u8, &.{ dev_options.extra_args, &DevServer.time_skipping_args });
+                        dev_options.extra_args = joined_args orelse &DevServer.time_skipping_args;
+                    }
+                }
                 const own = options.dev_server.search_attributes;
                 const joined = if (own.len == 0) null else try std.mem.concat(gpa, bridge.EphemeralServer.SearchAttribute, &.{ &custom_search_attributes, own });
                 defer if (joined) |j| gpa.free(j);
@@ -632,8 +705,18 @@ pub const WorkflowEnvironment = struct {
         client_options.logger = options.logger;
         client_options.propagators = options.propagators;
         client_options.worker_interceptors = options.worker_interceptors;
-        client_options.interceptors = options.interceptors;
         client_options.metrics = options.metrics;
+        errdefer if (env.owned_interceptors) |ic| gpa.free(ic);
+        if (kind == .dev_time_skipping_v2) {
+            env.time_skipping_interceptor = TimeSkippingInterceptor.init(.{ .enabled = true });
+            const ic = try gpa.alloc(interceptor.Client, 1 + options.interceptors.len);
+            ic[0] = env.time_skipping_interceptor.?.interceptor();
+            @memcpy(ic[1..], options.interceptors);
+            env.owned_interceptors = ic;
+            client_options.interceptors = ic;
+        } else {
+            client_options.interceptors = options.interceptors;
+        }
         // The time-skipping test server reports an old server version, which makes the core
         // warn about heartbeat details on every worker start.
         if (kind == .time_skipping) client_options.core_log_level = .err;
@@ -665,6 +748,7 @@ pub const WorkflowEnvironment = struct {
         env.time_lock.deinit(env.gpa);
         env.worker.deinit();
         env.client.close();
+        if (env.owned_interceptors) |ic| env.gpa.free(ic);
         env.server.stop(env.io);
         env.gpa.free(env.task_queue);
         env.gpa.destroy(env);

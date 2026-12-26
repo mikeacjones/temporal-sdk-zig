@@ -31,8 +31,8 @@ pub fn init(client: *client_mod.Client) TimeSkipper {
 }
 
 /// Experimental: client interceptor that stamps a default `TimeSkippingConfig` onto outgoing
-/// workflow start and schedule creation requests when no explicit `time_skipping_config` was
-/// supplied by the caller.
+/// workflow start requests (and onto schedule creation requests when `config` is valid for a
+/// schedule) when no explicit `time_skipping_config` was supplied by the caller.
 pub const Interceptor = struct {
     /// Experimental: default `TimeSkippingConfig` stamped when enabled and unset on requests.
     config: TimeSkippingConfig,
@@ -72,7 +72,10 @@ pub const Interceptor = struct {
     ///   2. `wfs.SignalWithStartWorkflowExecutionRequest`
     ///   3. `wfs.ExecuteMultiOperationRequest` (each `.start_workflow` operation)
     ///   4. `wfs.CreateScheduleRequest` (creates `initial_patch` if null, else sets
-    ///      `initial_patch.?.time_skipping_config` only when null)
+    ///      `initial_patch.?.time_skipping_config` only when null), except when
+    ///      `self.config.enabled` is true with `self.config.fast_forward_config == null`
+    ///      (Temporal rejects enabled schedule configs without `fast_forward_config`, so
+    ///      unbounded auto-skip defaults apply only to workflow starts)
     /// Always delegates to `next.call(input)`. Never overwrites an explicit caller-provided
     /// `time_skipping_config` (including `.{ .enabled = false }`).
     pub fn call(self: *Interceptor, input: *interceptor_mod.ClientCall, next: interceptor_mod.Client.Next) interceptor_mod.ClientError!void {
@@ -92,10 +95,12 @@ pub const Interceptor = struct {
                     };
                 }
             } else if (input.request(wfs.CreateScheduleRequest)) |req| {
-                if (req.initial_patch) |*patch| {
-                    if (patch.time_skipping_config == null) patch.time_skipping_config = pb;
-                } else {
-                    req.initial_patch = .{ .time_skipping_config = pb };
+                if (!self.config.enabled or self.config.fast_forward_config != null) {
+                    if (req.initial_patch) |*patch| {
+                        if (patch.time_skipping_config == null) patch.time_skipping_config = pb;
+                    } else {
+                        req.initial_patch = .{ .time_skipping_config = pb };
+                    }
                 }
             }
         }
