@@ -269,8 +269,8 @@ pub const Handler = struct {
         };
     }
 
-    fn runShutdownHooks(h: *Handler, stop_reason: StopReason, overall_deadline: ?Io.Timestamp) ?error{ OutOfMemory, ShutdownHookFailed } {
-        var first_err: ?error{ OutOfMemory, ShutdownHookFailed } = null;
+    fn runShutdownHooks(h: *Handler, stop_reason: StopReason, overall_deadline: ?Io.Timestamp) ?error{ShutdownHookFailed} {
+        var failed = false;
         for (h.shutdown_hooks) |hook| {
             const rem: Io.Duration = if (overall_deadline) |dl| blk: {
                 const d = Io.Clock.awake.now(h.io).durationTo(dl);
@@ -283,15 +283,10 @@ pub const Handler = struct {
                 .remaining = rem,
             }) catch |err| {
                 log.warn("aws.lambdaworker: shutdown hook \"{f}\" failed: {t}", .{ std.zig.fmtString(hook.name), err });
-                if (first_err == null) {
-                    first_err = switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.ShutdownHookFailed => error.ShutdownHookFailed,
-                    };
-                }
+                failed = true;
             };
         }
-        return first_err;
+        return if (failed) error.ShutdownHookFailed else null;
     }
 };
 

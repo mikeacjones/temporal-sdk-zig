@@ -289,6 +289,10 @@ test "InvalidDeadline, DeadlineExceeded before polling, and ShutdownHook failure
             return error.ShutdownHookFailed;
         }
 
+        fn oomHook(_: ?*anyopaque, _: root.ShutdownContext) root.ShutdownHookError!void {
+            return error.OutOfMemory;
+        }
+
         fn trailingHook(ptr: ?*anyopaque, _: root.ShutdownContext) root.ShutdownHookError!void {
             const self: *@This() = @ptrCast(@alignCast(ptr.?));
             self.second_hook_ran = true;
@@ -336,5 +340,25 @@ test "InvalidDeadline, DeadlineExceeded before polling, and ShutdownHook failure
         .remaining = .fromSeconds(5),
     }));
     try testing.expectEqual(@as(usize, 1), probe.registered_calls);
+    try testing.expect(probe.second_hook_ran);
+
+    // Any ShutdownHookError (including error.OutOfMemory) still runs subsequent hooks and surfaces
+    // error.ShutdownHookFailed rather than masquerading as a worker/handler OOM.
+    probe.second_hook_ran = false;
+    try testing.expectError(error.ShutdownHookFailed, root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-negative-oom-hook-tq",
+        .registrar = .{ .ptr = &probe, .register = Probe.register },
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(500),
+        .idle_timeout = .fromMilliseconds(150),
+        .shutdown_hooks = &.{
+            .{ .name = "flush", .ptr = &probe, .run = Probe.oomHook },
+            .{ .name = "trailing", .ptr = &probe, .run = Probe.trailingHook },
+        },
+    }, .{
+        .remaining = .fromSeconds(5),
+    }));
+    try testing.expectEqual(@as(usize, 2), probe.registered_calls);
     try testing.expect(probe.second_hook_ran);
 }
