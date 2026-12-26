@@ -362,3 +362,103 @@ test "InvalidDeadline, DeadlineExceeded before polling, and ShutdownHook failure
     try testing.expectEqual(@as(usize, 2), probe.registered_calls);
     try testing.expect(probe.second_hook_ran);
 }
+
+fn sessionEchoActivity(ctx: *temporal.activity.Context, msg: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(ctx.allocator(), "session:{s}", .{msg});
+}
+const SessionEchoActivity = temporal.activity.Def("LambdaSessionEcho", sessionEchoActivity);
+
+fn sessionEchoWorkflow(ctx: *temporal.workflow.Context, msg: []const u8) anyerror![]const u8 {
+    const session = try ctx.createSession(.{
+        .creation_timeout = .fromSeconds(10),
+        .execution_timeout = .fromSeconds(30),
+    });
+    defer ctx.completeSession(session) catch {};
+    var fut = ctx.executeActivity(SessionEchoActivity, .{
+        .start_to_close_timeout = .fromSeconds(10),
+        .session = session,
+    }, .{msg});
+    return fut.get();
+}
+const SessionEchoWorkflow = temporal.workflow.Def("LambdaSessionEchoWorkflow", sessionEchoWorkflow);
+
+fn registerSessionEcho(_: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    try w.registerWorkflow(SessionEchoWorkflow);
+    try w.registerActivity(SessionEchoActivity);
+}
+
+const session_echo_registrar: root.Registrar = .{
+    .register = registerSessionEcho,
+};
+
+fn enableSessionsPlugin(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: []const u8,
+    options: *temporal.worker.Options,
+) temporal.Plugin.ConfigureError!void {
+    options.sessions = .{};
+}
+
+test "Sessions reject idle_timeout (direct, env, and plugin) and count session activities when idle_timeout is disabled" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    // Direct idle_timeout + sessions returns error.InvalidOptions.
+    try testing.expectError(error.InvalidOptions, root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-session-reject-tq",
+        .registrar = session_echo_registrar,
+        .client = &client,
+        .worker_options = .{ .sessions = .{} },
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(200),
+        .idle_timeout = .fromMilliseconds(500),
+    }, .{ .remaining = .fromSeconds(5) }));
+
+    // Plugin enabling sessions during Worker.init is also rejected when idle_timeout is set.
+    const plugins = [_]temporal.Plugin{
+        .{
+            .name = "enable-sessions-test",
+            .configureWorker = enableSessionsPlugin,
+        },
+    };
+    try testing.expectError(error.InvalidOptions, root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-session-plugin-reject-tq",
+        .registrar = session_echo_registrar,
+        .client = &client,
+        .worker_options = .{ .plugins = &plugins },
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(200),
+        .idle_timeout = .fromMilliseconds(500),
+    }, .{ .remaining = .fromSeconds(5) }));
+
+    // With idle_timeout disabled, sessions run cleanly until deadline and count session attempts.
+    const tq = "lambda-session-deadline-tq";
+    var wf_run = try client.executeWorkflow(SessionEchoWorkflow, .{
+        .id = "lambda-wf-session-echo",
+        .task_queue = tq,
+    }, .{"ok"});
+    defer wf_run.deinit();
+
+    const result = try root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = tq,
+        .registrar = session_echo_registrar,
+        .client = &client,
+        .worker_options = .{ .sessions = .{} },
+        .graceful_shutdown_period = .fromMilliseconds(200),
+        .shutdown_deadline_buffer = .fromMilliseconds(300),
+        .idle_timeout = null,
+    }, .{ .remaining = .fromMilliseconds(1500) });
+
+    try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+    // At least 3 workflow activations (start, session opened, activity resolved) + 1 session activity attempt.
+    try testing.expect(result.tasks_executed >= 4);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try wf_run.get(arena.allocator());
+    try testing.expectEqualStrings("session:ok", out);
+}

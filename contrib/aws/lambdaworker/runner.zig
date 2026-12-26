@@ -187,13 +187,66 @@ pub const Handler = struct {
         }
     };
 
-    fn runWorker(h: *Handler, spec: RunSpec) InvokeError!InvocationResult {
-        const tracker = try IdleTracker.init(h.gpa, h.io, h.idle_timeout, h.worker_options);
-        defer tracker.deinit();
+    const SessionActivityInterceptor = struct {
+        tracker: *IdleTracker,
+        main_task_queue: []const u8,
 
-        const effective_opts = tracker.applyToWorkerOptions(h.worker_options);
-        var worker = try temporal.worker.Worker.init(h.gpa, h.io, h.client, h.task_queue, effective_opts);
+        pub fn interceptActivity(
+            self: *SessionActivityInterceptor,
+            ctx: *temporal.activity.Context,
+        ) error{OutOfMemory}!temporal.interceptor.Activity {
+            const info = ctx.info();
+            if (info.is_local or std.mem.eql(u8, info.task_queue, self.main_task_queue)) return .{};
+            return .{ .inbound = temporal.interceptor.ActivityInbound.from(SessionActivityInterceptor, self) };
+        }
+
+        pub fn execute(
+            self: *SessionActivityInterceptor,
+            input: temporal.interceptor.ExecuteActivityInput,
+            next: temporal.interceptor.ActivityInbound.Next,
+        ) anyerror!temporal.converter.Payload {
+            self.tracker.recordTaskStart();
+            defer self.tracker.recordTaskFinish();
+            return next.execute(input);
+        }
+    };
+
+    fn runWorker(h: *Handler, spec: RunSpec) InvokeError!InvocationResult {
+        // Declare tracker and interceptor storage before `worker` so `worker.deinit()` runs
+        // before they are freed.
+        var tracker_opt: ?*IdleTracker = null;
+        defer if (tracker_opt) |t| t.deinit();
+
+        var session_interceptor: SessionActivityInterceptor = undefined;
+        var interceptors_buf: ?[]temporal.interceptor.Worker = null;
+        defer if (interceptors_buf) |buf| h.gpa.free(buf);
+
+        var worker = try temporal.worker.Worker.init(h.gpa, h.io, h.client, h.task_queue, h.worker_options);
         defer worker.deinit();
+
+        // Re-validate post-plugin options before wrapping slot suppliers so plugins that enable
+        // `sessions` or `.resource_based` slots with `idle_timeout` are rejected cleanly.
+        try options_mod.validateWorkerOptionsForTracking(worker.options, h.idle_timeout);
+
+        const tracker = try IdleTracker.init(h.gpa, h.io, h.idle_timeout, worker.options);
+        tracker_opt = tracker;
+        worker.options = tracker.applyToWorkerOptions(worker.options);
+
+        // Session host cores use internal slot suppliers that bypass `tuner.activity`; when
+        // sessions run (only permitted with `idle_timeout == null`), count session activity
+        // attempts via an inbound activity interceptor so `tasks_executed` includes them.
+        if (worker.options.sessions != null) {
+            session_interceptor = .{
+                .tracker = tracker,
+                .main_task_queue = h.task_queue,
+            };
+            const orig = worker.options.interceptors;
+            const buf = try h.gpa.alloc(temporal.interceptor.Worker, orig.len + 1);
+            interceptors_buf = buf;
+            @memcpy(buf[0..orig.len], orig);
+            buf[orig.len] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
+            worker.options.interceptors = buf;
+        }
 
         try h.registrar.register(h.registrar.ptr, &worker);
 

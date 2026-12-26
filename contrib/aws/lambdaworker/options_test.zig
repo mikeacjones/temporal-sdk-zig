@@ -235,6 +235,37 @@ test "resolveWorkerOptions rejects invalid options with error.InvalidOptions or 
         try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, &env));
     }
 
+    // idle_timeout combined with worker_options.sessions.
+    {
+        var opts = baseOptions();
+        opts.idle_timeout = .fromMilliseconds(500);
+        opts.worker_options.sessions = .{};
+        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
+    }
+
+    // idle_timeout from env combined with worker_options.sessions.
+    {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put(root.idle_timeout_env_var, "500ms");
+        var opts = baseOptions();
+        opts.worker_options.sessions = .{};
+        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, &env));
+    }
+
+    // worker_options.sessions is allowed when idle_timeout is disabled (null or zero).
+    {
+        var opts = baseOptions();
+        opts.idle_timeout = null;
+        opts.worker_options.sessions = .{};
+        const resolved = try root.resolveWorkerOptions(arena, opts, null);
+        try testing.expect(resolved.sessions != null);
+
+        opts.idle_timeout = .zero;
+        const resolved_zero = try root.resolveWorkerOptions(arena, opts, null);
+        try testing.expect(resolved_zero.sessions != null);
+    }
+
     // Malformed TEMPORAL_SERVERLESS_WORKER_IDLE_TIMEOUT propagates error.InvalidDuration.
     {
         var env: std.process.Environ.Map = .init(testing.allocator);

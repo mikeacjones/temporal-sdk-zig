@@ -165,6 +165,19 @@ pub const IdleTracker = struct {
         }
     }
 
+    /// Experimental: may change or be removed without notice.
+    /// Records the start of a task tracked outside the four main slot suppliers (such as a
+    /// session host-queue activity attempt when `idle_timeout` is disabled).
+    pub fn recordTaskStart(t: *IdleTracker) void {
+        t.onTaskStart();
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Records the completion of a task started with `recordTaskStart`.
+    pub fn recordTaskFinish(t: *IdleTracker) void {
+        t.onTaskFinish();
+    }
+
     fn onTaskStart(t: *IdleTracker) void {
         {
             t.lockState();
