@@ -427,19 +427,24 @@ test "WorkflowEnvironment time skipping v2 supports child propagation, disable_p
     }, .{ noprop_child_id, true });
     defer parent_run.deinit();
 
-    // Wait for the child workflow to start and pause on its 24h timer.
+    // Wait for the child workflow to complete its first workflow task (setting up its query
+    // handler and starting its 24h timer) before querying; querying before the first workflow
+    // task is scheduled can fail with FAILED_PRECONDITION ("Workflow task is not scheduled yet").
     const wait_child = Wait.begin(.fromMilliseconds(50));
     while (true) {
-        const maybe_phase = env.queryWorkflow(Fixtures.GetPhase, a, noprop_child_id, .{}) catch |err| switch (err) {
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const desc = env.client.describeWorkflow(scratch.allocator(), noprop_child_id, "") catch |err| switch (err) {
             error.NotFound => {
                 try wait_child.again();
                 continue;
             },
             else => return err,
         };
-        try testing.expectEqualStrings("sleeping", maybe_phase);
-        break;
+        if (desc.history_length >= 5) break;
+        try wait_child.again();
     }
+    try testing.expectEqualStrings("sleeping", try env.queryWorkflow(Fixtures.GetPhase, a, noprop_child_id, .{}));
 
     const child_info = (try env.timeSkipper().workflowInfo(a, noprop_child_id, "")).?;
     try testing.expect(child_info.current_time != null);
@@ -604,4 +609,88 @@ test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setT
     try testing.expect(!updated_info.effective_config.?.enabled);
     try testing.expect(updated_info.effective_config.?.disable_propagation);
     try testing.expectEqual(@as(i32, 7), updated_info.effective_config.?.max_session_skip_count);
+}
+
+test "WorkflowEnvironment time skipping v2 default environment creates and fast-forwards plain schedules" {
+    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(Fixtures.ScheduledTick);
+    try env.startWorker();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Plain schedule created in the default state (auto time skipping on, no explicit config).
+    const default_sched_id = try a.print("v2-plain-default-{s}", .{env.task_queue});
+    var default_handle = try env.client.createSchedule(default_sched_id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
+                .id = try a.print("v2-plain-default-wf-{s}", .{env.task_queue}),
+                .task_queue = env.task_queue,
+            }),
+            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
+            .policies = .{ .overlap = .allow_all },
+        },
+    });
+    defer default_handle.deinit();
+    defer default_handle.delete() catch {};
+
+    var ff_failure: ?TimeSkipper.FastForwardFailure = null;
+    const def_ff = try env.timeSkipper().fastForwardSchedule(a, default_sched_id, .fromSeconds(2 * std.time.s_per_hour + 60), .{}, &ff_failure);
+    try testing.expect(ff_failure == null);
+    try testing.expect(def_ff.has_completed);
+    try testing.expect(def_ff.target_time != null);
+    const def_after = try default_handle.describe(a);
+    try testing.expect(def_after.info.action_count >= 2);
+    try testing.expect(def_after.info.time_skipping_info != null);
+    const def_info = (try env.timeSkipper().scheduleInfo(a, default_sched_id)).?;
+    try testing.expect(def_info.fast_forward_info != null);
+    try testing.expect(def_info.fast_forward_info.?.has_completed);
+
+    // 2. Schedule with existing initial_patch (trigger_immediately) and no time_skipping_config.
+    const patch_sched_id = try a.print("v2-plain-patch-{s}", .{env.task_queue});
+    var patch_handle = try env.client.createSchedule(patch_sched_id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
+                .id = try a.print("v2-plain-patch-wf-{s}", .{env.task_queue}),
+                .task_queue = env.task_queue,
+            }),
+            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
+            .policies = .{ .overlap = .allow_all },
+        },
+        .trigger_immediately = true,
+    });
+    defer patch_handle.deinit();
+    defer patch_handle.delete() catch {};
+
+    const patch_ff = try env.timeSkipper().fastForwardSchedule(a, patch_sched_id, .fromSeconds(std.time.s_per_hour + 60), .{}, &ff_failure);
+    try testing.expect(ff_failure == null);
+    try testing.expect(patch_ff.has_completed);
+    const patch_after = try patch_handle.describe(a);
+    try testing.expect(patch_after.info.action_count >= 2);
+
+    // 3. Plain schedule created with global auto time skipping off can also be fast-forwarded.
+    env.setAutoTimeSkipping(false);
+    const off_sched_id = try a.print("v2-plain-off-{s}", .{env.task_queue});
+    var off_handle = try env.client.createSchedule(off_sched_id, .{
+        .schedule = .{
+            .action = try schedule.startWorkflow(a, Fixtures.ScheduledTick, .{}, .{
+                .id = try a.print("v2-plain-off-wf-{s}", .{env.task_queue}),
+                .task_queue = env.task_queue,
+            }),
+            .spec = .{ .intervals = &.{.{ .every = .fromSeconds(std.time.s_per_hour) }} },
+            .policies = .{ .overlap = .allow_all },
+        },
+    });
+    defer off_handle.deinit();
+    defer off_handle.delete() catch {};
+
+    const off_ff = try env.timeSkipper().fastForwardSchedule(a, off_sched_id, .fromSeconds(2 * std.time.s_per_hour + 60), .{}, &ff_failure);
+    try testing.expect(ff_failure == null);
+    try testing.expect(off_ff.has_completed);
+    try testing.expect(off_ff.target_time != null);
+    const off_after = try off_handle.describe(a);
+    try testing.expect(off_after.info.action_count >= 2);
+    try testing.expect(off_after.info.time_skipping_info != null);
 }

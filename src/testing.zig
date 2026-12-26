@@ -45,7 +45,8 @@ const log = std.log.scoped(.temporal);
 /// state on workflows and schedules.
 pub const TimeSkipper = @import("testing/TimeSkipper.zig");
 /// Experimental: client interceptor that stamps a default `TimeSkippingConfig` onto outgoing
-/// workflow starts and schedule creation requests when none was set.
+/// workflow starts (and onto schedule creation requests when the default config is valid for a
+/// schedule) when none was set.
 pub const TimeSkippingInterceptor = TimeSkipper.Interceptor;
 /// Experimental: per-execution or schedule Time Skipping v2 configuration.
 pub const TimeSkippingConfig = client_mod.TimeSkippingConfig;
@@ -611,8 +612,9 @@ pub const WorkflowEnvironment = struct {
     }
 
     /// Experimental: enables or disables default Time Skipping v2 stamping on outgoing
-    /// workflow starts and schedule creation requests when this environment was created with
-    /// `startTimeSkippingV2` or `startTimeSkippingV2WithOptions`. No-op on other
+    /// workflow starts when this environment was created with `startTimeSkippingV2` or
+    /// `startTimeSkippingV2WithOptions` (schedules require a bounded `fast_forward_config` when
+    /// enabled and are driven via `timeSkipper().fastForwardSchedule`). No-op on other
     /// environments.
     pub fn setAutoTimeSkipping(env: *WorkflowEnvironment, enabled: bool) void {
         if (env.time_skipping_interceptor) |*ic| ic.setEnabled(enabled);
