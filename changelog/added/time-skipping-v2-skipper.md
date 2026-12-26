@@ -1,0 +1,1 @@
+**Experimental**: Added `testing.TimeSkipper` (workflow and schedule fast-forwarding, long-polling, client-side schedule polling, and time-skipping state inspection) and `testing.TimeSkippingInterceptor` for stamping default `TimeSkippingConfig` onto workflow starts and schedule creation, with Time Skipping v2 re-exports on `temporal.testing`.
