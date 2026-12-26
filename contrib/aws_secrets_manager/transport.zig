@@ -299,7 +299,7 @@ pub const HttpTransport = struct {
             },
             .post_head_transport => |err| {
                 log.warn(
-                    "aws_secrets_manager: Lambda extension response from \"{f}\" failed while reading body for secret \"{f}\": {t}",
+                    "aws_secrets_manager: Lambda extension response from \"{f}\" failed while reading response for secret \"{f}\": {t}",
                     .{ redacted(base_endpoint), std.zig.fmtString(req.secret_id), err },
                 );
                 return error.TransportFailed;
@@ -478,7 +478,7 @@ pub const HttpTransport = struct {
             },
             .post_head_transport => |err| {
                 log.warn(
-                    "aws_secrets_manager: direct GetSecretValue from \"{f}\" failed while reading body for secret \"{f}\": {t}",
+                    "aws_secrets_manager: direct GetSecretValue from \"{f}\" failed while reading response for secret \"{f}\": {t}",
                     .{ redacted(endpoint_url), std.zig.fmtString(req.secret_id), err },
                 );
                 return error.TransportFailed;
@@ -570,7 +570,13 @@ pub const HttpTransport = struct {
         }
         return job.result catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return .{ .pre_head_transport = error.Canceled },
+            error.Canceled => {
+                log.warn(
+                    "aws_secrets_manager: request to \"{f}\" canceled for secret \"{f}\"",
+                    .{ redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id) },
+                );
+                return error.TransportFailed;
+            },
         };
     }
 
@@ -706,26 +712,42 @@ pub const HttpTransport = struct {
             return transportFailure(err, request.connection, false);
         };
 
-        // Check for an unsupported Content-Encoding before receiveHead rejects the head.
-        const unknown_enc_status = unknownEncodingStatus(&request.reader) catch |err| {
-            if (request.connection) |c| c.closing = true;
-            if (gave_up.load(.acquire)) return error.Canceled;
-            return transportFailure(err, request.connection, false);
-        };
-        if (unknown_enc_status) |status| {
-            if (request.connection) |c| c.closing = true;
-            return .{ .response = .{
-                .status = status,
-                .body = "",
-                .body_error = error.HttpContentEncodingUnsupported,
-            } };
+        // Inspect the response head before `receiveHead` so response-head errors raised
+        // after bytes arrive from the server fail closed instead of falling back as
+        // unreachable, while pre-response EOF/reset still classifies as pre-head transport.
+        switch (inspectResponseHead(&request.reader)) {
+            .ok => {},
+            .non_ok_status => |status| {
+                if (request.connection) |c| c.closing = true;
+                return .{ .response = .{ .status = status, .body = "" } };
+            },
+            .ok_unsupported_content_encoding => {
+                if (request.connection) |c| c.closing = true;
+                return .{ .response = .{
+                    .status = .ok,
+                    .body = "",
+                    .body_error = error.HttpContentEncodingUnsupported,
+                } };
+            },
+            .response_head_failed => |err| {
+                if (request.connection) |c| c.closing = true;
+                if (gave_up.load(.acquire)) return error.Canceled;
+                return transportFailure(err, request.connection, true);
+            },
+            .pre_head_read_failed => |err| {
+                if (request.connection) |c| c.closing = true;
+                if (gave_up.load(.acquire)) return error.Canceled;
+                return transportFailure(err, request.connection, false);
+            },
         }
 
         request.accept_encoding = @splat(true);
         var response = request.receiveHead(&.{}) catch |err| {
             if (request.connection) |c| c.closing = true;
             if (gave_up.load(.acquire)) return error.Canceled;
-            return transportFailure(err, request.connection, false);
+            // At least one complete HTTP response head already arrived in `inspectResponseHead`,
+            // so any subsequent `receiveHead` failure (e.g. after a 100 Continue) must fail closed.
+            return transportFailure(err, request.connection, true);
         };
 
         const status = response.head.status;
@@ -922,37 +944,86 @@ fn bodyCutShort(reader: *const http.Reader) bool {
     };
 }
 
-const UnknownEncodingError = error{
-    HttpHeadersOversize,
-    HttpConnectionClosing,
-    HttpRequestTruncated,
-    ReadFailed,
+const HeadInspection = union(enum) {
+    /// A complete, parseable response head is buffered; proceed to `request.receiveHead`.
+    ok,
+    /// Response bytes arrived with a valid non-200 HTTP status line, even though the
+    /// full header block could not be parsed by `std.http.Client`.
+    non_ok_status: http.Status,
+    /// Response head had status 200 with a `Content-Encoding` unsupported by `std.http.Client`.
+    ok_unsupported_content_encoding,
+    /// Response bytes arrived, then reading or parsing the response head failed.
+    /// Must fail closed (never fall back to direct or retry as a stale pooled connection).
+    response_head_failed: anyerror,
+    /// EOF or read error occurred before any response byte arrived (`head_len == 0`).
+    pre_head_read_failed: anyerror,
 };
 
-fn unknownEncodingStatus(reader: *http.Reader) UnknownEncodingError!?http.Status {
+fn inspectResponseHead(reader: *http.Reader) HeadInspection {
     const in = reader.in;
     var hp: http.HeadParser = .{};
     var head_len: usize = 0;
     while (hp.state != .finished) {
-        if (head_len >= reader.max_head_len) return error.HttpHeadersOversize;
+        if (head_len >= reader.max_head_len) {
+            if (parseStatusLine(in.buffered()[0..head_len])) |status| {
+                if (status != .ok and status != .@"continue") {
+                    return .{ .non_ok_status = status };
+                }
+            }
+            return .{ .response_head_failed = error.HttpHeadersOversize };
+        }
         const remaining = in.buffered()[head_len..];
         if (remaining.len == 0) {
             in.fillMore() catch |err| switch (err) {
-                error.EndOfStream => return if (head_len == 0) error.HttpConnectionClosing else error.HttpRequestTruncated,
-                error.ReadFailed => return error.ReadFailed,
+                error.EndOfStream => return if (head_len == 0)
+                    .{ .pre_head_read_failed = error.HttpConnectionClosing }
+                else
+                    .{ .response_head_failed = error.HttpRequestTruncated },
+                error.ReadFailed => return if (head_len == 0)
+                    .{ .pre_head_read_failed = error.ReadFailed }
+                else
+                    .{ .response_head_failed = error.ReadFailed },
             };
             continue;
         }
         head_len += hp.feed(remaining);
     }
-    _ = http.Client.Response.Head.parse(in.buffered()[0..head_len]) catch |err| switch (err) {
-        error.HttpContentEncodingUnsupported => {
-            const code = std.fmt.parseInt(u10, in.buffered()[9..12], 10) catch return null;
-            return @fromBackingInt(code);
-        },
-        else => {},
+
+    const head_bytes = in.buffered()[0..head_len];
+    _ = http.Client.Response.Head.parse(head_bytes) catch |err| {
+        if (parseStatusLine(head_bytes)) |status| {
+            if (status == .ok and err == error.HttpContentEncodingUnsupported) {
+                return .ok_unsupported_content_encoding;
+            }
+            if (status != .ok and status != .@"continue") {
+                return .{ .non_ok_status = status };
+            }
+        }
+        return .{ .response_head_failed = err };
     };
-    return null;
+    return .ok;
+}
+
+fn parseStatusLine(bytes: []const u8) ?http.Status {
+    const crlf = std.mem.find(u8, bytes, "\r\n") orelse return null;
+    const first_line = bytes[0..crlf];
+    if (first_line.len < 12) return null;
+    if (!std.mem.eql(u8, first_line[0..8], "HTTP/1.1") and
+        !std.mem.eql(u8, first_line[0..8], "HTTP/1.0"))
+    {
+        return null;
+    }
+    if (first_line[8] != ' ') return null;
+    if (first_line.len > 12 and first_line[12] != ' ') return null;
+    if (!std.ascii.isDigit(first_line[9]) or
+        !std.ascii.isDigit(first_line[10]) or
+        !std.ascii.isDigit(first_line[11]))
+    {
+        return null;
+    }
+    const code = std.fmt.parseInt(u10, first_line[9..12], 10) catch return null;
+    if (code < 100 or code > 599) return null;
+    return @fromBackingInt(code);
 }
 
 fn transportFailure(

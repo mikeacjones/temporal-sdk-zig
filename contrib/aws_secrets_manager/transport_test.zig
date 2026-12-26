@@ -1103,3 +1103,209 @@ test "concurrent fetchSecret calls share one HttpTransport safely without races 
     try testing.expectEqual(@as(usize, worker_count / 2), lambda_server.requestCount());
     try testing.expectEqual(@as(usize, worker_count / 2), direct_server.requestCount());
 }
+
+/// Loopback server that drains one HTTP request head per connection and writes `raw` verbatim.
+const RawResponseServer = struct {
+    listener: Io.net.Server,
+    raw: []const u8,
+    close_immediately: bool = false,
+    hits: std.atomic.Value(usize) = .init(0),
+    serving: ?Io.Future(void) = null,
+
+    fn start(s: *RawResponseServer, raw: []const u8, close_immediately: bool) anyerror!void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{
+            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+            .raw = raw,
+            .close_immediately = close_immediately,
+        };
+        errdefer s.listener.deinit(testing.io);
+        s.serving = try testing.io.concurrent(serve, .{s});
+    }
+
+    fn stop(s: *RawResponseServer) void {
+        if (s.serving) |*f| f.cancel(testing.io);
+        s.listener.deinit(testing.io);
+    }
+
+    fn port(s: *const RawResponseServer) u16 {
+        return s.listener.socket.address.getPort();
+    }
+
+    fn serve(s: *RawResponseServer) void {
+        while (true) {
+            const stream = s.listener.accept(testing.io) catch return;
+            defer stream.close(testing.io);
+            var rb: [8192]u8 = undefined;
+            var wb: [4096]u8 = undefined;
+            var r = stream.reader(testing.io, &rb);
+            var w = stream.writer(testing.io, &wb);
+            var server = http.Server.init(&r.interface, &w.interface);
+            _ = server.receiveHead() catch continue;
+            _ = s.hits.fetchAdd(1, .release);
+            w.interface.writeAll(s.raw) catch continue;
+            w.interface.flush() catch continue;
+            if (!s.close_immediately) {
+                // Wait for the client to close so response bytes are not lost to a reset.
+                _ = r.interface.discardRemaining() catch {};
+            }
+        }
+    }
+};
+
+fn expectAutoLambdaRawResponseFailsClosed(
+    raw: []const u8,
+    close_immediately: bool,
+    expected_err: HttpTransport.FetchError,
+) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    var lambda_server: RawResponseServer = undefined;
+    try lambda_server.start(raw, close_immediately);
+    defer lambda_server.stop();
+
+    var direct_server: MockServer = undefined;
+    try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
+    defer direct_server.stop();
+
+    var port_buf: [16]u8 = undefined;
+    const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
+
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
+    try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
+
+    const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+    defer t.deinit();
+
+    try testing.expectError(expected_err, t.fetchSecret(arena_state.allocator(), .{
+        .secret_id = "prod/secret",
+        .mode = .auto,
+        .explicit_direct_endpoint = direct_server.endpoint(""),
+        .explicit_region = "us-east-1",
+        .explicit_credentials = test_creds_no_token,
+        .env = .{ .map = &env_map },
+    }));
+    try testing.expectEqual(@as(usize, 1), lambda_server.hits.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
+}
+
+test "auto mode fails closed on Lambda response-head size, encoding, transfer-coding, and framing errors" {
+    // 403 with > 8 KiB headers (HttpHeadersOversize) -> HttpError, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n",
+        false,
+        error.HttpError,
+    );
+
+    // 503 with unsupported transfer-encoding -> HttpError, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 503 Service Unavailable\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n",
+        false,
+        error.HttpError,
+    );
+
+    // 403 with unsupported content-encoding -> HttpError, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 403 Forbidden\r\ncontent-encoding: br\r\ncontent-length: 0\r\n\r\n",
+        false,
+        error.HttpError,
+    );
+
+    // 200 with > 8 KiB headers -> TransportFailed, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n{}",
+        false,
+        error.TransportFailed,
+    );
+
+    // 200 with unsupported transfer-encoding -> TransportFailed, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n",
+        false,
+        error.TransportFailed,
+    );
+
+    // 200 with unsupported content-encoding -> InvalidSecretResponse, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 200 OK\r\ncontent-encoding: br\r\ncontent-length: 2\r\n\r\n{}",
+        false,
+        error.InvalidSecretResponse,
+    );
+
+    // Truncated response head after bytes arrived -> TransportFailed, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "HTTP/1.1 500 Internal Server Error\r\n",
+        true,
+        error.TransportFailed,
+    );
+
+    // Non-HTTP response bytes -> TransportFailed, no fallback
+    try expectAutoLambdaRawResponseFailsClosed(
+        "NOT-HTTP\r\n\r\n",
+        false,
+        error.TransportFailed,
+    );
+}
+
+const CanceledFetchTask = struct {
+    transport: *HttpTransport,
+    direct_endpoint: []const u8,
+    env: aws_config.EnvLookup,
+    result: HttpTransport.FetchError!void = {},
+
+    fn run(task: *CanceledFetchTask) void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        _ = task.transport.fetchSecret(arena_state.allocator(), .{
+            .secret_id = "prod/canceled-auto",
+            .mode = .auto,
+            .explicit_direct_endpoint = task.direct_endpoint,
+            .explicit_region = "us-east-1",
+            .explicit_credentials = test_creds_no_token,
+            .env = task.env,
+        }) catch |err| {
+            task.result = err;
+            return;
+        };
+    }
+};
+
+test "canceling stalled auto-mode Lambda fetch fails closed without falling back to direct" {
+    for ([_]?Io.Duration{ null, .fromSeconds(10) }) |timeout| {
+        var lambda_server: MockServer = undefined;
+        try lambda_server.start(.silent_head);
+        defer lambda_server.stop();
+
+        var direct_server: MockServer = undefined;
+        try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
+        defer direct_server.stop();
+
+        var port_buf: [16]u8 = undefined;
+        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
+
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
+        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
+
+        const t = try HttpTransport.init(testing.allocator, testing.io, timeout);
+        defer t.deinit();
+
+        var task: CanceledFetchTask = .{
+            .transport = t,
+            .direct_endpoint = direct_server.endpoint(""),
+            .env = .{ .map = &env_map },
+        };
+        var future = try testing.io.concurrent(CanceledFetchTask.run, .{&task});
+        errdefer future.cancel(testing.io);
+        try lambda_server.received.wait(testing.io);
+        future.cancel(testing.io);
+
+        try testing.expectError(error.TransportFailed, task.result);
+        try testing.expectEqual(@as(usize, 1), lambda_server.requestCount());
+        try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
+    }
+}
