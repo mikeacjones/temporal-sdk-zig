@@ -1,0 +1,1046 @@
+//! Hermetic `GrpcOverride` unit tests for `testing.TimeSkipper` and
+//! `testing.TimeSkippingInterceptor` (`TimeSkipper.Interceptor`).
+
+const std = @import("std");
+const bridge = @import("../bridge.zig");
+const client_mod = @import("../client.zig");
+const interceptor_mod = @import("../interceptor.zig");
+const proto = @import("../proto.zig");
+const schedule = @import("../schedule.zig");
+const temporal = @import("../temporal.zig");
+const testing_mod = @import("../testing.zig");
+const workflow = @import("../workflow.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Client = client_mod.Client;
+const GrpcRequest = bridge.Connection.GrpcRequest;
+const LogRecorder = testing_mod.LogRecorder;
+const TimeSkipper = testing_mod.TimeSkipper;
+const TimeSkippingInterceptor = testing_mod.TimeSkippingInterceptor;
+const wfs = proto.temporal.api.workflowservice.v1;
+const common = proto.temporal.api.common.v1;
+const testing = std.testing;
+
+/// Nothing listens here: the in-process tests answer the client's RPCs directly.
+const closed_port = "127.0.0.1:1";
+
+const Answer = struct {
+    rpc: []const u8,
+    status_code: u32 = 0,
+    message: []const u8 = "",
+    proto: []const u8 = "",
+    delay: ?Io.Duration = null,
+};
+
+const RecordedCall = struct {
+    rpc: []const u8,
+    proto: []const u8,
+};
+
+/// Serves a connection's RPCs in-process via `GrpcOverride`, answering `GetSystemInfo`
+/// automatically and recording each request's wire bytes.
+const WireServer = struct {
+    answers: []const Answer,
+    repeat_last: bool = false,
+    on_call_event: ?*Io.Event = null,
+    record_arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    calls: std.ArrayList(RecordedCall) = .empty,
+    mutex: Io.Mutex = .init,
+    override: bridge.Connection.GrpcOverride = .{ .handle = handle },
+
+    fn deinit(s: *WireServer) void {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        s.record_arena.deinit();
+    }
+
+    fn connect(s: *WireServer, options: struct {
+        logger: ?@import("../log.zig").Sink = null,
+        interceptors: []const interceptor_mod.Client = &.{},
+    }) !Client {
+        var c = try Client.init(testing.allocator, testing.io, .{
+            .host_port = closed_port,
+            .core_log_level = null,
+            .logger = options.logger,
+            .interceptors = options.interceptors,
+        });
+        errdefer c.close();
+        s.override.ctx = s;
+        const conn = try bridge.Connection.connect(testing.allocator, testing.io, c.shared.runtime, .{
+            .target_url = "http://" ++ closed_port,
+            .identity = c.identity,
+            .grpc_override = &s.override,
+            .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
+        }, null);
+        c.shared.connection_mutex.lockUncancelable(testing.io);
+        c.shared.connection = conn;
+        c.shared.connection_mutex.unlock(testing.io);
+        return c;
+    }
+
+    fn handle(ctx: ?*anyopaque, req: GrpcRequest) void {
+        const s: *WireServer = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, req.rpc(), "GetSystemInfo")) return req.respond(testing.allocator, .{});
+        s.mutex.lockUncancelable(testing.io);
+        const index = s.calls.items.len;
+        const ok = s.recordLocked(req);
+        s.mutex.unlock(testing.io);
+        if (!ok) return req.respond(testing.allocator, .{ .status_code = 13, .message = "OOM recording request" });
+
+        const answer = blk: {
+            if (index < s.answers.len) break :blk s.answers[index];
+            if (s.repeat_last and s.answers.len > 0) break :blk s.answers[s.answers.len - 1];
+            return req.respond(testing.allocator, .{ .status_code = 9, .message = "unexpected extra RPC" });
+        };
+        if (!std.mem.eql(u8, req.rpc(), answer.rpc)) {
+            return req.respond(testing.allocator, .{ .status_code = 9, .message = "unexpected RPC method" });
+        }
+        if (answer.delay) |d| {
+            testing.io.sleep(d, .awake) catch {
+                // ignore cancellation in test server delay
+            };
+        }
+        if (answer.status_code != 0) {
+            req.respond(testing.allocator, .{ .status_code = answer.status_code, .message = answer.message });
+        } else {
+            req.respond(testing.allocator, .{ .proto = answer.proto });
+        }
+        if (s.on_call_event) |ev| ev.set(testing.io);
+    }
+
+    fn recordLocked(s: *WireServer, req: GrpcRequest) bool {
+        const a = s.record_arena.allocator();
+        const rpc_copy = a.dupe(u8, req.rpc()) catch return false;
+        const proto_copy = a.dupe(u8, req.proto()) catch return false;
+        s.calls.append(a, .{ .rpc = rpc_copy, .proto = proto_copy }) catch return false;
+        return true;
+    }
+
+    fn callCount(s: *WireServer) usize {
+        s.mutex.lockUncancelable(testing.io);
+        defer s.mutex.unlock(testing.io);
+        return s.calls.items.len;
+    }
+
+    fn decode(s: *WireServer, comptime Request: type, arena: Allocator, index: usize) !Request {
+        s.mutex.lockUncancelable(testing.io);
+        const recorded = if (index < s.calls.items.len) s.calls.items[index] else null;
+        s.mutex.unlock(testing.io);
+        const call = recorded orelse return error.TestUnexpectedResult;
+        var reader: Io.Reader = .fixed(call.proto);
+        return Request.decode(&reader, arena);
+    }
+};
+
+/// Wraps `std.testing.allocator` to measure allocations made into a caller's arena.
+const CountingAllocator = struct {
+    child: Allocator,
+    alloc_count: usize = 0,
+    bytes_allocated: usize = 0,
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.alloc_count += 1;
+        self.bytes_allocated += len;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn encodeProto(arena: Allocator, msg: anytype) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    try msg.encode(&out.writer, arena);
+    return out.written();
+}
+
+fn hasLogContaining(recorder: *LogRecorder, arena: Allocator, level: @import("../log.zig").Level, needle: []const u8) !bool {
+    const records = try recorder.records(arena);
+    for (records) |rec| {
+        if (rec.level == level and std.mem.find(u8, rec.message, needle) != null) return true;
+    }
+    return false;
+}
+
+fn expectUuidV4(id: []const u8) !void {
+    try testing.expectEqual(@as(usize, 36), id.len);
+    try testing.expectEqual(@as(u8, '-'), id[8]);
+    try testing.expectEqual(@as(u8, '-'), id[13]);
+    try testing.expectEqual(@as(u8, '4'), id[14]);
+    try testing.expectEqual(@as(u8, '-'), id[18]);
+    try testing.expectEqual(@as(u8, '-'), id[23]);
+}
+
+const Fixtures = struct {
+    fn dummyWf(_: *workflow.Context) !void {}
+    const DummyWf = workflow.Def("DummyWf", dummyWf);
+    const Ping = workflow.SignalDef("ping", fn () void);
+    const Poke = workflow.UpdateDef("poke", fn () void);
+};
+
+fn baseScheduleProto(arena: Allocator) !proto.temporal.api.schedule.v1.Schedule {
+    const sched: schedule.Schedule = .{
+        .action = try schedule.startWorkflow(arena, Fixtures.DummyWf, .{}, .{ .id = "wf-sched", .task_queue = "tq" }),
+        .spec = .{ .intervals = &.{.{ .every = .fromSeconds(60) }} },
+    };
+    return sched.toProto(arena, null);
+}
+
+fn encodeScheduleDescribe(
+    arena: Allocator,
+    base_sched: proto.temporal.api.schedule.v1.Schedule,
+    ts_info: ?common.TimeSkippingInfo,
+) ![]const u8 {
+    return encodeProto(arena, wfs.DescribeScheduleResponse{
+        .schedule = base_sched,
+        .info = .{
+            .action_count = 1,
+            .time_skipping_info = ts_info,
+        },
+    });
+}
+
+test "TimeSkipper types are re-exported from temporal.testing" {
+    try testing.expect(temporal.testing.TimeSkipper == TimeSkipper);
+    try testing.expect(temporal.testing.TimeSkippingInterceptor == TimeSkipper.Interceptor);
+    try testing.expect(temporal.testing.TimeSkippingConfig == client_mod.TimeSkippingConfig);
+    try testing.expect(temporal.testing.FastForwardConfig == client_mod.FastForwardConfig);
+    try testing.expect(temporal.testing.TimeSkippingInfo == client_mod.TimeSkippingInfo);
+    try testing.expect(temporal.testing.TimeSkippingFastForwardInfo == client_mod.TimeSkippingFastForwardInfo);
+}
+
+test "TimeSkipper Interceptor stamps unset requests, preserves explicit configs, and toggles with setEnabled" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var multi_responses: std.ArrayList(wfs.ExecuteMultiOperationResponse.Response) = .empty;
+    try multi_responses.appendSlice(a, &.{
+        .{ .response = .{ .start_workflow = .{ .run_id = "run-uwas" } } },
+        .{ .response = .{ .update_workflow = .{ .stage = .UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED } } },
+    });
+    const multi_resp = try encodeProto(a, wfs.ExecuteMultiOperationResponse{ .responses = multi_responses });
+    const start_resp = try encodeProto(a, wfs.StartWorkflowExecutionResponse{ .run_id = "run-1" });
+    const sws_resp = try encodeProto(a, wfs.SignalWithStartWorkflowExecutionResponse{ .run_id = "run-sws" });
+
+    const answers = [_]Answer{
+        // Enabled: default stamping on all 5 cases (start, sws, multi, create schedule null/non-null initial_patch).
+        .{ .rpc = "StartWorkflowExecution", .proto = start_resp },
+        .{ .rpc = "SignalWithStartWorkflowExecution", .proto = sws_resp },
+        .{ .rpc = "ExecuteMultiOperation", .proto = multi_resp },
+        .{ .rpc = "CreateSchedule" },
+        .{ .rpc = "CreateSchedule" },
+        // Enabled: explicit caller configs (including enabled=false) must never be overwritten.
+        .{ .rpc = "StartWorkflowExecution", .proto = start_resp },
+        .{ .rpc = "SignalWithStartWorkflowExecution", .proto = sws_resp },
+        .{ .rpc = "ExecuteMultiOperation", .proto = multi_resp },
+        .{ .rpc = "CreateSchedule" },
+        // Disabled: no stamping on any of the 4 request types.
+        .{ .rpc = "StartWorkflowExecution", .proto = start_resp },
+        .{ .rpc = "SignalWithStartWorkflowExecution", .proto = sws_resp },
+        .{ .rpc = "ExecuteMultiOperation", .proto = multi_resp },
+        .{ .rpc = "CreateSchedule" },
+        // Re-enabled: stamping resumes.
+        .{ .rpc = "StartWorkflowExecution", .proto = start_resp },
+    };
+
+    const default_cfg: testing_mod.TimeSkippingConfig = .{
+        .enabled = true,
+        .disable_propagation = true,
+        .max_session_skip_count = 42,
+    };
+    const default_pb: ?common.TimeSkippingConfig = default_cfg.toProto();
+
+    var ic = TimeSkippingInterceptor.init(default_cfg);
+    try testing.expect(ic.isEnabled());
+    const interceptors = [_]interceptor_mod.Client{ic.interceptor()};
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{ .interceptors = &interceptors });
+    defer c.close();
+
+    const sched: schedule.Schedule = .{
+        .action = try schedule.startWorkflow(a, Fixtures.DummyWf, .{}, .{ .id = "wf-s", .task_queue = "tq" }),
+        .spec = .{ .intervals = &.{.{ .every = .fromSeconds(60) }} },
+    };
+
+    // 0..4: enabled, no caller config -> stamped.
+    var r0 = try c.executeWorkflow(Fixtures.DummyWf, .{ .id = "wf-0", .task_queue = "tq" }, .{});
+    defer r0.deinit();
+    var r1 = try c.signalWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-1", .task_queue = "tq" }, .{}, Fixtures.Ping, .{});
+    defer r1.deinit();
+    var upd2 = try c.updateWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-2", .task_queue = "tq", .id_conflict_policy = .use_existing }, .{}, Fixtures.Poke, .{}, .{ .wait_for_stage = .completed });
+    defer upd2.deinit();
+    var s3 = try c.createSchedule("sched-null-patch", .{ .schedule = sched });
+    defer s3.deinit();
+    var s4 = try c.createSchedule("sched-existing-patch", .{
+        .schedule = sched,
+        .trigger_immediately = true,
+        .backfill = &.{.{
+            .start = .fromNanoseconds(1_700_000_000 * std.time.ns_per_s),
+            .end = .fromNanoseconds(1_700_003_600 * std.time.ns_per_s),
+        }},
+    });
+    defer s4.deinit();
+
+    // 5..8: enabled, explicit caller config (including .{ .enabled = false }) -> preserved.
+    const explicit_off: testing_mod.TimeSkippingConfig = .{ .enabled = false };
+    const explicit_off_pb: ?common.TimeSkippingConfig = explicit_off.toProto();
+    const explicit_custom: testing_mod.TimeSkippingConfig = .{ .enabled = true, .max_session_skip_count = 7 };
+    const explicit_custom_pb: ?common.TimeSkippingConfig = explicit_custom.toProto();
+
+    var r5 = try c.executeWorkflow(Fixtures.DummyWf, .{ .id = "wf-5", .task_queue = "tq", .time_skipping_config = explicit_off }, .{});
+    defer r5.deinit();
+    var r6 = try c.signalWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-6", .task_queue = "tq", .time_skipping_config = explicit_off }, .{}, Fixtures.Ping, .{});
+    defer r6.deinit();
+    var upd7 = try c.updateWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-7", .task_queue = "tq", .id_conflict_policy = .use_existing, .time_skipping_config = explicit_custom }, .{}, Fixtures.Poke, .{}, .{ .wait_for_stage = .completed });
+    defer upd7.deinit();
+    var s8 = try c.createSchedule("sched-explicit-off", .{ .schedule = sched, .time_skipping_config = explicit_off });
+    defer s8.deinit();
+
+    // 9..12: disabled -> nothing stamped.
+    ic.setEnabled(false);
+    try testing.expect(!ic.isEnabled());
+    var r9 = try c.executeWorkflow(Fixtures.DummyWf, .{ .id = "wf-9", .task_queue = "tq" }, .{});
+    defer r9.deinit();
+    var r10 = try c.signalWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-10", .task_queue = "tq" }, .{}, Fixtures.Ping, .{});
+    defer r10.deinit();
+    var upd11 = try c.updateWithStartWorkflow(Fixtures.DummyWf, .{ .id = "wf-11", .task_queue = "tq", .id_conflict_policy = .use_existing }, .{}, Fixtures.Poke, .{}, .{ .wait_for_stage = .completed });
+    defer upd11.deinit();
+    var s12 = try c.createSchedule("sched-disabled", .{ .schedule = sched });
+    defer s12.deinit();
+
+    // 13: re-enabled -> stamping resumes.
+    ic.setEnabled(true);
+    try testing.expect(ic.isEnabled());
+    var r13 = try c.executeWorkflow(Fixtures.DummyWf, .{ .id = "wf-13", .task_queue = "tq" }, .{});
+    defer r13.deinit();
+
+    try testing.expectEqual(@as(usize, 14), server.callCount());
+
+    // Verify 0..4 stamped.
+    try testing.expectEqualDeep(default_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 0)).time_skipping_config);
+    try testing.expectEqualDeep(default_pb, (try server.decode(wfs.SignalWithStartWorkflowExecutionRequest, a, 1)).time_skipping_config);
+    try testing.expectEqualDeep(default_pb, (try server.decode(wfs.ExecuteMultiOperationRequest, a, 2)).operations.items[0].operation.?.start_workflow.time_skipping_config);
+    const req3 = try server.decode(wfs.CreateScheduleRequest, a, 3);
+    try testing.expectEqualDeep(default_pb, req3.initial_patch.?.time_skipping_config);
+    try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.TriggerImmediatelyRequest, null), req3.initial_patch.?.trigger_immediately);
+    const req4 = try server.decode(wfs.CreateScheduleRequest, a, 4);
+    try testing.expect(req4.initial_patch.?.trigger_immediately != null);
+    try testing.expectEqual(@as(usize, 1), req4.initial_patch.?.backfill_request.items.len);
+    try testing.expectEqualDeep(default_pb, req4.initial_patch.?.time_skipping_config);
+
+    // Verify 5..8 preserved explicit configs.
+    try testing.expectEqualDeep(explicit_off_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 5)).time_skipping_config);
+    try testing.expectEqualDeep(explicit_off_pb, (try server.decode(wfs.SignalWithStartWorkflowExecutionRequest, a, 6)).time_skipping_config);
+    try testing.expectEqualDeep(explicit_custom_pb, (try server.decode(wfs.ExecuteMultiOperationRequest, a, 7)).operations.items[0].operation.?.start_workflow.time_skipping_config);
+    try testing.expectEqualDeep(explicit_off_pb, (try server.decode(wfs.CreateScheduleRequest, a, 8)).initial_patch.?.time_skipping_config);
+
+    // Verify 9..12 unstamped.
+    try testing.expectEqual(@as(?common.TimeSkippingConfig, null), (try server.decode(wfs.StartWorkflowExecutionRequest, a, 9)).time_skipping_config);
+    try testing.expectEqual(@as(?common.TimeSkippingConfig, null), (try server.decode(wfs.SignalWithStartWorkflowExecutionRequest, a, 10)).time_skipping_config);
+    try testing.expectEqual(@as(?common.TimeSkippingConfig, null), (try server.decode(wfs.ExecuteMultiOperationRequest, a, 11)).operations.items[0].operation.?.start_workflow.time_skipping_config);
+    try testing.expectEqual(@as(?proto.temporal.api.schedule.v1.SchedulePatch, null), (try server.decode(wfs.CreateScheduleRequest, a, 12)).initial_patch);
+
+    // Verify 13 stamped again.
+    try testing.expectEqualDeep(default_pb, (try server.decode(wfs.StartWorkflowExecutionRequest, a, 13)).time_skipping_config);
+}
+
+test "TimeSkipper fastForwardWorkflow generates UUID, sends caller run_id on update and empty run_id on poll, retries without growing caller arena" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+
+    const upd_resp = try encodeProto(sa, wfs.UpdateWorkflowExecutionOptionsResponse{});
+    const poll_timeout = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT,
+    });
+    const poll_completed = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = .{
+            .fast_forward_duration = .{ .seconds = 120, .nanos = 0 },
+            .fast_forward_id = "server-echo-id",
+            .target_time = .{ .seconds = 1_780_000_120, .nanos = 250 },
+            .has_completed = true,
+        },
+    });
+    const poll_completed_no_info = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = null,
+    });
+
+    const answers = [_]Answer{
+        // Call 1: auto-UUID fastForwardWorkflow across POLL_TIMEOUT, DEADLINE_EXCEEDED, CANCELLED("Timeout expired"), COMPLETED.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_timeout },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "poll deadline exceeded" },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 1, .message = "Timeout expired" },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_timeout },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        // Call 2: explicit fast_forward_id and completed response omitting fast_forward_info.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed_no_info },
+    };
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{});
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    // Measure caller arena allocations for Call 1 (with 4 retries) vs Call 2 (with 0 retries).
+    var count1: CountingAllocator = .{ .child = testing.allocator };
+    var caller1: std.heap.ArenaAllocator = .init(count1.allocator());
+    defer caller1.deinit();
+
+    var failure: ?TimeSkipper.FastForwardFailure = .{ .kind = .failed, .reason = "stale" };
+    const info1 = try skipper.fastForwardWorkflow(
+        caller1.allocator(),
+        "wf-ff",
+        "run-initial",
+        .fromSeconds(120),
+        .{ .disable_propagation = true, .max_session_skip_count = 17 },
+        &failure,
+    );
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectEqualDeep(testing_mod.TimeSkippingFastForwardInfo{
+        .fast_forward_duration = .fromSeconds(120),
+        .fast_forward_id = "server-echo-id",
+        .target_time = .fromNanoseconds(1_780_000_120 * std.time.ns_per_s + 250),
+        .has_completed = true,
+    }, info1);
+
+    var count2: CountingAllocator = .{ .child = testing.allocator };
+    var caller2: std.heap.ArenaAllocator = .init(count2.allocator());
+    defer caller2.deinit();
+
+    const info2 = try skipper.fastForwardWorkflow(
+        caller2.allocator(),
+        "wf-ff",
+        "run-2",
+        .fromSeconds(30),
+        .{ .fast_forward_id = "explicit-ff-id" },
+        null,
+    );
+    try testing.expectEqualStrings("explicit-ff-id", info2.fast_forward_id);
+    try testing.expect(info2.has_completed);
+    try testing.expectEqual(@as(?Io.Duration, null), info2.fast_forward_duration);
+
+    // Both calls only allocate once into the caller arena (the duped fast_forward_id at return).
+    try testing.expectEqual(count2.alloc_count, count1.alloc_count);
+
+    // Verify wire requests for Call 1.
+    const upd1 = try server.decode(wfs.UpdateWorkflowExecutionOptionsRequest, sa, 0);
+    try testing.expectEqualStrings("wf-ff", upd1.workflow_execution.?.workflow_id);
+    try testing.expectEqualStrings("run-initial", upd1.workflow_execution.?.run_id);
+    const ts1 = upd1.workflow_execution_options.?.time_skipping_config.?;
+    try testing.expect(ts1.enabled);
+    try testing.expect(ts1.disable_propagation);
+    try testing.expectEqual(@as(i32, 17), ts1.max_session_skip_count);
+    const generated_id = ts1.fast_forward_config.?.id;
+    try expectUuidV4(generated_id);
+    try testing.expectEqual(@as(i64, 120), ts1.fast_forward_config.?.duration.?.seconds);
+
+    for (1..6) |i| {
+        const poll_req = try server.decode(wfs.PollWorkflowExecutionTimeSkippingRequest, sa, i);
+        try testing.expectEqualStrings("wf-ff", poll_req.workflow_execution.?.workflow_id);
+        // Poll always uses empty run_id to follow continue-as-new / retry / cron chains.
+        try testing.expectEqualStrings("", poll_req.workflow_execution.?.run_id);
+        try testing.expectEqualStrings(generated_id, poll_req.fast_forward_id);
+    }
+
+    // Verify wire requests for Call 2.
+    const upd2 = try server.decode(wfs.UpdateWorkflowExecutionOptionsRequest, sa, 6);
+    try testing.expectEqualStrings("explicit-ff-id", upd2.workflow_execution_options.?.time_skipping_config.?.fast_forward_config.?.id);
+    const poll2 = try server.decode(wfs.PollWorkflowExecutionTimeSkippingRequest, sa, 7);
+    try testing.expectEqualStrings("explicit-ff-id", poll2.fast_forward_id);
+    try testing.expectEqualStrings("", poll2.workflow_execution.?.run_id);
+}
+
+test "TimeSkipper pollWorkflowFastForward handles failures, logging, timeouts, UNIMPLEMENTED, and UNSPECIFIED" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+
+    const failed_with_reason = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+        .failed_reason = "workflow terminated early",
+        .fast_forward_info = .{
+            .fast_forward_duration = .{ .seconds = 60, .nanos = 0 },
+            .fast_forward_id = "ff-fail-1",
+            .has_completed = false,
+        },
+    });
+    const failed_empty_reason = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+        .failed_reason = "",
+    });
+    const unspecified_resp = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_UNSPECIFIED,
+    });
+    const unknown_enum_resp = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = @fromBackingInt(@intCast(99)),
+    });
+    const poll_timeout = try encodeProto(sa, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT,
+    });
+    const upd_resp = try encodeProto(sa, wfs.UpdateWorkflowExecutionOptionsResponse{});
+
+    const answers = [_]Answer{
+        // 0: FAST_FORWARD_FAILED with failure out-param.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = failed_with_reason },
+        // 1: FAST_FORWARD_FAILED with failure == null (logs warning, allocates nothing in caller arena).
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = failed_with_reason },
+        // 2: FAST_FORWARD_FAILED with empty failed_reason -> default message.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = failed_empty_reason },
+        // 3: gRPC UNIMPLEMENTED (12) -> actionable warning + error.RpcFailed.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 12, .message = "unknown method" },
+        // 4: Other gRPC error (FAILED_PRECONDITION 9) -> warning + error.RpcFailed.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 9, .message = "boom" },
+        // 5: gRPC CANCELLED (1) without "Timeout expired" and no deadline -> error.RpcFailed.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 1, .message = "client disconnected" },
+        // 6: gRPC NOT_FOUND (5) -> error.NotFound.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 5, .message = "missing" },
+        // 7: UNSPECIFIED -> logs error + error.InvalidResponse.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = unspecified_resp },
+        // 8: unknown enum value -> logs error + error.InvalidResponse.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = unknown_enum_resp },
+        // 9: POLL_TIMEOUT exceeding overall timeout -> error.TimedOut.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_timeout, .delay = .fromMilliseconds(15) },
+        // 10: DEADLINE_EXCEEDED exceeding overall timeout -> error.TimedOut.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "deadline", .delay = .fromMilliseconds(15) },
+        // 11: CANCELLED (1) when overall deadline reached -> error.TimedOut.
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 1, .message = "canceled by client", .delay = .fromMilliseconds(15) },
+        // 12: fastForwardWorkflow whose update RPC consumes entire timeout -> error.TimedOut before poll.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp, .delay = .fromMilliseconds(15) },
+    };
+
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{ .logger = recorder.sink() });
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    // 0: FAST_FORWARD_FAILED with failure out-param.
+    var caller_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer caller_arena.deinit();
+    var failure: ?TimeSkipper.FastForwardFailure = null;
+    try testing.expectError(error.FastForwardFailed, skipper.pollWorkflowFastForward(
+        caller_arena.allocator(),
+        "wf-err",
+        "run-1",
+        "ff-fail-1",
+        .{},
+        &failure,
+    ));
+    const f0 = failure.?;
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.failed, f0.kind);
+    try testing.expectEqualStrings("workflow terminated early", f0.reason);
+    try testing.expectEqualStrings("ff-fail-1", f0.info.?.fast_forward_id);
+    try testing.expect(!f0.info.?.has_completed);
+
+    // 1: FAST_FORWARD_FAILED with failure == null logs warning and makes zero caller-arena allocations.
+    var count: CountingAllocator = .{ .child = testing.allocator };
+    var zero_arena: std.heap.ArenaAllocator = .init(count.allocator());
+    defer zero_arena.deinit();
+    try testing.expectError(error.FastForwardFailed, skipper.pollWorkflowFastForward(
+        zero_arena.allocator(),
+        "wf-err",
+        "",
+        "ff-fail-1",
+        .{},
+        null,
+    ));
+    try testing.expectEqual(@as(usize, 0), count.alloc_count);
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "workflow terminated early"));
+
+    // 2: Empty failed_reason falls back to "fast-forward failed".
+    try testing.expectError(error.FastForwardFailed, skipper.pollWorkflowFastForward(
+        caller_arena.allocator(),
+        "wf-err",
+        "",
+        "ff-fail-2",
+        .{},
+        &failure,
+    ));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.failed, failure.?.kind);
+    try testing.expectEqualStrings("fast-forward failed", failure.?.reason);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingFastForwardInfo, null), failure.?.info);
+
+    // 3: gRPC UNIMPLEMENTED (12) logs actionable warning mentioning --enable-time-skipping.
+    try testing.expectError(error.RpcFailed, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-unimpl", "", "ff-u", .{}, null));
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "--enable-time-skipping"));
+
+    // 4: FAILED_PRECONDITION (9) logs warning with message and status code.
+    try testing.expectError(error.RpcFailed, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-int", "", "ff-i", .{}, null));
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "boom"));
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "gRPC status 9"));
+
+    // 5: CANCELLED without "Timeout expired" and no deadline -> error.RpcFailed.
+    try testing.expectError(error.RpcFailed, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-can", "", "ff-c", .{}, null));
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "client disconnected"));
+
+    // 6: NOT_FOUND -> error.NotFound.
+    try testing.expectError(error.NotFound, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-404", "", "ff-404", .{}, null));
+
+    // 7 & 8: UNSPECIFIED and unknown enum value -> log error + error.InvalidResponse.
+    try testing.expectError(error.InvalidResponse, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-unspec", "", "ff-0", .{}, null));
+    try testing.expectError(error.InvalidResponse, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-unk", "", "ff-99", .{}, null));
+    try testing.expect(try hasLogContaining(&recorder, sa, .err, "unexpected fast_forward_polling_result 0"));
+    try testing.expect(try hasLogContaining(&recorder, sa, .err, "unexpected fast_forward_polling_result 99"));
+
+    // 9..12: Timeouts.
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-1", .{ .timeout = .fromMilliseconds(5) }, null));
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-2", .{ .timeout = .fromMilliseconds(5) }, null));
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-3", .{ .timeout = .fromMilliseconds(5) }, null));
+    try testing.expectError(error.TimedOut, skipper.fastForwardWorkflow(caller_arena.allocator(), "wf-to", "", .fromSeconds(10), .{ .timeout = .fromMilliseconds(5) }, null));
+
+    try testing.expectEqual(@as(usize, 13), server.callCount());
+}
+
+test "TimeSkipper fastForwardSchedule patches schedule and polls DescribeSchedule until completed" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const base_sched = try baseScheduleProto(sa);
+
+    const pending = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = true },
+        .fast_forward_info = .{
+            .fast_forward_duration = .{ .seconds = 300, .nanos = 0 },
+            .fast_forward_id = "ff-sched-explicit",
+            .has_completed = false,
+        },
+        .current_session_skip_count = 1,
+    });
+    const completed = try encodeScheduleDescribe(sa, base_sched, .{
+        .current_time = .{ .seconds = 1_790_000_300, .nanos = 0 },
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = .{
+            .fast_forward_duration = .{ .seconds = 300, .nanos = 0 },
+            .fast_forward_id = "ff-sched-explicit",
+            .target_time = .{ .seconds = 1_790_000_300, .nanos = 0 },
+            .has_completed = true,
+        },
+        .current_session_skip_count = 3,
+    });
+
+    const answers = [_]Answer{
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = pending },
+        .{ .rpc = "DescribeSchedule", .proto = pending },
+        .{ .rpc = "DescribeSchedule", .proto = completed },
+    };
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{});
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    var count: CountingAllocator = .{ .child = testing.allocator };
+    var caller_arena: std.heap.ArenaAllocator = .init(count.allocator());
+    defer caller_arena.deinit();
+
+    var failure: ?TimeSkipper.FastForwardFailure = .{ .kind = .interrupted, .reason = "stale" };
+    const info = try skipper.fastForwardSchedule(
+        caller_arena.allocator(),
+        "sched-1",
+        .fromSeconds(300),
+        .{
+            .fast_forward_id = "ff-sched-explicit",
+            .disable_propagation = true,
+            .max_session_skip_count = 25,
+            .poll_interval = .fromMilliseconds(1),
+        },
+        &failure,
+    );
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectEqualDeep(testing_mod.TimeSkippingFastForwardInfo{
+        .fast_forward_duration = .fromSeconds(300),
+        .fast_forward_id = "ff-sched-explicit",
+        .target_time = .fromNanoseconds(1_790_000_300 * std.time.ns_per_s),
+        .has_completed = true,
+    }, info);
+    // Only the final duped fast_forward_id allocates into caller's arena.
+    try testing.expectEqual(@as(usize, 1), count.alloc_count);
+
+    try testing.expectEqual(@as(usize, 4), server.callCount());
+    const patch_req = try server.decode(wfs.PatchScheduleRequest, sa, 0);
+    try testing.expectEqualStrings("sched-1", patch_req.schedule_id);
+    const ts = patch_req.patch.?.time_skipping_config.?;
+    try testing.expect(ts.enabled);
+    try testing.expect(ts.disable_propagation);
+    try testing.expectEqual(@as(i32, 25), ts.max_session_skip_count);
+    try testing.expectEqualStrings("ff-sched-explicit", ts.fast_forward_config.?.id);
+    try testing.expectEqual(@as(i64, 300), ts.fast_forward_config.?.duration.?.seconds);
+}
+
+test "TimeSkipper fastForwardSchedule generates UUID when fast_forward_id is empty" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+
+    // Delay PatchSchedule past timeout so we can verify the generated UUID on the wire.
+    const answers = [_]Answer{
+        .{ .rpc = "PatchSchedule", .delay = .fromMilliseconds(15) },
+    };
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{});
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    try testing.expectError(error.TimedOut, skipper.fastForwardSchedule(
+        sa,
+        "sched-uuid",
+        .fromSeconds(60),
+        .{ .poll_interval = .fromMilliseconds(1), .timeout = .fromMilliseconds(5) },
+        null,
+    ));
+    try testing.expectEqual(@as(usize, 1), server.callCount());
+    const patch_req = try server.decode(wfs.PatchScheduleRequest, sa, 0);
+    try expectUuidV4(patch_req.patch.?.time_skipping_config.?.fast_forward_config.?.id);
+}
+
+test "TimeSkipper pollScheduleFastForward classifies failed, stopped_early, interrupted, superseded, and logs when failure is null" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const base_sched = try baseScheduleProto(sa);
+
+    const no_ts_info = try encodeScheduleDescribe(sa, base_sched, null);
+    const stopped_early = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = false, .max_session_skip_count = 10 },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-mine",
+            .fast_forward_duration = .{ .seconds = 600, .nanos = 0 },
+            .has_completed = false,
+        },
+        .current_session_skip_count = 10,
+    });
+    const interrupted_matching = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = false, .max_session_skip_count = 100 },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-mine",
+            .fast_forward_duration = .{ .seconds = 600, .nanos = 0 },
+            .has_completed = false,
+        },
+        .current_session_skip_count = 2,
+    });
+    const superseded_other_id = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = true },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-other",
+            .fast_forward_duration = .{ .seconds = 120, .nanos = 0 },
+            .has_completed = false,
+        },
+    });
+    const superseded_cleared = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = true },
+        .fast_forward_info = null,
+    });
+    const interrupted_cleared = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = null,
+    });
+
+    const answers = [_]Answer{
+        .{ .rpc = "DescribeSchedule", .proto = no_ts_info },
+        .{ .rpc = "DescribeSchedule", .proto = stopped_early },
+        .{ .rpc = "DescribeSchedule", .proto = interrupted_matching },
+        .{ .rpc = "DescribeSchedule", .proto = superseded_other_id },
+        .{ .rpc = "DescribeSchedule", .proto = superseded_cleared },
+        .{ .rpc = "DescribeSchedule", .proto = interrupted_cleared },
+        // Same superseded case with failure == null -> logs warning.
+        .{ .rpc = "DescribeSchedule", .proto = superseded_other_id },
+    };
+
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{ .logger = recorder.sink() });
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    var caller_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer caller_arena.deinit();
+    const ca = caller_arena.allocator();
+    var failure: ?TimeSkipper.FastForwardFailure = null;
+    const poll_opts: TimeSkipper.PollScheduleOptions = .{ .poll_interval = .fromMilliseconds(1) };
+
+    // 0: missing time_skipping_info -> .failed
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.failed, failure.?.kind);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingFastForwardInfo, null), failure.?.info);
+
+    // 1: max_session_skip_count reached -> .stopped_early
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.stopped_early, failure.?.kind);
+    try testing.expectEqualStrings("ff-mine", failure.?.info.?.fast_forward_id);
+    try testing.expect(std.mem.find(u8, failure.?.reason, "max_session_skip_count") != null);
+
+    // 2: disabled before completion -> .interrupted
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.interrupted, failure.?.kind);
+    try testing.expectEqualStrings("ff-mine", failure.?.info.?.fast_forward_id);
+    try testing.expect(std.mem.find(u8, failure.?.reason, "end_at") != null);
+
+    // 3: replaced by another fast_forward_id -> .superseded (names both IDs)
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.superseded, failure.?.kind);
+    try testing.expectEqualStrings("ff-other", failure.?.info.?.fast_forward_id);
+    try testing.expect(std.mem.find(u8, failure.?.reason, "ff-mine") != null);
+    try testing.expect(std.mem.find(u8, failure.?.reason, "ff-other") != null);
+
+    // 4: fast_forward_info cleared while enabled -> .superseded
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.superseded, failure.?.kind);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingFastForwardInfo, null), failure.?.info);
+
+    // 5: fast_forward_info cleared while disabled -> .interrupted
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, &failure));
+    try testing.expectEqual(TimeSkipper.FastForwardFailure.Kind.interrupted, failure.?.kind);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingFastForwardInfo, null), failure.?.info);
+
+    // 6: failure == null logs warning through client logger.
+    try testing.expectError(error.FastForwardFailed, skipper.pollScheduleFastForward(ca, "sched-f", "ff-mine", poll_opts, null));
+    try testing.expect(try hasLogContaining(&recorder, sa, .warn, "ff-other"));
+}
+
+test "TimeSkipper pollScheduleFastForward enforces timeout and propagates task cancellation" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const base_sched = try baseScheduleProto(sa);
+
+    const pending = try encodeScheduleDescribe(sa, base_sched, .{
+        .effective_config = .{ .enabled = true },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-pending",
+            .has_completed = false,
+        },
+    });
+    const answers = [_]Answer{
+        .{ .rpc = "DescribeSchedule", .proto = pending },
+    };
+
+    // Overall timeout expiry during poll loop.
+    {
+        var server: WireServer = .{ .answers = &answers, .repeat_last = true };
+        defer server.deinit();
+        var c = try server.connect(.{});
+        defer c.close();
+        const skipper = TimeSkipper.init(&c);
+
+        try testing.expectError(error.TimedOut, skipper.pollScheduleFastForward(
+            sa,
+            "sched-to",
+            "ff-pending",
+            .{ .poll_interval = .fromMilliseconds(2), .timeout = .fromMilliseconds(10) },
+            null,
+        ));
+        try testing.expect(server.callCount() >= 1);
+    }
+
+    // Task cancellation while sleeping between polls.
+    {
+        var first_poll_done: Io.Event = .unset;
+        var server: WireServer = .{
+            .answers = &answers,
+            .repeat_last = true,
+            .on_call_event = &first_poll_done,
+        };
+        defer server.deinit();
+        var c = try server.connect(.{});
+        defer c.close();
+        const skipper = TimeSkipper.init(&c);
+
+        const Runner = struct {
+            fn poll(sk: TimeSkipper, a: Allocator) TimeSkipper.FastForwardError!testing_mod.TimeSkippingFastForwardInfo {
+                return sk.pollScheduleFastForward(
+                    a,
+                    "sched-cancel",
+                    "ff-pending",
+                    .{ .poll_interval = .fromSeconds(30) },
+                    null,
+                );
+            }
+        };
+
+        var fut = try testing.io.concurrent(Runner.poll, .{ skipper, sa });
+        try first_poll_done.wait(testing.io);
+        try testing.expectError(error.Canceled, fut.cancel(testing.io));
+    }
+}
+
+test "TimeSkipper validates options and rejects invalid arguments without making any RPC" {
+    var recorder: LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var server: WireServer = .{ .answers = &.{} };
+    defer server.deinit();
+    var c = try server.connect(.{ .logger = recorder.sink() });
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // fastForwardWorkflow validation (also clears stale failure out-param).
+    var failure: ?TimeSkipper.FastForwardFailure = .{ .kind = .failed, .reason = "stale" };
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardWorkflow(a, "", "", .fromSeconds(1), .{}, &failure));
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardWorkflow(a, "wf", "", .zero, .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardWorkflow(a, "wf", "", .fromSeconds(-1), .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardWorkflow(a, "wf", "", .fromSeconds(1), .{ .timeout = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardWorkflow(a, "wf", "", .fromSeconds(1), .{ .timeout = .fromMilliseconds(-5) }, null));
+
+    // pollWorkflowFastForward validation.
+    failure = .{ .kind = .failed, .reason = "stale" };
+    try testing.expectError(error.InvalidOptions, skipper.pollWorkflowFastForward(a, "", "", "ff", .{}, &failure));
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectError(error.InvalidOptions, skipper.pollWorkflowFastForward(a, "wf", "", "", .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollWorkflowFastForward(a, "wf", "", "ff", .{ .timeout = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollWorkflowFastForward(a, "wf", "", "ff", .{ .timeout = .fromMilliseconds(-1) }, null));
+
+    // fastForwardSchedule validation.
+    failure = .{ .kind = .failed, .reason = "stale" };
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "", .fromSeconds(1), .{}, &failure));
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .zero, .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .fromSeconds(-1), .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .fromSeconds(1), .{ .poll_interval = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .fromSeconds(1), .{ .poll_interval = .fromMilliseconds(-1) }, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .fromSeconds(1), .{ .timeout = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.fastForwardSchedule(a, "s", .fromSeconds(1), .{ .timeout = .fromMilliseconds(-1) }, null));
+
+    // pollScheduleFastForward validation.
+    failure = .{ .kind = .failed, .reason = "stale" };
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "", "ff", .{}, &failure));
+    try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "s", "", .{}, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "s", "ff", .{ .poll_interval = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "s", "ff", .{ .poll_interval = .fromMilliseconds(-1) }, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "s", "ff", .{ .timeout = .zero }, null));
+    try testing.expectError(error.InvalidOptions, skipper.pollScheduleFastForward(a, "s", "ff", .{ .timeout = .fromMilliseconds(-1) }, null));
+
+    // Zero RPCs were sent.
+    try testing.expectEqual(@as(usize, 0), server.callCount());
+    try testing.expect((try recorder.records(a)).len > 0);
+}
+
+test "TimeSkipper workflowInfo and scheduleInfo return lifted TimeSkippingInfo or null" {
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const base_sched = try baseScheduleProto(sa);
+
+    const base_wf_info: proto.temporal.api.workflow.v1.WorkflowExecutionInfo = .{
+        .execution = .{ .workflow_id = "wf-info", .run_id = "run-info" },
+        .type = .{ .name = "DummyWf" },
+        .task_queue = "tq",
+        .status = .WORKFLOW_EXECUTION_STATUS_RUNNING,
+    };
+    const wf_with_ts = try encodeProto(sa, wfs.DescribeWorkflowExecutionResponse{
+        .workflow_execution_info = base_wf_info,
+        .workflow_extended_info = .{
+            .time_skipping_info = .{
+                .current_time = .{ .seconds = 1_770_000_000, .nanos = 100 },
+                .effective_config = .{ .enabled = true, .max_session_skip_count = 50 },
+                .fast_forward_info = .{
+                    .fast_forward_id = "ff-wf-info",
+                    .fast_forward_duration = .{ .seconds = 60, .nanos = 0 },
+                    .has_completed = true,
+                },
+                .current_session_skip_count = 4,
+            },
+        },
+    });
+    const wf_without_ts = try encodeProto(sa, wfs.DescribeWorkflowExecutionResponse{
+        .workflow_execution_info = base_wf_info,
+        .workflow_extended_info = null,
+    });
+    const sched_with_ts = try encodeScheduleDescribe(sa, base_sched, .{
+        .current_time = .{ .seconds = 1_790_000_000, .nanos = 200 },
+        .effective_config = .{ .enabled = true, .disable_propagation = true },
+        .current_session_skip_count = 2,
+    });
+    const sched_without_ts = try encodeScheduleDescribe(sa, base_sched, null);
+
+    const answers = [_]Answer{
+        .{ .rpc = "DescribeWorkflowExecution", .proto = wf_with_ts },
+        .{ .rpc = "DescribeWorkflowExecution", .proto = wf_without_ts },
+        .{ .rpc = "DescribeSchedule", .proto = sched_with_ts },
+        .{ .rpc = "DescribeSchedule", .proto = sched_without_ts },
+    };
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{});
+    defer c.close();
+    const skipper = TimeSkipper.init(&c);
+
+    var caller_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer caller_arena.deinit();
+    const ca = caller_arena.allocator();
+
+    const wf_ts = (try skipper.workflowInfo(ca, "wf-info", "run-info")).?;
+    try testing.expectEqualDeep(testing_mod.TimeSkippingInfo{
+        .current_time = .fromNanoseconds(1_770_000_000 * std.time.ns_per_s + 100),
+        .effective_config = .{ .enabled = true, .max_session_skip_count = 50 },
+        .fast_forward_info = .{
+            .fast_forward_id = "ff-wf-info",
+            .fast_forward_duration = .fromSeconds(60),
+            .has_completed = true,
+        },
+        .current_session_skip_count = 4,
+    }, wf_ts);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingInfo, null), try skipper.workflowInfo(ca, "wf-info", "run-info"));
+
+    const sched_ts = (try skipper.scheduleInfo(ca, "sched-info")).?;
+    try testing.expectEqualDeep(testing_mod.TimeSkippingInfo{
+        .current_time = .fromNanoseconds(1_790_000_000 * std.time.ns_per_s + 200),
+        .effective_config = .{ .enabled = true, .disable_propagation = true },
+        .current_session_skip_count = 2,
+    }, sched_ts);
+    try testing.expectEqual(@as(?testing_mod.TimeSkippingInfo, null), try skipper.scheduleInfo(ca, "sched-info"));
+
+    try testing.expectEqual(@as(usize, 4), server.callCount());
+    const wf_req = try server.decode(wfs.DescribeWorkflowExecutionRequest, sa, 0);
+    try testing.expectEqualStrings("wf-info", wf_req.execution.?.workflow_id);
+    try testing.expectEqualStrings("run-info", wf_req.execution.?.run_id);
+    const sched_req = try server.decode(wfs.DescribeScheduleRequest, sa, 2);
+    try testing.expectEqualStrings("sched-info", sched_req.schedule_id);
+}

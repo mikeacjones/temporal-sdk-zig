@@ -41,6 +41,21 @@ const Io = std.Io;
 
 const log = std.log.scoped(.temporal);
 
+/// Experimental: helper for driving Time Skipping v2 fast-forwards and inspecting virtual clock
+/// state on workflows and schedules.
+pub const TimeSkipper = @import("testing/TimeSkipper.zig");
+/// Experimental: client interceptor that stamps a default `TimeSkippingConfig` onto outgoing
+/// workflow starts and schedule creation requests when none was set.
+pub const TimeSkippingInterceptor = TimeSkipper.Interceptor;
+/// Experimental: per-execution or schedule Time Skipping v2 configuration.
+pub const TimeSkippingConfig = client_mod.TimeSkippingConfig;
+/// Experimental: bounded fast-forward target for Time Skipping v2.
+pub const FastForwardConfig = client_mod.FastForwardConfig;
+/// Experimental: current Time Skipping v2 state reported by describe calls.
+pub const TimeSkippingInfo = client_mod.TimeSkippingInfo;
+/// Experimental: active or most recent Time Skipping v2 fast-forward state.
+pub const TimeSkippingFastForwardInfo = client_mod.TimeSkippingFastForwardInfo;
+
 // Test hook, read only when builtin.is_test. Tests that set it reset it.
 /// The next N locks of time skipping by a `WorkflowEnvironment` (`lockServer`: `getResult`'s
 /// lock after the wait, or its worker's before an awaited run's closing completion) fail
