@@ -90,6 +90,7 @@ test {
     _ = @import("workflow/eviction_property_test.zig");
     _ = @import("testing/time_lock_property_test.zig");
     _ = @import("testing/time_skipper_test.zig");
+    _ = @import("testing/time_skipping_v2_test.zig");
     _ = @import("worker/activity_runner_test.zig");
     _ = @import("workflow/call_sites.zig");
     _ = @import("workflow/sorted_map.zig");

@@ -1,0 +1,1 @@
+**Experimental**: Added Time Skipping v2 `WorkflowEnvironment` entry points (`WorkflowEnvironment.startTimeSkippingV2`, `WorkflowEnvironment.startTimeSkippingV2WithOptions`, `WorkflowEnvironment.timeSkipper`, `WorkflowEnvironment.setAutoTimeSkipping`) and `DevServer` constants (`DevServer.time_skipping_cli_version`, `DevServer.time_skipping_args`).
