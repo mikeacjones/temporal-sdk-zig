@@ -4047,3 +4047,723 @@ test "ActivityHandle control RPCs preserve NotFound for missing activities, RpcF
     try testing.expectError(error.RpcFailed, h.unpause(.{}));
     try testing.expectEqual(@as(usize, 17), server.callCount());
 }
+
+// ---------------------------------------------------------------- standalone Nexus completion callbacks
+
+const CompletionOrderCtx = struct {
+    order_id: []const u8,
+    priority: u32,
+};
+
+const CompletionVoidOp = nexus.OperationDef("on-complete-void", nexus.OnCompleteRequest([]const u8, void), nexus.OnCompleteResponse);
+const CompletionOrderOp = nexus.OperationDef("on-complete-order", nexus.OnCompleteRequest([]const u8, CompletionOrderCtx), nexus.OnCompleteResponse);
+const CompletionSliceOp = nexus.OperationDef("on-complete-slice", nexus.OnCompleteRequest(void, []const u8), nexus.OnCompleteResponse);
+const CompletionRegularOp = nexus.OperationDef("regular-op", []const u8, []const u8);
+const CompletionCbService = nexus.ServiceDef("cb-service", .{ CompletionVoidOp, CompletionOrderOp, CompletionSliceOp, CompletionRegularOp });
+
+test "completion callback init validates contracts at compile time and supports void, typed, and heterogeneous source contexts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Callback = client_mod.NexusCompletionCallback;
+    const MissingOp = nexus.OperationDef("missing", nexus.OnCompleteRequest(void, void), nexus.OnCompleteResponse);
+    const WrongSigOp = nexus.OperationDef("on-complete-void", nexus.OnCompleteRequest(i32, void), nexus.OnCompleteResponse);
+    const FakeBadOutOp = struct {
+        pub const operation_name = "bad-out";
+        pub const Input = nexus.OnCompleteRequest(i32, void);
+        pub const Output = i32;
+    };
+    const FakeBadOutService = struct {
+        pub const service_name = "fake-cb-service";
+        pub const operation_defs: []const type = &.{FakeBadOutOp};
+        pub fn hasOperation(comptime Op: type) bool {
+            return Op == FakeBadOutOp;
+        }
+        pub fn operationNamed(comptime _: []const u8) ?type {
+            return FakeBadOutOp;
+        }
+    };
+
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.callbackInitError(CompletionCbService, CompletionVoidOp));
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.callbackInitError(CompletionCbService, CompletionOrderOp));
+    try testing.expectEqualStrings(
+        "NexusCompletionCallback.init: Service must be a nexus.ServiceDef, not u8",
+        comptime Callback.callbackInitError(u8, CompletionVoidOp).?,
+    );
+    try testing.expectEqualStrings(
+        "NexusCompletionCallback.init on nexus service \"cb-service\": Operation must be a nexus.OperationDef, not u8",
+        comptime Callback.callbackInitError(CompletionCbService, u8).?,
+    );
+    try testing.expectEqualStrings(
+        "NexusCompletionCallback.init on nexus service \"cb-service\": the service has no operation \"missing\"; its operations are \"on-complete-void\", \"on-complete-order\", \"on-complete-slice\", \"regular-op\"",
+        comptime Callback.callbackInitError(CompletionCbService, MissingOp).?,
+    );
+    try testing.expect(std.mem.find(u8, comptime Callback.callbackInitError(CompletionCbService, WrongSigOp).?, "on-complete-void") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.callbackInitError(CompletionCbService, WrongSigOp).?, "call it with the service's own OperationDef") != null);
+    try testing.expectEqualStrings(
+        "NexusCompletionCallback.init on nexus service \"cb-service\" operation \"regular-op\": completion callback operation must take nexus.OnCompleteRequest(Out, SourceContext), not []const u8",
+        comptime Callback.callbackInitError(CompletionCbService, CompletionRegularOp).?,
+    );
+    try testing.expectEqualStrings(
+        "NexusCompletionCallback.init on nexus service \"fake-cb-service\" operation \"bad-out\": completion callback operation must return nexus.OnCompleteResponse, not i32",
+        comptime Callback.callbackInitError(FakeBadOutService, FakeBadOutOp).?,
+    );
+
+    try testing.expect(!@hasField(Callback.InitOptions(void), "source_context"));
+    try testing.expect(@hasField(Callback.InitOptions(CompletionOrderCtx), "source_context"));
+    try testing.expectEqual(?*const CompletionOrderCtx, @FieldType(Callback.InitOptions(CompletionOrderCtx), "source_context"));
+
+    // SourceContext.ofError rejects non-pointers, slices, optionals, and unconvertible types.
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError(i32).?, "single-item pointer") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError([]const u8).?, "single-item pointer") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError([*]const u8).?, "single-item pointer") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError([*c]const u8).?, "single-item pointer") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError(?*const i32).?, "single-item pointer") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError(*const fn () void).?, "can't be encoded") != null);
+    try testing.expect(std.mem.find(u8, comptime Callback.SourceContext.ofError(*const anyopaque).?, "can't be encoded") != null);
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.SourceContext.ofError(*const CompletionOrderCtx));
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.SourceContext.ofError(*CompletionOrderCtx));
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.SourceContext.ofError(*const [3:0]u8));
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.SourceContext.ofError(*const converter.Payload));
+    try testing.expectEqual(@as(?[]const u8, null), comptime Callback.SourceContext.ofError(*const converter.RawValue));
+
+    // SourceContext.of encodes structs, primitives, slices, string literals, Payload, and RawValue.
+    var order: CompletionOrderCtx = .{ .order_id = "ord-9", .priority = 2 };
+    const count: i32 = 42;
+    const tag: []const u8 = "slice-tag";
+    const raw_payload = try converter.payloadWithEncoding(arena, "binary/plain", "raw-bytes");
+    const raw_value: converter.RawValue = .{ .payload = try converter.payloadWithEncoding(arena, "custom/raw", "opaque") };
+
+    const sc_struct = Callback.SourceContext.of(&order);
+    const sc_prim = Callback.SourceContext.of(&count);
+    const sc_slice = Callback.SourceContext.of(&tag);
+    const sc_literal = Callback.SourceContext.of("literal-ctx");
+    const sc_payload = Callback.SourceContext.of(&raw_payload);
+    const sc_raw = Callback.SourceContext.of(&raw_value);
+
+    const empty_ctx: converter.Context = .{};
+    const decoded_order = try converter.fromPayload(CompletionOrderCtx, arena, try sc_struct.encode(sc_struct.ptr, arena, &empty_ctx));
+    try testing.expectEqualStrings("ord-9", decoded_order.order_id);
+    try testing.expectEqual(@as(u32, 2), decoded_order.priority);
+    try testing.expectEqual(@as(i32, 42), try converter.fromPayload(i32, arena, try sc_prim.encode(sc_prim.ptr, arena, &empty_ctx)));
+    try testing.expectEqualStrings("slice-tag", try converter.fromPayload([]const u8, arena, try sc_slice.encode(sc_slice.ptr, arena, &empty_ctx)));
+    try testing.expectEqualStrings("literal-ctx", try converter.fromPayload([]const u8, arena, try sc_literal.encode(sc_literal.ptr, arena, &empty_ctx)));
+    const p_out = try sc_payload.encode(sc_payload.ptr, arena, &empty_ctx);
+    try testing.expectEqualStrings("binary/plain", converter.encodingOf(p_out).?);
+    try testing.expectEqualStrings("raw-bytes", p_out.data);
+    const r_out = try sc_raw.encode(sc_raw.ptr, arena, &empty_ctx);
+    try testing.expectEqualStrings("custom/raw", converter.encodingOf(r_out).?);
+    try testing.expectEqualStrings("opaque", r_out.data);
+
+    // Heterogeneous SourceContext types fit in a single []const NexusCompletionCallback slice.
+    const cb_link: nexus.Link = .{ .variant = .{ .workflow_event = .{ .namespace = "default", .workflow_id = "wf-1", .run_id = "r-1" } } };
+    const callbacks = [_]Callback{
+        Callback.init(CompletionCbService, CompletionVoidOp, .{ .task_queue = "tq-void" }),
+        Callback.init(CompletionCbService, CompletionOrderOp, .{ .task_queue = "tq-order", .source_context = &order, .links = &.{cb_link} }),
+        Callback.init(CompletionCbService, CompletionOrderOp, .{ .task_queue = "tq-order-null" }),
+        Callback.init(CompletionCbService, CompletionSliceOp, .{ .task_queue = "tq-slice", .source_context = &tag }),
+        .{ .task_queue = "tq-lit", .service = "dyn-svc", .operation = "dyn-op", .source_context = sc_literal },
+    };
+    try testing.expectEqual(@as(usize, 5), callbacks.len);
+    try testing.expect(callbacks[0].source_context == null);
+    try testing.expect(callbacks[1].source_context != null);
+    try testing.expectEqual(@as(usize, 1), callbacks[1].links.len);
+    try testing.expect(callbacks[2].source_context == null);
+    try testing.expect(callbacks[3].source_context != null);
+    try testing.expect(callbacks[4].source_context != null);
+}
+
+test "executeNexusOperation sends completion callbacks, on_conflict_options, and links on the wire" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answers = [_]Answer{
+        .{ .rpc = start_nexus_rpc, .proto = try encodeMessage(arena, wfs.StartNexusOperationExecutionResponse{ .run_id = "run-cb-1", .started = true }) },
+        .{ .rpc = start_nexus_rpc, .proto = try encodeMessage(arena, wfs.StartNexusOperationExecutionResponse{ .run_id = "run-cb-2", .started = true }) },
+    };
+    var r: Recorded = undefined;
+    try r.start(&answers);
+    defer r.deinit();
+
+    const Callback = client_mod.NexusCompletionCallback;
+    const order: CompletionOrderCtx = .{ .order_id = "ord-42", .priority = 7 };
+    const cb_link: nexus.Link = .{ .variant = .{ .workflow_event = .{
+        .namespace = "ns-cb",
+        .workflow_id = "wf-cb",
+        .run_id = "run-cb",
+    } } };
+    const op_link_1: nexus.Link = .{ .variant = .{ .workflow_event = .{
+        .namespace = "ns-op",
+        .workflow_id = "wf-op-1",
+        .run_id = "run-op-1",
+    } } };
+    const op_link_2: nexus.Link = .{ .variant = .{ .workflow_event = .{
+        .namespace = "ns-op",
+        .workflow_id = "wf-op-2",
+        .run_id = "run-op-2",
+    } } };
+
+    var handle = try r.client.executeNexusOperation(NexusFixtures.Service, NexusFixtures.Echo, .{
+        .id = "op-with-cbs",
+        .endpoint = "my-ep",
+        .id_conflict_policy = .use_existing,
+        .on_conflict_options = .{
+            .attach_request_id = true,
+            .attach_completion_callbacks = true,
+            .attach_links = true,
+        },
+        .completion_callbacks = &.{
+            Callback.init(CompletionCbService, CompletionOrderOp, .{
+                .task_queue = "cb-tq-1",
+                .source_context = &order,
+                .links = &.{cb_link},
+            }),
+            Callback.init(CompletionCbService, CompletionVoidOp, .{
+                .task_queue = "cb-tq-2",
+            }),
+            .{
+                .task_queue = "cb-tq-3",
+                .service = "raw-cb-svc",
+                .operation = "raw-cb-op",
+                .source_context = Callback.SourceContext.of("literal-ctx"),
+            },
+        },
+        .links = &.{ op_link_1, op_link_2 },
+    }, "hello");
+    defer handle.deinit();
+
+    const req1 = try r.request(wfs.StartNexusOperationExecutionRequest, arena, 0);
+    const oco = req1.on_conflict_options.?;
+    try testing.expect(oco.attach_request_id);
+    try testing.expect(oco.attach_completion_callbacks);
+    try testing.expect(oco.attach_links);
+
+    try testing.expectEqual(@as(usize, 2), req1.links.items.len);
+    try testing.expectEqualStrings("wf-op-1", req1.links.items[0].variant.?.workflow_event.workflow_id);
+    try testing.expectEqualStrings("wf-op-2", req1.links.items[1].variant.?.workflow_event.workflow_id);
+
+    try testing.expectEqual(@as(usize, 3), req1.completion_callbacks.items.len);
+    const wire_cb0 = req1.completion_callbacks.items[0];
+    const nh0 = wire_cb0.variant.?.nexus_handler;
+    try testing.expectEqualStrings("cb-tq-1", nh0.task_queue_name);
+    try testing.expectEqualStrings("cb-service", nh0.service);
+    try testing.expectEqualStrings("on-complete-order", nh0.operation);
+    const decoded_order = try converter.fromPayload(CompletionOrderCtx, arena, nh0.source_context.?);
+    try testing.expectEqualStrings("ord-42", decoded_order.order_id);
+    try testing.expectEqual(@as(u32, 7), decoded_order.priority);
+    try testing.expectEqual(@as(usize, 1), wire_cb0.links.items.len);
+    try testing.expectEqualStrings("wf-cb", wire_cb0.links.items[0].variant.?.workflow_event.workflow_id);
+
+    const wire_cb1 = req1.completion_callbacks.items[1];
+    const nh1 = wire_cb1.variant.?.nexus_handler;
+    try testing.expectEqualStrings("cb-tq-2", nh1.task_queue_name);
+    try testing.expectEqualStrings("cb-service", nh1.service);
+    try testing.expectEqualStrings("on-complete-void", nh1.operation);
+    try testing.expect(nh1.source_context == null);
+    try testing.expectEqual(@as(usize, 0), wire_cb1.links.items.len);
+
+    const wire_cb2 = req1.completion_callbacks.items[2];
+    const nh2 = wire_cb2.variant.?.nexus_handler;
+    try testing.expectEqualStrings("cb-tq-3", nh2.task_queue_name);
+    try testing.expectEqualStrings("raw-cb-svc", nh2.service);
+    try testing.expectEqualStrings("raw-cb-op", nh2.operation);
+    try testing.expectEqualStrings("literal-ctx", try converter.fromPayload([]const u8, arena, nh2.source_context.?));
+
+    // Also test executeNexusOperationByName with Payload and RawValue source contexts and defaults.
+    const raw_payload = try converter.payloadWithEncoding(arena, "binary/plain", "bytes-ctx");
+    const raw_val: converter.RawValue = .{ .payload = try converter.payloadWithEncoding(arena, "custom/x", "raw-ctx") };
+    var handle2 = try r.client.executeNexusOperationByName(void, "svc", "op", .{
+        .endpoint = "my-ep",
+        .completion_callbacks = &.{
+            .{ .task_queue = "tq-p", .service = "s1", .operation = "o1", .source_context = Callback.SourceContext.of(&raw_payload) },
+            .{ .task_queue = "tq-r", .service = "s2", .operation = "o2", .source_context = Callback.SourceContext.of(&raw_val) },
+        },
+    }, {});
+    defer handle2.deinit();
+
+    const req2 = try r.request(wfs.StartNexusOperationExecutionRequest, arena, 1);
+    try testing.expect(req2.on_conflict_options == null);
+    try testing.expectEqual(@as(usize, 0), req2.links.items.len);
+    try testing.expectEqual(@as(usize, 2), req2.completion_callbacks.items.len);
+    try testing.expectEqualStrings("bytes-ctx", req2.completion_callbacks.items[0].variant.?.nexus_handler.source_context.?.data);
+    try testing.expectEqualStrings("raw-ctx", req2.completion_callbacks.items[1].variant.?.nexus_handler.source_context.?.data);
+}
+
+test "executeNexusOperation rejects completion callbacks with empty task_queue, service, or operation before any RPC" {
+    var recorder: testing_mod.LogRecorder = .init(testing.allocator, testing.io);
+    defer recorder.deinit();
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .logger = recorder.sink(),
+    });
+    defer c.close();
+    var server: Server = .{ .answers = &.{} };
+    try connectToServer(&c, &server);
+
+    const Callback = client_mod.NexusCompletionCallback;
+    const valid: Callback = .{ .task_queue = "tq", .service = "svc", .operation = "op" };
+
+    try testing.expectError(error.InvalidOptions, c.executeNexusOperation(NexusFixtures.Service, NexusFixtures.Echo, .{
+        .endpoint = "ep",
+        .completion_callbacks = &.{.{ .task_queue = "", .service = "svc", .operation = "op" }},
+    }, "x"));
+    try testing.expectError(error.InvalidOptions, c.executeNexusOperationByName(void, "s", "o", .{
+        .endpoint = "ep",
+        .completion_callbacks = &.{ valid, .{ .task_queue = "tq", .service = "", .operation = "op" } },
+    }, {}));
+    try testing.expectError(error.InvalidOptions, c.executeNexusOperationByName(void, "s", "o", .{
+        .endpoint = "ep",
+        .completion_callbacks = &.{.{ .task_queue = "tq", .service = "svc", .operation = "" }},
+    }, {}));
+
+    try testing.expectEqual(@as(usize, 0), server.callCount());
+    const entries = recorder.entries.items;
+    try testing.expectEqual(@as(usize, 3), entries.len);
+    try testing.expect(std.mem.find(u8, entries[0].message, "completion_callbacks[0].task_queue") != null);
+    try testing.expect(std.mem.find(u8, entries[1].message, "completion_callbacks[1].service") != null);
+    try testing.expect(std.mem.find(u8, entries[2].message, "completion_callbacks[0].operation") != null);
+}
+
+const ContextXorCodec = struct {
+    const encoding = "test/cb-xor";
+    arena: Allocator,
+    seen: std.ArrayList([]const u8) = .empty,
+    values_seen: std.ArrayList(*const propagation.Values) = .empty,
+
+    fn codec(self: *ContextXorCodec) converter.PayloadCodec {
+        return .{ .ptr = self, .vtable = &.{ .encodeWithContext = encode, .decodeWithContext = decode } };
+    }
+
+    fn keyByte(label: []const u8) u8 {
+        var acc: u8 = 0x5a;
+        for (label) |b| acc ^= b;
+        return if (acc == 0) 0x5a else acc;
+    }
+
+    fn encode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const self: *ContextXorCodec = @ptrCast(@alignCast(ptr));
+        const label = try nexusContextLabel(self.arena, context);
+        const mask = keyByte(label);
+        const out = try arena.alloc(converter.Payload, payloads.len);
+        for (payloads, out) |p, *dst| {
+            try self.seen.append(self.arena, try self.arena.print("encode {s}", .{label}));
+            try self.values_seen.append(self.arena, context.values);
+            var buf: std.Io.Writer.Allocating = .init(arena);
+            p.encode(&buf.writer, arena) catch return error.OutOfMemory;
+            for (buf.written()) |*b| b.* ^= mask;
+            dst.* = try converter.payloadWithEncoding(arena, encoding, buf.written());
+        }
+        return out;
+    }
+
+    fn decode(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.CodecError![]converter.Payload {
+        const self: *ContextXorCodec = @ptrCast(@alignCast(ptr));
+        const label = try nexusContextLabel(self.arena, context);
+        const mask = keyByte(label);
+        const out = try arena.dupe(converter.Payload, payloads);
+        for (out) |*p| {
+            try self.seen.append(self.arena, try self.arena.print("decode {s}", .{label}));
+            if (!std.mem.eql(u8, converter.encodingOf(p.*) orelse "", encoding)) continue;
+            const raw = try arena.dupe(u8, p.data);
+            for (raw) |*b| b.* ^= mask;
+            var reader: std.Io.Reader = .fixed(raw);
+            p.* = converter.Payload.decode(&reader, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CodecFailed,
+            };
+        }
+        return out;
+    }
+};
+
+const ContextMemoryStorage = struct {
+    arena: Allocator,
+    stored: std.ArrayList(converter.Payload) = .empty,
+    store_contexts: std.ArrayList([]const u8) = .empty,
+    retrieve_count: usize = 0,
+
+    fn driver(self: *ContextMemoryStorage) converter.StorageDriver {
+        return .{ .name = "cb-mem", .driver_type = "memory", .ptr = self, .vtable = &.{ .store = storeFn, .retrieve = retrieveFn } };
+    }
+
+    fn storeFn(ptr: *anyopaque, arena: Allocator, _: std.Io, context: *const converter.Context, payloads: []const converter.Payload) converter.StorageError![]converter.StorageClaim {
+        const self: *ContextMemoryStorage = @ptrCast(@alignCast(ptr));
+        const label = try nexusContextLabel(self.arena, context);
+        const claims = try arena.alloc(converter.StorageClaim, payloads.len);
+        for (payloads, claims) |p, *claim| {
+            try self.store_contexts.append(self.arena, label);
+            const id = self.stored.items.len;
+            try self.stored.append(self.arena, try p.dupe(self.arena));
+            const entry = try arena.create(converter.StorageClaim.Entry);
+            entry.* = .{ .key = "id", .value = try arena.print("{d}", .{id}) };
+            claim.* = .{ .data = entry[0..1] };
+        }
+        return claims;
+    }
+
+    fn retrieveFn(ptr: *anyopaque, arena: Allocator, _: std.Io, claims: []const converter.StorageClaim) converter.StorageError![]converter.Payload {
+        const self: *ContextMemoryStorage = @ptrCast(@alignCast(ptr));
+        self.retrieve_count += claims.len;
+        const out = try arena.alloc(converter.Payload, claims.len);
+        for (claims, out) |claim, *dst| {
+            const id = std.fmt.parseInt(usize, claim.get("id") orelse return error.StorageFailed, 10) catch return error.StorageFailed;
+            if (id >= self.stored.items.len) return error.StorageFailed;
+            dst.* = try self.stored.items[id].dupe(arena);
+        }
+        return out;
+    }
+};
+
+const CallbackFailureConverter = struct {
+    arena: Allocator,
+    seen: std.ArrayList([]const u8) = .empty,
+
+    fn converter_(self: *CallbackFailureConverter) converter.FailureConverter {
+        return .{ .ptr = self, .vtable = &.{ .toFailure = toFailure, .fromFailure = fromFailure } };
+    }
+
+    fn toFailure(_: *anyopaque, _: Allocator, _: *const converter.Context, _: ?anyerror, f: failure_v1.Failure) error{OutOfMemory}!failure_v1.Failure {
+        return f;
+    }
+
+    fn fromFailure(ptr: *anyopaque, arena: Allocator, context: *const converter.Context, f: failure_v1.Failure) error{OutOfMemory}!failure_v1.Failure {
+        const self: *CallbackFailureConverter = @ptrCast(@alignCast(ptr));
+        const label = try nexusContextLabel(self.arena, context);
+        try self.seen.append(self.arena, label);
+        var out = f;
+        out.message = try arena.print("[{s}] {s}", .{ label, f.message });
+        return out;
+    }
+};
+
+test "completion callback codecs, external storage, and failure converter use per-callback NexusContext on start and describe" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var codec_state: ContextXorCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{codec_state.codec()};
+    var storage_state: ContextMemoryStorage = .{ .arena = a };
+    const drivers = [_]converter.StorageDriver{storage_state.driver()};
+    const ext_storage: converter.ExternalStorage = .{ .drivers = &drivers, .payload_size_threshold = 0 };
+    var fc_state: CallbackFailureConverter = .{ .arena = a };
+
+    const op_ctx: converter.Context = .{ .namespace = "default", .nexus = .{ .endpoint = "src-ep", .service = "src-svc", .operation = "src-op" } };
+    const cb1_ctx: converter.Context = .{ .namespace = "default", .nexus = .{ .endpoint = "", .service = "cb-svc-1", .operation = "cb-op-1" } };
+    const cb2_ctx: converter.Context = .{ .namespace = "default", .nexus = .{ .endpoint = "", .service = "cb-svc-2", .operation = "cb-op-2" } };
+    const no_nexus_ctx: converter.Context = .{ .namespace = "default" };
+
+    // Build pre-encoded + stored DescribeNexusOperationExecutionResponse payloads for:
+    // 1) Normal endpoint with two NexusHandler callbacks (one with encoded failure + details).
+    const op_summary_stored = (try converter.encodeStoredPayloads(&codecs, &ext_storage, a, testing.io, &op_ctx, &.{try converter.toPayload(a, @as([]const u8, "op-summary"))}))[0];
+    const cb1_src_stored = (try converter.encodeStoredPayloads(&codecs, &ext_storage, a, testing.io, &cb1_ctx, &.{try converter.toPayload(a, @as([]const u8, "cb1-ctx-value"))}))[0];
+    const cb2_src_stored = (try converter.encodeStoredPayloads(&codecs, &ext_storage, a, testing.io, &cb2_ctx, &.{try converter.toPayload(a, @as([]const u8, "cb2-ctx-value"))}))[0];
+    var cb1_details: common.Payloads = .{};
+    try cb1_details.payloads.append(a, try converter.toPayload(a, @as([]const u8, "detail-secret")));
+    var cb1_fail: failure_v1.Failure = .{
+        .message = "cb1 failed",
+        .failure_info = .{ .application_failure_info = .{ .details = cb1_details } },
+    };
+    try failure_mod.encodeAttributes(failure_v1.Failure, &cb1_fail, a);
+    try @import("converter/storage.zig").encodeMessage(failure_v1.Failure, &cb1_fail, .{ .codecs = &codecs, .storage = &ext_storage }, a, testing.io, &cb1_ctx, &.{});
+
+    var desc_resp: wfs.DescribeNexusOperationExecutionResponse = .{
+        .run_id = "run-1",
+        .info = .{
+            .operation_id = "op-1",
+            .run_id = "run-1",
+            .endpoint = "src-ep",
+            .service = "src-svc",
+            .operation = "src-op",
+            .status = .NEXUS_OPERATION_EXECUTION_STATUS_RUNNING,
+            .user_metadata = .{ .summary = op_summary_stored },
+        },
+    };
+    try desc_resp.completion_callbacks.append(a, .{
+        .info = .{
+            .state = .CALLBACK_STATE_BACKING_OFF,
+            .attempt = 2,
+            .callback = .{ .variant = .{ .nexus_handler = .{
+                .task_queue_name = "tq-1",
+                .service = "cb-svc-1",
+                .operation = "cb-op-1",
+                .source_context = cb1_src_stored,
+            } } },
+            .last_attempt_failure = cb1_fail,
+        },
+    });
+    try desc_resp.completion_callbacks.append(a, .{
+        .info = .{
+            .state = .CALLBACK_STATE_SUCCEEDED,
+            .attempt = 1,
+            .callback = .{ .variant = .{ .nexus_handler = .{
+                .task_queue_name = "tq-2",
+                .service = "cb-svc-2",
+                .operation = "cb-op-2",
+                .source_context = cb2_src_stored,
+            } } },
+        },
+    });
+
+    // 2) System endpoint describe response: op summary uses no-nexus, callback still uses cb1_ctx.
+    const sys_summary_stored = (try converter.encodeStoredPayloads(&codecs, &ext_storage, a, testing.io, &no_nexus_ctx, &.{try converter.toPayload(a, @as([]const u8, "sys-summary"))}))[0];
+    var sys_desc_resp: wfs.DescribeNexusOperationExecutionResponse = .{
+        .run_id = "run-sys",
+        .info = .{
+            .operation_id = "op-sys",
+            .run_id = "run-sys",
+            .endpoint = nexus_system.endpoint,
+            .service = "src-svc",
+            .operation = "src-op",
+            .status = .NEXUS_OPERATION_EXECUTION_STATUS_RUNNING,
+            .user_metadata = .{ .summary = sys_summary_stored },
+        },
+    };
+    try sys_desc_resp.completion_callbacks.append(a, .{
+        .info = .{
+            .state = .CALLBACK_STATE_SCHEDULED,
+            .callback = .{ .variant = .{ .nexus_handler = .{
+                .task_queue_name = "tq-1",
+                .service = "cb-svc-1",
+                .operation = "cb-op-1",
+                .source_context = cb1_src_stored,
+            } } },
+        },
+    });
+
+    // Reset recording counters after fixture preparation.
+    codec_state.seen.clearRetainingCapacity();
+    codec_state.values_seen.clearRetainingCapacity();
+    storage_state.store_contexts.clearRetainingCapacity();
+    storage_state.retrieve_count = 0;
+
+    const answers = [_]Answer{
+        try startNexusOperationAnswer(a),
+        try startNexusOperationAnswer(a),
+        .{ .rpc = "DescribeNexusOperationExecution", .proto = try encodeMessage(a, desc_resp) },
+        .{ .rpc = "DescribeNexusOperationExecution", .proto = try encodeMessage(a, sys_desc_resp) },
+    };
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .codecs = &codecs,
+        .external_storage = ext_storage,
+        .failure_converter = fc_state.converter_(),
+    });
+    defer c.close();
+    var server: Server = .{ .answers = &answers, .record = a };
+    try connectToServer(&c, &server);
+
+    const tenant_key = comptime propagation.key([]const u8, "tenant");
+    var prop_values: propagation.Values = .init(a);
+    try prop_values.put(tenant_key, "acme");
+
+    const Callback = client_mod.NexusCompletionCallback;
+    const cb_tagged: NexusContextTagged = .{};
+    var h1 = try c.executeNexusOperationByName(void, "src-svc", "src-op", .{
+        .endpoint = "src-ep",
+        .id = "op-1",
+        .summary = "src-summary",
+        .context = &prop_values,
+        .completion_callbacks = &.{
+            .{ .task_queue = "tq-1", .service = "cb-svc-1", .operation = "cb-op-1", .source_context = Callback.SourceContext.of(&cb_tagged) },
+            .{ .task_queue = "tq-2", .service = "cb-svc-2", .operation = "cb-op-2", .source_context = null },
+        },
+    }, NexusContextTagged{});
+    defer h1.deinit();
+
+    // Verify wire request carries storage references and each payload used its own context.
+    const req1 = try decodeRequest(wfs.StartNexusOperationExecutionRequest, a, server.request(0).?);
+    try testing.expect(converter.isStorageReference(req1.input.?));
+    try testing.expect(converter.isStorageReference(req1.user_metadata.?.summary.?));
+    const cb0_wire_sc = req1.completion_callbacks.items[0].variant.?.nexus_handler.source_context.?;
+    try testing.expect(converter.isStorageReference(cb0_wire_sc));
+    try testing.expect(req1.completion_callbacks.items[1].variant.?.nexus_handler.source_context == null);
+
+    try testing.expectEqual(@as(usize, 3), codec_state.seen.items.len);
+    try testing.expectEqualStrings("encode nexus=src-ep/src-svc/src-op", codec_state.seen.items[0]);
+    try testing.expectEqualStrings("encode nexus=src-ep/src-svc/src-op", codec_state.seen.items[1]);
+    try testing.expectEqualStrings("encode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[2]);
+    for (codec_state.values_seen.items) |v| try testing.expectEqual(&prop_values, v);
+
+    try testing.expectEqual(@as(usize, 3), storage_state.store_contexts.items.len);
+    try testing.expectEqualStrings("nexus=src-ep/src-svc/src-op", storage_state.store_contexts.items[0]);
+    try testing.expectEqualStrings("nexus=src-ep/src-svc/src-op", storage_state.store_contexts.items[1]);
+    try testing.expectEqualStrings("nexus=/cb-svc-1/cb-op-1", storage_state.store_contexts.items[2]);
+
+    // Decode the stored input and callback source_context back to confirm the converter context hooks too.
+    const decoded_in = (try converter.decodeStoredPayloads(&codecs, &ext_storage, .resolve, a, testing.io, &op_ctx, &.{req1.input.?}))[0];
+    try testing.expectEqualStrings("nexus=src-ep/src-svc/src-op", try converter.fromPayload([]const u8, a, decoded_in));
+    const decoded_cb_sc = (try converter.decodeStoredPayloads(&codecs, &ext_storage, .resolve, a, testing.io, &cb1_ctx, &.{cb0_wire_sc}))[0];
+    try testing.expectEqualStrings("nexus=/cb-svc-1/cb-op-1", try converter.fromPayload([]const u8, a, decoded_cb_sc));
+
+    // System endpoint start: source operation gets no-nexus, callback still gets nexus=/cb-svc-1/cb-op-1.
+    codec_state.seen.clearRetainingCapacity();
+    storage_state.store_contexts.clearRetainingCapacity();
+    var h_sys = try c.executeNexusOperationByName(void, "src-svc", "src-op", .{
+        .endpoint = nexus_system.endpoint,
+        .id = "op-sys",
+        .summary = "sys",
+        .completion_callbacks = &.{
+            .{ .task_queue = "tq-1", .service = "cb-svc-1", .operation = "cb-op-1", .source_context = Callback.SourceContext.of(&cb_tagged) },
+        },
+    }, NexusContextTagged{});
+    defer h_sys.deinit();
+    try testing.expectEqual(@as(usize, 3), codec_state.seen.items.len);
+    try testing.expectEqualStrings("encode no-nexus", codec_state.seen.items[0]);
+    try testing.expectEqualStrings("encode no-nexus", codec_state.seen.items[1]);
+    try testing.expectEqualStrings("encode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[2]);
+    try testing.expectEqualStrings("no-nexus", storage_state.store_contexts.items[0]);
+    try testing.expectEqualStrings("no-nexus", storage_state.store_contexts.items[1]);
+    try testing.expectEqualStrings("nexus=/cb-svc-1/cb-op-1", storage_state.store_contexts.items[2]);
+
+    // Describe on normal endpoint: operation summary under src-ep/src-svc/src-op, callbacks under ("", cb.service, cb.operation).
+    codec_state.seen.clearRetainingCapacity();
+    storage_state.retrieve_count = 0;
+    const d1 = try h1.describe(a);
+    try testing.expectEqualStrings("op-summary", d1.summary);
+    try testing.expectEqual(@as(usize, 2), d1.completion_callbacks.len);
+    const d_cb0 = d1.completion_callbacks[0];
+    try testing.expectEqualStrings(
+        "cb1-ctx-value",
+        try converter.fromPayload([]const u8, a, d_cb0.raw.info.?.callback.?.variant.?.nexus_handler.source_context.?),
+    );
+    const d_fail = d_cb0.last_attempt_failure.?;
+    try testing.expectEqualStrings("[nexus=/cb-svc-1/cb-op-1] cb1 failed", d_fail.message);
+    try testing.expectEqualStrings(
+        "detail-secret",
+        try converter.fromPayload([]const u8, a, d_fail.failure_info.?.application_failure_info.details.?.payloads.items[0]),
+    );
+    try testing.expectEqualStrings(
+        "cb2-ctx-value",
+        try converter.fromPayload([]const u8, a, d1.completion_callbacks[1].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?),
+    );
+    try testing.expectEqual(@as(usize, 5), storage_state.retrieve_count);
+    try testing.expectEqual(@as(usize, 1), fc_state.seen.items.len);
+    try testing.expectEqualStrings("nexus=/cb-svc-1/cb-op-1", fc_state.seen.items[0]);
+    try testing.expectEqual(@as(usize, 5), codec_state.seen.items.len);
+    try testing.expectEqualStrings("decode nexus=src-ep/src-svc/src-op", codec_state.seen.items[0]);
+    try testing.expectEqualStrings("decode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[1]);
+    try testing.expectEqualStrings("decode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[2]);
+    try testing.expectEqualStrings("decode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[3]);
+    try testing.expectEqualStrings("decode nexus=/cb-svc-2/cb-op-2", codec_state.seen.items[4]);
+
+    // Describe on system endpoint: op summary decodes with no-nexus, callback still decodes with nexus=/cb-svc-1/cb-op-1.
+    codec_state.seen.clearRetainingCapacity();
+    const d_sys = try h_sys.describe(a);
+    try testing.expectEqualStrings("sys-summary", d_sys.summary);
+    try testing.expectEqualStrings(
+        "cb1-ctx-value",
+        try converter.fromPayload([]const u8, a, d_sys.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?),
+    );
+    try testing.expectEqual(@as(usize, 2), codec_state.seen.items.len);
+    try testing.expectEqualStrings("decode no-nexus", codec_state.seen.items[0]);
+    try testing.expectEqualStrings("decode nexus=/cb-svc-1/cb-op-1", codec_state.seen.items[1]);
+}
+
+test "NexusOperationHandle.describe lifts completion callbacks with CallbackState, timestamps, failure, and raw record" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // CallbackState enum values match the server proto enum and handle unknown values.
+    const cb_state_info = @typeInfo(client_mod.CallbackState).@"enum";
+    inline for (cb_state_info.field_names, cb_state_info.field_values) |field_name, value| {
+        const upper = comptime blk: {
+            var buf: [field_name.len]u8 = undefined;
+            _ = std.ascii.upperString(&buf, field_name);
+            break :blk buf;
+        };
+        const server_val = @field(enums.CallbackState, "CALLBACK_STATE_" ++ upper);
+        try testing.expectEqual(value, @backingInt(server_val));
+        try testing.expectEqualStrings(field_name, @field(client_mod.CallbackState, field_name).name());
+    }
+    const unknown_state: client_mod.CallbackState = @fromBackingInt(@as(i32, 99));
+    try testing.expectEqualStrings("unknown", unknown_state.name());
+
+    var resp: wfs.DescribeNexusOperationExecutionResponse = .{
+        .run_id = "run-1",
+        .info = .{
+            .operation_id = "op-1",
+            .run_id = "run-1",
+            .endpoint = "ep",
+            .service = "svc",
+            .operation = "op",
+            .status = .NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED,
+        },
+    };
+    try resp.completion_callbacks.append(arena, .{
+        .trigger = .{ .operation_completed = .{} },
+        .info = .{
+            .callback = .{ .variant = .{ .nexus_handler = .{
+                .task_queue_name = "cb-tq",
+                .service = "cb-svc",
+                .operation = "cb-op",
+                .source_context = try converter.toPayload(arena, @as([]const u8, "ctx-1")),
+            } } },
+            .registration_time = .{ .seconds = 1000, .nanos = 500 },
+            .state = .CALLBACK_STATE_BACKING_OFF,
+            .attempt = 3,
+            .last_attempt_complete_time = .{ .seconds = 1010, .nanos = 250 },
+            .last_attempt_failure = .{ .message = "handler unavailable" },
+            .next_attempt_schedule_time = .{ .seconds = 1020 },
+            .blocked_reason = "rate limited",
+            .request_id = "cb-req-1",
+        },
+    });
+    try resp.completion_callbacks.append(arena, .{
+        .info = .{
+            .state = @fromBackingInt(@as(i32, 99)),
+            .attempt = 0,
+        },
+    });
+    try resp.completion_callbacks.append(arena, .{
+        .trigger = .{ .operation_completed = .{} },
+        .info = null,
+    });
+
+    const answers = [_]Answer{
+        .{ .rpc = "DescribeNexusOperationExecution", .proto = try encodeMessage(arena, resp) },
+    };
+    var r: Recorded = undefined;
+    try r.start(&answers);
+    defer r.deinit();
+
+    var h = try r.client.getNexusOperationHandle(void, "op-1", "run-1");
+    defer h.deinit();
+    const d = try h.describe(arena);
+    try testing.expectEqual(@as(usize, 3), d.completion_callbacks.len);
+
+    const cb0 = d.completion_callbacks[0];
+    try testing.expectEqual(client_mod.CallbackState.backing_off, cb0.state);
+    try testing.expectEqualStrings("backing_off", cb0.state.name());
+    try testing.expectEqual(@as(i32, 3), cb0.attempt);
+    try testing.expectEqual(@as(i96, 1000 * std.time.ns_per_s + 500), cb0.registration_time.?.nanoseconds);
+    try testing.expectEqual(@as(i96, 1010 * std.time.ns_per_s + 250), cb0.last_attempt_complete_time.?.nanoseconds);
+    try testing.expectEqual(@as(i96, 1020 * std.time.ns_per_s), cb0.next_attempt_schedule_time.?.nanoseconds);
+    try testing.expectEqualStrings("handler unavailable", cb0.last_attempt_failure.?.message);
+    try testing.expectEqualStrings("rate limited", cb0.blocked_reason);
+    try testing.expectEqualStrings("cb-req-1", cb0.request_id);
+    try testing.expect(cb0.raw.trigger.?.operation_completed != null);
+    try testing.expectEqualStrings("cb-tq", cb0.raw.info.?.callback.?.variant.?.nexus_handler.task_queue_name);
+    try testing.expectEqualStrings("ctx-1", try converter.fromPayload([]const u8, arena, cb0.raw.info.?.callback.?.variant.?.nexus_handler.source_context.?));
+
+    const cb1 = d.completion_callbacks[1];
+    try testing.expectEqual(@as(i32, 99), @backingInt(cb1.state));
+    try testing.expectEqualStrings("unknown", cb1.state.name());
+    try testing.expectEqual(@as(i32, 0), cb1.attempt);
+    try testing.expect(cb1.registration_time == null);
+    try testing.expect(cb1.last_attempt_complete_time == null);
+    try testing.expect(cb1.next_attempt_schedule_time == null);
+    try testing.expect(cb1.last_attempt_failure == null);
+    try testing.expectEqualStrings("", cb1.blocked_reason);
+    try testing.expectEqualStrings("", cb1.request_id);
+
+    const cb2 = d.completion_callbacks[2];
+    try testing.expectEqual(client_mod.CallbackState.unspecified, cb2.state);
+    try testing.expectEqual(@as(i32, 0), cb2.attempt);
+    try testing.expect(cb2.raw.info == null);
+    try testing.expect(cb2.raw.trigger.?.operation_completed != null);
+}

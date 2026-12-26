@@ -28,6 +28,7 @@ const proto_time = @import("proto_time.zig");
 const converter = @import("converter.zig");
 /// The codec and external storage pass the client's calls use.
 const payload_pass = @import("converter/storage.zig");
+const nexus_mod = @import("nexus.zig");
 const nexus_system = @import("nexus/system.zig");
 const search_attributes = @import("search_attributes.zig");
 const failure_mod = @import("failure.zig");
@@ -3309,6 +3310,20 @@ pub const Client = struct {
     /// this program has no contract for. `input` is any value the payload converter encodes;
     /// `Output` is what the result decodes to (`void` to ignore it).
     pub fn executeNexusOperationByName(c: *Client, comptime Output: type, service: []const u8, operation: []const u8, options: StartNexusOperationOptions, input: anytype) StartNexusOperationError!NexusOperationHandle(Output) {
+        for (options.completion_callbacks, 0..) |cb, i| {
+            const missing: ?[]const u8 = if (cb.task_queue.len == 0)
+                "task_queue"
+            else if (cb.service.len == 0)
+                "service"
+            else if (cb.operation.len == 0)
+                "operation"
+            else
+                null;
+            if (missing) |field| {
+                c.sdkLog().print(.warn, "starting Nexus operation (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\"): StartNexusOperationOptions.completion_callbacks[{d}].{s} is empty; no call was made", .{ log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), i, field });
+                return error.InvalidOptions;
+            }
+        }
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -3341,8 +3356,37 @@ pub const Client = struct {
                 .use_existing => .NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING,
             },
         };
+        if (options.on_conflict_options) |oco| {
+            request.on_conflict_options = .{
+                .attach_request_id = oco.attach_request_id,
+                .attach_completion_callbacks = oco.attach_completion_callbacks,
+                .attach_links = oco.attach_links,
+            };
+        }
         if (options.search_attributes.len > 0) request.search_attributes = try search_attributes.toProto(a, options.search_attributes, .start);
         if (options.summary.len > 0) request.user_metadata = .{ .summary = try converter.toPayload(a, options.summary) };
+        if (options.completion_callbacks.len > 0) {
+            try request.completion_callbacks.ensureTotalCapacity(a, options.completion_callbacks.len);
+            for (options.completion_callbacks) |cb| {
+                const cb_ctx: converter.Context = .{
+                    .values = values,
+                    .namespace = c.namespace,
+                    .nexus = .{ .endpoint = "", .service = cb.service, .operation = cb.operation },
+                };
+                const source_context = if (cb.source_context) |sc| try sc.encode(sc.ptr, a, &cb_ctx) else null;
+                var callback: proto.temporal.api.common.v1.Callback = .{
+                    .variant = .{ .nexus_handler = .{
+                        .task_queue_name = cb.task_queue,
+                        .service = cb.service,
+                        .operation = cb.operation,
+                        .source_context = source_context,
+                    } },
+                };
+                if (cb.links.len > 0) try callback.links.appendSlice(a, cb.links);
+                request.completion_callbacks.appendAssumeCapacity(callback);
+            }
+        }
+        if (options.links.len > 0) try request.links.appendSlice(a, options.links);
         // As a workflow's Nexus calls send them: the propagated values replace any header of
         // their name.
         const propagated = try propagation.injectNexusHeader(c.propagators, a, values);
@@ -4324,6 +4368,8 @@ pub const Client = struct {
         if (c.encode_failure_attributes) try failure_mod.encodeAttributes(@TypeOf(coded), &coded, arena);
         const encoded_payloads = if (comptime carriesSchedule(@TypeOf(coded)))
             c.codeScheduleMessage(@TypeOf(coded), &coded, arena, codec_context, header_fields, .encode)
+        else if (comptime @TypeOf(coded) == wfs.StartNexusOperationExecutionRequest)
+            c.encodeStartNexusOperationRequest(&coded, arena, codec_context, header_fields)
         else
             payload_pass.encodeMessage(@TypeOf(coded), &coded, if (comptime serverKeepsPayloads(@TypeOf(coded))) .{ .codecs = c.codecs } else c.pipeline(), arena, c.io, codec_context, header_fields);
         encoded_payloads catch |err| {
@@ -4516,15 +4562,79 @@ pub const Client = struct {
             return;
         }
         if (comptime Response == wfs.DescribeNexusOperationExecutionResponse) {
-            // Every payload of a standalone operation's record belongs to the operation: its
-            // starter encoded the summary, and its handler the failures, with its Nexus context.
-            const info = response.info orelse return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
-            if (info.endpoint.len == 0 or std.mem.eql(u8, info.endpoint, nexus_system.endpoint)) return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
-            const context: converter.Context = .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } };
-            return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, &context);
+            // The operation's own payloads (summary, input, outcome, last failure) use the
+            // operation's Nexus context (none for an empty or system endpoint); each
+            // NexusHandler completion callback's payloads (source_context and
+            // last_attempt_failure) use that callback's Nexus context (endpoint="", service,
+            // operation).
+            const pipe = c.pipeline();
+            const op_context: converter.Context = if (response.info) |info|
+                if (info.endpoint.len > 0 and !std.mem.eql(u8, info.endpoint, nexus_system.endpoint))
+                    .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } }
+                else
+                    base.*
+            else
+                base.*;
+            if (response.completion_callbacks.items.len == 0) {
+                return payload_pass.decodeMessage(Response, response, pipe, arena, c.io, &op_context);
+            }
+            const CallbackInfo = proto.temporal.api.nexusoperation.v1.CallbackInfo;
+            const callbacks = try arena.dupe(CallbackInfo, response.completion_callbacks.items);
+            response.completion_callbacks = .empty;
+            try payload_pass.decodeMessage(Response, response, pipe, arena, c.io, &op_context);
+            for (callbacks) |*cb| {
+                const cb_ctx = nexusHandlerCallbackContext(base, cb.*) orelse op_context;
+                try payload_pass.decodeMessage(CallbackInfo, cb, pipe, arena, c.io, &cb_ctx);
+            }
+            response.completion_callbacks = .fromOwnedSlice(callbacks);
+            return;
         }
         if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
         return payload_pass.decodeMessage(Response, response, c.pipeline(), arena, c.io, base);
+    }
+
+    /// Encodes a `StartNexusOperationExecutionRequest` so the operation's `input` and
+    /// `user_metadata` use `codec_context`, while each `NexusHandler` callback's
+    /// `source_context` uses that callback's Nexus context (`endpoint = ""`, `service`,
+    /// `operation`).
+    fn encodeStartNexusOperationRequest(c: *Client, coded: *wfs.StartNexusOperationExecutionRequest, arena: Allocator, codec_context: *const converter.Context, header_fields: []const []const u8) converter.StoredPayloadsError!void {
+        const pipe = c.pipeline();
+        if (pipe.isEmpty()) return;
+        if (coded.completion_callbacks.items.len == 0) {
+            return payload_pass.encodeMessage(wfs.StartNexusOperationExecutionRequest, coded, pipe, arena, c.io, codec_context, header_fields);
+        }
+        const Callback = proto.temporal.api.common.v1.Callback;
+        const callbacks = try arena.dupe(Callback, coded.completion_callbacks.items);
+        coded.completion_callbacks = .empty;
+        try payload_pass.encodeMessage(wfs.StartNexusOperationExecutionRequest, coded, pipe, arena, c.io, codec_context, header_fields);
+        for (callbacks) |*cb| {
+            const cb_ctx: converter.Context = if (cb.variant) |v| switch (v) {
+                .nexus_handler => |nh| .{
+                    .values = codec_context.values,
+                    .namespace = codec_context.namespace,
+                    .nexus = .{ .endpoint = "", .service = nh.service, .operation = nh.operation },
+                },
+                else => codec_context.*,
+            } else codec_context.*;
+            try payload_pass.encodeMessage(Callback, cb, pipe, arena, c.io, &cb_ctx, header_fields);
+        }
+        coded.completion_callbacks = .fromOwnedSlice(callbacks);
+    }
+
+    /// The converter context for a `NexusHandler` completion callback described in `cb`, or
+    /// null when `cb` is not a `NexusHandler` callback. Borrows `base` and `cb`.
+    fn nexusHandlerCallbackContext(base: *const converter.Context, cb: proto.temporal.api.nexusoperation.v1.CallbackInfo) ?converter.Context {
+        const info = cb.info orelse return null;
+        const callback = info.callback orelse return null;
+        const variant = callback.variant orelse return null;
+        return switch (variant) {
+            .nexus_handler => |nh| .{
+                .values = base.values,
+                .namespace = base.namespace,
+                .nexus = .{ .endpoint = "", .service = nh.service, .operation = nh.operation },
+            },
+            else => null,
+        };
     }
 
     /// `base` with `nexus` set to `p`'s names and the workflow and activity fields empty.
@@ -6618,6 +6728,163 @@ pub const ActivityExecutionIterator = struct {
     }
 };
 
+/// Experimental: a Nexus handler completion callback attached to a standalone Nexus operation
+/// (`StartNexusOperationOptions.completion_callbacks`). When the source operation closes, the
+/// server invokes `operation` of `service` on a worker polling `task_queue` in the same
+/// namespace with `nexus.OnCompleteRequest`.
+pub const NexusCompletionCallback = struct {
+    /// Task queue where the completion handler's worker polls. Required, non-empty.
+    task_queue: []const u8,
+    /// Nexus service name of the completion handler. Required, non-empty.
+    service: []const u8,
+    /// Nexus operation name of the completion handler. Required, non-empty.
+    operation: []const u8,
+    /// Optional caller-supplied context encoded as a payload and delivered in the handler's
+    /// `nexus.OnCompleteRequest.source_context`. Borrowed for the duration of
+    /// `Client.executeNexusOperation`.
+    source_context: ?SourceContext = null,
+    /// Links carried on this callback.
+    links: []const nexus_mod.Link = &.{},
+
+    /// Experimental: type-erased caller context borrowed for the duration of
+    /// `Client.executeNexusOperation`, allowing callbacks with different `SourceContext`
+    /// types in one `[]const NexusCompletionCallback` slice. Build with `SourceContext.of`.
+    pub const SourceContext = struct {
+        ptr: *const anyopaque,
+        encode: *const fn (*const anyopaque, Allocator, *const converter.Context) error{OutOfMemory}!converter.Payload,
+
+        /// Experimental: borrows `value_ptr` (`*const T` or `*T`) for encoding with
+        /// `converter.toPayloadWithContext` during `Client.executeNexusOperation`. Works for
+        /// structs, primitives, slices (pass `&slice`), string literals (`*const [N:0]u8`),
+        /// `converter.Payload`, and `converter.RawValue`. The pointee must stay valid until
+        /// `executeNexusOperation` returns.
+        pub fn of(value_ptr: anytype) SourceContext {
+            const Ptr = @TypeOf(value_ptr);
+            if (comptime ofError(Ptr)) |message| @compileError(message);
+            const p = @typeInfo(Ptr).pointer;
+            const Child = p.child;
+            const alignment = p.attrs.@"align" orelse @alignOf(Child);
+            const Impl = struct {
+                fn encode(raw: *const anyopaque, arena: Allocator, ctx: *const converter.Context) error{OutOfMemory}!converter.Payload {
+                    const typed: *align(alignment) const Child = @ptrCast(@alignCast(raw));
+                    return converter.toPayloadWithContext(arena, ctx, typed.*);
+                }
+            };
+            return .{ .ptr = @ptrCast(value_ptr), .encode = Impl.encode };
+        }
+
+        /// Internal: compile-time validation error for `SourceContext.of`, or null when `Ptr`
+        /// is a single-item pointer to a type the payload converter can encode.
+        pub fn ofError(comptime Ptr: type) ?[]const u8 {
+            const what = "NexusCompletionCallback.SourceContext.of";
+            const info = @typeInfo(Ptr);
+            if (info != .pointer or info.pointer.size != .one)
+                return what ++ ": expected a single-item pointer (*const T or *T), not " ++ @typeName(Ptr);
+            const p = info.pointer;
+            if (p.attrs.@"volatile" or p.attrs.@"allowzero" or p.attrs.@"addrspace" != .generic)
+                return what ++ ": pointer " ++ @typeName(Ptr) ++ " must be a non-volatile, non-allowzero pointer in the generic address space";
+            if (converter.unconvertibleType(p.child, .encode)) |bad|
+                return what ++ ": " ++ @typeName(p.child) ++ " can't be encoded by the payload converter (because of " ++ @typeName(bad) ++ ")";
+            return null;
+        }
+    };
+
+    /// Experimental: options for `NexusCompletionCallback.init`. Omits `source_context` when
+    /// `SourceCtx == void` so a `void`-context callback cannot be given one at compile time.
+    pub fn InitOptions(comptime SourceCtx: type) type {
+        if (SourceCtx == void) {
+            return struct {
+                task_queue: []const u8,
+                links: []const nexus_mod.Link = &.{},
+            };
+        }
+        return struct {
+            task_queue: []const u8,
+            source_context: ?*const SourceCtx = null,
+            links: []const nexus_mod.Link = &.{},
+        };
+    }
+
+    /// Experimental: builds a `NexusCompletionCallback` checked at compile time against
+    /// `NexusService` (a `nexus.ServiceDef`) and `Operation` (one of its `nexus.OperationDef`s
+    /// whose input is `nexus.OnCompleteRequest(Out, SourceCtx)` and output is
+    /// `nexus.OnCompleteResponse`).
+    pub fn init(comptime NexusService: type, comptime Operation: type, options: InitOptions(callbackSourceContextType(Operation))) NexusCompletionCallback {
+        if (comptime callbackInitError(NexusService, Operation)) |message| @compileError(message);
+        const SrcCtx = comptime callbackSourceContextType(Operation);
+        return .{
+            .task_queue = options.task_queue,
+            .service = NexusService.service_name,
+            .operation = Operation.operation_name,
+            .source_context = if (SrcCtx == void) null else if (options.source_context) |ctx_ptr| SourceContext.of(ctx_ptr) else null,
+            .links = options.links,
+        };
+    }
+
+    /// Internal: compile-time validation error for `NexusCompletionCallback.init`, or null
+    /// when `NexusService` has `Operation` and `Operation` is an `OnComplete` operation.
+    pub fn callbackInitError(comptime NexusService: type, comptime Operation: type) ?[]const u8 {
+        if (call_check.callError("NexusCompletionCallback.init", NexusService, Operation)) |message| return message;
+        const what = "NexusCompletionCallback.init on nexus service \"" ++ NexusService.service_name ++ "\" operation \"" ++ Operation.operation_name ++ "\"";
+        if (!nexus_mod.isOnCompleteRequest(Operation.Input))
+            return what ++ ": completion callback operation must take nexus.OnCompleteRequest(Out, SourceContext), not " ++ @typeName(Operation.Input);
+        if (Operation.Output != nexus_mod.OnCompleteResponse)
+            return what ++ ": completion callback operation must return nexus.OnCompleteResponse, not " ++ @typeName(Operation.Output);
+        return null;
+    }
+
+    fn callbackSourceContextType(comptime Operation: type) type {
+        if (@typeInfo(Operation) != .@"struct") return void;
+        if (!@hasDecl(Operation, "Input") or @TypeOf(Operation.Input) != type) return void;
+        if (!nexus_mod.isOnCompleteRequest(Operation.Input)) return void;
+        return Operation.Input.SourceContext;
+    }
+};
+
+/// Experimental: actions taken when `StartNexusOperationOptions.id_conflict_policy = .use_existing`
+/// finds a standalone Nexus operation already running with the same ID.
+pub const NexusOnConflictOptions = struct {
+    attach_request_id: bool = false,
+    attach_completion_callbacks: bool = false,
+    attach_links: bool = false,
+};
+
+/// Experimental: where a callback attached to an operation is in its delivery lifecycle.
+/// Values match the server's; the enum is open so a state added by a newer server is kept
+/// rather than rejected.
+pub const CallbackState = enum(i32) {
+    unspecified = 0,
+    standby = 1,
+    scheduled = 2,
+    backing_off = 3,
+    failed = 4,
+    succeeded = 5,
+    blocked = 6,
+    _,
+
+    /// The state's name, such as "scheduled", or "unknown" for a value this SDK doesn't name
+    /// (one a newer server added). The returned slice is static.
+    pub fn name(self: CallbackState) []const u8 {
+        return std.enums.tagName(CallbackState, self) orelse "unknown";
+    }
+};
+
+/// Experimental: the state of a completion callback attached to a standalone Nexus operation,
+/// as `NexusOperationHandle.describe` reports it. Every slice borrows the arena passed to
+/// `describe`.
+pub const NexusCallbackInfo = struct {
+    state: CallbackState,
+    attempt: i32,
+    registration_time: ?Io.Timestamp,
+    last_attempt_complete_time: ?Io.Timestamp,
+    last_attempt_failure: ?failure_mod.Failure,
+    next_attempt_schedule_time: ?Io.Timestamp,
+    blocked_reason: []const u8,
+    request_id: []const u8,
+    /// The server's record (including the callback definition and trigger).
+    raw: proto.temporal.api.nexusoperation.v1.CallbackInfo,
+};
+
 /// Experimental: how `Client.executeNexusOperation` starts a standalone Nexus operation.
 /// A duration longer than protobuf can carry (about 10,000 years), such as `Duration.max`, is
 /// sent as the longest one it can; a negative one is sent as it is.
@@ -6661,6 +6928,17 @@ pub const StartNexusOperationOptions = struct {
     /// Values the client's propagators write into the request's Nexus header; the handler
     /// reads them with `ctx.propagated()`. Only read during the call.
     context: ?*const propagation.Values = null,
+    /// Experimental: completion callbacks attached to the operation and invoked on a
+    /// same-namespace worker when the operation closes. Build each with
+    /// `NexusCompletionCallback.init` for compile-time contract checking, or by name. Each
+    /// entry must have non-empty `task_queue`, `service`, and `operation` (otherwise
+    /// `error.InvalidOptions`). Only read while starting.
+    completion_callbacks: []const NexusCompletionCallback = &.{},
+    /// Experimental: actions taken when `id_conflict_policy = .use_existing` matches an
+    /// existing running operation. Null leaves the server's defaults.
+    on_conflict_options: ?NexusOnConflictOptions = null,
+    /// Experimental: links attached to the operation execution. Only read while starting.
+    links: []const nexus_mod.Link = &.{},
 };
 
 /// Experimental: the errors of `Client.executeNexusOperation`.
@@ -6682,6 +6960,9 @@ pub const StartNexusOperationError = error{
     /// `StartNexusOperationOptions.search_attributes` holds a value the server can't index
     /// (logged).
     InvalidSearchAttribute,
+    /// A `StartNexusOperationOptions.completion_callbacks` entry has an empty `task_queue`,
+    /// `service`, or `operation` (logged; no call was made).
+    InvalidOptions,
 };
 
 /// Experimental: the errors of `NexusOperationHandle.get`.
@@ -6772,6 +7053,8 @@ pub const NexusOperationDescription = struct {
     search_attributes: search_attributes.View,
     /// `StartNexusOperationOptions.summary`; empty without one.
     summary: []const u8,
+    /// Experimental: completion callbacks attached to the operation and their delivery state.
+    completion_callbacks: []const NexusCallbackInfo = &.{},
     /// The server's record, with the last attempt's failure, for anything not lifted into the
     /// fields above.
     raw: proto.temporal.api.nexus.v1.NexusOperationExecutionInfo,
@@ -6929,6 +7212,32 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 c.sdkLog().print(.err, "DescribeNexusOperationExecution for Nexus operation {f} returned no operation info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
+            const completion_callbacks: []const NexusCallbackInfo = callbacks: {
+                const items = response.completion_callbacks.items;
+                if (items.len == 0) break :callbacks &.{};
+                const base_ctx: converter.Context = .{ .namespace = c.namespace };
+                const op_ctx: converter.Context = if (info.endpoint.len > 0 and !std.mem.eql(u8, info.endpoint, nexus_system.endpoint))
+                    .{ .namespace = c.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } }
+                else
+                    base_ctx;
+                const out = try arena.alloc(NexusCallbackInfo, items.len);
+                for (items, out) |cb, *dst| {
+                    const ci = cb.info orelse proto.temporal.api.callback.v1.CallbackInfo{};
+                    const cb_ctx = Client.nexusHandlerCallbackContext(&base_ctx, cb) orelse op_ctx;
+                    dst.* = .{
+                        .state = @fromBackingInt(@intCast(@backingInt(ci.state))),
+                        .attempt = ci.attempt,
+                        .registration_time = proto_time.timestampFromProto(ci.registration_time),
+                        .last_attempt_complete_time = proto_time.timestampFromProto(ci.last_attempt_complete_time),
+                        .last_attempt_failure = if (ci.last_attempt_failure) |f| try c.receivedFailure(arena, &cb_ctx, f) else null,
+                        .next_attempt_schedule_time = proto_time.timestampFromProto(ci.next_attempt_schedule_time),
+                        .blocked_reason = ci.blocked_reason,
+                        .request_id = ci.request_id,
+                        .raw = cb,
+                    };
+                }
+                break :callbacks out;
+            };
             return .{
                 .operation_id = info.operation_id,
                 .run_id = info.run_id,
@@ -6951,6 +7260,7 @@ pub fn NexusOperationHandle(comptime T: type) type {
                         return error.InvalidResponse;
                     };
                 },
+                .completion_callbacks = completion_callbacks,
                 .raw = info,
             };
         }
@@ -9899,7 +10209,7 @@ test "activity execution statuses match the server's values" {
 }
 
 test "execution status names are the tag names, and \"unknown\" for an unnamed value" {
-    inline for (.{ ActivityExecutionStatus, WorkflowExecutionStatus, NexusOperationExecutionStatus, PendingActivityState }) |Status| {
+    inline for (.{ ActivityExecutionStatus, WorkflowExecutionStatus, NexusOperationExecutionStatus, PendingActivityState, CallbackState }) |Status| {
         const info = @typeInfo(Status).@"enum";
         inline for (info.field_names) |field_name| {
             try std.testing.expectEqualStrings(field_name, @field(Status, field_name).name());
