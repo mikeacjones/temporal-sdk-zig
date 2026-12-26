@@ -3215,7 +3215,16 @@ fn receiveNexusTask(w: *Worker, core: bridge.Worker, running: *RunningNexusReque
         .task_gpa = .{ .io = w.io, .backing = w.gpa },
         .arena = undefined,
         .polled = polled,
-        .ctx = .{ .arena = undefined, .io_ = w.io, .info_ = .{ .service = "", .operation = "", .namespace = w.client.namespace }, .logger_ = sink_logger, .client_ = w.client, .codecs = w.client.codecs, .external_storage = w.client.external_storage },
+        .ctx = .{
+            .arena = undefined,
+            .io_ = w.io,
+            .info_ = .{ .service = "", .operation = "", .namespace = w.client.namespace },
+            .logger_ = sink_logger,
+            .client_ = w.client,
+            .codecs = w.client.codecs,
+            .external_storage = w.client.external_storage,
+            .failure_converter = w.client.failure_converter,
+        },
     };
     req.arena = .init(req.task_gpa.allocator());
     var keep = false;
@@ -11182,4 +11191,104 @@ test "a stop that came before the run's activity runner existed reaches the runn
     w.stop();
     try w.run();
     try testing.expectEqual(2, PublishedRunnerTest.seen.load(.acquire));
+}
+
+test "receiveNexusTask wires client failure_converter into context for on-complete handler" {
+    const Converter = struct {
+        from_calls: usize = 0,
+
+        fn converterInterface(self: *@This()) converter.FailureConverter {
+            return .{ .ptr = self, .vtable = &.{ .toFailure = toFailure, .fromFailure = fromFailure } };
+        }
+        fn toFailure(_: *anyopaque, _: Allocator, _: *const converter.Context, _: ?anyerror, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            return f;
+        }
+        fn fromFailure(ptr: *anyopaque, arena: Allocator, _: *const converter.Context, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.from_calls += 1;
+            var out = f;
+            out.message = try arena.print("converted:{s}", .{f.message});
+            return out;
+        }
+    };
+
+    const OnDone = nexus.OperationDef("on-done", nexus.OnCompleteRequest([]const u8, void), nexus.OnCompleteResponse);
+    const CallbackSvc = nexus.ServiceDef("cb-worker-svc", .{OnDone});
+    const State = struct {
+        seen_message: []const u8 = "",
+        fn handle(s: *@This(), _: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, void)) !void {
+            s.seen_message = req.result.failure.message;
+        }
+    };
+    const CallbackHandler = nexus.ServiceHandler(CallbackSvc, .{nexus.OperationHandler(OnDone, State.handle)});
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const system_mod = @import("nexus/system.zig");
+    const task: nexus_pb.NexusTask = .{
+        .endpoint = "cb-ep",
+        .variant = .{ .task = .{
+            .task_token = "cb-token",
+            .request = .{
+                .variant = .{ .start_operation = .{
+                    .service = "cb-worker-svc",
+                    .operation = "on-done",
+                    .payload = try system_mod.envelope(a, system_mod.OnCompleteRequest{
+                        .result = .{ .failure = .{ .message = "downstream failed" } },
+                    }),
+                } },
+            },
+        } },
+    };
+    var encoded: Io.Writer.Allocating = .init(a);
+    try task.encode(&encoded.writer, a);
+    const raw_bytes = encoded.written();
+    const ByteArray = @typeInfo(@FieldType(bridge.Worker.Polled, "array")).pointer.child;
+    const raw_array: ByteArray = .{
+        .data = raw_bytes.ptr,
+        .size = raw_bytes.len,
+        .cap = raw_bytes.len,
+        .disable_free = true,
+    };
+
+    var fc: Converter = .{};
+    var client = undefinedClient();
+    var ns = "cb-ns".*;
+    client.namespace = &ns;
+    client.codecs = &.{};
+    client.external_storage = null;
+    client.failure_converter = fc.converterInterface();
+
+    var w = try Worker.init(testing.allocator, testing.io, &client, "cb-tq", .{});
+    defer w.deinit();
+    var state: State = .{};
+    try w.registerNexusServiceWith(CallbackHandler, &state);
+
+    var running: RunningNexusRequests = .{};
+    defer running.map.deinit(testing.allocator);
+
+    const req = receiveNexusTask(&w, undefined, &running, .{ .array = &raw_array, .runtime = null }) orelse return error.TestUnexpectedResult;
+    defer {
+        req.arena.deinit();
+        testing.allocator.destroy(req);
+    }
+    try testing.expectEqual(@as(?*anyopaque, @ptrCast(&fc)), req.ctx.failure_converter.?.ptr);
+
+    // Verify dispatching the OnComplete operation with the received context invokes the wired converter.
+    req.ctx.arena = req.arena.allocator();
+    const bound = try w.nexusOperation("cb-worker-svc", "on-done");
+    try testing.expect(bound.start(&req.ctx, req.request.variant.?.start_operation.payload) == .succeeded);
+    try testing.expectEqual(@as(usize, 1), fc.from_calls);
+    try testing.expectEqualStrings("converted:downstream failed", state.seen_message);
+
+    // Without a client failure_converter, req.ctx.failure_converter stays null.
+    client.failure_converter = null;
+    const req_null = receiveNexusTask(&w, undefined, &running, .{ .array = &raw_array, .runtime = null }) orelse return error.TestUnexpectedResult;
+    defer {
+        req_null.arena.deinit();
+        testing.allocator.destroy(req_null);
+    }
+    try testing.expectEqual(@as(?converter.FailureConverter, null), req_null.ctx.failure_converter);
 }
