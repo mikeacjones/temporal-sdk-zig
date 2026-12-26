@@ -108,6 +108,13 @@ pub const DevServer = struct {
     /// Nexus handler's response then carries (`nexus.Context.signalWorkflow`).
     pub const signal_link_args = [_][]const u8{ "--dynamic-config-value", "history.enableCHASMSignalBacklinks=true" };
 
+    /// Experimental: `extra_args` that enable `NexusHandler` completion callbacks on
+    /// standalone Nexus operations (`client.NexusCompletionCallback`), which the dev server
+    /// leaves off by default.
+    pub const nexus_handler_callback_args = [_][]const u8{
+        "--dynamic-config-value", "nexusoperation.enabledCallbackKinds=[\"nexusHandler\"]",
+    };
+
     /// What `start` returns:
     /// - `InvalidOptions`: an option was rejected, such as a `startup_timeout` that isn't
     ///   positive (logged) or a string that isn't valid UTF-8.
