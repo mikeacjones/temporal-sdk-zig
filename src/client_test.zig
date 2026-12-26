@@ -4727,3 +4727,72 @@ test "NexusOperationHandle.describe lifts completion callbacks with CallbackStat
     try testing.expect(cb2.raw.info == null);
     try testing.expect(cb2.raw.trigger.?.operation_completed != null);
 }
+
+test "completion callback source_context is encoded once per try when a client interceptor retries next" {
+    const icp = @import("interceptor.zig");
+    const RetryOnce = struct {
+        source_ctx_encoding_before_retry: ?[]const u8 = null,
+
+        pub fn call(self: *@This(), input: *icp.ClientCall, next: icp.Client.Next) icp.ClientError!void {
+            next.call(input) catch {
+                const req = input.request(wfs.StartNexusOperationExecutionRequest).?;
+                self.source_ctx_encoding_before_retry = converter.encodingOf(req.completion_callbacks.items[0].variant.?.nexus_handler.source_context.?);
+                return next.call(input);
+            };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var codec_state: ContextKeyedCodec = .{ .arena = a };
+    const codecs = [_]converter.PayloadCodec{codec_state.codec()};
+    var retry: RetryOnce = .{};
+    const interceptors = [_]icp.Client{icp.Client.from(RetryOnce, &retry)};
+    const answers = [_]Answer{
+        .{ .rpc = start_nexus_rpc, .proto = "", .status_code = 3, .message = "first try refused" },
+        try startNexusOperationAnswer(a),
+    };
+    var c = try Client.init(testing.allocator, testing.io, .{
+        .host_port = closed_port,
+        .core_log_level = null,
+        .codecs = &codecs,
+        .interceptors = &interceptors,
+    });
+    defer c.close();
+    var server: Server = .{ .answers = &answers, .record = a };
+    try connectToServer(&c, &server);
+
+    const Callback = client_mod.NexusCompletionCallback;
+    var h = try c.executeNexusOperationByName(void, "src-svc", "src-op", .{
+        .endpoint = "src-ep",
+        .id = "op-retry",
+        .summary = "sum-value",
+        .completion_callbacks = &.{.{
+            .task_queue = "tq",
+            .service = "cb-svc",
+            .operation = "cb-op",
+            .source_context = Callback.SourceContext.of("ctx-value"),
+        }},
+    }, @as([]const u8, "in-value"));
+    defer h.deinit();
+
+    try testing.expectEqual(@as(usize, 2), server.callCount());
+    try testing.expectEqualStrings("json/plain", retry.source_ctx_encoding_before_retry.?);
+
+    const op_ctx: converter.Context = .{ .namespace = "default", .nexus = .{ .endpoint = "src-ep", .service = "src-svc", .operation = "src-op" } };
+    const cb_ctx: converter.Context = .{ .namespace = "default", .nexus = .{ .endpoint = "", .service = "cb-svc", .operation = "cb-op" } };
+    for (0..2) |i| {
+        const req = try decodeRequest(wfs.StartNexusOperationExecutionRequest, a, server.request(i).?);
+        const decoded_in = try ContextKeyedCodec.decode(&codec_state, a, testing.io, &op_ctx, &.{req.input.?});
+        try testing.expectEqualStrings("json/plain", converter.encodingOf(decoded_in[0]).?);
+        try testing.expectEqualStrings("in-value", try converter.fromPayload([]const u8, a, decoded_in[0]));
+        const decoded_sum = try ContextKeyedCodec.decode(&codec_state, a, testing.io, &op_ctx, &.{req.user_metadata.?.summary.?});
+        try testing.expectEqualStrings("json/plain", converter.encodingOf(decoded_sum[0]).?);
+        try testing.expectEqualStrings("sum-value", try converter.fromPayload([]const u8, a, decoded_sum[0]));
+        const decoded_sc = try ContextKeyedCodec.decode(&codec_state, a, testing.io, &cb_ctx, &.{req.completion_callbacks.items[0].variant.?.nexus_handler.source_context.?});
+        try testing.expectEqualStrings("json/plain", converter.encodingOf(decoded_sc[0]).?);
+        try testing.expectEqualStrings("ctx-value", try converter.fromPayload([]const u8, a, decoded_sc[0]));
+    }
+}

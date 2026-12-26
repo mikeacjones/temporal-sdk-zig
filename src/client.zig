@@ -4559,14 +4559,14 @@ pub const Client = struct {
             // operation).
             const pipe = c.pipeline();
             const op_context = if (response.info) |info| nexusOperationContext(base, info) else base.*;
-            const callbacks = response.completion_callbacks;
+            const callbacks = try arena.dupe(proto.temporal.api.nexusoperation.v1.CallbackInfo, response.completion_callbacks.items);
             response.completion_callbacks = .empty;
             try payload_pass.decodeMessage(Response, response, pipe, arena, c.io, &op_context);
-            for (callbacks.items) |*cb| {
+            for (callbacks) |*cb| {
                 const cb_ctx = nexusHandlerCallbackContext(base, if (cb.info) |ci| ci.callback else null) orelse op_context;
                 try payload_pass.decodeMessage(proto.temporal.api.nexusoperation.v1.CallbackInfo, cb, pipe, arena, c.io, &cb_ctx);
             }
-            response.completion_callbacks = callbacks;
+            response.completion_callbacks = .fromOwnedSlice(callbacks);
             return;
         }
         if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
@@ -4576,18 +4576,19 @@ pub const Client = struct {
     /// Encodes a `StartNexusOperationExecutionRequest` so the operation's `input` and
     /// `user_metadata` use `codec_context`, while each `NexusHandler` callback's
     /// `source_context` uses that callback's Nexus context (`endpoint = ""`, `service`,
-    /// `operation`).
+    /// `operation`). Copies `completion_callbacks` into `arena` before encoding so the
+    /// caller's request is never mutated (a client interceptor may retry `next`).
     fn encodeStartNexusOperationRequest(c: *Client, coded: *wfs.StartNexusOperationExecutionRequest, arena: Allocator, codec_context: *const converter.Context, header_fields: []const []const u8) converter.StoredPayloadsError!void {
         const pipe = c.pipeline();
         if (pipe.isEmpty()) return;
-        const callbacks = coded.completion_callbacks;
+        const callbacks = try arena.dupe(proto.temporal.api.common.v1.Callback, coded.completion_callbacks.items);
         coded.completion_callbacks = .empty;
         try payload_pass.encodeMessage(wfs.StartNexusOperationExecutionRequest, coded, pipe, arena, c.io, codec_context, header_fields);
-        for (callbacks.items) |*cb| {
+        for (callbacks) |*cb| {
             const cb_ctx = nexusHandlerCallbackContext(codec_context, cb.*) orelse codec_context.*;
             try payload_pass.encodeMessage(proto.temporal.api.common.v1.Callback, cb, pipe, arena, c.io, &cb_ctx, header_fields);
         }
-        coded.completion_callbacks = callbacks;
+        coded.completion_callbacks = .fromOwnedSlice(callbacks);
     }
 
     fn nexusOperationContext(base: *const converter.Context, info: proto.temporal.api.nexus.v1.NexusOperationExecutionInfo) converter.Context {
