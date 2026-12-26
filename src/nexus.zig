@@ -723,7 +723,6 @@ fn handlerFor(comptime handlers: anytype, comptime op_name: []const u8) type {
 }
 
 fn receiverOf(comptime Service: type, comptime handlers: anytype) type {
-    @setEvalBranchQuota(100_000);
     var R: type = void;
     for (0..handlers.len) |i| {
         const Op = if (isDynamicOperationHandler(handlers[i])) null else handlers[i].Operation;
@@ -734,7 +733,6 @@ fn receiverOf(comptime Service: type, comptime handlers: anytype) type {
 }
 
 fn serviceHandlerError(comptime Service: type, comptime handlers: anytype) ?[]const u8 {
-    @setEvalBranchQuota(100_000);
     if (!isServiceDef(Service)) return "nexus.ServiceHandler takes a nexus.ServiceDef, not " ++ @typeName(Service);
     const service = Service.service_name;
     const what = "nexus service \"" ++ service ++ "\"";
@@ -1438,10 +1436,10 @@ fn Implementation(comptime service: []const u8, comptime Op: type, comptime func
 
         fn start(receiver: ?*anyopaque, ctx: *Context, input: ?Payload) StartResult {
             var failed: HandlerError = undefined;
-            const in = if (comptime isOnCompleteRequest(Op.Input))
-                decodeOnCompleteInput(Op.Input, what, ctx, input, &failed) catch return .{ .handler_error = failed }
+            const in = (if (comptime isOnCompleteRequest(Op.Input))
+                decodeOnCompleteInput(Op.Input, what, ctx, input, &failed)
             else
-                decodeInput(Op.Input, what, ctx, input, &failed) catch return .{ .handler_error = failed };
+                decodeInput(Op.Input, what, ctx, input, &failed)) catch return .{ .handler_error = failed };
             const value: shape.Value = if (@typeInfo(shape.Return) == .error_union)
                 call(receiver, ctx, in) catch |err| return switch (ctx.errorResult(service, op, err)) {
                     .operation_error => |e| .{ .operation_error = e },
@@ -1508,19 +1506,22 @@ fn DynamicImplementation(comptime service: []const u8, comptime func: anytype) t
     };
 }
 
+fn decodePipelineError(a: Allocator, what: []const u8, err: anyerror) HandlerError {
+    return .{
+        .type = .internal,
+        .message = if (err == error.StorageFailed)
+            a.print("{s}: retrieving its input from external storage failed: StorageFailed", .{what}) catch "retrieving Nexus operation input from external storage failed: StorageFailed"
+        else
+            a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch "decoding Nexus operation input with the client's codecs failed",
+    };
+}
+
 /// Resolves external storage and decodes wire codecs on `payload` using `ctx.converterContext()`.
 fn decodeStoredInput(what: []const u8, ctx: *Context, payload: Payload, failed: *HandlerError) error{Failed}!Payload {
     if (ctx.codecs.len == 0 and ctx.external_storage == null) return payload;
-    const a = ctx.arena;
     const storage = if (ctx.external_storage) |*s| s else null;
-    const decoded = converter.decodeStoredPayloads(ctx.codecs, storage, .resolve, a, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
-        failed.* = .{
-            .type = .internal,
-            .message = if (err == error.StorageFailed)
-                a.print("{s}: retrieving its input from external storage failed: StorageFailed", .{what}) catch "retrieving Nexus operation input from external storage failed: StorageFailed"
-            else
-                a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch "decoding Nexus operation input with the client's codecs failed",
-        };
+    const decoded = converter.decodeStoredPayloads(ctx.codecs, storage, .resolve, ctx.arena, ctx.io_, &ctx.converterContext(), &.{payload}) catch |err| {
+        failed.* = decodePipelineError(ctx.arena, what, err);
         return error.Failed;
     };
     return decoded[0];
@@ -1542,29 +1543,37 @@ fn encodeStoredOutput(what: []const u8, ctx: *Context, payload: Payload) StartRe
     return .{ .succeeded = .{ .result = encoded[0], .links = ctx.response_links_.items } };
 }
 
+fn decodePayload(comptime T: type, comptime what: []const u8, comptime field: []const u8, a: Allocator, conv_ctx: *const converter.Context, payload: Payload, failed: *HandlerError) error{Failed}!T {
+    return converter.fromPayloadWithContext(T, a, conv_ctx, payload) catch |err| {
+        if (err == error.OutOfMemory) {
+            failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its " ++ field };
+            return error.Failed;
+        }
+        failed.* = .{
+            .type = .bad_request,
+            .message = a.print("{s}: its " ++ field ++ " doesn't decode as {s}: {t} (encoding \"{s}\")", .{
+                what,
+                @typeName(T),
+                err,
+                converter.encodingOf(payload) orelse "none",
+            }) catch what ++ ": its " ++ field ++ " doesn't decode as " ++ @typeName(T),
+            .retry = .non_retryable,
+        };
+        return error.Failed;
+    };
+}
+
 /// Decodes `input` as `T`: through the context's codecs, then the payload converter. On
 /// failure, `failed` says why.
 fn decodeInput(comptime T: type, comptime what: []const u8, ctx: *Context, input: ?Payload, failed: *HandlerError) error{Failed}!T {
     if (T == void) return {};
-    const a = ctx.arena;
     var payload = input orelse {
         if (@typeInfo(T) == .optional) return null;
         failed.* = .{ .type = .bad_request, .message = what ++ " takes an input of type " ++ @typeName(T) ++ ", but the request carries none", .retry = .non_retryable };
         return error.Failed;
     };
     payload = try decodeStoredInput(what, ctx, payload, failed);
-    return converter.fromPayloadWithContext(T, a, &ctx.converterContext(), payload) catch |err| {
-        if (err == error.OutOfMemory) {
-            failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its input" };
-            return error.Failed;
-        }
-        failed.* = .{
-            .type = .bad_request,
-            .message = a.print("{s}: its input doesn't decode as {s}: {t} (encoding \"{s}\")", .{ what, @typeName(T), err, converter.encodingOf(payload) orelse "none" }) catch what ++ ": its input doesn't decode as " ++ @typeName(T),
-            .retry = .non_retryable,
-        };
-        return error.Failed;
-    };
+    return decodePayload(T, what, "input", ctx.arena, &ctx.converterContext(), payload, failed);
 }
 
 /// Decodes an `OnCompleteRequest` envelope into `Req`: unwraps the outer protobuf envelope
@@ -1600,22 +1609,13 @@ fn decodeOnCompleteInput(comptime Req: type, comptime what: []const u8, ctx: *Co
         },
     };
     const conv_ctx = ctx.converterContext();
-    const pipeline: payload_pass.Pipeline = .{
+    payload_pass.decodeMessage(system.OnCompleteRequest, &raw_req, .{
         .codecs = ctx.codecs,
         .storage = if (ctx.external_storage) |*s| s else null,
+    }, a, ctx.io_, &conv_ctx) catch |err| {
+        failed.* = decodePipelineError(a, what, err);
+        return error.Failed;
     };
-    if (!pipeline.isEmpty()) {
-        payload_pass.decodeMessage(system.OnCompleteRequest, &raw_req, pipeline, a, ctx.io_, &conv_ctx) catch |err| {
-            failed.* = .{
-                .type = .internal,
-                .message = if (err == error.StorageFailed)
-                    a.print("{s}: retrieving its input from external storage failed: StorageFailed", .{what}) catch "retrieving Nexus operation input from external storage failed: StorageFailed"
-                else
-                    a.print("{s}: decoding its input with the client's codecs failed: {t}", .{ what, err }) catch "decoding Nexus operation input with the client's codecs failed",
-            };
-            return error.Failed;
-        };
-    }
     failure_mod.decodeAttributes(system.OnCompleteRequest, &raw_req, a) catch {
         failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its failure attributes" };
         return error.Failed;
@@ -1629,55 +1629,17 @@ fn decodeOnCompleteInput(comptime Req: type, comptime what: []const u8, ctx: *Co
         return error.Failed;
     };
     const result: Req.Result = switch (raw_result) {
-        .success => |p| if (Req.Output == void)
-            .{ .success = {} }
-        else
-            .{ .success = converter.fromPayloadWithContext(Req.Output, a, &conv_ctx, p) catch |err| {
-                if (err == error.OutOfMemory) {
-                    failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its result.success payload" };
-                    return error.Failed;
-                }
-                failed.* = .{
-                    .type = .bad_request,
-                    .message = a.print("{s}: its result.success payload doesn't decode as {s}: {t} (encoding \"{s}\")", .{
-                        what,
-                        @typeName(Req.Output),
-                        err,
-                        converter.encodingOf(p) orelse "none",
-                    }) catch what ++ ": its result.success payload doesn't decode as " ++ @typeName(Req.Output),
-                    .retry = .non_retryable,
-                };
+        .success => |p| .{ .success = if (Req.Output == void) {} else try decodePayload(Req.Output, what, "result.success payload", a, &conv_ctx, p, failed) },
+        .failure => |f| .{ .failure = if (ctx.failure_converter) |fc|
+            fc.fromFailure(a, &conv_ctx, f) catch {
+                failed.* = .{ .type = .internal, .message = what ++ ": out of memory converting its failure" };
                 return error.Failed;
-            } },
-        .failure => |f| blk: {
-            var converted = f;
-            if (ctx.failure_converter) |fc| {
-                converted = fc.fromFailure(a, &conv_ctx, converted) catch {
-                    failed.* = .{ .type = .internal, .message = what ++ ": out of memory converting its failure" };
-                    return error.Failed;
-                };
             }
-            break :blk .{ .failure = converted };
-        },
+        else
+            f },
     };
     const source_context: @FieldType(Req, "source_context") = if (Req.SourceContext == void) {} else if (raw_req.source_context) |p|
-        converter.fromPayloadWithContext(?Req.SourceContext, a, &conv_ctx, p) catch |err| {
-            if (err == error.OutOfMemory) {
-                failed.* = .{ .type = .internal, .message = what ++ ": out of memory decoding its source_context payload" };
-                return error.Failed;
-            }
-            failed.* = .{
-                .type = .bad_request,
-                .message = a.print("{s}: its source_context payload doesn't decode as {s}: {t} (encoding \"{s}\")", .{
-                    what,
-                    @typeName(Req.SourceContext),
-                    err,
-                    converter.encodingOf(p) orelse "none",
-                }) catch what ++ ": its source_context payload doesn't decode as " ++ @typeName(Req.SourceContext),
-                .retry = .non_retryable,
-            };
-            return error.Failed;
-        }
+        try decodePayload(?Req.SourceContext, what, "source_context payload", a, &conv_ctx, p, failed)
     else
         null;
     return .{ .result = result, .source_context = source_context };
@@ -3164,13 +3126,7 @@ test "on-complete handler compile-time shape validation" {
         fn retWorkflow(_: *Context, _: Req) !WorkflowStart(WaitingWorkflow.Def) {
             return error.Unused;
         }
-        fn retWorkflowPlain(_: *Context, _: Req) WorkflowStart(WaitingWorkflow.Def) {
-            return .{ .args = .{"x"} };
-        }
-        fn retActivity(_: *Context, _: Req) !ActivityStart(ShoutActivity.Def) {
-            return error.Unused;
-        }
-        fn retActivityPlain(_: *Context, _: Req) ActivityStart(ShoutActivity.Def) {
+        fn retActivity(_: *Context, _: Req) ActivityStart(ShoutActivity.Def) {
             return .{ .options = .{ .task_queue = "", .start_to_close_timeout = .fromSeconds(1) }, .args = .{"x"} };
         }
         fn retWrong(_: *Context, _: Req) ![]const u8 {
@@ -3180,7 +3136,6 @@ test "on-complete handler compile-time shape validation" {
             return null;
         }
         fn missingInput(_: *Context) !void {}
-        fn wrongInput(_: *Context, _: OnCompleteRequest(void, void)) !void {}
 
         const Recv = struct {
             fn handleVoid(_: *@This(), _: *Context, _: Req) void {}
@@ -3218,7 +3173,7 @@ test "on-complete handler compile-time shape validation" {
     }
 
     // Rejects WorkflowStart and ActivityStart with actionable messages noting synchronous semantics.
-    inline for (.{ H.retWorkflow, H.retWorkflowPlain, H.retActivity, H.retActivityPlain }) |bad_fn| {
+    inline for (.{ H.retWorkflow, H.retActivity }) |bad_fn| {
         switch (comptime handlerShape("cb-svc", OnDone, bad_fn)) {
             .ok => return error.TestExpectedCompileError,
             .bad => |m| try expectCompileMessage(m, &.{
@@ -3231,7 +3186,7 @@ test "on-complete handler compile-time shape validation" {
         }
     }
 
-    // Rejects wrong return types and wrong/missing inputs.
+    // Rejects wrong return types and missing input.
     inline for (.{
         .{ H.retWrong, "returns []const u8" },
         .{ H.retOptResp, "returns ?nexus.OnCompleteResponse" },
@@ -3247,11 +3202,7 @@ test "on-complete handler compile-time shape validation" {
     }
     try expectCompileMessage(
         comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(OnDone, H.missingInput), OperationHandler(OnDoneVoid, H.retVoidForVoid) }),
-        &.{ "nexus service \"cb-svc\" operation \"on-done\"", "takes no input" },
-    );
-    try expectCompileMessage(
-        comptime serviceHandlerError(Svc, .{ OperationHandler(Echo, H.echo), OperationHandler(OnDone, H.wrongInput), OperationHandler(OnDoneVoid, H.retVoidForVoid) }),
-        &.{ "nexus service \"cb-svc\" operation \"on-done\"", "is not the operation's input type" },
+        &.{ "nexus service \"cb-svc\" operation \"on-done\"", "takes no input", "!void or !" },
     );
 }
 

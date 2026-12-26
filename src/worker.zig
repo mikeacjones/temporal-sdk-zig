@@ -11274,22 +11274,18 @@ test "receiveNexusTask wires client failure_converter into context for on-comple
         req.arena.deinit();
         testing.allocator.destroy(req);
     }
-    try testing.expect(req.ctx.failure_converter != null);
     try testing.expectEqual(@as(?*anyopaque, @ptrCast(&fc)), req.ctx.failure_converter.?.ptr);
 
     // Verify dispatching the OnComplete operation with the received context invokes the wired converter.
     req.ctx.arena = req.arena.allocator();
     const bound = try w.nexusOperation("cb-worker-svc", "on-done");
-    const result = bound.start(&req.ctx, req.request.variant.?.start_operation.payload);
-    try testing.expect(result == .succeeded);
+    try testing.expect(bound.start(&req.ctx, req.request.variant.?.start_operation.payload) == .succeeded);
     try testing.expectEqual(@as(usize, 1), fc.from_calls);
     try testing.expectEqualStrings("converted:downstream failed", state.seen_message);
 
     // Without a client failure_converter, req.ctx.failure_converter stays null.
     client.failure_converter = null;
-    var running_null: RunningNexusRequests = .{};
-    defer running_null.map.deinit(testing.allocator);
-    const req_null = receiveNexusTask(&w, undefined, &running_null, .{ .array = &raw_array, .runtime = null }) orelse return error.TestUnexpectedResult;
+    const req_null = receiveNexusTask(&w, undefined, &running, .{ .array = &raw_array, .runtime = null }) orelse return error.TestUnexpectedResult;
     defer {
         req_null.arena.deinit();
         testing.allocator.destroy(req_null);

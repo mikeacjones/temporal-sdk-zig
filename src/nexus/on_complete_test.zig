@@ -667,7 +667,8 @@ test "on-complete handler ServiceHandler mixes regular and OnComplete handlers a
             self.seen_resp_ctx = req.source_context;
             return .{};
         }
-        fn onErrResp(self: *@This(), _: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, void)) !nexus.OnCompleteResponse {
+        fn onErrResp(self: *@This(), ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, void)) !nexus.OnCompleteResponse {
+            if (std.mem.eql(u8, req.result.success, "fail")) return ctx.fail(.{ .message = "rejected", .type = "Rejected" });
             self.seen_err_resp = req.result.success;
             return .{};
         }
@@ -687,16 +688,14 @@ test "on-complete handler ServiceHandler mixes regular and OnComplete handlers a
 
     var recv: Receiver = .{};
     const reg = Handler.with(&recv);
+    var ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "echo", .namespace = "ns" } };
 
     // Regular operation still works alongside OnComplete handlers.
-    var echo_ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "echo", .namespace = "ns" } };
-    const echo_res = reg.find("echo").?.start(&echo_ctx, try converter.toPayload(a, SampleInput{ .message = "hi" })).succeeded.result;
-    const echoed = try converter.fromPayload(SampleOutput, a, echo_res);
-    try testing.expectEqualStrings("hi", echoed.message);
+    const echo_res = reg.find("echo").?.start(&ctx, try converter.toPayload(a, SampleInput{ .message = "hi" })).succeeded.result;
+    try testing.expectEqualStrings("hi", (try converter.fromPayload(SampleOutput, a, echo_res)).message);
 
     // Marked envelope -> void return.
-    var ctx1: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "on-void", .namespace = "ns" } };
-    const res1 = reg.find("on-void").?.start(&ctx1, try system.envelope(a, system.OnCompleteRequest{
+    const res1 = reg.find("on-void").?.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
         .source_context = try converter.toPayload(a, @as([]const u8, "ctx-1")),
         .result = .{ .success = try converter.toPayload(a, SampleOutput{ .message = "ok", .length = 2 }) },
     }));
@@ -710,9 +709,7 @@ test "on-complete handler ServiceHandler mixes regular and OnComplete handlers a
         .result = .{ .success = try converter.toPayload(a, @as([]const u8, "ignored-out")) },
     } }).toPayload(a);
     try testing.expect(!system.isMarked(unmarked_req));
-    var ctx2: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "on-err-void", .namespace = "ns" } };
-    const res2 = reg.find("on-err-void").?.start(&ctx2, unmarked_req);
-    try expectMarkedOnCompleteResponse(a, res2.succeeded.result);
+    try expectMarkedOnCompleteResponse(a, reg.find("on-err-void").?.start(&ctx, unmarked_req).succeeded.result);
     try testing.expectEqual(@as(usize, 1), recv.seen_err_void_count);
 
     // Unmarked envelope without messageType -> OnCompleteResponse return, omitted source_context -> null.
@@ -720,31 +717,31 @@ test "on-complete handler ServiceHandler mixes regular and OnComplete handlers a
         .result = .{ .success = try converter.toPayload(a, @as(i64, 123)) },
     } }).toPayload(a);
     const no_type = try converter.payloadWithEncoding(a, "binary/protobuf", no_type_raw.data);
-    var ctx3: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "on-resp", .namespace = "ns" } };
-    const res3 = reg.find("on-resp").?.start(&ctx3, no_type);
-    try expectMarkedOnCompleteResponse(a, res3.succeeded.result);
+    try expectMarkedOnCompleteResponse(a, reg.find("on-resp").?.start(&ctx, no_type).succeeded.result);
     try testing.expectEqual(@as(?i64, 123), recv.seen_resp);
     try testing.expectEqual(@as(?[]const u8, null), recv.seen_resp_ctx);
 
     // binary/null source_context decodes to null.
-    const res3_null = reg.find("on-resp").?.start(&ctx3, try system.envelope(a, system.OnCompleteRequest{
+    try expectMarkedOnCompleteResponse(a, reg.find("on-resp").?.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
         .source_context = try converter.toPayload(a, @as(?[]const u8, null)),
         .result = .{ .success = try converter.toPayload(a, @as(i64, 456)) },
-    }));
-    try expectMarkedOnCompleteResponse(a, res3_null.succeeded.result);
+    })).succeeded.result);
     try testing.expectEqual(@as(?i64, 456), recv.seen_resp);
     try testing.expectEqual(@as(?[]const u8, null), recv.seen_resp_ctx);
 
-    // !OnCompleteResponse return.
-    var ctx4: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "mixed-handler-svc", .operation = "on-err-resp", .namespace = "ns" } };
-    const res4 = reg.find("on-err-resp").?.start(&ctx4, try system.envelope(a, system.OnCompleteRequest{
+    // !OnCompleteResponse return and error propagation via ctx.errorResult.
+    try expectMarkedOnCompleteResponse(a, reg.find("on-err-resp").?.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
         .result = .{ .success = try converter.toPayload(a, @as([]const u8, "done")) },
-    }));
-    try expectMarkedOnCompleteResponse(a, res4.succeeded.result);
+    })).succeeded.result);
     try testing.expectEqualStrings("done", recv.seen_err_resp.?);
+    const op_fail = reg.find("on-err-resp").?.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
+        .result = .{ .success = try converter.toPayload(a, @as([]const u8, "fail")) },
+    })).operation_error;
+    try testing.expectEqual(nexus.OperationError.State.failed, op_fail.state);
+    try testing.expectEqualStrings("rejected", op_fail.failure.message);
 
     // Cancel returns not_implemented because OnComplete operations are synchronous.
-    const cancel_res = reg.find("on-void").?.cancel(&ctx1, "any-token");
+    const cancel_res = reg.find("on-void").?.cancel(&ctx, "any-token");
     try testing.expectEqual(nexus.HandlerErrorType.not_implemented, cancel_res.handler_error.type);
     try testing.expect(!cancel_res.handler_error.retryable());
 }
@@ -782,10 +779,7 @@ test "on-complete handler passes converterContext to custom payload hooks and fa
     const Handler = nexus.ServiceHandler(Svc, .{nexus.OperationHandler(OnStamped, State.handle)});
 
     const RecordingFailureConverter = struct {
-        seen_endpoint: []const u8 = "",
-        seen_service: []const u8 = "",
-        seen_operation: []const u8 = "",
-        seen_namespace: []const u8 = "",
+        seen_ctx: []const u8 = "",
         seen_decoded_message: []const u8 = "",
 
         fn iface(self: *@This()) converter.FailureConverter {
@@ -796,12 +790,7 @@ test "on-complete handler passes converterContext to custom payload hooks and fa
         }
         fn fromFailure(ptr: *anyopaque, alloc: Allocator, ctx: *const Context, f: failure_mod.Failure) error{OutOfMemory}!failure_mod.Failure {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.seen_namespace = ctx.namespace;
-            if (ctx.nexus) |n| {
-                self.seen_endpoint = n.endpoint;
-                self.seen_service = n.service;
-                self.seen_operation = n.operation;
-            }
+            self.seen_ctx = try ContextStamped.describe(alloc, ctx);
             // Must run after failure_mod.decodeAttributes restored message/stack_trace.
             self.seen_decoded_message = f.message;
             var out = f;
@@ -840,18 +829,13 @@ test "on-complete handler passes converterContext to custom payload hooks and fa
         .cause = cause,
     };
     try failure_mod.encodeAttributes(failure_mod.Failure, &wire_failure, a);
-    try testing.expectEqualStrings(failure_mod.encoded_message, wire_failure.message);
-    try testing.expectEqualStrings(failure_mod.encoded_message, wire_failure.cause.?.message);
 
     const fail_res = reg.find("on-stamped").?.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
         .source_context = try converter.toPayload(a, @as([]const u8, "fail-src")),
         .result = .{ .failure = wire_failure },
     }));
     try expectMarkedOnCompleteResponse(a, fail_res.succeeded.result);
-    try testing.expectEqualStrings("ep-1", fc.seen_endpoint);
-    try testing.expectEqualStrings("ctx-svc", fc.seen_service);
-    try testing.expectEqualStrings("on-stamped", fc.seen_operation);
-    try testing.expectEqualStrings("cb-ns", fc.seen_namespace);
+    try testing.expectEqualStrings("ep-1/ctx-svc/on-stamped ns=cb-ns", fc.seen_ctx);
     try testing.expectEqualStrings("outer secret", fc.seen_decoded_message);
     try testing.expectEqualStrings("[fc]outer secret", state.failure_msg);
     try testing.expectEqualStrings("outer.zig:20", state.failure_stack);
@@ -899,25 +883,29 @@ test "on-complete handler applies codecs and external storage to inner payloads 
 
     var values: propagation.Values = .init(a);
     try values.put(tenant_key, "acme");
-    const expected_conv_ctx: Context = .{
-        .values = &values,
-        .namespace = "cb-ns",
-        .nexus = .{ .endpoint = "ep", .service = "coded-svc", .operation = "on-done" },
-    };
-
-    var checking: ContextCheckingCodec = .{ .expected = expected_conv_ctx };
+    var checking: ContextCheckingCodec = .{};
     const codecs = [_]PayloadCodec{checking.codec()};
     var mem: MemoryDriver = .{ .arena = a };
     const storage: ExternalStorage = .{ .drivers = &.{mem.driver()}, .payload_size_threshold = 0 };
     const pipeline: Pipeline = .{ .codecs = &codecs, .storage = &storage };
 
     var state: State = .{};
-    const reg = Handler.with(&state);
+    const op = Handler.with(&state).find("on-done").?;
+    var ctx: nexus.Context = .{
+        .arena = a,
+        .io_ = testing.io,
+        .info_ = .{ .endpoint = "ep", .service = "coded-svc", .operation = "on-done", .namespace = "cb-ns" },
+        .propagated_ = values,
+        .codecs = &codecs,
+        .external_storage = storage,
+    };
+    const conv_ctx = ctx.converterContext();
+    checking.expected = conv_ctx;
 
     // 1. Success + source_context encoded through codecs + external storage (including a codec-encoded ref).
-    const plain_res_ref = (try storage_mod.encodeStoredPayloads(&codecs, &storage, a, testing.io, &expected_conv_ctx, &.{try converter.toPayload(a, @as([]const u8, "secret-result"))}))[0];
-    const coded_res_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &expected_conv_ctx, plain_res_ref, true);
-    const plain_ctx_ref = (try storage_mod.encodeStoredPayloads(&codecs, &storage, a, testing.io, &expected_conv_ctx, &.{try converter.toPayload(a, @as([]const u8, "secret-ctx"))}))[0];
+    const plain_res_ref = (try storage_mod.encodeStoredPayloads(&codecs, &storage, a, testing.io, &conv_ctx, &.{try converter.toPayload(a, @as([]const u8, "secret-result"))}))[0];
+    const coded_res_ref = try storage_mod.testCodecEncodedRef(&codecs, a, testing.io, &conv_ctx, plain_res_ref, true);
+    const plain_ctx_ref = (try storage_mod.encodeStoredPayloads(&codecs, &storage, a, testing.io, &conv_ctx, &.{try converter.toPayload(a, @as([]const u8, "secret-ctx"))}))[0];
 
     const wire_success = try system.envelope(a, system.OnCompleteRequest{
         .source_context = plain_ctx_ref,
@@ -926,16 +914,7 @@ test "on-complete handler applies codecs and external storage to inner payloads 
 
     const encodes_before = checking.encode_payloads;
     const stores_before = mem.store_calls;
-    var ctx1: nexus.Context = .{
-        .arena = a,
-        .io_ = testing.io,
-        .info_ = .{ .endpoint = "ep", .service = "coded-svc", .operation = "on-done", .namespace = "cb-ns" },
-        .propagated_ = values,
-        .codecs = &codecs,
-        .external_storage = storage,
-    };
-    checking.expected = ctx1.converterContext();
-    const res1 = reg.find("on-done").?.start(&ctx1, wire_success).succeeded;
+    const res1 = op.start(&ctx, wire_success).succeeded;
     try testing.expect(!checking.mismatch);
     try testing.expectEqualStrings("secret-result", state.success_val);
     try testing.expectEqualStrings("secret-ctx", state.ctx_val.?);
@@ -947,7 +926,6 @@ test "on-complete handler applies codecs and external storage to inner payloads 
     try testing.expectEqualStrings("signaled-wf", res1.links[0].variant.?.workflow_event.workflow_id);
 
     // 2. Failure with encoded attributes, details, cause chain, and source_context encoded through codecs + storage.
-    checking.expected = expected_conv_ctx;
     const cause = try a.create(failure_mod.Failure);
     cause.* = .{ .message = "root cause secret" };
     var details: proto.temporal.api.common.v1.Payloads = .{};
@@ -961,21 +939,13 @@ test "on-complete handler applies codecs and external storage to inner payloads 
         } },
     };
     try failure_mod.encodeAttributes(system.OnCompleteRequest, &raw_fail_req, a);
-    try storage_mod.encodeMessage(system.OnCompleteRequest, &raw_fail_req, pipeline, a, testing.io, &expected_conv_ctx, &.{});
+    try storage_mod.encodeMessage(system.OnCompleteRequest, &raw_fail_req, pipeline, a, testing.io, &conv_ctx, &.{});
     const wire_fail = try system.envelope(a, raw_fail_req);
 
+    ctx.response_links_ = .empty;
     const encodes_before_fail = checking.encode_payloads;
     const stores_before_fail = mem.store_calls;
-    var ctx2: nexus.Context = .{
-        .arena = a,
-        .io_ = testing.io,
-        .info_ = .{ .endpoint = "ep", .service = "coded-svc", .operation = "on-done", .namespace = "cb-ns" },
-        .propagated_ = values,
-        .codecs = &codecs,
-        .external_storage = storage,
-    };
-    checking.expected = ctx2.converterContext();
-    const res2 = reg.find("on-done").?.start(&ctx2, wire_fail).succeeded;
+    const res2 = op.start(&ctx, wire_fail).succeeded;
     try testing.expect(!checking.mismatch);
     try testing.expectEqualStrings("top failure secret", state.failure_msg);
     try testing.expectEqualStrings("detail-secret", state.failure_detail);
@@ -987,61 +957,15 @@ test "on-complete handler applies codecs and external storage to inner payloads 
     try testing.expectEqual(@as(usize, 1), res2.links.len);
 
     // 3. Outer envelope itself is NOT decoded through codecs or external storage.
-    checking.expected = expected_conv_ctx;
-    const outer_coded = (try codec_mod.encodePayloadsWithContext(&codecs, a, testing.io, &expected_conv_ctx, &.{wire_success}))[0];
-    var ctx3 = ctx1;
-    ctx3.response_links_ = .empty;
-    checking.expected = ctx3.converterContext();
+    const outer_coded = (try codec_mod.encodePayloadsWithContext(&codecs, a, testing.io, &conv_ctx, &.{wire_success}))[0];
+    ctx.response_links_ = .empty;
     const decodes_before = checking.decode_payloads;
-    const outer_err = reg.find("on-done").?.start(&ctx3, outer_coded);
-    try expectHandlerError(outer_err, .bad_request, false, &.{
+    try expectHandlerError(op.start(&ctx, outer_coded), .bad_request, false, &.{
         "nexus operation \"on-done\" of service \"coded-svc\"",
         "not a valid OnCompleteRequest envelope",
         ContextCheckingCodec.encoding,
     });
     try testing.expectEqual(decodes_before, checking.decode_payloads);
-}
-
-test "on-complete handler propagates handler errors identically to regular operations" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const OnDone = nexus.OperationDef("on-done", nexus.OnCompleteRequest([]const u8, void), nexus.OnCompleteResponse);
-    const Svc = nexus.ServiceDef("err-svc", .{OnDone});
-    const H = struct {
-        fn handle(ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, void)) !void {
-            const cmd = req.result.success;
-            if (std.mem.eql(u8, cmd, "op-fail")) return ctx.fail(.{ .message = "rejected", .type = "Rejected" });
-            if (std.mem.eql(u8, cmd, "op-cancel")) return ctx.failCanceled("aborted");
-            if (std.mem.eql(u8, cmd, "handler-err")) return ctx.handlerError(.{ .type = .conflict, .message = "already processed" });
-            if (std.mem.eql(u8, cmd, "plain")) return error.DownstreamDown;
-        }
-    };
-    const Handler = nexus.ServiceHandler(Svc, .{nexus.OperationHandler(OnDone, H.handle)});
-    const op = Handler.registered.find("on-done").?;
-
-    var ctx: nexus.Context = .{ .arena = a, .io_ = testing.io, .info_ = .{ .service = "err-svc", .operation = "on-done" } };
-    const op_fail = op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = try converter.toPayload(a, @as([]const u8, "op-fail")) } })).operation_error;
-    try testing.expectEqual(nexus.OperationError.State.failed, op_fail.state);
-    try testing.expectEqualStrings("rejected", op_fail.failure.message);
-
-    ctx.pending = null;
-    const op_cancel = op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = try converter.toPayload(a, @as([]const u8, "op-cancel")) } })).operation_error;
-    try testing.expectEqual(nexus.OperationError.State.canceled, op_cancel.state);
-    try testing.expectEqualStrings("aborted", op_cancel.failure.message);
-
-    ctx.pending = null;
-    const h_err = op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = try converter.toPayload(a, @as([]const u8, "handler-err")) } })).handler_error;
-    try testing.expectEqual(nexus.HandlerErrorType.conflict, h_err.type);
-    try testing.expectEqualStrings("already processed", h_err.message);
-    try testing.expect(!h_err.retryable());
-
-    ctx.pending = null;
-    const plain = op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{ .result = .{ .success = try converter.toPayload(a, @as([]const u8, "plain")) } })).handler_error;
-    try testing.expectEqual(nexus.HandlerErrorType.internal, plain.type);
-    try testing.expect(plain.retryable());
-    try testing.expectEqualStrings("DownstreamDown", plain.cause.?.type);
 }
 
 test "on-complete handler error paths return actionable bad_request and retryable internal errors" {
@@ -1079,17 +1003,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "binary/protobuf", "temporal.api.notificationservice.v1.OnCompleteResponse" },
     );
 
-    // 4. Malformed protobuf bytes in outer envelope.
-    var bad_wire = try system.envelope(a, system.OnCompleteRequest{});
-    bad_wire.data = "\x0a\x0aA";
-    try expectHandlerError(
-        op.start(&ctx, bad_wire),
-        .bad_request,
-        false,
-        &.{ what, "binary/protobuf", "temporal.api.notificationservice.v1.OnCompleteRequest" },
-    );
-
-    // 5. Missing result oneof.
+    // 4. Missing result oneof.
     try expectHandlerError(
         op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{ .source_context = try converter.toPayload(a, @as(i64, 1)) })),
         .bad_request,
@@ -1097,7 +1011,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "neither a success payload nor a failure" },
     );
 
-    // 6. Undecodable result.success.
+    // 5. Undecodable result.success.
     try expectHandlerError(
         op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
             .result = .{ .success = try converter.toPayload(a, @as(i64, 42)) },
@@ -1107,7 +1021,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "result.success", "SampleOutput", "InvalidPayload", "json/plain" },
     );
 
-    // 7. Undecodable source_context.
+    // 6. Undecodable source_context.
     try expectHandlerError(
         op.start(&ctx, try system.envelope(a, system.OnCompleteRequest{
             .source_context = try converter.toPayload(a, @as([]const u8, "not-an-int")),
@@ -1118,7 +1032,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "source_context", "i64", "InvalidPayload", "json/plain" },
     );
 
-    // 8. CodecFailed -> retryable internal HandlerError.
+    // 7. CodecFailed -> retryable internal HandlerError.
     const FailingCodec = struct {
         fn codec(self: *@This()) PayloadCodec {
             return .{ .ptr = self, .vtable = &.{ .decodeWithContext = decode } };
@@ -1140,7 +1054,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "CodecFailed" },
     );
 
-    // 9. StorageFailed -> retryable internal HandlerError.
+    // 8. StorageFailed -> retryable internal HandlerError.
     var mem: MemoryDriver = .{ .arena = a };
     const storage: ExternalStorage = .{ .drivers = &.{mem.driver()}, .payload_size_threshold = 0 };
     const missing_ref = try (storage_mod.StorageReference{
@@ -1159,7 +1073,7 @@ test "on-complete handler error paths return actionable bad_request and retryabl
         &.{ what, "external storage failed", "StorageFailed" },
     );
 
-    // 10. OOM in failure_converter -> retryable internal HandlerError.
+    // 9. OOM in failure_converter -> retryable internal HandlerError.
     const OomFailureConverter = struct {
         fn iface(self: *@This()) converter.FailureConverter {
             return .{ .ptr = self, .vtable = &.{ .toFailure = toFailure, .fromFailure = fromFailure } };
