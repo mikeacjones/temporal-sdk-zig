@@ -196,20 +196,9 @@ pub fn fastForwardWorkflow(
     failure: ?*?FastForwardFailure,
 ) FastForwardError!TimeSkippingFastForwardInfo {
     if (failure) |out| out.* = null;
-    if (workflow_id.len == 0) {
-        s.sdkLog().print(.warn, "fast-forwarding workflow: workflow_id is empty; set it to the workflow execution's ID", .{});
-        return error.InvalidOptions;
-    }
-    if (duration.nanoseconds <= 0) {
-        s.sdkLog().print(.warn, "fast-forwarding workflow {f}: duration must be positive, not {f}", .{ log_mod.escaped(workflow_id), duration });
-        return error.InvalidOptions;
-    }
-    if (options.timeout) |t| {
-        if (t.nanoseconds <= 0) {
-            s.sdkLog().print(.warn, "fast-forwarding workflow {f}: timeout must be positive, not {f}", .{ log_mod.escaped(workflow_id), t });
-            return error.InvalidOptions;
-        }
-    }
+    try s.requireNonEmpty(workflow_id, "fast-forwarding workflow", "workflow_id");
+    try s.requirePositive(duration, "fast-forwarding workflow", workflow_id, "duration");
+    if (options.timeout) |t| try s.requirePositive(t, "fast-forwarding workflow", workflow_id, "timeout");
 
     const deadline = Deadline.init(s.client.io, options.timeout);
     var scratch_state: std.heap.ArenaAllocator = .init(s.client.gpa);
@@ -226,28 +215,17 @@ pub fn fastForwardWorkflow(
     const changes: client_mod.WorkflowExecutionOptionsChanges = .{
         .time_skipping_config = .{
             .enabled = true,
-            .fast_forward_config = .{
-                .id = ff_id,
-                .duration = duration,
-            },
+            .fast_forward_config = .{ .id = ff_id, .duration = duration },
             .disable_propagation = options.disable_propagation,
             .max_session_skip_count = options.max_session_skip_count,
         },
     };
-    _ = switch (runWithDeadline(
+    _ = try runWithDeadline(
         s.client.io,
         deadline,
         client_mod.Client.updateWorkflowExecutionOptions,
         .{ scoped.client, scratch, workflow_id, run_id, changes },
-    )) {
-        .timed_out => return error.TimedOut,
-        .canceled => return error.Canceled,
-        .finished => |res| res catch |err| return mapDeadlineError(err, deadline, s.client.io),
-    };
-
-    if (deadline) |d| {
-        if (d.remaining(s.client.io) == null) return error.TimedOut;
-    }
+    );
 
     return s.pollWorkflowFastForwardWithDeadline(arena, workflow_id, "", ff_id, deadline, failure);
 }
@@ -266,20 +244,9 @@ pub fn pollWorkflowFastForward(
     failure: ?*?FastForwardFailure,
 ) FastForwardError!TimeSkippingFastForwardInfo {
     if (failure) |out| out.* = null;
-    if (workflow_id.len == 0) {
-        s.sdkLog().print(.warn, "polling workflow fast-forward: workflow_id is empty; set it to the workflow execution's ID", .{});
-        return error.InvalidOptions;
-    }
-    if (fast_forward_id.len == 0) {
-        s.sdkLog().print(.warn, "polling workflow fast-forward for {f}: fast_forward_id is empty; set it to the FastForwardConfig.id being polled", .{log_mod.escaped(workflow_id)});
-        return error.InvalidOptions;
-    }
-    if (options.timeout) |t| {
-        if (t.nanoseconds <= 0) {
-            s.sdkLog().print(.warn, "polling workflow fast-forward for {f}: timeout must be positive, not {f}", .{ log_mod.escaped(workflow_id), t });
-            return error.InvalidOptions;
-        }
-    }
+    try s.requireNonEmpty(workflow_id, "polling workflow fast-forward", "workflow_id");
+    try s.requireNonEmpty(fast_forward_id, "polling workflow fast-forward", "fast_forward_id");
+    if (options.timeout) |t| try s.requirePositive(t, "polling workflow fast-forward", workflow_id, "timeout");
 
     const deadline = Deadline.init(s.client.io, options.timeout);
     return s.pollWorkflowFastForwardWithDeadline(arena, workflow_id, run_id, fast_forward_id, deadline, failure);
@@ -303,58 +270,40 @@ fn pollWorkflowFastForwardWithDeadline(
         const scratch = scratch_state.allocator();
 
         var status: ?client_mod.PollTimeSkippingStatus = null;
-        const response = switch (runWithDeadline(
+        const response = runWithDeadline(
             s.client.io,
             deadline,
             client_mod.Client.pollWorkflowExecutionTimeSkipping,
             .{ scoped.client, scratch, workflow_id, run_id, fast_forward_id, scoped.remaining, &status },
-        )) {
-            .timed_out => return error.TimedOut,
-            .canceled => return error.Canceled,
-            .finished => |res| res catch |err| switch (err) {
-                error.RpcFailed => {
-                    if (status) |st| {
-                        const is_timeout_cancel = st.code == grpc_cancelled and
-                            (std.mem.find(u8, st.message, "Timeout expired") != null or
-                                (deadline != null and deadline.?.remaining(s.client.io) == null));
-                        if (st.code == grpc_deadline_exceeded or is_timeout_cancel) {
-                            if (deadline) |d| {
-                                if (d.remaining(s.client.io) == null) return error.TimedOut;
-                            }
-                            continue;
-                        }
-                        if (deadline) |d| {
-                            if (d.remaining(s.client.io) == null) return error.TimedOut;
-                        }
-                        if (st.code == grpc_unimplemented) {
-                            s.sdkLog().print(
-                                .warn,
-                                "polling time skipping for workflow {f}: server does not support Time Skipping v2 (PollWorkflowExecutionTimeSkipping is unimplemented; start the dev server with --enable-time-skipping): {f} (gRPC status {d})",
-                                .{ log_mod.escaped(workflow_id), log_mod.escaped(st.message), st.code },
-                            );
-                            return error.RpcFailed;
-                        }
+        ) catch |err| switch (err) {
+            error.RpcFailed => {
+                if (status) |st| {
+                    if (st.code == grpc_deadline_exceeded or
+                        (st.code == grpc_cancelled and std.mem.find(u8, st.message, "Timeout expired") != null))
+                    {
+                        continue;
+                    }
+                    if (st.code == grpc_unimplemented) {
+                        s.sdkLog().print(
+                            .warn,
+                            "polling time skipping for workflow {f}: server does not support Time Skipping v2 (PollWorkflowExecutionTimeSkipping is unimplemented; start the dev server with --enable-time-skipping): {f} (gRPC status {d})",
+                            .{ log_mod.escaped(workflow_id), log_mod.escaped(st.message), st.code },
+                        );
+                    } else {
                         s.sdkLog().print(
                             .warn,
                             "polling time skipping for workflow {f} (fast_forward_id={f}) failed: {f} (gRPC status {d})",
                             .{ log_mod.escaped(workflow_id), log_mod.escaped(fast_forward_id), log_mod.escaped(st.message), st.code },
                         );
-                    } else if (deadline) |d| {
-                        if (d.remaining(s.client.io) == null) return error.TimedOut;
                     }
-                    return error.RpcFailed;
-                },
-                else => |e| return e,
+                }
+                return error.RpcFailed;
             },
+            else => |e| return e,
         };
 
         switch (response.fast_forward_polling_result) {
-            .FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT => {
-                if (deadline) |d| {
-                    if (d.remaining(s.client.io) == null) return error.TimedOut;
-                }
-                continue;
-            },
+            .FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT => continue,
             .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED => {
                 if (response.fast_forward_info) |fi| {
                     return try TimeSkippingFastForwardInfo.fromProto(fi).dupe(arena);
@@ -367,8 +316,7 @@ fn pollWorkflowFastForwardWithDeadline(
             .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED => {
                 const raw_reason = if (response.failed_reason.len > 0) response.failed_reason else "fast-forward failed";
                 const info = if (response.fast_forward_info) |fi| TimeSkippingFastForwardInfo.fromProto(fi) else null;
-                try s.recordFailure(arena, failure, .failed, raw_reason, info);
-                return error.FastForwardFailed;
+                return s.recordFailure(arena, failure, .failed, raw_reason, info);
             },
             .FAST_FORWARD_POLLING_RESULT_UNSPECIFIED, _ => {
                 s.sdkLog().print(
@@ -395,34 +343,15 @@ pub fn fastForwardSchedule(
     failure: ?*?FastForwardFailure,
 ) FastForwardError!TimeSkippingFastForwardInfo {
     if (failure) |out| out.* = null;
-    if (schedule_id.len == 0) {
-        s.sdkLog().print(.warn, "fast-forwarding schedule: schedule_id is empty; set it to the schedule's ID", .{});
-        return error.InvalidOptions;
-    }
-    if (duration.nanoseconds <= 0) {
-        s.sdkLog().print(.warn, "fast-forwarding schedule {f}: duration must be positive, not {f}", .{ log_mod.escaped(schedule_id), duration });
-        return error.InvalidOptions;
-    }
-    if (options.poll_interval.nanoseconds <= 0) {
-        s.sdkLog().print(.warn, "fast-forwarding schedule {f}: poll_interval must be positive, not {f}", .{ log_mod.escaped(schedule_id), options.poll_interval });
-        return error.InvalidOptions;
-    }
-    if (options.timeout) |t| {
-        if (t.nanoseconds <= 0) {
-            s.sdkLog().print(.warn, "fast-forwarding schedule {f}: timeout must be positive, not {f}", .{ log_mod.escaped(schedule_id), t });
-            return error.InvalidOptions;
-        }
-    }
+    try s.requireNonEmpty(schedule_id, "fast-forwarding schedule", "schedule_id");
+    try s.requirePositive(duration, "fast-forwarding schedule", schedule_id, "duration");
+    try s.requirePositive(options.poll_interval, "fast-forwarding schedule", schedule_id, "poll_interval");
+    if (options.timeout) |t| try s.requirePositive(t, "fast-forwarding schedule", schedule_id, "timeout");
 
     const deadline = Deadline.init(s.client.io, options.timeout);
-    var scratch_state: std.heap.ArenaAllocator = .init(s.client.gpa);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-
-    const ff_id = if (options.fast_forward_id.len > 0)
-        options.fast_forward_id
-    else
-        try client_mod.uuid(scratch, s.client.io);
+    const generated_id = if (options.fast_forward_id.len == 0) try client_mod.uuid(s.client.gpa, s.client.io) else null;
+    defer if (generated_id) |id| s.client.gpa.free(id);
+    const ff_id = generated_id orelse options.fast_forward_id;
 
     var view_buf: client_mod.Client = undefined;
     const scoped = try s.clientWithDeadline(deadline, &view_buf);
@@ -430,36 +359,13 @@ pub fn fastForwardSchedule(
     defer handle.deinit();
     const config: TimeSkippingConfig = .{
         .enabled = true,
-        .fast_forward_config = .{
-            .id = ff_id,
-            .duration = duration,
-        },
+        .fast_forward_config = .{ .id = ff_id, .duration = duration },
         .disable_propagation = options.disable_propagation,
         .max_session_skip_count = options.max_session_skip_count,
     };
-    switch (runWithDeadline(
-        s.client.io,
-        deadline,
-        client_mod.ScheduleHandle.setTimeSkippingConfig,
-        .{ &handle, config },
-    )) {
-        .timed_out => return error.TimedOut,
-        .canceled => return error.Canceled,
-        .finished => |res| res catch |err| return mapDeadlineError(err, deadline, s.client.io),
-    }
+    try runWithDeadline(s.client.io, deadline, client_mod.ScheduleHandle.setTimeSkippingConfig, .{ &handle, config });
 
-    if (deadline) |d| {
-        if (d.remaining(s.client.io) == null) return error.TimedOut;
-    }
-
-    return s.pollScheduleFastForwardWithDeadline(
-        arena,
-        schedule_id,
-        ff_id,
-        options.poll_interval,
-        deadline,
-        failure,
-    );
+    return s.pollScheduleFastForwardWithDeadline(arena, schedule_id, ff_id, options.poll_interval, deadline, failure);
 }
 
 /// Experimental: polls `DescribeSchedule` for `schedule_id` at `options.poll_interval` until
@@ -474,24 +380,10 @@ pub fn pollScheduleFastForward(
     failure: ?*?FastForwardFailure,
 ) FastForwardError!TimeSkippingFastForwardInfo {
     if (failure) |out| out.* = null;
-    if (schedule_id.len == 0) {
-        s.sdkLog().print(.warn, "polling schedule fast-forward: schedule_id is empty; set it to the schedule's ID", .{});
-        return error.InvalidOptions;
-    }
-    if (fast_forward_id.len == 0) {
-        s.sdkLog().print(.warn, "polling schedule fast-forward for {f}: fast_forward_id is empty; set it to the FastForwardConfig.id being polled", .{log_mod.escaped(schedule_id)});
-        return error.InvalidOptions;
-    }
-    if (options.poll_interval.nanoseconds <= 0) {
-        s.sdkLog().print(.warn, "polling schedule fast-forward for {f}: poll_interval must be positive, not {f}", .{ log_mod.escaped(schedule_id), options.poll_interval });
-        return error.InvalidOptions;
-    }
-    if (options.timeout) |t| {
-        if (t.nanoseconds <= 0) {
-            s.sdkLog().print(.warn, "polling schedule fast-forward for {f}: timeout must be positive, not {f}", .{ log_mod.escaped(schedule_id), t });
-            return error.InvalidOptions;
-        }
-    }
+    try s.requireNonEmpty(schedule_id, "polling schedule fast-forward", "schedule_id");
+    try s.requireNonEmpty(fast_forward_id, "polling schedule fast-forward", "fast_forward_id");
+    try s.requirePositive(options.poll_interval, "polling schedule fast-forward", schedule_id, "poll_interval");
+    if (options.timeout) |t| try s.requirePositive(t, "polling schedule fast-forward", schedule_id, "timeout");
 
     const deadline = Deadline.init(s.client.io, options.timeout);
     return s.pollScheduleFastForwardWithDeadline(arena, schedule_id, fast_forward_id, options.poll_interval, deadline, failure);
@@ -518,76 +410,50 @@ fn pollScheduleFastForwardWithDeadline(
         const scratch = scratch_state.allocator();
 
         const desc_handle: client_mod.ScheduleHandle = .{ .client = scoped.client, .id = handle.id };
-        const desc = switch (runWithDeadline(
-            s.client.io,
-            deadline,
-            client_mod.ScheduleHandle.describe,
-            .{ &desc_handle, scratch },
-        )) {
-            .timed_out => return error.TimedOut,
-            .canceled => return error.Canceled,
-            .finished => |res| res catch |err| return mapDeadlineError(err, deadline, s.client.io),
-        };
+        const desc = try runWithDeadline(s.client.io, deadline, client_mod.ScheduleHandle.describe, .{ &desc_handle, scratch });
         const ts = desc.info.time_skipping_info orelse {
-            const reason = try scratch.print(
+            return s.recordFailure(arena, failure, .failed, try scratch.print(
                 "schedule \"{s}\" has no time_skipping_info; server may not have Time Skipping v2 enabled",
                 .{schedule_id},
-            );
-            try s.recordFailure(arena, failure, .failed, reason, null);
-            return error.FastForwardFailed;
+            ), null);
         };
 
         if (ts.fast_forward_info) |ff| {
-            if (std.mem.eql(u8, ff.fast_forward_id, fast_forward_id)) {
-                if (ff.has_completed) return try ff.dupe(arena);
-                if (ts.effective_config) |cfg| {
-                    if (!cfg.enabled) {
-                        if (cfg.max_session_skip_count > 0 and ts.current_session_skip_count >= cfg.max_session_skip_count) {
-                            const reason = try scratch.print(
-                                "schedule \"{s}\" fast-forward \"{s}\" stopped early after reaching max_session_skip_count ({d}/{d})",
-                                .{ schedule_id, fast_forward_id, ts.current_session_skip_count, cfg.max_session_skip_count },
-                            );
-                            try s.recordFailure(arena, failure, .stopped_early, reason, ff);
-                            return error.FastForwardFailed;
-                        }
-                        const reason = try scratch.print(
-                            "schedule \"{s}\" fast-forward \"{s}\" was interrupted: time skipping was disabled before completion (schedule may be paused, reached end_at, exhausted remaining_actions, or been disabled externally)",
-                            .{ schedule_id, fast_forward_id },
-                        );
-                        try s.recordFailure(arena, failure, .interrupted, reason, ff);
-                        return error.FastForwardFailed;
-                    }
-                }
-            } else {
-                const reason = try scratch.print(
+            if (!std.mem.eql(u8, ff.fast_forward_id, fast_forward_id)) {
+                return s.recordFailure(arena, failure, .superseded, try scratch.print(
                     "schedule \"{s}\" fast-forward \"{s}\" was superseded by fast-forward \"{s}\"",
                     .{ schedule_id, fast_forward_id, ff.fast_forward_id },
-                );
-                try s.recordFailure(arena, failure, .superseded, reason, ff);
-                return error.FastForwardFailed;
+                ), ff);
             }
-        } else {
-            if (ts.effective_config) |cfg| {
-                if (!cfg.enabled) {
-                    const reason = try scratch.print(
-                        "schedule \"{s}\" fast-forward \"{s}\" was interrupted: time skipping was disabled and fast-forward state was cleared (schedule may be paused, reached end_at, exhausted remaining_actions, or been disabled externally)",
-                        .{ schedule_id, fast_forward_id },
-                    );
-                    try s.recordFailure(arena, failure, .interrupted, reason, null);
-                    return error.FastForwardFailed;
+            if (ff.has_completed) return try ff.dupe(arena);
+            if (ts.effective_config) |cfg| if (!cfg.enabled) {
+                if (cfg.max_session_skip_count > 0 and ts.current_session_skip_count >= cfg.max_session_skip_count) {
+                    return s.recordFailure(arena, failure, .stopped_early, try scratch.print(
+                        "schedule \"{s}\" fast-forward \"{s}\" stopped early after reaching max_session_skip_count ({d}/{d})",
+                        .{ schedule_id, fast_forward_id, ts.current_session_skip_count, cfg.max_session_skip_count },
+                    ), ff);
                 }
-            }
-            const reason = try scratch.print(
+                return s.recordFailure(arena, failure, .interrupted, try scratch.print(
+                    "schedule \"{s}\" fast-forward \"{s}\" was interrupted: time skipping was disabled before completion (schedule may be paused, reached end_at, exhausted remaining_actions, or been disabled externally)",
+                    .{ schedule_id, fast_forward_id },
+                ), ff);
+            };
+        } else {
+            if (ts.effective_config) |cfg| if (!cfg.enabled) {
+                return s.recordFailure(arena, failure, .interrupted, try scratch.print(
+                    "schedule \"{s}\" fast-forward \"{s}\" was interrupted: time skipping was disabled and fast-forward state was cleared (schedule may be paused, reached end_at, exhausted remaining_actions, or been disabled externally)",
+                    .{ schedule_id, fast_forward_id },
+                ), null);
+            };
+            return s.recordFailure(arena, failure, .superseded, try scratch.print(
                 "schedule \"{s}\" fast-forward \"{s}\" was superseded: fast_forward_info was cleared while time skipping remained enabled",
                 .{ schedule_id, fast_forward_id },
-            );
-            try s.recordFailure(arena, failure, .superseded, reason, null);
-            return error.FastForwardFailed;
+            ), null);
         }
 
         const sleep_duration: Io.Duration = if (deadline) |d| blk: {
             const rem = d.remaining(s.client.io) orelse return error.TimedOut;
-            break :blk if (rem.nanoseconds < poll_interval.nanoseconds) rem else poll_interval;
+            break :blk .{ .nanoseconds = @min(rem.nanoseconds, poll_interval.nanoseconds) };
         } else poll_interval;
 
         try s.client.io.sleep(sleep_duration, .awake);
@@ -615,6 +481,18 @@ fn sdkLog(s: TimeSkipper) log_mod.Logger {
     return .{ .sink = s.client.logger };
 }
 
+fn requireNonEmpty(s: TimeSkipper, value: []const u8, op: []const u8, field: []const u8) error{InvalidOptions}!void {
+    if (value.len > 0) return;
+    s.sdkLog().print(.warn, "{s}: {s} is empty", .{ op, field });
+    return error.InvalidOptions;
+}
+
+fn requirePositive(s: TimeSkipper, value: Io.Duration, op: []const u8, id: []const u8, field: []const u8) error{InvalidOptions}!void {
+    if (value.nanoseconds > 0) return;
+    s.sdkLog().print(.warn, "{s} {f}: {s} must be positive, not {f}", .{ op, log_mod.escaped(id), field, value });
+    return error.InvalidOptions;
+}
+
 /// Returns a client handle bounded by `deadline`, preserving any `RpcOptions` already set on
 /// `s.client`. When `deadline` is set, initializes `view_buf` with a `withRpcOptions` view
 /// whose unary timeout is the remaining deadline (rounded up to whole milliseconds so
@@ -630,34 +508,19 @@ fn clientWithDeadline(
 ) error{ TimedOut, InvalidOptions }!struct { client: *client_mod.Client, remaining: ?Io.Duration } {
     const d = deadline orelse return .{ .client = s.client, .remaining = null };
     const rem = d.remaining(s.client.io) orelse return error.TimedOut;
-    const call_timeout = ceilMilliseconds(rem);
+    const mod = @rem(rem.nanoseconds, std.time.ns_per_ms);
+    const call_timeout: Io.Duration = .{
+        .nanoseconds = if (mod == 0) rem.nanoseconds else std.math.add(i96, rem.nanoseconds, std.time.ns_per_ms - mod) catch std.math.maxInt(i96),
+    };
     var opts = s.client.rpc_options orelse client_mod.RpcOptions{};
     const configured: ?Io.Duration = opts.timeout orelse
         if (s.client.rpc_timeout_ms > 0) .fromMilliseconds(s.client.rpc_timeout_ms) else null;
     opts.timeout = if (configured) |existing|
-        if (existing.nanoseconds < call_timeout.nanoseconds) existing else call_timeout
+        .{ .nanoseconds = @min(existing.nanoseconds, call_timeout.nanoseconds) }
     else
         call_timeout;
     view_buf.* = try s.client.withRpcOptions(opts);
     return .{ .client = view_buf, .remaining = call_timeout };
-}
-
-/// Maps `error.RpcFailed` to `error.TimedOut` once the caller's overall deadline has elapsed.
-fn mapDeadlineError(err: anytype, deadline: ?Deadline, io: Io) FastForwardError {
-    if (err == error.RpcFailed) {
-        if (deadline) |d| {
-            if (d.remaining(io) == null) return error.TimedOut;
-        }
-    }
-    return err;
-}
-
-fn ceilMilliseconds(d: Io.Duration) Io.Duration {
-    if (d.nanoseconds <= 0) return d;
-    const rem = @rem(d.nanoseconds, std.time.ns_per_ms);
-    if (rem == 0) return d;
-    const add = std.time.ns_per_ms - rem;
-    return .{ .nanoseconds = std.math.add(i96, d.nanoseconds, add) catch std.math.maxInt(i96) };
 }
 
 fn recordFailure(
@@ -667,7 +530,7 @@ fn recordFailure(
     kind: FastForwardFailure.Kind,
     reason: []const u8,
     info: ?TimeSkippingFastForwardInfo,
-) error{OutOfMemory}!void {
+) error{ FastForwardFailed, OutOfMemory } {
     if (failure) |out| {
         const duped_reason = try arena.dupe(u8, reason);
         errdefer arena.free(duped_reason);
@@ -680,31 +543,23 @@ fn recordFailure(
     } else {
         s.sdkLog().print(.warn, "time skipping fast-forward failed ({s}): {f}", .{ @tagName(kind), log_mod.escaped(reason) });
     }
-}
-
-fn DeadlineCallResult(comptime T: type) type {
-    return union(enum) {
-        finished: T,
-        timed_out,
-        canceled,
-    };
+    return error.FastForwardFailed;
 }
 
 /// Runs `func(args)` bounded by `deadline`, canceling the child task (and therefore any
-/// in-flight sdk-core RPC or retry backoff sleep) when `deadline` expires. When `deadline`
-/// is null, runs `func(args)` directly on the calling task. If the calling task is canceled
-/// while waiting, cancels the child task and waits for it to exit before returning
-/// `.canceled`.
+/// in-flight sdk-core RPC or retry backoff sleep) when `deadline` expires, and mapping
+/// `error.RpcFailed` to `error.TimedOut` once `deadline` has elapsed. When `deadline` is
+/// null, runs `func(args)` directly on the calling task.
 fn runWithDeadline(
     io: Io,
     deadline: ?Deadline,
     comptime func: anytype,
     args: std.meta.ArgsTuple(@TypeOf(func)),
-) DeadlineCallResult(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+) FastForwardError!@typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union.payload {
     const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
     const Args = @TypeOf(args);
-    const d = deadline orelse return .{ .finished = @call(.auto, func, args) };
-    if (d.remaining(io) == null) return .timed_out;
+    const d = deadline orelse return @call(.auto, func, args);
+    if (d.remaining(io) == null) return error.TimedOut;
 
     // Write the result through a caller-stack pointer and return `void` from the future so
     // `std.Io.Threaded.Future.create` never allocates an over-aligned (`align(16)`) result
@@ -719,27 +574,29 @@ fn runWithDeadline(
     var result: Result = undefined;
     var done: Io.Event = .unset;
     var fut = io.concurrent(Task.run, .{ &result, &done, io, &args }) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => return .{ .finished = @call(.auto, func, args) },
+        error.ConcurrencyUnavailable => {
+            return @call(.auto, func, args) catch |e| if (e == error.RpcFailed and d.remaining(io) == null) error.TimedOut else e;
+        },
     };
 
     while (true) {
         const rem = d.remaining(io) orelse {
             fut.cancel(io);
-            return .timed_out;
+            return error.TimedOut;
         };
         // Cap each wait step so `Io.Timeout.toDeadline` cannot overflow `i96` for huge
         // timeouts such as `Io.Duration.max`.
         const max_wait: Io.Duration = .fromSeconds(3600);
-        const wait_dur: Io.Duration = if (rem.nanoseconds > max_wait.nanoseconds) max_wait else rem;
+        const wait_dur: Io.Duration = .{ .nanoseconds = @min(rem.nanoseconds, max_wait.nanoseconds) };
         done.waitTimeout(io, .{ .duration = .{ .raw = wait_dur, .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => continue,
             error.Canceled => {
                 fut.cancel(io);
-                return .canceled;
+                return error.Canceled;
             },
         };
         fut.await(io);
-        return .{ .finished = result };
+        return result catch |e| if (e == error.RpcFailed and d.remaining(io) == null) error.TimedOut else e;
     }
 }
 
