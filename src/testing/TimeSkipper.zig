@@ -617,9 +617,12 @@ fn sdkLog(s: TimeSkipper) log_mod.Logger {
 
 /// Returns a client handle bounded by `deadline`, preserving any `RpcOptions` already set on
 /// `s.client`. When `deadline` is set, initializes `view_buf` with a `withRpcOptions` view
-/// whose timeout is the remaining deadline (rounded up to whole milliseconds so sdk-core's
-/// millisecond truncation does not fire before `Deadline.remaining` elapses), clamped to any
-/// tighter timeout already on `s.client.rpc_options`.
+/// whose unary timeout is the remaining deadline (rounded up to whole milliseconds so
+/// sdk-core's millisecond truncation does not fire before `Deadline.remaining` elapses),
+/// clamped against `s.client.rpc_options.timeout` when set or `Options.rpc_timeout`
+/// (`s.client.rpc_timeout_ms`) otherwise, matching `Client.callDeadlineMs()` precedence.
+/// `remaining` stays at the remaining overall deadline so `PollWorkflowExecutionTimeSkipping`
+/// is not truncated by `Options.rpc_timeout`.
 fn clientWithDeadline(
     s: TimeSkipper,
     deadline: ?Deadline,
@@ -629,7 +632,9 @@ fn clientWithDeadline(
     const rem = d.remaining(s.client.io) orelse return error.TimedOut;
     const call_timeout = ceilMilliseconds(rem);
     var opts = s.client.rpc_options orelse client_mod.RpcOptions{};
-    opts.timeout = if (opts.timeout) |existing|
+    const configured: ?Io.Duration = opts.timeout orelse
+        if (s.client.rpc_timeout_ms > 0) .fromMilliseconds(s.client.rpc_timeout_ms) else null;
+    opts.timeout = if (configured) |existing|
         if (existing.nanoseconds < call_timeout.nanoseconds) existing else call_timeout
     else
         call_timeout;

@@ -66,6 +66,7 @@ const WireServer = struct {
     fn connect(s: *WireServer, options: struct {
         logger: ?@import("../log.zig").Sink = null,
         interceptors: []const interceptor_mod.Client = &.{},
+        rpc_timeout: ?Io.Duration = null,
         retry: bridge.Connection.Options.Retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
     }) !Client {
         var c = try Client.init(testing.allocator, testing.io, .{
@@ -73,6 +74,7 @@ const WireServer = struct {
             .core_log_level = null,
             .logger = options.logger,
             .interceptors = options.interceptors,
+            .rpc_timeout = options.rpc_timeout,
         });
         errdefer c.close();
         s.override.ctx = s;
@@ -1434,5 +1436,156 @@ test "TimeSkipper supports Io.Duration.max timeout, caller cancellation with tim
             ));
             try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
         }
+    }
+}
+
+test "TimeSkipper clamps unary grpc-timeout against Options.rpc_timeout and withRpcOptions precedence while keeping poll deadline unbounded by rpc_timeout" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base_sched = try baseScheduleProto(a);
+
+    const upd_resp = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{});
+    const poll_completed = try encodeProto(a, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = .{ .fast_forward_id = "ff-clamp", .has_completed = true },
+    });
+    const sched_completed = try encodeScheduleDescribe(a, base_sched, .{
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = .{ .fast_forward_id = "ff-clamp", .has_completed = true },
+    });
+
+    const answers = [_]Answer{
+        // 0..4: ordinary 1s rpc_timeout client with larger 60s overall timeout.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        // 5..8: metadata-only withRpcOptions view (timeout = null) on same 1s client.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        // 9..12: explicit 2s withRpcOptions view on same 1s client (overrides rpc_timeout per callDeadlineMs).
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        // 13..17: tighter 500ms overall timeout on 1s client tightens all RPCs to <= 500_000 us.
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+        .{ .rpc = "PatchSchedule" },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+    };
+
+    var server: WireServer = .{ .answers = &answers };
+    defer server.deinit();
+    var c = try server.connect(.{ .rpc_timeout = .fromSeconds(1) });
+    defer c.close();
+    const sk = TimeSkipper.init(&c);
+
+    // 1. Ordinary client with 1s rpc_timeout and 60s overall timeout.
+    _ = try sk.fastForwardWorkflow(a, "w-base", "", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+    _ = try sk.fastForwardSchedule(a, "s-base", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+    _ = try sk.pollScheduleFastForward(a, "s-base", "ff-clamp", .{
+        .timeout = .fromSeconds(60),
+    }, null);
+
+    // 2. Metadata-only withRpcOptions view (timeout = null) keeps metadata and 1s rpc_timeout clamp.
+    var meta_view = try c.withRpcOptions(.{
+        .metadata = &.{.{ .key = "x-ts-view", .value = "meta-only" }},
+    });
+    defer meta_view.close();
+    const meta_sk = TimeSkipper.init(&meta_view);
+    _ = try meta_sk.fastForwardWorkflow(a, "w-meta", "", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+    _ = try meta_sk.fastForwardSchedule(a, "s-meta", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+
+    // 3. Explicit 2s withRpcOptions view overrides 1s rpc_timeout (clamped against 60s overall timeout).
+    var explicit_view = try c.withRpcOptions(.{
+        .timeout = .fromSeconds(2),
+        .metadata = &.{.{ .key = "x-ts-view", .value = "explicit-2s" }},
+    });
+    defer explicit_view.close();
+    const explicit_sk = TimeSkipper.init(&explicit_view);
+    _ = try explicit_sk.fastForwardWorkflow(a, "w-2s", "", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+    _ = try explicit_sk.fastForwardSchedule(a, "s-2s", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromSeconds(60),
+    }, null);
+
+    // 4. Tighter 500ms overall timeout tightens unary and poll RPCs to <= 500_000 us.
+    _ = try sk.fastForwardWorkflow(a, "w-tight", "", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromMilliseconds(500),
+    }, null);
+    _ = try sk.fastForwardSchedule(a, "s-tight", .fromSeconds(60), .{
+        .fast_forward_id = "ff-clamp",
+        .timeout = .fromMilliseconds(500),
+    }, null);
+    _ = try sk.pollScheduleFastForward(a, "s-tight", "ff-clamp", .{
+        .timeout = .fromMilliseconds(500),
+    }, null);
+
+    try testing.expectEqual(@as(usize, 18), server.callCount());
+
+    // 0..4: ordinary 1s client.
+    for ([_]usize{ 0, 2, 3, 4 }) |i| {
+        const rec = try server.call(i);
+        try testing.expectEqual(@as(u64, 1_000_000), try parseGrpcTimeoutMicros(rec.grpc_timeout.?));
+    }
+    {
+        const poll_us = try parseGrpcTimeoutMicros((try server.call(1)).grpc_timeout.?);
+        try testing.expect(poll_us > 1_000_000);
+        try testing.expect(poll_us <= 60_000_000);
+    }
+
+    // 5..8: metadata-only view preserves metadata and 1s rpc_timeout clamp.
+    for (5..9) |i| {
+        const rec = try server.call(i);
+        try testing.expectEqualStrings("meta-only", rec.custom_header.?);
+        const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
+        if (i == 6) {
+            try testing.expect(timeout_us > 1_000_000);
+            try testing.expect(timeout_us <= 60_000_000);
+        } else {
+            try testing.expectEqual(@as(u64, 1_000_000), timeout_us);
+        }
+    }
+
+    // 9..12: explicit 2s view uses 2s for unary RPCs and 60s overall deadline for poll.
+    for (9..13) |i| {
+        const rec = try server.call(i);
+        try testing.expectEqualStrings("explicit-2s", rec.custom_header.?);
+        const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
+        if (i == 10) {
+            try testing.expect(timeout_us > 2_000_000);
+            try testing.expect(timeout_us <= 60_000_000);
+        } else {
+            try testing.expectEqual(@as(u64, 2_000_000), timeout_us);
+        }
+    }
+
+    // 13..17: tighter 500ms overall timeout tightens unary and poll grpc-timeout to <= 500_000 us.
+    for (13..18) |i| {
+        const timeout_us = try parseGrpcTimeoutMicros((try server.call(i)).grpc_timeout.?);
+        try testing.expect(timeout_us > 0);
+        try testing.expect(timeout_us <= 500_000);
     }
 }
