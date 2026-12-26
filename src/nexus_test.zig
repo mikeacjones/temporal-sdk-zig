@@ -3208,17 +3208,6 @@ const StandaloneCallbackFixtures = struct {
         }
     };
 
-    fn skipIfUnsupported(c: *client_mod.Client) !void {
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        var failure: ?client_mod.RpcFailure = null;
-        _ = c.callService(.workflow, "CountNexusOperationExecutions", arena.allocator(), .{ .namespace = c.namespace }, &failure) catch |err| {
-            const message = if (failure) |f| f.message else "";
-            std.log.warn("skipping: the dev server doesn't offer standalone Nexus operations (CountNexusOperationExecutions returned {t}: {s})", .{ err, message });
-            return error.SkipZigTest;
-        };
-    }
-
     fn awaitCallbackState(handle: anytype, a: std.mem.Allocator, expected_count: usize, want_state: client_mod.CallbackState) !client_mod.NexusOperationDescription {
         const deadline = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
         var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -3329,7 +3318,6 @@ test "nexus: standalone Nexus completion callback delivers sync and workflow-run
         .logger = cb_links.sink(),
     });
     defer env.deinit();
-    try StandaloneCallbackFixtures.skipIfUnsupported(&env.client);
 
     inline for (.{ GreetWorkflow, StandaloneCallbackFixtures.FailWorkflow }) |W| try env.registerWorkflow(W);
     try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
@@ -3484,7 +3472,6 @@ test "nexus: standalone Nexus completion callback supports workflow signals, ret
     });
     defer env.deinit();
     defer cb_state.flaky_allow_attempt2.set(testing.io);
-    try StandaloneCallbackFixtures.skipIfUnsupported(&env.client);
 
     try env.registerWorkflow(PingTarget);
     try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
@@ -3641,7 +3628,6 @@ test "nexus: standalone Nexus completion callback round-trips codecs, external s
         .failure_converter = fc.iface(),
     });
     defer env.deinit();
-    try StandaloneCallbackFixtures.skipIfUnsupported(&env.client);
 
     try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
     try env.registerNexusServiceWith(StandaloneCallbackFixtures.CallbackHandler, &cb_state);
@@ -3751,7 +3737,6 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
         .logger = cb_links.sink(),
     });
     defer env.deinit();
-    try StandaloneCallbackFixtures.skipIfUnsupported(&env.client);
 
     try env.registerWorkflow(HoldWorkflow);
     try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
