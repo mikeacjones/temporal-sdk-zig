@@ -407,6 +407,8 @@ pub const CreateOptions = struct {
     /// The schedule's own search attributes, for `Client.listSchedules` queries; not given
     /// to the workflows it starts.
     search_attributes: []const search_attributes.Update = &.{},
+    /// Experimental: initial Time Skipping v2 configuration applied via `initial_patch`.
+    time_skipping_config: ?client_mod.TimeSkippingConfig = null,
 };
 
 /// What `ScheduleHandle.update`'s callback returns to change a schedule.
@@ -468,6 +470,9 @@ pub const Info = struct {
     next_action_times: []const Io.Timestamp,
     create_time: ?Io.Timestamp,
     update_time: ?Io.Timestamp,
+    /// Experimental: current Time Skipping v2 state of the schedule; null when absent from
+    /// the server response.
+    time_skipping_info: ?client_mod.TimeSkippingInfo,
 };
 
 /// A schedule as `ScheduleHandle.describe` reports it. Every slice borrows the arena passed
@@ -503,6 +508,7 @@ pub const Description = struct {
                 .next_action_times = try timestamps(arena, info.future_action_times.items),
                 .create_time = proto_time.timestampFromProto(info.create_time),
                 .update_time = proto_time.timestampFromProto(info.update_time),
+                .time_skipping_info = if (info.time_skipping_info) |ts| client_mod.TimeSkippingInfo.fromProto(ts) else null,
             },
             .memo = if (response.memo) |m| try converter.fieldsFromMap(arena, m.fields.items) else &.{},
             .search_attributes = try .fromProto(arena, response.search_attributes),

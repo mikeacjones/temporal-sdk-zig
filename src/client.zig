@@ -35,6 +35,7 @@ const failure_mod = @import("failure.zig");
 const history_mod = @import("history.zig");
 const schedule = @import("schedule.zig");
 const deployment = @import("deployment.zig");
+const time_skipping = @import("time_skipping.zig");
 const workflow = @import("workflow.zig");
 const log_mod = @import("log.zig");
 const propagation = @import("propagation.zig");
@@ -50,6 +51,15 @@ const Duration = Io.Duration;
 
 const wfs = proto.temporal.api.workflowservice.v1;
 const enums = proto.temporal.api.enums.v1;
+
+/// Experimental: per-execution or schedule Time Skipping v2 configuration.
+pub const TimeSkippingConfig = time_skipping.TimeSkippingConfig;
+/// Experimental: bounded fast-forward target for Time Skipping v2.
+pub const FastForwardConfig = time_skipping.FastForwardConfig;
+/// Experimental: current Time Skipping v2 state reported by describe calls.
+pub const TimeSkippingInfo = time_skipping.TimeSkippingInfo;
+/// Experimental: active or most recent Time Skipping v2 fast-forward state.
+pub const TimeSkippingFastForwardInfo = time_skipping.TimeSkippingFastForwardInfo;
 
 pub const Options = struct {
     /// host:port of the server's frontend.
@@ -1975,6 +1985,7 @@ pub const Client = struct {
         };
         if (options.versioning_override) |o| request.versioning_override = o.toProto();
         if (options.priority) |p| request.priority = .{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight };
+        if (options.time_skipping_config) |cfg| request.time_skipping_config = cfg.toProto();
         return request;
     }
 
@@ -2254,7 +2265,7 @@ pub const Client = struct {
             .update_execution_options => |changes| {
                 const execution_options, const mask = try executionOptionsProto(arena, changes);
                 if (mask.paths.items.len == 0) {
-                    c.sdkLog().print(.warn, "resetting workflow {f}: ResetOptions.post_reset_operations[{d}] changes nothing; set a field of its WorkflowExecutionOptionsChanges such as versioning_override or priority", .{ log_mod.escaped(workflow_id), i });
+                    c.sdkLog().print(.warn, "resetting workflow {f}: ResetOptions.post_reset_operations[{d}] changes nothing; set a field of its WorkflowExecutionOptionsChanges such as versioning_override, priority, or time_skipping_config", .{ log_mod.escaped(workflow_id), i });
                     return error.InvalidOptions;
                 }
                 try operations.append(arena, .{ .variant = .{ .update_workflow_options = .{ .workflow_execution_options = execution_options, .update_mask = mask } } });
@@ -2382,7 +2393,7 @@ pub const Client = struct {
     pub fn updateWorkflowExecutionOptions(c: *Client, arena: Allocator, workflow_id: []const u8, run_id: []const u8, changes: WorkflowExecutionOptionsChanges) UpdateExecutionOptionsError!WorkflowExecutionOptions {
         const options, const mask = try executionOptionsProto(arena, changes);
         if (mask.paths.items.len == 0) {
-            c.sdkLog().print(.warn, "updating the execution options of workflow {f}: WorkflowExecutionOptionsChanges changes nothing; set a field such as versioning_override or priority", .{log_mod.escaped(workflow_id)});
+            c.sdkLog().print(.warn, "updating the execution options of workflow {f}: WorkflowExecutionOptionsChanges changes nothing; set a field such as versioning_override, priority, or time_skipping_config", .{log_mod.escaped(workflow_id)});
             return error.InvalidOptions;
         }
         const request: wfs.UpdateWorkflowExecutionOptionsRequest = .{
@@ -2397,7 +2408,72 @@ pub const Client = struct {
         return .{
             .versioning_override = if (result) |o| deployment.VersioningOverride.fromProto(o.versioning_override) else null,
             .priority = if (result) |o| if (o.priority) |p| if (p.priority_key == 0 and p.fairness_key.len == 0 and p.fairness_weight == 0) null else workflow.Priority{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight } else null else null,
+            .time_skipping_config = if (result) |o| if (o.time_skipping_config) |cfg| TimeSkippingConfig.fromProto(cfg) else null else null,
             .raw = response,
+        };
+    }
+
+    /// Experimental: long-polls `WorkflowService.PollWorkflowExecutionTimeSkipping` for
+    /// `fast_forward_id` on `workflow_id` (and optional `run_id`). Memory for the returned
+    /// response and any `status_out` borrows `arena`. When `timeout` is null, the call uses
+    /// sdk-core's long-poll timeout rather than `Options.rpc_timeout`; when non-null, it
+    /// bounds this poll attempt and must be positive (`error.InvalidOptions` otherwise).
+    /// Flows through the client's connection, `GrpcOverride`, interceptors, and view metadata.
+    pub fn pollWorkflowExecutionTimeSkipping(
+        c: *Client,
+        arena: Allocator,
+        workflow_id: []const u8,
+        run_id: []const u8,
+        fast_forward_id: []const u8,
+        timeout: ?Duration,
+        status_out: ?*?PollTimeSkippingStatus,
+    ) PollTimeSkippingError!wfs.PollWorkflowExecutionTimeSkippingResponse {
+        if (status_out) |out| out.* = null;
+        if (workflow_id.len == 0) {
+            c.sdkLog().print(.warn, "polling time skipping: workflow_id is empty; set it to the workflow execution's ID", .{});
+            return error.InvalidOptions;
+        }
+        if (fast_forward_id.len == 0) {
+            c.sdkLog().print(.warn, "polling time skipping for workflow {f}: fast_forward_id is empty; set it to the FastForwardConfig.id being polled", .{log_mod.escaped(workflow_id)});
+            return error.InvalidOptions;
+        }
+        const timeout_override_ms: ?u32 = if (timeout) |d| blk: {
+            if (d.nanoseconds <= 0) {
+                c.sdkLog().print(.warn, "polling time skipping for workflow {f}: timeout must be positive, not {f}; pass null to use sdk-core's long-poll timeout", .{ log_mod.escaped(workflow_id), d });
+                return error.InvalidOptions;
+            }
+            break :blk std.math.cast(u32, durationMs(d)) orelse std.math.maxInt(u32);
+        } else null;
+        const request: wfs.PollWorkflowExecutionTimeSkippingRequest = .{
+            .namespace = c.namespace,
+            .workflow_execution = .{ .workflow_id = workflow_id, .run_id = run_id },
+            .fast_forward_id = fast_forward_id,
+        };
+        var status: ?RpcStatus = null;
+        return c.rpcCallCoded(
+            wfs.PollWorkflowExecutionTimeSkippingResponse,
+            "PollWorkflowExecutionTimeSkipping",
+            request,
+            arena,
+            &status,
+            null,
+            null,
+            &.{},
+            .skip,
+            .{ .timeout_override_ms = timeout_override_ms },
+        ) catch |err| switch (err) {
+            error.AlreadyExists => error.InvalidResponse,
+            error.RpcFailed => {
+                if (status) |s| {
+                    if (status_out) |out| {
+                        out.* = .{ .code = s.code, .message = s.message };
+                    } else {
+                        c.sdkLog().print(.warn, "PollWorkflowExecutionTimeSkipping for workflow {f} failed: {f} (gRPC status {d})", .{ log_mod.escaped(workflow_id), log_mod.escaped(s.message), s.code });
+                    }
+                }
+                return error.RpcFailed;
+            },
+            else => |e| e,
         };
     }
 
@@ -2970,12 +3046,14 @@ pub const Client = struct {
         var d: WorkflowDescription = undefined;
         inline for (@typeInfo(WorkflowDescription).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "raw") or std.mem.eql(u8, name, "pending_activities") or
-                std.mem.eql(u8, name, "versioning_behavior") or std.mem.eql(u8, name, "deployment_version")) continue;
+                std.mem.eql(u8, name, "versioning_behavior") or std.mem.eql(u8, name, "deployment_version") or
+                std.mem.eql(u8, name, "time_skipping_info")) continue;
             @field(d, name) = @field(lifted, name);
         }
         const versioning = info.versioning_info orelse proto.temporal.api.workflow.v1.WorkflowExecutionVersioningInfo{};
         d.versioning_behavior = std.enums.fromInt(workflow.VersioningBehavior, @backingInt(versioning.behavior)) orelse .unspecified;
         d.deployment_version = deployment.Version.fromProto(versioning.deployment_version);
+        d.time_skipping_info = if (response.workflow_extended_info) |ext| if (ext.time_skipping_info) |ts| TimeSkippingInfo.fromProto(ts) else null else null;
         const pending = try arena.alloc(PendingActivity, response.pending_activities.items.len);
         for (response.pending_activities.items, pending) |activity_info, *out| out.* = .fromProto(activity_info);
         d.pending_activities = pending;
@@ -3454,11 +3532,12 @@ pub const Client = struct {
             .identity = c.identity,
             .request_id = try uuid(a, c.io),
         };
-        if (options.trigger_immediately or options.backfill.len > 0) {
+        if (options.trigger_immediately or options.backfill.len > 0 or options.time_skipping_config != null) {
             var patch: proto.temporal.api.schedule.v1.SchedulePatch = .{};
             if (options.trigger_immediately) patch.trigger_immediately = .{};
             try patch.backfill_request.ensureTotalCapacity(a, options.backfill.len);
             for (options.backfill) |b| patch.backfill_request.appendAssumeCapacity(b.toProto());
+            if (options.time_skipping_config) |cfg| patch.time_skipping_config = cfg.toProto();
             request.initial_patch = patch;
         }
         if (options.memo.len > 0) {
@@ -4268,7 +4347,7 @@ pub const Client = struct {
     /// The deadline `send` gives a call: `rpc_timeout_ms`, or 0 (sdk-core's default) for a
     /// call that waits on the server for as long as it takes.
     fn callTimeoutMs(comptime Request: type, comptime method: []const u8, request: *const Request, rpc_timeout_ms: u32) u32 {
-        const waits = comptime for ([_][]const u8{ "UpdateWorkflowExecution", "ExecuteMultiOperation", "PollWorkflowExecutionUpdate", "PollActivityExecution", "PollNexusOperationExecution" }) |m| {
+        const waits = comptime for ([_][]const u8{ "UpdateWorkflowExecution", "ExecuteMultiOperation", "PollWorkflowExecutionUpdate", "PollActivityExecution", "PollNexusOperationExecution", "PollWorkflowExecutionTimeSkipping" }) |m| {
             if (std.mem.eql(u8, m, method)) break true;
         } else false;
         if (waits) return 0;
@@ -4320,7 +4399,7 @@ pub const Client = struct {
             if (coding.activity_id.len > 0) codec_context.activity_id = coding.activity_id;
             if (coding.activity_type.len > 0) codec_context.activity_type = coding.activity_type;
         }
-        return c.sendInContext(Response, method, request, arena, status, &codec_context, header_fields, response_codecs, coding.history);
+        return c.sendInContext(Response, method, request, arena, status, &codec_context, header_fields, response_codecs, coding.history, coding.timeout_override_ms);
     }
 
     /// For `worker.Worker`: records a heartbeat of the activity attempt `task_token` with
@@ -4335,7 +4414,7 @@ pub const Client = struct {
             try payloads.payloads.appendSlice(arena, details);
             request.details = payloads;
         }
-        return c.sendInContext(wfs.RecordActivityTaskHeartbeatResponse, "RecordActivityTaskHeartbeat", request, arena, null, context, &.{}, .decode, null);
+        return c.sendInContext(wfs.RecordActivityTaskHeartbeatResponse, "RecordActivityTaskHeartbeat", request, arena, null, context, &.{}, .decode, null, null);
     }
 
     /// Whether the payloads of `Request` are kept by the server in a workflow of its own
@@ -4353,7 +4432,7 @@ pub const Client = struct {
 
     /// `history` carries the Nexus contexts of a run's history across the pages of one
     /// reading of it (`HistoryContexts`); null reads the page alone.
-    fn sendInContext(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*?RpcStatus, codec_context: *const converter.Context, header_fields: []const []const u8, response_codecs: ResponseCodecs, history: ?*HistoryContexts) RpcError!Response {
+    fn sendInContext(c: *Client, comptime Response: type, comptime method: []const u8, request: anytype, arena: Allocator, status: ?*?RpcStatus, codec_context: *const converter.Context, header_fields: []const []const u8, response_codecs: ResponseCodecs, history: ?*HistoryContexts, timeout_override_ms: ?u32) RpcError!Response {
         var coded = request;
         if (c.encode_failure_attributes) try failure_mod.encodeAttributes(@TypeOf(coded), &coded, arena);
         const encoded_payloads = if (comptime carriesSchedule(@TypeOf(coded)))
@@ -4380,7 +4459,8 @@ pub const Client = struct {
         coded.encode(&encoded.writer, arena) catch return error.OutOfMemory;
         var failure: ?bridge.Connection.RpcFailure = null;
         defer if (failure) |f| f.deinit(c.gpa);
-        const call_options = c.callOptions(true, noRetryOn(method), callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs()));
+        const timeout_ms = timeout_override_ms orelse callTimeoutMs(@TypeOf(coded), method, &coded, c.callDeadlineMs());
+        const call_options = c.callOptions(true, noRetryOn(method), timeout_ms);
         // A failed first connection was logged by `currentConnection`.
         const connection = c.acquireConnection() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -4441,6 +4521,9 @@ pub const Client = struct {
         workflow_type: []const u8 = "",
         activity_id: []const u8 = "",
         activity_type: []const u8 = "",
+        /// Overrides `callTimeoutMs` when non-null, so a long-poll call can bound a single
+        /// attempt without being truncated by `Options.rpc_timeout` when null.
+        timeout_override_ms: ?u32 = null,
     };
 
     /// Decodes a history page. Each event is decoded with the context its payloads were
@@ -4952,6 +5035,8 @@ pub const StartWorkflowOptions = struct {
     versioning_override: ?deployment.VersioningOverride = null,
     /// The workflow's task priority and fairness. Null uses the server's defaults.
     priority: ?workflow.Priority = null,
+    /// Experimental: per-execution virtual clock configuration for Time Skipping v2.
+    time_skipping_config: ?TimeSkippingConfig = null,
     /// Non-indexed values recorded with the workflow, such as a description. Build them with
     /// `converter.toFields`; they are only read while starting.
     memo: []const converter.Field = &.{},
@@ -5827,6 +5912,8 @@ pub const WorkflowExecutionOptionsChanges = struct {
     /// Replaces the workflow's task priority and fairness as a whole. `.{}` puts every
     /// field back to the server's default. Needs server 1.30 or later.
     priority: ?workflow.Priority = null,
+    /// Experimental: replaces the workflow's Time Skipping v2 configuration as a whole.
+    time_skipping_config: ?TimeSkippingConfig = null,
 };
 
 pub const VersioningOverrideChange = union(enum) {
@@ -5848,8 +5935,29 @@ pub const WorkflowExecutionOptions = struct {
     versioning_override: ?deployment.VersioningOverride,
     /// Null when the run has no priority or every field is at its default.
     priority: ?workflow.Priority,
+    /// Experimental: the run's Time Skipping v2 configuration, or null when unset.
+    time_skipping_config: ?TimeSkippingConfig,
     /// The full server response, for anything not lifted into the fields above.
     raw: wfs.UpdateWorkflowExecutionOptionsResponse,
+};
+
+/// Experimental: gRPC status details reported on `error.RpcFailed` from
+/// `Client.pollWorkflowExecutionTimeSkipping`. `message` borrows the call's arena.
+pub const PollTimeSkippingStatus = struct {
+    code: u32,
+    message: []const u8,
+};
+
+/// Experimental: errors returned by `Client.pollWorkflowExecutionTimeSkipping`.
+pub const PollTimeSkippingError = error{
+    InvalidOptions,
+    CodecFailed,
+    StorageFailed,
+    OutOfMemory,
+    Canceled,
+    NotFound,
+    RpcFailed,
+    InvalidResponse,
 };
 
 pub const UpdateExecutionOptionsError = error{
@@ -5966,6 +6074,10 @@ fn executionOptionsProto(arena: Allocator, changes: WorkflowExecutionOptionsChan
     if (changes.priority) |p| {
         options.priority = .{ .priority_key = p.priority_key, .fairness_key = p.fairness_key, .fairness_weight = p.fairness_weight };
         try mask.paths.append(arena, "priority");
+    }
+    if (changes.time_skipping_config) |cfg| {
+        options.time_skipping_config = cfg.toProto();
+        try mask.paths.append(arena, "time_skipping_config");
     }
     return .{ options, mask };
 }
@@ -7683,6 +7795,11 @@ pub const ScheduleHandle = struct {
         return h.patch(.{ .unpause = if (note.len > 0) note else "Unpaused" });
     }
 
+    /// Experimental: updates the schedule's Time Skipping v2 configuration via `PatchSchedule`.
+    pub fn setTimeSkippingConfig(h: *const ScheduleHandle, config: TimeSkippingConfig) ScheduleError!void {
+        return h.patch(.{ .time_skipping_config = config.toProto() });
+    }
+
     fn patch(h: *const ScheduleHandle, p: proto.temporal.api.schedule.v1.SchedulePatch) ScheduleError!void {
         const c = h.client;
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
@@ -8879,6 +8996,9 @@ pub const WorkflowDescription = struct {
     /// The Worker Deployment Version that ran the latest workflow task; null before a
     /// versioned worker ran one.
     deployment_version: ?deployment.Version,
+    /// Experimental: current Time Skipping v2 state of the run; null when absent from the
+    /// server response.
+    time_skipping_info: ?TimeSkippingInfo,
     /// The full server response, for anything not lifted into the fields above (children,
     /// pending Nexus operations, versioning overrides and transitions, ...).
     raw: wfs.DescribeWorkflowExecutionResponse,
