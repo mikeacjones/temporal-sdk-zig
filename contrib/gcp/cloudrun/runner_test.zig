@@ -1110,3 +1110,119 @@ test "Runner keeps load_options ConfigExtension allocations valid for client and
     stopped = true;
     try running.await(testing.io);
 }
+
+test "Runner preserves a borrowed client's explicit identity on the worker and applies Cloud Run identity for default borrowed client" {
+    var env = try makeEnv(&.{.{ "K_REVISION", "rev-1" }});
+    defer env.deinit();
+
+    // Case 1: Borrowed client with explicit identity and without IdPlugin.
+    {
+        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
+            .host_port = "127.0.0.1:1",
+            .identity = "custom-client-id",
+            .core_log_level = null,
+        });
+        defer client.close();
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "cloudrun-borrowed-explicit-id-tq",
+            .registrar = noop_registrar,
+            .client = &client,
+        }, .{ .revision = "rev-1", .identity = "rev-1" });
+        try testing.expectEqualStrings("custom-client-id", resolved.identity);
+
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-borrowed-explicit-id-tq",
+            .registrar = noop_registrar,
+            .client = &client,
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+        });
+        defer runner.deinit();
+
+        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
+        defer w.deinit();
+        const effective = if (w.options.identity.len > 0) w.options.identity else client.identity;
+        try testing.expectEqualStrings("custom-client-id", effective);
+    }
+
+    // Case 2: Borrowed client with explicit identity AND IdPlugin attached.
+    {
+        var id_plugin = try cloudrun.IdPlugin.init(testing.allocator, testing.io, .{
+            .env = &env,
+            .query_metadata_server = false,
+        });
+        defer id_plugin.deinit();
+        const plugins = [_]temporal.Plugin{id_plugin.plugin()};
+
+        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
+            .host_port = "127.0.0.1:1",
+            .identity = "custom-client-with-plugin",
+            .core_log_level = null,
+            .plugins = &plugins,
+        });
+        defer client.close();
+
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-borrowed-plugin-id-tq",
+            .registrar = noop_registrar,
+            .client = &client,
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+        });
+        defer runner.deinit();
+
+        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
+        defer w.deinit();
+        const effective = if (w.options.identity.len > 0) w.options.identity else client.identity;
+        try testing.expectEqualStrings("custom-client-with-plugin", effective);
+    }
+
+    // Case 3: Borrowed client with explicit identity AND explicit worker_options.identity -> worker identity wins.
+    {
+        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
+            .host_port = "127.0.0.1:1",
+            .identity = "custom-client-id",
+            .core_log_level = null,
+        });
+        defer client.close();
+
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-borrowed-worker-override-tq",
+            .registrar = noop_registrar,
+            .client = &client,
+            .worker_options = .{ .identity = "custom-worker-id" },
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+        });
+        defer runner.deinit();
+
+        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
+        defer w.deinit();
+        try testing.expectEqualStrings("custom-worker-id", w.options.identity);
+    }
+
+    // Case 4: Borrowed client with default (unspecified) identity -> worker receives Cloud Run metadata identity.
+    {
+        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
+            .host_port = "127.0.0.1:1",
+            .core_log_level = null,
+        });
+        defer client.close();
+
+        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+            .task_queue = "cloudrun-borrowed-default-id-tq",
+            .registrar = noop_registrar,
+            .client = &client,
+            .identity_options = .{ .env = &env, .query_metadata_server = false },
+            .handle_signals = false,
+        });
+        defer runner.deinit();
+
+        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
+        defer w.deinit();
+        try testing.expectEqualStrings("rev-1", w.options.identity);
+    }
+}

@@ -180,14 +180,9 @@ pub const Runner = struct {
 
         const owned_client = options.client == null;
         const client_ptr: *temporal.client.Client = if (options.client) |borrowed| blk: {
-            if (hasPluginName(borrowed.plugins, metadata_mod.id_plugin_name)) {
-                if (options.worker_options.identity.len == 0 and
-                    meta.identity.len > 0 and
-                    !std.mem.eql(u8, borrowed.identity, meta.identity))
-                {
-                    worker_opts.identity = try arena.dupe(u8, borrowed.identity);
-                }
-            } else if (!hasPluginName(worker_opts.plugins, metadata_mod.id_plugin_name)) {
+            if (!hasPluginName(borrowed.plugins, metadata_mod.id_plugin_name) and
+                !hasPluginName(worker_opts.plugins, metadata_mod.id_plugin_name))
+            {
                 worker_opts.plugins = try appendPlugin(arena, worker_opts.plugins, id_plugin.plugin());
             }
             break :blk borrowed;
@@ -343,7 +338,7 @@ pub const Runner = struct {
 /// Validates Cloud Run options and produces the resolved `temporal.worker.Options`, applying
 /// `graceful_shutdown_period`, optional Worker Deployment versioning (`deployment_version` or
 /// `deployment_name` + `meta.revision`), and default worker identity from an explicit
-/// `client_options.identity` (when `client` is null) or `meta.identity` when unset.
+/// client identity (`options.client` or `options.client_options`) or `meta.identity` when unset.
 pub fn resolveWorkerOptions(
     arena: Allocator,
     options: Options,
@@ -394,8 +389,10 @@ pub fn resolveWorkerOptions(
     worker_opts.graceful_shutdown_period = options.graceful_shutdown_period;
 
     if (worker_opts.identity.len == 0) {
-        const client_identity = if (options.client == null)
-            if (options.client_options) |co| co.identity else ""
+        const client_identity = if (options.client) |borrowed|
+            if (!isDefaultClientIdentity(borrowed.identity)) borrowed.identity else ""
+        else if (options.client_options) |co|
+            co.identity
         else
             "";
         if (client_identity.len > 0) {
@@ -516,6 +513,14 @@ fn remainingGracePeriod(io: Io, shutdown_start: Io.Timestamp, grace_period: Io.D
     const elapsed_ns = @max(@as(i96, 0), shutdown_start.durationTo(now).nanoseconds);
     const remaining_ns = grace_period.nanoseconds - elapsed_ns;
     return if (remaining_ns <= 0) .zero else .fromNanoseconds(remaining_ns);
+}
+
+fn isDefaultClientIdentity(identity: []const u8) bool {
+    var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+    const host = std.posix.gethostname(&host_buf) catch "unknown-host";
+    var id_buf: [32 + 1 + std.posix.HOST_NAME_MAX]u8 = undefined;
+    const default_id = std.mem.print(&id_buf, "{d}@{s}", .{ std.c.getpid(), host }) catch return false;
+    return std.mem.eql(u8, identity, default_id);
 }
 
 fn hasPluginName(plugins: []const temporal.Plugin, name: []const u8) bool {
