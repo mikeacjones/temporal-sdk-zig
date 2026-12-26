@@ -114,6 +114,117 @@ test "testing: time skipping with a codec and a worker interceptor" {
 }
 // end-example
 
+// example: testing-time-skipping-v2
+const StageQuery = workflow.QueryDef("stage", fn () []const u8);
+const ConfirmSignal = workflow.SignalDef("confirm", fn () void);
+
+const StagedReminder = struct {
+    stage: []const u8 = "waiting-timer",
+    confirmed: bool = false,
+
+    pub const queries = .{ .currentStage = StageQuery };
+    pub const signals = .{ .confirm = ConfirmSignal };
+
+    pub fn currentStage(self: *StagedReminder) []const u8 {
+        return self.stage;
+    }
+
+    pub fn confirm(self: *StagedReminder) void {
+        self.confirmed = true;
+    }
+
+    fn isConfirmed(self: *StagedReminder) bool {
+        return self.confirmed;
+    }
+
+    pub fn run(self: *StagedReminder, ctx: *workflow.Context) ![]const u8 {
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake);
+        self.stage = "awaiting-confirm";
+        try ctx.await(self, isConfirmed);
+        return "confirmed";
+    }
+};
+const StagedReminderDef = workflow.Def("staged_reminder", StagedReminder);
+
+test "testing: time skipping v2 auto-skips and fast-forwards workflows" {
+    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(Reminder);
+    try env.registerActivity(Greet);
+    try env.registerWorkflow(StagedReminderDef);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Auto-skipping is enabled by default on v2 environments.
+    const wall_before = std.Io.Clock.real.now(testing.io);
+    var auto_run = try env.startWorkflow(Reminder, .{}, .{"Ziggy"});
+    defer auto_run.deinit();
+    const greeting_result = try env.getResult(Reminder, &auto_run, a, null);
+    try testing.expectEqualStrings("Hello, Ziggy!", greeting_result);
+
+    const auto_info = (try env.timeSkipper().workflowInfo(a, auto_run.id, auto_run.run_id)).?;
+    try testing.expect(wall_before.durationTo(auto_info.current_time.?).nanoseconds >= 23 * std.time.ns_per_hour);
+
+    // Opt out per execution, inspect state, then step virtual time explicitly.
+    var paused = try env.startWorkflow(StagedReminderDef, .{
+        .time_skipping_config = .{ .enabled = false },
+    }, .{});
+    defer paused.deinit();
+    try testing.expectEqualStrings("waiting-timer", try env.queryWorkflow(StageQuery, a, paused.id, .{}));
+
+    const ff = try env.timeSkipper().fastForwardWorkflow(a, paused.id, paused.run_id, .fromSeconds(std.time.s_per_day + 60), .{}, null);
+    try testing.expect(ff.has_completed);
+    try testing.expectEqualStrings("awaiting-confirm", try env.queryWorkflow(StageQuery, a, paused.id, .{}));
+
+    try env.signalWorkflow(ConfirmSignal, paused.id, .{});
+    try testing.expectEqualStrings("confirmed", try env.getResult(StagedReminderDef, &paused, a, null));
+}
+// end-example
+
+// example: testing-time-skipping-v2-schedule
+fn scheduledTick(ctx: *workflow.Context) !i64 {
+    return @intCast(ctx.now().nanoseconds);
+}
+const ScheduledTick = workflow.Def("scheduled_tick", scheduledTick);
+
+test "testing: time skipping v2 fast-forwards a schedule" {
+    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ScheduledTick);
+    try env.startWorker();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const intervals = [_]temporal.schedule.Interval{.{ .every = .fromSeconds(std.time.s_per_hour) }};
+    var handle = try env.client.createSchedule("hourly-tick", .{
+        .schedule = .{
+            .action = try temporal.schedule.startWorkflow(a, ScheduledTick, .{}, .{
+                .id = "tick",
+                .task_queue = env.task_queue,
+            }),
+            .spec = .{ .intervals = &intervals },
+            .policies = .{ .overlap = .allow_all },
+        },
+        .time_skipping_config = .{ .enabled = false },
+    });
+    defer handle.deinit();
+    defer handle.delete() catch {};
+
+    const before = (try env.timeSkipper().scheduleInfo(a, "hourly-tick")).?.current_time.?;
+    const ff = try env.timeSkipper().fastForwardSchedule(a, "hourly-tick", .fromSeconds(3 * std.time.s_per_hour + 60), .{}, null);
+    try testing.expect(ff.has_completed);
+
+    const after = (try env.timeSkipper().scheduleInfo(a, "hourly-tick")).?;
+    try testing.expect(before.durationTo(after.current_time.?).nanoseconds >= 3 * std.time.ns_per_hour);
+    const desc = try handle.describe(a);
+    try testing.expect(desc.info.action_count >= 3);
+}
+// end-example
+
 const ChainStep = workflow.Def("chain_step", chainStep);
 
 // example: testing-get-result-options

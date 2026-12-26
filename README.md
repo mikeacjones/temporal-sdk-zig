@@ -79,6 +79,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
   - [Testing](#testing)
     - [Workflow environment](#workflow-environment)
     - [Time skipping](#time-skipping)
+    - [Time skipping v2 (experimental)](#time-skipping-v2-experimental)
     - [Activity environment](#activity-environment)
     - [Replaying histories](#replaying-histories)
     - [Metrics recorder](#metrics-recorder)
@@ -3245,6 +3246,139 @@ Notes:
 - `dev_server` applies only to the dev server: one with any field other than its default returns `error.InvalidOptions` before any server starts.
 - `test_server.extra_args` are appended to the test server's command line after its port. The environment relies on the server starting with time locked, so don't pass `--enable-time-skipping`: with it, time skips whenever every workflow waits on a timer, not only while the test waits on a result.
 - The options are borrowed for the environment's life.
+
+#### Time skipping v2 (experimental)
+
+Time Skipping v2 gives each workflow execution and schedule its own virtual clock on a local dev server started with `--enable-time-skipping` (`testing.DevServer.time_skipping_cli_version`, `testing.DevServer.time_skipping_args`). Unlike [Time skipping](#time-skipping) (v1), there is no global server clock: `env.now()` and `env.sleep()` stay wall-clock time, while each execution's virtual clock advances independently when no in-flight work is pending.
+
+`WorkflowEnvironment.startTimeSkippingV2` starts a dev server with Time Skipping v2 enabled and installs a `testing.TimeSkippingInterceptor` that defaults new workflows to auto-skipping (`.{ .enabled = true }`). Use `env.timeSkipper()` to inspect or advance an execution's virtual clock, and pass `.time_skipping_config = .{ .enabled = false }` on a workflow start to opt out and step it explicitly:
+
+<!-- example: testing-time-skipping-v2 -->
+```zig
+const StageQuery = workflow.QueryDef("stage", fn () []const u8);
+const ConfirmSignal = workflow.SignalDef("confirm", fn () void);
+
+const StagedReminder = struct {
+    stage: []const u8 = "waiting-timer",
+    confirmed: bool = false,
+
+    pub const queries = .{ .currentStage = StageQuery };
+    pub const signals = .{ .confirm = ConfirmSignal };
+
+    pub fn currentStage(self: *StagedReminder) []const u8 {
+        return self.stage;
+    }
+
+    pub fn confirm(self: *StagedReminder) void {
+        self.confirmed = true;
+    }
+
+    fn isConfirmed(self: *StagedReminder) bool {
+        return self.confirmed;
+    }
+
+    pub fn run(self: *StagedReminder, ctx: *workflow.Context) ![]const u8 {
+        try ctx.io().sleep(.fromSeconds(std.time.s_per_day), .awake);
+        self.stage = "awaiting-confirm";
+        try ctx.await(self, isConfirmed);
+        return "confirmed";
+    }
+};
+const StagedReminderDef = workflow.Def("staged_reminder", StagedReminder);
+
+test "testing: time skipping v2 auto-skips and fast-forwards workflows" {
+    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(Reminder);
+    try env.registerActivity(Greet);
+    try env.registerWorkflow(StagedReminderDef);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Auto-skipping is enabled by default on v2 environments.
+    const wall_before = std.Io.Clock.real.now(testing.io);
+    var auto_run = try env.startWorkflow(Reminder, .{}, .{"Ziggy"});
+    defer auto_run.deinit();
+    const greeting_result = try env.getResult(Reminder, &auto_run, a, null);
+    try testing.expectEqualStrings("Hello, Ziggy!", greeting_result);
+
+    const auto_info = (try env.timeSkipper().workflowInfo(a, auto_run.id, auto_run.run_id)).?;
+    try testing.expect(wall_before.durationTo(auto_info.current_time.?).nanoseconds >= 23 * std.time.ns_per_hour);
+
+    // Opt out per execution, inspect state, then step virtual time explicitly.
+    var paused = try env.startWorkflow(StagedReminderDef, .{
+        .time_skipping_config = .{ .enabled = false },
+    }, .{});
+    defer paused.deinit();
+    try testing.expectEqualStrings("waiting-timer", try env.queryWorkflow(StageQuery, a, paused.id, .{}));
+
+    const ff = try env.timeSkipper().fastForwardWorkflow(a, paused.id, paused.run_id, .fromSeconds(std.time.s_per_day + 60), .{}, null);
+    try testing.expect(ff.has_completed);
+    try testing.expectEqualStrings("awaiting-confirm", try env.queryWorkflow(StageQuery, a, paused.id, .{}));
+
+    try env.signalWorkflow(ConfirmSignal, paused.id, .{});
+    try testing.expectEqualStrings("confirmed", try env.getResult(StagedReminderDef, &paused, a, null));
+}
+```
+
+Schedules on a v2 environment also have per-schedule virtual clocks and are stepped with `env.timeSkipper().fastForwardSchedule` and inspected with `env.timeSkipper().scheduleInfo`:
+
+<!-- example: testing-time-skipping-v2-schedule -->
+```zig
+fn scheduledTick(ctx: *workflow.Context) !i64 {
+    return @intCast(ctx.now().nanoseconds);
+}
+const ScheduledTick = workflow.Def("scheduled_tick", scheduledTick);
+
+test "testing: time skipping v2 fast-forwards a schedule" {
+    const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
+    defer env.deinit();
+    try env.registerWorkflow(ScheduledTick);
+    try env.startWorker();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const intervals = [_]temporal.schedule.Interval{.{ .every = .fromSeconds(std.time.s_per_hour) }};
+    var handle = try env.client.createSchedule("hourly-tick", .{
+        .schedule = .{
+            .action = try temporal.schedule.startWorkflow(a, ScheduledTick, .{}, .{
+                .id = "tick",
+                .task_queue = env.task_queue,
+            }),
+            .spec = .{ .intervals = &intervals },
+            .policies = .{ .overlap = .allow_all },
+        },
+        .time_skipping_config = .{ .enabled = false },
+    });
+    defer handle.deinit();
+    defer handle.delete() catch {};
+
+    const before = (try env.timeSkipper().scheduleInfo(a, "hourly-tick")).?.current_time.?;
+    const ff = try env.timeSkipper().fastForwardSchedule(a, "hourly-tick", .fromSeconds(3 * std.time.s_per_hour + 60), .{}, null);
+    try testing.expect(ff.has_completed);
+
+    const after = (try env.timeSkipper().scheduleInfo(a, "hourly-tick")).?;
+    try testing.expect(before.durationTo(after.current_time.?).nanoseconds >= 3 * std.time.ns_per_hour);
+    const desc = try handle.describe(a);
+    try testing.expect(desc.info.action_count >= 3);
+}
+```
+
+Notes:
+
+- `WorkflowEnvironment.startTimeSkippingV2WithOptions` takes `dev_server` (`testing.DevServer.Options`) and the client options `startWithOptions` takes (codecs, external storage, failure attribute encoding, failure converter, logger, propagators, worker and client interceptors, and metrics). When `dev_server.existing_path` is empty and `dev_server.cli_version` is `"default"`, it defaults `cli_version` to `testing.DevServer.time_skipping_cli_version`; it appends `testing.DevServer.time_skipping_args` (`--enable-time-skipping`) unless already present in `dev_server.extra_args`. Caller `interceptors` run after the environment's `TimeSkippingInterceptor`. Passing any non-default field in `test_server` returns `error.InvalidOptions` before any server starts.
+- `env.setAutoTimeSkipping(bool)` toggles default `.{ .enabled = true }` stamping for subsequent workflow starts on a v2 environment (it is a no-op on environments not started with `startTimeSkippingV2` or `startTimeSkippingV2WithOptions`). `env.timeSkipper()` returns a non-owning `testing.TimeSkipper` bound to `&env.client` and works on any `WorkflowEnvironment`, including `start` and `fromClient`.
+- Configure Time Skipping v2 per execution or schedule with `TimeSkippingConfig` (re-exported on both `client` and `testing`: `enabled`, `fast_forward_config`, `disable_propagation`, `max_session_skip_count`):
+  - At creation: `StartWorkflowOptions.time_skipping_config` (including `signalWithStartWorkflow` and `updateWithStartWorkflow`) and `schedule.CreateOptions.time_skipping_config`. Temporal rejects an enabled schedule config without a bounded `fast_forward_config`, so the default auto-skip interceptor leaves `CreateSchedule` unstamped when `enabled` is true with `fast_forward_config == null`; drive schedules with `fastForwardSchedule` or pass an explicit bounded `fast_forward_config`.
+  - Dynamically: `Client.updateWorkflowExecutionOptions` (`WorkflowExecutionOptionsChanges.time_skipping_config`, also supported in `ResetOptions.post_reset_operations`) for workflows, and `ScheduleHandle.setTimeSkippingConfig` for schedules. Updating `max_session_skip_count` resets `current_session_skip_count`.
+  - Inspection: `WorkflowDescription.time_skipping_info` (from `Client.describeWorkflow`), `schedule.Info.time_skipping_info` (from `ScheduleHandle.describe`), or the helpers `TimeSkipper.workflowInfo(arena, workflow_id, run_id)` and `TimeSkipper.scheduleInfo(arena, schedule_id)`. `TimeSkippingInfo` reports `current_time`, `effective_config`, `fast_forward_info` (`TimeSkippingFastForwardInfo`: `fast_forward_duration`, `fast_forward_id`, `target_time`, `has_completed`), and `current_session_skip_count`.
+- `testing.TimeSkipper` and `testing.TimeSkippingInterceptor` work directly with any `Client` or `DevServer`, without a `WorkflowEnvironment`: start a `testing.DevServer` with `.cli_version = testing.DevServer.time_skipping_cli_version` and `.extra_args = &testing.DevServer.time_skipping_args`, wrap a client with `testing.TimeSkipper.init(&client)` (non-owning; no `deinit`), and optionally install `var ic = testing.TimeSkippingInterceptor.init(.{ .enabled = true });` via `client.Options.interceptors` (`ic.interceptor()`, toggled thread-safely with `ic.setEnabled(bool)` and `ic.isEnabled()`). The interceptor stamps unset `time_skipping_config` fields on outgoing workflow start, signal-with-start, update-with-start, and (when disabled or bounded) create-schedule requests without overwriting caller-supplied configs.
+- `TimeSkipper.fastForwardWorkflow` updates the execution with a bounded `FastForwardConfig` (generating a UUID v4 when `fast_forward_id` is empty) and long-polls `PollWorkflowExecutionTimeSkipping` across poll timeouts (following continue-as-new, retry, and cron chains via an empty `run_id`) until completion; `pollWorkflowFastForward` polls an existing fast-forward ID. `fastForwardSchedule` patches the schedule and polls `DescribeSchedule` at `poll_interval` (default 50 ms); `pollScheduleFastForward` polls an existing schedule fast-forward ID.
+- Pass `var failure: ?testing.TimeSkipper.FastForwardFailure = null;` as `&failure` to `fastForwardWorkflow`, `pollWorkflowFastForward`, `fastForwardSchedule`, or `pollScheduleFastForward` to inspect why a fast-forward did not complete on `error.FastForwardFailed`: `failure` carries `kind` (`.failed`, `.interrupted`, `.superseded`, `.stopped_early`), an actionable `reason`, and the latest `info` (`?TimeSkippingFastForwardInfo`), all allocated in the caller's `arena`. When `options.timeout` expires before the fast-forward finishes, the call returns `error.TimedOut` with `failure` left `null`. When you pass `null` instead of `&failure`, `error.FastForwardFailed` logs the kind and reason at warn level.
 
 #### Activity environment
 
