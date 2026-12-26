@@ -1,0 +1,1 @@
+**Experimental**: Added the `temporal_gcp_cloudrun` module (`contrib/gcp/cloudrun/`) with Cloud Run metadata and identity resolution (`IdPlugin`, `resolveMetadata`) and a `SIGTERM`/`SIGINT`-aware worker pool runner (`Runner`, `StopHandle`, `resolveWorkerOptions`, `run`).
