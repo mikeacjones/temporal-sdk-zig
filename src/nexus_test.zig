@@ -2903,10 +2903,19 @@ const StandaloneCallbackFixtures = struct {
             }
         }
 
-        fn expectLink(s: *SourceState, namespace: []const u8, op_id: []const u8, run_id: []const u8) !void {
+        fn expectLink(s: *SourceState, op_id: []const u8, run_id: []const u8) !void {
             s.mutex.lockUncancelable(testing.io);
             defer s.mutex.unlock(testing.io);
-            try expectNexusOpLink(s.op_links.items, namespace, op_id, run_id);
+            for (s.op_links.items) |l| {
+                if (std.mem.eql(u8, l.namespace, "default") and
+                    std.mem.eql(u8, l.operation_id, op_id) and
+                    run_id.len > 0 and std.mem.eql(u8, l.run_id, run_id))
+                {
+                    return;
+                }
+            }
+            std.debug.print("expected Link.NexusOperation(default/{s}/{s}), got {d} link(s)\n", .{ op_id, run_id, s.op_links.items.len });
+            return error.TestExpectedNexusOperationLink;
         }
 
         fn syncEcho(s: *SourceState, ctx: *nexus.Context, input: []const u8) ![]const u8 {
@@ -2952,7 +2961,7 @@ const StandaloneCallbackFixtures = struct {
     const OnCompleteVoid = nexus.OperationDef("on-complete-void", nexus.OnCompleteRequest(void, void), nexus.OnCompleteResponse);
     const OnCompleteSignal = nexus.OperationDef("on-complete-signal", nexus.OnCompleteRequest([]const u8, []const u8), nexus.OnCompleteResponse);
     const OnCompleteSignalWithStart = nexus.OperationDef("on-complete-sws", nexus.OnCompleteRequest([]const u8, []const u8), nexus.OnCompleteResponse);
-    const OnCompleteFlaky = nexus.OperationDef("on-complete-flaky", nexus.OnCompleteRequest([]const u8, []const u8), nexus.OnCompleteResponse);
+    const OnCompleteFlaky = nexus.OperationDef("on-complete-flaky", nexus.OnCompleteRequest([]const u8, void), nexus.OnCompleteResponse);
     const OnCompletePermFail = nexus.OperationDef("on-complete-perm-fail", nexus.OnCompleteRequest([]const u8, void), nexus.OnCompleteResponse);
     const CallbackService = nexus.ServiceDef("zig-standalone-cb-handler", .{
         OnCompleteTyped,
@@ -2977,28 +2986,20 @@ const StandaloneCallbackFixtures = struct {
         mutex: Io.Mutex = .init,
         arena: std.heap.ArenaAllocator = .init(testing.allocator),
         deliveries: std.ArrayList(RecordedDelivery) = .empty,
-        delivery_events: [8]Io.Event = @splat(.unset),
-        void_event: Io.Event = .unset,
         void_was_success: std.atomic.Value(bool) = .init(false),
-        signal_event: Io.Event = .unset,
-        sws_event: Io.Event = .unset,
         sws_started: std.atomic.Value(bool) = .init(false),
         flaky_calls: std.atomic.Value(u32) = .init(0),
-        flaky_attempt1_done: Io.Event = .unset,
-        flaky_attempt2_entered: Io.Event = .unset,
         flaky_allow_attempt2: Io.Event = .unset,
-        flaky_succeeded: Io.Event = .unset,
         perm_fail_calls: std.atomic.Value(u32) = .init(0),
-        perm_fail_done: Io.Event = .unset,
 
         fn deinit(s: *CallbackState) void {
             s.arena.deinit();
         }
 
-        fn waitForDelivery(s: *CallbackState, index: usize) !RecordedDelivery {
-            try waitFor(&s.delivery_events[index]);
+        fn delivery(s: *CallbackState, index: usize) !RecordedDelivery {
             s.mutex.lockUncancelable(testing.io);
             defer s.mutex.unlock(testing.io);
+            if (index >= s.deliveries.items.len) return error.TestMissingDelivery;
             return s.deliveries.items[index];
         }
 
@@ -3006,106 +3007,52 @@ const StandaloneCallbackFixtures = struct {
             s.mutex.lockUncancelable(testing.io);
             defer s.mutex.unlock(testing.io);
             const a = s.arena.allocator();
-            var rec: RecordedDelivery = .{
-                .is_success = req.result == .success,
-            };
+            var rec: RecordedDelivery = .{ .is_success = req.result == .success };
             if (req.source_context) |sc| {
-                rec.source_context = .{
-                    .correlation_id = try a.dupe(u8, sc.correlation_id),
-                    .tag = sc.tag,
-                };
+                rec.source_context = .{ .correlation_id = try a.dupe(u8, sc.correlation_id), .tag = sc.tag };
             }
             switch (req.result) {
                 .success => |v| rec.success_value = try a.dupe(u8, v),
                 .failure => |f| {
                     rec.failure_message = try a.dupe(u8, f.message);
                     rec.failure_stack = try a.dupe(u8, f.stack_trace);
-                    var it: ?*const failure_mod.Failure = &f;
-                    while (it) |cur| : (it = cur.cause) {
-                        if (cur.failure_info) |info| switch (info) {
-                            .application_failure_info => |app| {
-                                if (rec.failure_type.len == 0) rec.failure_type = try a.dupe(u8, app.type);
-                                if (rec.failure_detail.len == 0) if (app.details) |details| if (details.payloads.items.len > 0) {
-                                    rec.failure_detail = try converter.fromPayload([]const u8, a, details.payloads.items[0]);
-                                };
-                            },
-                            else => {},
+                    if (findApplicationFailure(&f)) |app_f| {
+                        const app = app_f.failure_info.?.application_failure_info;
+                        rec.failure_type = try a.dupe(u8, app.type);
+                        if (app.details) |details| if (details.payloads.items.len > 0) {
+                            rec.failure_detail = try converter.fromPayload([]const u8, a, details.payloads.items[0]);
                         };
                     }
                 },
             }
-            const idx = s.deliveries.items.len;
             try s.deliveries.append(a, rec);
-            if (idx < s.delivery_events.len) s.delivery_events[idx].set(testing.io);
         }
 
         fn onVoid(s: *CallbackState, _: *nexus.Context, req: nexus.OnCompleteRequest(void, void)) void {
-            const sc: void = req.source_context;
-            _ = sc;
-            switch (req.result) {
-                .success => |v| {
-                    const out: void = v;
-                    _ = out;
-                    s.void_was_success.store(true, .release);
-                },
-                .failure => s.void_was_success.store(false, .release),
-            }
-            s.void_event.set(testing.io);
+            s.void_was_success.store(req.result == .success, .release);
         }
 
-        fn onSignal(s: *CallbackState, ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, []const u8)) !nexus.OnCompleteResponse {
-            const target_id = req.source_context orelse return ctx.handlerError(.{
-                .type = .bad_request,
-                .message = "missing target workflow ID in source_context",
-                .retry = .non_retryable,
-            });
-            const value = switch (req.result) {
-                .success => |v| v,
-                .failure => |f| f.message,
-            };
-            try ctx.signalWorkflow(Ping, target_id, "", .{value});
-            s.signal_event.set(testing.io);
-            return .{};
+        fn onSignal(_: *CallbackState, ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, []const u8)) !void {
+            const target_id = req.source_context orelse return error.MissingSourceContext;
+            try ctx.signalWorkflow(Ping, target_id, "", .{req.result.success});
         }
 
-        fn onSignalWithStart(s: *CallbackState, ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, []const u8)) !nexus.OnCompleteResponse {
-            const target_id = req.source_context orelse return ctx.handlerError(.{
-                .type = .bad_request,
-                .message = "missing target workflow ID in source_context",
-                .retry = .non_retryable,
-            });
-            const value = switch (req.result) {
-                .success => |v| v,
-                .failure => |f| f.message,
-            };
-            const r = try ctx.signalWithStartWorkflow(PingTarget, .{ .id = target_id }, .{}, Ping, .{value});
+        fn onSignalWithStart(s: *CallbackState, ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, []const u8)) !void {
+            const target_id = req.source_context orelse return error.MissingSourceContext;
+            const r = try ctx.signalWithStartWorkflow(PingTarget, .{ .id = target_id }, .{}, Ping, .{req.result.success});
             s.sws_started.store(r.started, .release);
-            s.sws_event.set(testing.io);
-            return .{};
         }
 
-        fn onFlaky(s: *CallbackState, ctx: *nexus.Context, _: nexus.OnCompleteRequest([]const u8, []const u8)) !void {
-            const attempt = s.flaky_calls.fetchAdd(1, .acq_rel) + 1;
-            if (attempt == 1) {
-                defer s.flaky_attempt1_done.set(testing.io);
-                return ctx.handlerError(.{
-                    .type = .unavailable,
-                    .message = "callback temporarily unavailable",
-                });
+        fn onFlaky(s: *CallbackState, ctx: *nexus.Context, _: nexus.OnCompleteRequest([]const u8, void)) !void {
+            if (s.flaky_calls.fetchAdd(1, .acq_rel) == 0) {
+                return ctx.handlerError(.{ .type = .unavailable, .message = "callback temporarily unavailable" });
             }
-            s.flaky_attempt2_entered.set(testing.io);
             try s.flaky_allow_attempt2.waitTimeout(ctx.io(), .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
-            s.flaky_succeeded.set(testing.io);
         }
 
         fn onPermFail(s: *CallbackState, ctx: *nexus.Context, _: nexus.OnCompleteRequest([]const u8, void)) !void {
             _ = s.perm_fail_calls.fetchAdd(1, .acq_rel);
-            defer s.perm_fail_done.set(testing.io);
-            return ctx.handlerError(.{
-                .type = .internal,
-                .message = "permanent callback rejection",
-                .retry = .non_retryable,
-            });
+            return ctx.handlerError(.{ .type = .internal, .message = "permanent callback rejection", .retry = .non_retryable });
         }
     };
 
@@ -3144,82 +3091,64 @@ const StandaloneCallbackFixtures = struct {
         }
     };
 
+    fn startEnv(src: *SourceState, cb: *CallbackState, comptime workflows: anytype, options: WorkflowEnvironment.Options) !Setup {
+        var opts = options;
+        if (opts.dev_server.extra_args.len == 0) opts.dev_server.extra_args = &testing_mod.DevServer.nexus_handler_callback_args;
+        const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, opts);
+        errdefer env.deinit();
+        inline for (workflows) |W| try env.registerWorkflow(W);
+        try env.registerNexusServiceWith(SourceHandler, src);
+        try env.registerNexusServiceWith(CallbackHandler, cb);
+        var s: Setup = .{ .env = env, .endpoint = undefined, .arena = .init(testing.allocator) };
+        errdefer s.arena.deinit();
+        s.endpoint = try uniqueName(s.arena.allocator(), "zig-cb-ep");
+        try env.createNexusEndpoint(s.endpoint, .{});
+        try env.startWorker();
+        return s;
+    }
+
+    fn findApplicationFailure(f: *const failure_mod.Failure) ?*const failure_mod.Failure {
+        var cur: ?*const failure_mod.Failure = f;
+        while (cur) |item| : (cur = item.cause) {
+            if (item.failure_info) |info| if (info == .application_failure_info) return item;
+        }
+        return null;
+    }
+
+    fn pollDescribe(handle: anytype, a: std.mem.Allocator, ctx: anytype, comptime pred: fn (client_mod.NexusOperationDescription, @TypeOf(ctx)) bool) !client_mod.NexusOperationDescription {
+        const deadline = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        while (Io.Timestamp.now(testing.io, .awake).nanoseconds < deadline.nanoseconds) {
+            _ = scratch.reset(.retain_capacity);
+            if (pred(try handle.describe(scratch.allocator()), ctx)) return handle.describe(a);
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+        }
+        std.debug.print("timed out polling describe() for operation {s}\n", .{handle.id});
+        return error.TestDescribeTimeout;
+    }
+
     fn awaitCallbackState(handle: anytype, a: std.mem.Allocator, expected_count: usize, want_state: client_mod.CallbackState) !client_mod.NexusOperationDescription {
-        const deadline = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
-        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer scratch.deinit();
-        while (Io.Timestamp.now(testing.io, .awake).nanoseconds < deadline.nanoseconds) {
-            _ = scratch.reset(.retain_capacity);
-            const desc = try handle.describe(scratch.allocator());
-            if (desc.completion_callbacks.len >= expected_count) {
-                var all_match = true;
-                for (desc.completion_callbacks) |cb| {
-                    if (cb.state != want_state) {
-                        all_match = false;
-                        break;
-                    }
-                }
-                if (all_match) return handle.describe(a);
+        const Ctx = struct { count: usize, state: client_mod.CallbackState };
+        const desc = try pollDescribe(handle, a, Ctx{ .count = expected_count, .state = want_state }, struct {
+            fn done(d: client_mod.NexusOperationDescription, c: Ctx) bool {
+                if (d.completion_callbacks.len < c.count) return false;
+                for (d.completion_callbacks) |cb| if (cb.state != c.state) return false;
+                return true;
             }
-            try testing.io.sleep(.fromMilliseconds(50), .awake);
+        }.done);
+        try testing.expectEqual(expected_count, desc.completion_callbacks.len);
+        for (desc.completion_callbacks) |info| {
+            try testing.expectEqual(want_state, info.state);
+            try testing.expect(info.attempt >= 1);
+            try testing.expect(info.registration_time != null);
+            try testing.expect(info.last_attempt_complete_time != null);
         }
-        const final_desc = try handle.describe(a);
-        std.debug.print("timed out waiting for {d} completion callback(s) to reach state {s} on operation {s} (got {d} callback(s))\n", .{
-            expected_count, want_state.name(), handle.id, final_desc.completion_callbacks.len,
-        });
-        return error.TestCallbackStateTimeout;
-    }
-
-    fn awaitLastAttemptFailure(handle: anytype, a: std.mem.Allocator) !client_mod.NexusCallbackInfo {
-        const deadline = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
-        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer scratch.deinit();
-        while (Io.Timestamp.now(testing.io, .awake).nanoseconds < deadline.nanoseconds) {
-            _ = scratch.reset(.retain_capacity);
-            const desc = try handle.describe(scratch.allocator());
-            if (desc.completion_callbacks.len > 0 and desc.completion_callbacks[0].last_attempt_failure != null) {
-                const full = try handle.describe(a);
-                if (full.completion_callbacks.len > 0 and full.completion_callbacks[0].last_attempt_failure != null) {
-                    return full.completion_callbacks[0];
-                }
-            }
-            try testing.io.sleep(.fromMilliseconds(50), .awake);
-        }
-        std.debug.print("timed out waiting for last_attempt_failure on operation {s}\n", .{handle.id});
-        return error.TestCallbackFailureTimeout;
-    }
-
-    fn awaitOperationStarted(handle: anytype) !void {
-        const deadline = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
-        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer scratch.deinit();
-        while (Io.Timestamp.now(testing.io, .awake).nanoseconds < deadline.nanoseconds) {
-            _ = scratch.reset(.retain_capacity);
-            const desc = try handle.describe(scratch.allocator());
-            if (desc.operation_token.len > 0) return;
-            try testing.io.sleep(.fromMilliseconds(50), .awake);
-        }
-        std.debug.print("timed out waiting for operation {s} to start\n", .{handle.id});
-        return error.TestOperationNotStarted;
-    }
-
-    fn expectNexusOpLink(links: []const proto.temporal.api.common.v1.Link.NexusOperation, namespace: []const u8, op_id: []const u8, run_id: []const u8) !void {
-        for (links) |l| {
-            if (std.mem.eql(u8, l.namespace, namespace) and
-                std.mem.eql(u8, l.operation_id, op_id) and
-                run_id.len > 0 and std.mem.eql(u8, l.run_id, run_id))
-            {
-                return;
-            }
-        }
-        std.debug.print("expected Link.NexusOperation({s}/{s}/{s}), got {d} link(s)\n", .{ namespace, op_id, run_id, links.len });
-        return error.TestExpectedNexusOperationLink;
+        return desc;
     }
 
     fn expectCallbackResponseWorkflowLink(desc: client_mod.NexusOperationDescription, workflow_id: []const u8) !void {
-        if (desc.completion_callbacks.len == 0) return error.TestExpectedCallbackLink;
-        const info = desc.completion_callbacks[0].raw.info orelse return error.TestExpectedCallbackLink;
-        const cb = info.callback orelse return error.TestExpectedCallbackLink;
+        const cb = desc.completion_callbacks[0].raw.info.?.callback.?;
         for (cb.links.items) |link| {
             const v = link.variant orelse continue;
             if (v == .workflow_event and std.mem.eql(u8, v.workflow_event.workflow_id, workflow_id)) return;
@@ -3228,7 +3157,8 @@ const StandaloneCallbackFixtures = struct {
         return error.TestExpectedCallbackLink;
     }
 
-    fn expectStoredZlibPayload(a: std.mem.Allocator, mem: *testing_mod.MemoryStorageDriver, p: converter.Payload) !void {
+    fn expectStoredZlibPayload(a: std.mem.Allocator, mem: *testing_mod.MemoryStorageDriver, p: converter.Payload, forbidden_plaintext: []const u8) !void {
+        try testing.expect(std.mem.find(u8, p.data, forbidden_plaintext) == null);
         try testing.expect(converter.isStorageReference(p));
         const ref = try converter.StorageReference.decode(a, p);
         try testing.expectEqualStrings("memory", ref.driver_name);
@@ -3240,396 +3170,261 @@ const StandaloneCallbackFixtures = struct {
 };
 
 test "nexus: standalone Nexus completion callback delivers sync and workflow-run success and failure with source_context, links, and describe state" {
-    var src_state: StandaloneCallbackFixtures.SourceState = .{};
+    const F = StandaloneCallbackFixtures;
+    var src_state: F.SourceState = .{};
     defer src_state.deinit();
-    var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
+    var cb_state: F.CallbackState = .{};
     defer cb_state.deinit();
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
-        .dev_server = .{ .extra_args = &testing_mod.DevServer.nexus_handler_callback_args },
-    });
-    defer env.deinit();
+    var s = try F.startEnv(&src_state, &cb_state, .{ GreetWorkflow, F.FailWorkflow }, .{});
+    defer s.deinit();
+    const a = s.arena.allocator();
 
-    inline for (.{ GreetWorkflow, StandaloneCallbackFixtures.FailWorkflow }) |W| try env.registerWorkflow(W);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.CallbackHandler, &cb_state);
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const endpoint = try uniqueName(a, "zig-cb-ep");
-    try env.createNexusEndpoint(endpoint, .{});
-    try env.startWorker();
-
-    // 1. Synchronous success.
-    {
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "corr-sync-ok", .tag = 1 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
+    const cases = .{
+        .{ .op = F.SyncEcho, .prefix = "cb-sync-ok", .corr = "corr-sync-ok", .tag = 1, .input = "hello", .ok = "sync:hello", .fail_msg = "", .fail_type = "" },
+        .{ .op = F.SyncFail, .prefix = "cb-sync-fail", .corr = "corr-sync-fail", .tag = 2, .input = "bad-item", .ok = "", .fail_msg = "sync failed: bad-item", .fail_type = "SyncBoom" },
+        .{ .op = F.WfGreet, .prefix = "cb-wf-ok", .corr = "corr-wf-ok", .tag = 3, .input = "Zig", .ok = "Hello, Zig", .fail_msg = "", .fail_type = "" },
+        .{ .op = F.WfFail, .prefix = "cb-wf-fail", .corr = "corr-wf-fail", .tag = 4, .input = "wf-bad", .ok = "", .fail_msg = "workflow failed: wf-bad", .fail_type = "WorkflowBoom" },
+    };
+    inline for (cases, 0..) |c, idx| {
+        const src_ctx: F.SourceCtx = .{ .correlation_id = c.corr, .tag = c.tag };
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteTyped, .{
+            .task_queue = s.env.task_queue,
             .source_context = &src_ctx,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
-            .id = try uniqueName(a, "cb-sync-ok"),
-            .endpoint = endpoint,
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, c.op, .{
+            .id = try uniqueName(a, c.prefix),
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
-        }, "hello");
+        }, c.input);
         defer handle.deinit();
-        try testing.expectEqualStrings("sync:hello", try handle.get(a));
-        try src_state.expectLink("default", handle.id, handle.run_id);
+        if (c.ok.len > 0) {
+            try testing.expectEqualStrings(c.ok, try handle.get(a));
+        } else {
+            try testing.expectError(error.NexusOperationFailed, handle.get(a));
+        }
+        try src_state.expectLink(handle.id, handle.run_id);
 
-        const rec = try cb_state.waitForDelivery(0);
-        try testing.expect(rec.is_success);
-        try testing.expectEqualStrings("sync:hello", rec.success_value);
-        try testing.expectEqualStrings("corr-sync-ok", rec.source_context.?.correlation_id);
-        try testing.expectEqual(@as(u32, 1), rec.source_context.?.tag);
+        const desc = try F.awaitCallbackState(&handle, a, 1, .succeeded);
+        try testing.expect(desc.completion_callbacks[0].last_attempt_failure == null);
 
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(@as(usize, 1), desc.completion_callbacks.len);
-        const info = desc.completion_callbacks[0];
-        try testing.expectEqual(client_mod.CallbackState.succeeded, info.state);
-        try testing.expect(info.attempt >= 1);
-        try testing.expect(info.registration_time != null);
-        try testing.expect(info.last_attempt_complete_time != null);
-        try testing.expect(info.last_attempt_failure == null);
-    }
-
-    // 2. Synchronous failure.
-    {
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "corr-sync-fail", .tag = 2 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
-            .source_context = &src_ctx,
-        });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncFail, .{
-            .id = try uniqueName(a, "cb-sync-fail"),
-            .endpoint = endpoint,
-            .schedule_to_close_timeout = .fromSeconds(60),
-            .completion_callbacks = &.{cb},
-        }, "bad-item");
-        defer handle.deinit();
-        try testing.expectError(error.NexusOperationFailed, handle.get(a));
-        try src_state.expectLink("default", handle.id, handle.run_id);
-
-        const rec = try cb_state.waitForDelivery(1);
-        try testing.expect(!rec.is_success);
-        try expectContains(rec.failure_message, "sync failed: bad-item");
-        try testing.expectEqualStrings("SyncBoom", rec.failure_type);
-        try testing.expectEqualStrings("bad-item", rec.failure_detail);
-        try testing.expectEqualStrings("corr-sync-fail", rec.source_context.?.correlation_id);
-        try testing.expectEqual(@as(u32, 2), rec.source_context.?.tag);
-
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
-        try testing.expect(desc.completion_callbacks[0].attempt >= 1);
-        try testing.expect(desc.completion_callbacks[0].registration_time != null);
-        try testing.expect(desc.completion_callbacks[0].last_attempt_complete_time != null);
-    }
-
-    // 3. Workflow-run success.
-    {
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "corr-wf-ok", .tag = 3 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
-            .source_context = &src_ctx,
-        });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.WfGreet, .{
-            .id = try uniqueName(a, "cb-wf-ok"),
-            .endpoint = endpoint,
-            .schedule_to_close_timeout = .fromSeconds(60),
-            .completion_callbacks = &.{cb},
-        }, "Zig");
-        defer handle.deinit();
-        try testing.expectEqualStrings("Hello, Zig", try handle.get(a));
-        try src_state.expectLink("default", handle.id, handle.run_id);
-
-        const rec = try cb_state.waitForDelivery(2);
-        try testing.expect(rec.is_success);
-        try testing.expectEqualStrings("Hello, Zig", rec.success_value);
-        try testing.expectEqualStrings("corr-wf-ok", rec.source_context.?.correlation_id);
-        try testing.expectEqual(@as(u32, 3), rec.source_context.?.tag);
-
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
-        try testing.expect(desc.completion_callbacks[0].attempt >= 1);
-        try testing.expect(desc.completion_callbacks[0].registration_time != null);
-        try testing.expect(desc.completion_callbacks[0].last_attempt_complete_time != null);
-    }
-
-    // 4. Workflow-run failure.
-    {
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "corr-wf-fail", .tag = 4 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
-            .source_context = &src_ctx,
-        });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.WfFail, .{
-            .id = try uniqueName(a, "cb-wf-fail"),
-            .endpoint = endpoint,
-            .schedule_to_close_timeout = .fromSeconds(60),
-            .completion_callbacks = &.{cb},
-        }, "wf-bad");
-        defer handle.deinit();
-        try testing.expectError(error.NexusOperationFailed, handle.get(a));
-        try src_state.expectLink("default", handle.id, handle.run_id);
-
-        const rec = try cb_state.waitForDelivery(3);
-        try testing.expect(!rec.is_success);
-        try expectContains(rec.failure_message, "workflow failed: wf-bad");
-        try testing.expectEqualStrings("WorkflowBoom", rec.failure_type);
-        try testing.expectEqualStrings("wf-bad", rec.failure_detail);
-        try testing.expectEqualStrings("corr-wf-fail", rec.source_context.?.correlation_id);
-        try testing.expectEqual(@as(u32, 4), rec.source_context.?.tag);
-
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
-        try testing.expect(desc.completion_callbacks[0].attempt >= 1);
-        try testing.expect(desc.completion_callbacks[0].registration_time != null);
-        try testing.expect(desc.completion_callbacks[0].last_attempt_complete_time != null);
+        const rec = try cb_state.delivery(idx);
+        try testing.expectEqualStrings(c.corr, rec.source_context.?.correlation_id);
+        try testing.expectEqual(@as(u32, c.tag), rec.source_context.?.tag);
+        if (c.ok.len > 0) {
+            try testing.expect(rec.is_success);
+            try testing.expectEqualStrings(c.ok, rec.success_value);
+        } else {
+            try testing.expect(!rec.is_success);
+            try expectContains(rec.failure_message, c.fail_msg);
+            try testing.expectEqualStrings(c.fail_type, rec.failure_type);
+            try testing.expectEqualStrings(c.input, rec.failure_detail);
+        }
     }
 }
 
 test "nexus: standalone Nexus completion callback supports workflow signals, retries with last_attempt_failure, and void handlers" {
-    var src_state: StandaloneCallbackFixtures.SourceState = .{};
+    const F = StandaloneCallbackFixtures;
+    var src_state: F.SourceState = .{};
     defer src_state.deinit();
-    var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
+    var cb_state: F.CallbackState = .{};
     defer cb_state.deinit();
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+    var s = try F.startEnv(&src_state, &cb_state, .{PingTarget}, .{
         .dev_server = .{ .extra_args = &(testing_mod.DevServer.nexus_handler_callback_args ++ testing_mod.DevServer.signal_link_args) },
     });
-    defer env.deinit();
+    defer s.deinit();
     defer cb_state.flaky_allow_attempt2.set(testing.io);
-
-    try env.registerWorkflow(PingTarget);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.CallbackHandler, &cb_state);
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const endpoint = try uniqueName(a, "zig-cb-actions");
-    try env.createNexusEndpoint(endpoint, .{});
-    try env.startWorker();
+    const a = s.arena.allocator();
 
     // 1. OnComplete handler signals an existing workflow via ctx.signalWorkflow and preserves response links.
     {
         const target_id = try uniqueName(a, "cb-sig-target");
-        var wf = try env.startWorkflow(PingTarget, .{ .id = target_id }, .{});
+        var wf = try s.env.startWorkflow(PingTarget, .{ .id = target_id }, .{});
         defer wf.deinit();
 
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteSignal, .{
-            .task_queue = env.task_queue,
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteSignal, .{
+            .task_queue = s.env.task_queue,
             .source_context = &target_id,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-sig-op"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "ping-me");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:ping-me", try handle.get(a));
-        try waitFor(&cb_state.signal_event);
-        const sig_desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try StandaloneCallbackFixtures.expectCallbackResponseWorkflowLink(sig_desc, target_id);
-
-        try env.client.signalWorkflow(Release, target_id, "", .{});
-        try testing.expectEqualStrings("pings=1", try env.getResult(PingTarget, &wf, a, null));
+        try F.expectCallbackResponseWorkflowLink(try F.awaitCallbackState(&handle, a, 1, .succeeded), target_id);
+        try testing.expectEqualStrings("pings=1", try releasePings(&s, target_id));
     }
 
     // 2. OnComplete handler signal-with-starts a workflow via ctx.signalWithStartWorkflow and preserves response links.
     {
         const sws_id = try uniqueName(a, "cb-sws-target");
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteSignalWithStart, .{
-            .task_queue = env.task_queue,
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteSignalWithStart, .{
+            .task_queue = s.env.task_queue,
             .source_context = &sws_id,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-sws-op"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "sws-me");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:sws-me", try handle.get(a));
-        try waitFor(&cb_state.sws_event);
+        try F.expectCallbackResponseWorkflowLink(try F.awaitCallbackState(&handle, a, 1, .succeeded), sws_id);
         try testing.expect(cb_state.sws_started.load(.acquire));
-        const sws_desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try StandaloneCallbackFixtures.expectCallbackResponseWorkflowLink(sws_desc, sws_id);
-
-        try env.client.signalWorkflow(Release, sws_id, "", .{});
-        var wf = try env.client.getWorkflow([]const u8, sws_id, "");
-        defer wf.deinit();
-        try testing.expectEqualStrings("pings=1", try wf.get(a));
+        try testing.expectEqualStrings("pings=1", try releasePings(&s, sws_id));
     }
 
     // 3. Retryable error in OnComplete handler records last_attempt_failure and retries until success.
     {
-        const ctx_label: []const u8 = "retry-me";
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteFlaky, .{
-            .task_queue = env.task_queue,
-            .source_context = &ctx_label,
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteFlaky, .{
+            .task_queue = s.env.task_queue,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-flaky-op"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "flaky");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:flaky", try handle.get(a));
 
-        try waitFor(&cb_state.flaky_attempt1_done);
-        const failing_cb = try StandaloneCallbackFixtures.awaitLastAttemptFailure(&handle, a);
+        const failing_desc = try F.pollDescribe(&handle, a, {}, struct {
+            fn hasFailure(d: client_mod.NexusOperationDescription, _: void) bool {
+                return d.completion_callbacks.len > 0 and d.completion_callbacks[0].last_attempt_failure != null;
+            }
+        }.hasFailure);
+        const failing_cb = failing_desc.completion_callbacks[0];
         try testing.expect(failing_cb.state != .succeeded);
         try testing.expect(failing_cb.attempt >= 1);
         try expectContains(failing_cb.last_attempt_failure.?.message, "callback temporarily unavailable");
 
-        try waitFor(&cb_state.flaky_attempt2_entered);
         cb_state.flaky_allow_attempt2.set(testing.io);
-        try waitFor(&cb_state.flaky_succeeded);
-
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
+        const desc = try F.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(@as(u32, 2), cb_state.flaky_calls.load(.acquire));
         try testing.expect(desc.completion_callbacks[0].attempt >= 2);
     }
 
     // 4. Non-retryable error in OnComplete handler fails without succeeding and records last_attempt_failure.
     {
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompletePermFail, .{
-            .task_queue = env.task_queue,
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompletePermFail, .{
+            .task_queue = s.env.task_queue,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-permfail-op"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "perm");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:perm", try handle.get(a));
 
-        try waitFor(&cb_state.perm_fail_done);
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .failed);
+        const desc = try F.awaitCallbackState(&handle, a, 1, .failed);
         try testing.expectEqual(@as(u32, 1), cb_state.perm_fail_calls.load(.acquire));
-        try testing.expectEqual(client_mod.CallbackState.failed, desc.completion_callbacks[0].state);
-        try testing.expect(desc.completion_callbacks[0].last_attempt_failure != null);
         try expectContains(desc.completion_callbacks[0].last_attempt_failure.?.message, "permanent callback rejection");
     }
 
     // 5. Void-context / void-output OnComplete handler receives {} cleanly.
     {
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteVoid, .{
-            .task_queue = env.task_queue,
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteVoid, .{
+            .task_queue = s.env.task_queue,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-void-op"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "ignored");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:ignored", try handle.get(a));
-        try waitFor(&cb_state.void_event);
+        _ = try F.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expect(cb_state.void_was_success.load(.acquire));
-        _ = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
     }
 }
 
 test "nexus: standalone Nexus completion callback round-trips codecs, external storage, encode_failure_attributes, and failure_converter" {
-    var src_state: StandaloneCallbackFixtures.SourceState = .{};
+    const F = StandaloneCallbackFixtures;
+    var src_state: F.SourceState = .{};
     defer src_state.deinit();
-    var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
+    var cb_state: F.CallbackState = .{};
     defer cb_state.deinit();
     const zlib: converter.ZlibCodec = .{ .always_encode = true };
     const codecs = [_]converter.PayloadCodec{zlib.codec()};
     var mem = testing_mod.MemoryStorageDriver.init(testing.allocator, .{});
     defer mem.deinit();
     const drivers = [_]converter.StorageDriver{mem.driver()};
-    var fc: StandaloneCallbackFixtures.TaggingFailureConverter = .{};
+    var fc: F.TaggingFailureConverter = .{};
 
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
-        .dev_server = .{ .extra_args = &testing_mod.DevServer.nexus_handler_callback_args },
+    var s = try F.startEnv(&src_state, &cb_state, .{}, .{
         .codecs = &codecs,
         .external_storage = .{ .drivers = &drivers, .payload_size_threshold = 0 },
         .encode_failure_attributes = true,
         .failure_converter = fc.iface(),
     });
-    defer env.deinit();
+    defer s.deinit();
+    const a = s.arena.allocator();
 
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.CallbackHandler, &cb_state);
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const endpoint = try uniqueName(a, "zig-cb-coded");
-    try env.createNexusEndpoint(endpoint, .{});
-    try env.startWorker();
+    // A raw client without codecs or storage verifies wire payloads are storage references wrapping zlib data.
+    var raw_client = try client_mod.Client.connect(testing.allocator, testing.io, s.env.server.dev.clientOptions());
+    defer raw_client.close();
 
     // 1. Success round-trip through codecs + external storage while envelopes remain readable by server.
     {
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "secret-ctx-ok", .tag = 77 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
+        const src_ctx: F.SourceCtx = .{ .correlation_id = "secret-ctx-ok", .tag = 77 };
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteTyped, .{
+            .task_queue = s.env.task_queue,
             .source_context = &src_ctx,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncEcho, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncEcho, .{
             .id = try uniqueName(a, "cb-coded-ok"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "secret-payload");
         defer handle.deinit();
         try testing.expectEqualStrings("sync:secret-payload", try handle.get(a));
+        _ = try F.awaitCallbackState(&handle, a, 1, .succeeded);
 
-        const rec = try cb_state.waitForDelivery(0);
+        const rec = try cb_state.delivery(0);
         try testing.expect(rec.is_success);
         try testing.expectEqualStrings("sync:secret-payload", rec.success_value);
         try testing.expectEqualStrings("secret-ctx-ok", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 77), rec.source_context.?.tag);
 
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
-
-        // Verify payloads were stored in and retrieved from external storage.
         const calls = mem.calls(testing.io);
         try testing.expect(calls.store > 0);
         try testing.expect(calls.retrieve > 0);
 
-        // Verify a raw client without codecs/storage sees storage references wrapping zlib-encoded
-        // payloads for both source_context and the operation result (no plaintext on the wire).
-        var raw_client = try client_mod.Client.connect(testing.allocator, testing.io, env.server.dev.clientOptions());
-        defer raw_client.close();
         var raw_handle = try raw_client.getNexusOperationHandle(converter.Payload, handle.id, handle.run_id);
         defer raw_handle.deinit();
         const raw_desc = try raw_handle.describe(a);
-        const wire_src_ctx = raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?;
-        try testing.expect(std.mem.find(u8, wire_src_ctx.data, "secret-ctx-ok") == null);
-        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_src_ctx);
-
-        const wire_result = try raw_handle.get(a);
-        try testing.expect(std.mem.find(u8, wire_result.data, "secret-payload") == null);
-        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_result);
+        try F.expectStoredZlibPayload(a, &mem, raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?, "secret-ctx-ok");
+        try F.expectStoredZlibPayload(a, &mem, try raw_handle.get(a), "secret-payload");
     }
 
     // 2. Failure round-trip through encode_failure_attributes, failure_converter, codecs, and external storage.
     {
         const to_before = fc.to_calls.load(.monotonic);
         const from_before = fc.from_calls.load(.monotonic);
-        const src_ctx: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "secret-ctx-fail", .tag = 88 };
-        const cb = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-            .task_queue = env.task_queue,
+        const src_ctx: F.SourceCtx = .{ .correlation_id = "secret-ctx-fail", .tag = 88 };
+        const cb = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteTyped, .{
+            .task_queue = s.env.task_queue,
             .source_context = &src_ctx,
         });
-        var handle = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.SyncFail, .{
+        var handle = try s.env.client.executeNexusOperation(F.SourceService, F.SyncFail, .{
             .id = try uniqueName(a, "cb-coded-fail"),
-            .endpoint = endpoint,
+            .endpoint = s.endpoint,
             .schedule_to_close_timeout = .fromSeconds(60),
             .completion_callbacks = &.{cb},
         }, "secret-detail");
         defer handle.deinit();
         try testing.expectError(error.NexusOperationFailed, handle.get(a));
+        _ = try F.awaitCallbackState(&handle, a, 1, .succeeded);
 
-        const rec = try cb_state.waitForDelivery(1);
+        const rec = try cb_state.delivery(1);
         try testing.expect(!rec.is_success);
         // The source handler's failure went through toFailure ("[to]..."), encode_failure_attributes,
         // codecs, external storage, and then decodeAttributes + fromFailure ("[from]...") in OnComplete.
@@ -3643,84 +3438,59 @@ test "nexus: standalone Nexus completion callback round-trips codecs, external s
         try testing.expectEqualStrings("secret-ctx-fail", rec.source_context.?.correlation_id);
         try testing.expectEqual(@as(u32, 88), rec.source_context.?.tag);
 
-        const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
-        try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
-
-        // Verify a raw client without codecs/storage sees storage references wrapping zlib-encoded
-        // payloads for the callback source_context and the redacted application failure's
-        // encoded_attributes and details.
-        var raw_client = try client_mod.Client.connect(testing.allocator, testing.io, env.server.dev.clientOptions());
-        defer raw_client.close();
         var raw_handle = try raw_client.getNexusOperationHandle(converter.Payload, handle.id, handle.run_id);
         defer raw_handle.deinit();
         const raw_desc = try raw_handle.describe(a);
-        const wire_src_ctx = raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?;
-        try testing.expect(std.mem.find(u8, wire_src_ctx.data, "secret-ctx-fail") == null);
-        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_src_ctx);
+        try F.expectStoredZlibPayload(a, &mem, raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?, "secret-ctx-fail");
 
         try testing.expectError(error.NexusOperationFailed, raw_handle.get(a));
         const wire_fail = raw_handle.failure().?;
         try testing.expect(std.mem.find(u8, wire_fail.message, "secret-detail") == null);
-        const app_fail: *const failure_mod.Failure = blk: {
-            var cur: ?*const failure_mod.Failure = wire_fail;
-            while (cur) |f| : (cur = f.cause) {
-                if (f.failure_info) |info| {
-                    if (info == .application_failure_info) break :blk f;
-                }
-            }
-            return error.TestExpectedApplicationFailure;
-        };
+        const app_fail = F.findApplicationFailure(wire_fail) orelse return error.TestExpectedApplicationFailure;
         try testing.expect(std.mem.find(u8, app_fail.message, "secret-detail") == null);
-        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, app_fail.encoded_attributes.?);
+        try F.expectStoredZlibPayload(a, &mem, app_fail.encoded_attributes.?, "secret-detail");
         const details = app_fail.failure_info.?.application_failure_info.details.?;
         try testing.expectEqual(@as(usize, 1), details.payloads.items.len);
-        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, details.payloads.items[0]);
+        try F.expectStoredZlibPayload(a, &mem, details.payloads.items[0], "secret-detail");
     }
 }
 
 test "nexus: standalone Nexus completion callback attaches additional callbacks on conflict with use_existing" {
-    var src_state: StandaloneCallbackFixtures.SourceState = .{};
+    const F = StandaloneCallbackFixtures;
+    var src_state: F.SourceState = .{};
     defer src_state.deinit();
-    var cb_state: StandaloneCallbackFixtures.CallbackState = .{};
+    var cb_state: F.CallbackState = .{};
     defer cb_state.deinit();
-    const env = try WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
-        .dev_server = .{ .extra_args = &testing_mod.DevServer.nexus_handler_callback_args },
-    });
-    defer env.deinit();
-
-    try env.registerWorkflow(HoldWorkflow);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.SourceHandler, &src_state);
-    try env.registerNexusServiceWith(StandaloneCallbackFixtures.CallbackHandler, &cb_state);
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const endpoint = try uniqueName(a, "zig-cb-conflict");
-    try env.createNexusEndpoint(endpoint, .{});
-    try env.startWorker();
+    var s = try F.startEnv(&src_state, &cb_state, .{HoldWorkflow}, .{});
+    defer s.deinit();
+    const a = s.arena.allocator();
 
     const op_id = try uniqueName(a, "cb-conflict-op");
     const hold_id = try uniqueName(a, "cb-conflict-hold");
-    const ctx1: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "first-caller", .tag = 10 };
-    const ctx2: StandaloneCallbackFixtures.SourceCtx = .{ .correlation_id = "second-caller", .tag = 20 };
+    const ctx1: F.SourceCtx = .{ .correlation_id = "first-caller", .tag = 10 };
+    const ctx2: F.SourceCtx = .{ .correlation_id = "second-caller", .tag = 20 };
 
-    const cb1 = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-        .task_queue = env.task_queue,
+    const cb1 = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteTyped, .{
+        .task_queue = s.env.task_queue,
         .source_context = &ctx1,
     });
-    var handle1 = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.WfHold, .{
+    var handle1 = try s.env.client.executeNexusOperation(F.SourceService, F.WfHold, .{
         .id = op_id,
-        .endpoint = endpoint,
+        .endpoint = s.endpoint,
         .schedule_to_close_timeout = .fromSeconds(60),
         .completion_callbacks = &.{cb1},
     }, hold_id);
     defer handle1.deinit();
     try testing.expect(handle1.started);
-    try StandaloneCallbackFixtures.awaitOperationStarted(&handle1);
-    try src_state.expectLink("default", op_id, handle1.run_id);
+    _ = try F.pollDescribe(&handle1, a, {}, struct {
+        fn started(d: client_mod.NexusOperationDescription, _: void) bool {
+            return d.operation_token.len > 0;
+        }
+    }.started);
+    try src_state.expectLink(op_id, handle1.run_id);
 
-    const cb2 = client_mod.NexusCompletionCallback.init(StandaloneCallbackFixtures.CallbackService, StandaloneCallbackFixtures.OnCompleteTyped, .{
-        .task_queue = env.task_queue,
+    const cb2 = client_mod.NexusCompletionCallback.init(F.CallbackService, F.OnCompleteTyped, .{
+        .task_queue = s.env.task_queue,
         .source_context = &ctx2,
     });
     const linked_id = try uniqueName(a, "cb-conflict-linked");
@@ -3731,9 +3501,9 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
         .run_id = linked_run_id,
         .reference = .{ .event_ref = .{ .event_id = 1, .event_type = .EVENT_TYPE_WORKFLOW_EXECUTION_STARTED } },
     } } };
-    var handle2 = try env.client.executeNexusOperation(StandaloneCallbackFixtures.SourceService, StandaloneCallbackFixtures.WfHold, .{
+    var handle2 = try s.env.client.executeNexusOperation(F.SourceService, F.WfHold, .{
         .id = op_id,
-        .endpoint = endpoint,
+        .endpoint = s.endpoint,
         .schedule_to_close_timeout = .fromSeconds(60),
         .id_conflict_policy = .use_existing,
         .on_conflict_options = .{
@@ -3749,16 +3519,15 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
     try testing.expectEqualStrings(handle1.run_id, handle2.run_id);
 
     // Release the backing workflow so the operation completes and triggers both callbacks.
-    try env.client.signalWorkflow(Release, hold_id, "", .{});
+    try s.env.client.signalWorkflow(Release, hold_id, "", .{});
     const expected_result = try a.print("released {s}", .{hold_id});
     try testing.expectEqualStrings(expected_result, try handle1.get(a));
     try testing.expectEqualStrings(expected_result, try handle2.get(a));
 
-    const r0 = try cb_state.waitForDelivery(0);
-    const r1 = try cb_state.waitForDelivery(1);
+    const desc = try F.awaitCallbackState(&handle1, a, 2, .succeeded);
     var saw_first = false;
     var saw_second = false;
-    for ([_]StandaloneCallbackFixtures.RecordedDelivery{ r0, r1 }) |rec| {
+    for ([_]F.RecordedDelivery{ try cb_state.delivery(0), try cb_state.delivery(1) }) |rec| {
         try testing.expect(rec.is_success);
         try testing.expectEqualStrings(expected_result, rec.success_value);
         const sc = rec.source_context orelse return error.TestExpectedSourceContext;
@@ -3768,14 +3537,6 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
     try testing.expect(saw_first);
     try testing.expect(saw_second);
 
-    const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle1, a, 2, .succeeded);
-    try testing.expectEqual(@as(usize, 2), desc.completion_callbacks.len);
-    for (desc.completion_callbacks) |info| {
-        try testing.expectEqual(client_mod.CallbackState.succeeded, info.state);
-        try testing.expect(info.attempt >= 1);
-        try testing.expect(info.registration_time != null);
-        try testing.expect(info.last_attempt_complete_time != null);
-    }
     var saw_attached_link = false;
     for (desc.raw.links.items) |link| {
         const v = link.variant orelse continue;
