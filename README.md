@@ -94,6 +94,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Calling operations from workflows](#calling-operations-from-workflows)
     - [Serving operations](#serving-operations)
     - [Standalone operations](#standalone-operations)
+    - [Completion callbacks](#completion-callbacks)
   - [Contrib](#contrib)
     - [Workflow streams](#workflow-streams)
 - [Coming from another Temporal SDK](#coming-from-another-temporal-sdk)
@@ -4097,6 +4098,85 @@ Notes:
 - `cancel` sends the handler a cancel request. A workflow-run operation's workflow is canceled, and the operation ends canceled. An operation that no handler has started yet stays running, with `describe`'s `cancel_requested` true, until the request is delivered. Canceling a running operation again succeeds. `terminate` closes the operation at once, without telling the handler. Both return `error.NexusOperationClosed` when the server refuses because the operation has closed; the dev server still accepts terminating an operation that ended canceled. Every handle method returns `error.NotFound` for an operation that doesn't exist.
 - The input and the summary go through the payload converter and the client's codecs in a converter context with the namespace, the call's propagated values and the operation's Nexus context (`converter.Context.nexus`: the endpoint, service and operation; none on the SDK's system endpoint), the context the handler decodes the input with and `describe` reads the summary with. Experimental: the result and failure are decoded with the operation's Nexus context (`converter.Context.nexus`), as [Payload codecs](#payload-codecs) describes.
 - List and count queries are eventually consistent. Operations that workflows call aren't listed. The handle and the iterator own their memory with the client's allocator, so free them with `deinit`. They aren't thread-safe.
+
+#### Completion callbacks
+
+Experimental: the names and behavior below may change. A standalone Nexus operation can attach one or more completion callbacks (`StartNexusOperationOptions.completion_callbacks`) that the server dispatches to a Nexus handler on a worker in the same namespace when the operation closes, carrying the operation's result or failure and optional caller context.
+
+Define a completion notification operation with `nexus.OperationDef(name, nexus.OnCompleteRequest(Out, SrcCtx), nexus.OnCompleteResponse)` and bind it to a synchronous handler in `nexus.ServiceHandler`, then attach it with `client.NexusCompletionCallback.init` when starting the standalone operation:
+
+<!-- example: nexus-completion-callbacks -->
+```zig
+pub const GreetContext = struct { order_id: []const u8 };
+
+pub const OnGreetComplete = nexus.OperationDef(
+    "on-greet-complete",
+    nexus.OnCompleteRequest([]const u8, GreetContext),
+    nexus.OnCompleteResponse,
+);
+pub const NotifyService = nexus.ServiceDef("notify-service", .{OnGreetComplete});
+
+const GreetingDoneSignal = workflow.SignalDef("greeting_done", fn ([]const u8) void);
+
+fn onGreetComplete(ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, GreetContext)) !void {
+    const order_id = (req.source_context orelse return).order_id;
+    switch (req.result) {
+        .success => |text| try ctx.signalWorkflow(GreetingDoneSignal, order_id, "", .{text}),
+        .failure => |f| ctx.logger().warn("greeting failed", .{ .order_id = order_id, .message = f.message }),
+    }
+}
+
+pub const NotifyHandler = nexus.ServiceHandler(NotifyService, .{
+    nexus.OperationHandler(OnGreetComplete, onGreetComplete),
+});
+
+/// Starts a standalone `Greet` operation and asks the server to invoke `OnGreetComplete` on
+/// `callback_task_queue` when it closes.
+fn greetWithCallback(
+    client: *temporal.client.Client,
+    arena: std.mem.Allocator,
+    callback_task_queue: []const u8,
+    order_id: []const u8,
+) ![]const u8 {
+    const src_ctx: GreetContext = .{ .order_id = order_id };
+    var handle = try client.executeNexusOperation(GreetingService, Greet, .{
+        .id = "greet-with-callback",
+        .endpoint = "greeting-endpoint",
+        .schedule_to_close_timeout = .fromSeconds(60),
+        .id_conflict_policy = .use_existing,
+        .on_conflict_options = .{
+            .attach_request_id = true,
+            .attach_completion_callbacks = true,
+        },
+        .completion_callbacks = &.{
+            temporal.client.NexusCompletionCallback.init(NotifyService, OnGreetComplete, .{
+                .task_queue = callback_task_queue,
+                .source_context = &src_ctx,
+            }),
+        },
+    }, "Ziggy");
+    defer handle.deinit();
+
+    const result = try handle.get(arena);
+    const desc = try handle.describe(arena);
+    for (desc.completion_callbacks) |cb| {
+        std.log.info("callback state={s} attempts={d}", .{ cb.state.name(), cb.attempt });
+    }
+    return result;
+}
+```
+
+Notes:
+
+- In `nexus.OnCompleteRequest(Out, SrcCtx)`, `Out` is the source operation's output type (`void` to ignore it) and `SrcCtx` is the caller-supplied `source_context` type (`void` when none is expected). `SrcCtx` must not itself be optional: `req.source_context` is already `?SrcCtx` (null when omitted or `binary/null`), or `void` when `SrcCtx == void`. `req.result` is a union of `.success` (`Out`) and `.failure` (`failure.Failure`).
+- A completion notification `OperationDef` must pair `nexus.OnCompleteRequest` with `nexus.OnCompleteResponse` (a compile error otherwise). Its handler in `nexus.ServiceHandler` is synchronous and returns `void`, `!void`, `nexus.OnCompleteResponse`, or `!nexus.OnCompleteResponse` (and may take a receiver pointer first); it cannot return `WorkflowStart` or `ActivityStart`.
+- Inside the completion handler, `ctx.signalWorkflow` and `ctx.signalWithStartWorkflow` (and their `ByName` forms) work as in other Nexus handlers, deduplicated by the request ID, and preserve signal backlinks on the `OnCompleteResponse`. As [Serving operations](#serving-operations) notes, `ctx.info().links` currently converts only workflow-event, activity, and Nexus-operation links (the source operation's handler receives its Nexus-operation link there, while a callback link sent by the server on the completion request is logged and dropped); `NexusCompletionCallback.links` are attached to the callback registration rather than forwarded into `ctx.info().links`.
+- Returning an error or `ctx.handlerError` retries or permanently fails the callback according to the handler error's retryability; the server records `last_attempt_failure` and `attempt`.
+- Callbacks dispatch directly to a worker polling `task_queue` in the same namespace for `service` and `operation` (no Nexus endpoint or custom callback headers). `client.NexusCompletionCallback.init` checks the service contract and `source_context` type at compile time (and omits `source_context` from its options when `SrcCtx == void`). Without a shared contract, build a `client.NexusCompletionCallback` struct literal with `task_queue`, `service`, `operation`, optional `source_context = client.NexusCompletionCallback.SourceContext.of(&value)`, and optional `links`. Any `source_context` pointer is borrowed until `executeNexusOperation` returns. An empty `task_queue`, `service`, or `operation` returns `error.InvalidOptions` before any RPC.
+- `StartNexusOperationOptions.on_conflict_options` (`client.NexusOnConflictOptions`: `attach_request_id`, `attach_completion_callbacks`, `attach_links`) controls what happens when `id_conflict_policy = .use_existing` matches a running operation (`attach_completion_callbacks` requires `attach_request_id = true`). `StartNexusOperationOptions.links` attaches links to the operation execution.
+- `NexusOperationHandle.describe` reports attached callbacks in `NexusOperationDescription.completion_callbacks` (`[]const client.NexusCallbackInfo`), with `state` (`client.CallbackState`: `unspecified`, `standby`, `scheduled`, `backing_off`, `failed`, `succeeded`, `blocked`, with `.name()`), `attempt`, `registration_time`, `last_attempt_complete_time`, `last_attempt_failure`, `next_attempt_schedule_time`, `blocked_reason`, `request_id`, and `raw`.
+- The outer `OnCompleteRequest` and `OnCompleteResponse` system envelopes bypass user codecs and external storage; inner payloads (`source_context`, `result.success`, failure details and encoded attributes, and `last_attempt_failure`) go through `client.Options.codecs`, `client.Options.external_storage`, and `client.Options.failure_converter` with the callback's `converter.Context.nexus` (`endpoint = ""`, callback `service` and `operation`).
+- The dev server leaves Nexus handler callbacks off by default: pass `testing.DevServer.nexus_handler_callback_args` in `extra_args` (or `WorkflowEnvironment.Options.dev_server.extra_args`), combined with `testing.DevServer.signal_link_args` when testing signal backlinks.
 
 ### Contrib
 <!-- stub: temporal-sdk-zig-d51.13.4, temporal-sdk-zig-d51.13.5, temporal-sdk-zig-d51.13.6 -->

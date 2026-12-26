@@ -214,7 +214,7 @@ Nexus is GA in Go, Java, and Python, and since August 2026 in TypeScript and .NE
 | Temporal operation handlers: operations that start workflows or standalone activities and signal workflows through a Temporal client (Pre-release) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Activity-backed operations and signals](README.md#activity-backed-operations-and-signals), [nexus-messaging-temporal-operation](samples/nexus-messaging-temporal-operation), [nexus-standalone-activity](samples/nexus-standalone-activity) |
 | Standalone Nexus operations from a client (Public Preview, November 2026) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [Standalone operations](README.md#standalone-operations), [nexus-standalone-operations](samples/nexus-standalone-operations) |
 | Dynamic Temporal Nexus operation handler (experimental) | Go, Python | pre-release | supported | [Dynamic operation handlers](README.md#dynamic-operation-handlers) |
-| Nexus handler completion notifications and callbacks for standalone Nexus operations (experimental) | Go, Python, TypeScript, .NET | pre-release | missing | #790. |
+| Nexus handler completion notifications and callbacks for standalone Nexus operations (experimental) | Go, Python, TypeScript, .NET | pre-release | supported | [Completion callbacks](README.md#completion-callbacks) |
 
 ### Others
 

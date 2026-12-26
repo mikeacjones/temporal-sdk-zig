@@ -351,3 +351,106 @@ test "nexus: dynamic workflow-backed and activity-backed operations run through 
     try testing.expectEqualStrings("Hello, Ziggy!", res.act_typed);
     try testing.expectEqualStrings("Hello, Ziggy!", res.act_by_name);
 }
+
+// example: nexus-completion-callbacks
+pub const GreetContext = struct { order_id: []const u8 };
+
+pub const OnGreetComplete = nexus.OperationDef(
+    "on-greet-complete",
+    nexus.OnCompleteRequest([]const u8, GreetContext),
+    nexus.OnCompleteResponse,
+);
+pub const NotifyService = nexus.ServiceDef("notify-service", .{OnGreetComplete});
+
+const GreetingDoneSignal = workflow.SignalDef("greeting_done", fn ([]const u8) void);
+
+fn onGreetComplete(ctx: *nexus.Context, req: nexus.OnCompleteRequest([]const u8, GreetContext)) !void {
+    const order_id = (req.source_context orelse return).order_id;
+    switch (req.result) {
+        .success => |text| try ctx.signalWorkflow(GreetingDoneSignal, order_id, "", .{text}),
+        .failure => |f| ctx.logger().warn("greeting failed", .{ .order_id = order_id, .message = f.message }),
+    }
+}
+
+pub const NotifyHandler = nexus.ServiceHandler(NotifyService, .{
+    nexus.OperationHandler(OnGreetComplete, onGreetComplete),
+});
+
+/// Starts a standalone `Greet` operation and asks the server to invoke `OnGreetComplete` on
+/// `callback_task_queue` when it closes.
+fn greetWithCallback(
+    client: *temporal.client.Client,
+    arena: std.mem.Allocator,
+    callback_task_queue: []const u8,
+    order_id: []const u8,
+) ![]const u8 {
+    const src_ctx: GreetContext = .{ .order_id = order_id };
+    var handle = try client.executeNexusOperation(GreetingService, Greet, .{
+        .id = "greet-with-callback",
+        .endpoint = "greeting-endpoint",
+        .schedule_to_close_timeout = .fromSeconds(60),
+        .id_conflict_policy = .use_existing,
+        .on_conflict_options = .{
+            .attach_request_id = true,
+            .attach_completion_callbacks = true,
+        },
+        .completion_callbacks = &.{
+            temporal.client.NexusCompletionCallback.init(NotifyService, OnGreetComplete, .{
+                .task_queue = callback_task_queue,
+                .source_context = &src_ctx,
+            }),
+        },
+    }, "Ziggy");
+    defer handle.deinit();
+
+    const result = try handle.get(arena);
+    const desc = try handle.describe(arena);
+    for (desc.completion_callbacks) |cb| {
+        std.log.info("callback state={s} attempts={d}", .{ cb.state.name(), cb.attempt });
+    }
+    return result;
+}
+// end-example
+
+test "nexus: standalone operation delivers completion callback and signals the target workflow" {
+    const OrderWatcher = struct {
+        received: ?[]const u8 = null,
+        pub const signals = .{ .onGreeting = GreetingDoneSignal };
+
+        pub fn onGreeting(self: *@This(), text: []const u8) void {
+            self.received = text;
+        }
+
+        fn hasGreeting(self: *const @This()) bool {
+            return self.received != null;
+        }
+
+        pub fn run(self: *@This(), ctx: *workflow.Context) ![]const u8 {
+            try ctx.await(self, hasGreeting);
+            return self.received.?;
+        }
+    };
+    const OrderWatcherDef = workflow.Def("greeting_order_watcher", OrderWatcher);
+
+    const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
+        .dev_server = .{ .extra_args = &temporal.testing.DevServer.nexus_handler_callback_args },
+    });
+    defer env.deinit();
+
+    try env.registerWorkflow(OrderWatcherDef);
+    try env.registerWorkflow(Greeting);
+    try env.registerNexusService(GreetingHandler);
+    try env.registerNexusService(NotifyHandler);
+    try env.createNexusEndpoint("greeting-endpoint", .{});
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var order_run = try env.startWorkflow(OrderWatcherDef, .{ .id = "order-42" }, .{});
+    defer order_run.deinit();
+
+    const result = try greetWithCallback(&env.client, a, env.task_queue, "order-42");
+    try testing.expectEqualStrings("Hello, Ziggy!", result);
+    try testing.expectEqualStrings("Hello, Ziggy!", try order_run.get(a));
+}
