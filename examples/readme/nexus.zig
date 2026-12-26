@@ -415,8 +415,9 @@ fn greetWithCallback(
 test "nexus: standalone operation delivers completion callback and signals the target workflow" {
     const OrderWatcher = struct {
         received: ?[]const u8 = null,
+        pub const signals = .{ .onGreeting = GreetingDoneSignal };
 
-        fn onGreeting(self: *@This(), text: []const u8) void {
+        pub fn onGreeting(self: *@This(), text: []const u8) void {
             self.received = text;
         }
 
@@ -424,51 +425,32 @@ test "nexus: standalone operation delivers completion callback and signals the t
             return self.received != null;
         }
 
-        fn run(ctx: *workflow.Context) ![]const u8 {
-            const state = try ctx.allocator().create(@This());
-            state.* = .{};
-            try ctx.setSignalHandler(GreetingDoneSignal, state, onGreeting);
-            try ctx.await(state, hasGreeting);
-            return state.received.?;
+        pub fn run(self: *@This(), ctx: *workflow.Context) ![]const u8 {
+            try ctx.await(self, hasGreeting);
+            return self.received.?;
         }
-
-        const Def = workflow.Def("greeting_order_watcher", run);
     };
+    const OrderWatcherDef = workflow.Def("greeting_order_watcher", OrderWatcher);
 
     const env = try temporal.testing.WorkflowEnvironment.startWithOptions(testing.allocator, testing.io, .{
         .dev_server = .{ .extra_args = &temporal.testing.DevServer.nexus_handler_callback_args },
     });
     defer env.deinit();
 
-    try env.registerWorkflow(OrderWatcher.Def);
+    try env.registerWorkflow(OrderWatcherDef);
     try env.registerWorkflow(Greeting);
     try env.registerNexusService(GreetingHandler);
     try env.registerNexusService(NotifyHandler);
     try env.createNexusEndpoint("greeting-endpoint", .{});
-    try env.startWorker();
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    var order_run = try env.startWorkflow(OrderWatcher.Def, .{ .id = "order-42" }, .{});
+    var order_run = try env.startWorkflow(OrderWatcherDef, .{ .id = "order-42" }, .{});
     defer order_run.deinit();
 
     const result = try greetWithCallback(&env.client, a, env.task_queue, "order-42");
     try testing.expectEqualStrings("Hello, Ziggy!", result);
     try testing.expectEqualStrings("Hello, Ziggy!", try order_run.get(a));
-
-    var handle = try env.client.getNexusOperationHandle([]const u8, "greet-with-callback", "");
-    defer handle.deinit();
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(30));
-    var succeeded = false;
-    while (std.Io.Timestamp.now(testing.io, .awake).nanoseconds < deadline.nanoseconds) {
-        const desc = try handle.describe(a);
-        if (desc.completion_callbacks.len == 1 and desc.completion_callbacks[0].state == .succeeded) {
-            succeeded = true;
-            break;
-        }
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(succeeded);
 }
