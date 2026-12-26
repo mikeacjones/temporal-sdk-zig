@@ -199,17 +199,16 @@ pub const Runner = struct {
                 return error.ConnectFailed;
             };
 
-            var client_arena: std.heap.ArenaAllocator = .init(gpa);
-            defer client_arena.deinit();
-            const ca = client_arena.allocator();
-
+            // `Client` borrows slices and state that `loadOptions` and its `ConfigExtension`s
+            // store in `Options` (e.g. `codecs`, `interceptors`, `propagators`), so they must
+            // live in `options_arena` until `deinit` closes the client.
             var client_opts = if (options.client_options) |explicit|
                 explicit
             else
-                try temporal.client.loadOptions(ca, options.load_options);
+                try temporal.client.loadOptions(arena, options.load_options);
 
             if (!hasPluginName(client_opts.plugins, metadata_mod.id_plugin_name)) {
-                client_opts.plugins = try appendPlugin(ca, client_opts.plugins, id_plugin.plugin());
+                client_opts.plugins = try appendPlugin(arena, client_opts.plugins, id_plugin.plugin());
             }
 
             const ptr = try gpa.create(temporal.client.Client);

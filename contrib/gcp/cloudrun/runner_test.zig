@@ -1040,3 +1040,73 @@ test "Runner.init preserves task cancellation when canceled during metadata quer
     try testing.expectEqual(@as(?cloudrun.InitError, error.ConnectFailed), outcome.init_err);
     try testing.expect(outcome.cancel_preserved);
 }
+
+test "Runner keeps load_options ConfigExtension allocations valid for client and worker lifetime" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    const CodecExt = struct {
+        var stored_ptr: ?*anyopaque = null;
+
+        fn apply(_: ?*anyopaque, input: temporal.client.ConfigExtensionInput, options: *temporal.client.Options) anyerror!void {
+            // ConfigExtensionInput.arena documents allocating values stored in `options` from it.
+            const zlib = try input.arena.create(temporal.converter.ZlibCodec);
+            zlib.* = .{};
+            const codecs = try input.arena.alloc(temporal.converter.PayloadCodec, 1);
+            codecs[0] = zlib.codec();
+            stored_ptr = codecs[0].ptr;
+            options.codecs = codecs;
+        }
+    };
+    CodecExt.stored_ptr = null;
+    const extensions = [_]temporal.client.ConfigExtension{
+        .{ .name = "codec_ext", .apply = CodecExt.apply },
+    };
+
+    var env = try makeEnv(&.{
+        .{ "TEMPORAL_ADDRESS", server.clientOptions().host_port },
+        .{ "TEMPORAL_NAMESPACE", server.namespace },
+        .{ "K_REVISION", "rev-codec-1" },
+    });
+    defer env.deinit();
+
+    var stop_handle = cloudrun.StopHandle.init();
+    var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+        .task_queue = "cloudrun-ext-codec-tq",
+        .registrar = BasicWorkflow.registrar,
+        .load_options = .{
+            .disable_file = true,
+            .env = &env,
+            .extensions = &extensions,
+        },
+        .identity_options = .{ .env = &env, .query_metadata_server = false },
+        .handle_signals = false,
+        .stop_handle = &stop_handle,
+    });
+    defer runner.deinit();
+
+    try testing.expectEqual(@as(usize, 1), runner.client.codecs.len);
+    try testing.expectEqual(CodecExt.stored_ptr.?, runner.client.codecs[0].ptr);
+
+    var running = try testing.io.concurrent(runRunnerTask, .{&runner});
+    var stopped = false;
+    defer if (!stopped) {
+        stop_handle.stop();
+        running.await(testing.io) catch {};
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var wf = try runner.client.executeWorkflow(BasicWorkflow.Workflow, .{
+        .id = "cloudrun-ext-codec-wf",
+        .task_queue = "cloudrun-ext-codec-tq",
+    }, .{"codec"});
+    defer wf.deinit();
+
+    try testing.expectEqualStrings("hello codec", try wf.get(arena.allocator()));
+
+    stop_handle.stop();
+    stopped = true;
+    try running.await(testing.io);
+}
