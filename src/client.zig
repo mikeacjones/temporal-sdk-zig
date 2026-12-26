@@ -3311,17 +3311,11 @@ pub const Client = struct {
     /// `Output` is what the result decodes to (`void` to ignore it).
     pub fn executeNexusOperationByName(c: *Client, comptime Output: type, service: []const u8, operation: []const u8, options: StartNexusOperationOptions, input: anytype) StartNexusOperationError!NexusOperationHandle(Output) {
         for (options.completion_callbacks, 0..) |cb, i| {
-            const missing: ?[]const u8 = if (cb.task_queue.len == 0)
-                "task_queue"
-            else if (cb.service.len == 0)
-                "service"
-            else if (cb.operation.len == 0)
-                "operation"
-            else
-                null;
-            if (missing) |field| {
-                c.sdkLog().print(.warn, "starting Nexus operation (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\"): StartNexusOperationOptions.completion_callbacks[{d}].{s} is empty; no call was made", .{ log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), i, field });
-                return error.InvalidOptions;
+            inline for (.{ "task_queue", "service", "operation" }) |field| {
+                if (@field(cb, field).len == 0) {
+                    c.sdkLog().print(.warn, "starting Nexus operation (operation \"{f}\" of service \"{f}\" through endpoint \"{f}\"): StartNexusOperationOptions.completion_callbacks[{d}]." ++ field ++ " is empty; no call was made", .{ log_mod.escaped(operation), log_mod.escaped(service), log_mod.escaped(options.endpoint), i });
+                    return error.InvalidOptions;
+                }
             }
         }
         var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
@@ -3365,26 +3359,22 @@ pub const Client = struct {
         }
         if (options.search_attributes.len > 0) request.search_attributes = try search_attributes.toProto(a, options.search_attributes, .start);
         if (options.summary.len > 0) request.user_metadata = .{ .summary = try converter.toPayload(a, options.summary) };
-        if (options.completion_callbacks.len > 0) {
-            try request.completion_callbacks.ensureTotalCapacity(a, options.completion_callbacks.len);
-            for (options.completion_callbacks) |cb| {
-                const cb_ctx: converter.Context = .{
-                    .values = values,
-                    .namespace = c.namespace,
-                    .nexus = .{ .endpoint = "", .service = cb.service, .operation = cb.operation },
-                };
-                const source_context = if (cb.source_context) |sc| try sc.encode(sc.ptr, a, &cb_ctx) else null;
-                var callback: proto.temporal.api.common.v1.Callback = .{
-                    .variant = .{ .nexus_handler = .{
-                        .task_queue_name = cb.task_queue,
-                        .service = cb.service,
-                        .operation = cb.operation,
-                        .source_context = source_context,
-                    } },
-                };
-                if (cb.links.len > 0) try callback.links.appendSlice(a, cb.links);
-                request.completion_callbacks.appendAssumeCapacity(callback);
-            }
+        try request.completion_callbacks.ensureTotalCapacity(a, options.completion_callbacks.len);
+        for (options.completion_callbacks) |cb| {
+            const source_context = if (cb.source_context) |sc|
+                try sc.encode(sc.ptr, a, &.{ .values = values, .namespace = c.namespace, .nexus = .{ .endpoint = "", .service = cb.service, .operation = cb.operation } })
+            else
+                null;
+            var callback: proto.temporal.api.common.v1.Callback = .{
+                .variant = .{ .nexus_handler = .{
+                    .task_queue_name = cb.task_queue,
+                    .service = cb.service,
+                    .operation = cb.operation,
+                    .source_context = source_context,
+                } },
+            };
+            if (cb.links.len > 0) try callback.links.appendSlice(a, cb.links);
+            request.completion_callbacks.appendAssumeCapacity(callback);
         }
         if (options.links.len > 0) try request.links.appendSlice(a, options.links);
         // As a workflow's Nexus calls send them: the propagated values replace any header of
@@ -4568,25 +4558,15 @@ pub const Client = struct {
             // last_attempt_failure) use that callback's Nexus context (endpoint="", service,
             // operation).
             const pipe = c.pipeline();
-            const op_context: converter.Context = if (response.info) |info|
-                if (info.endpoint.len > 0 and !std.mem.eql(u8, info.endpoint, nexus_system.endpoint))
-                    .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } }
-                else
-                    base.*
-            else
-                base.*;
-            if (response.completion_callbacks.items.len == 0) {
-                return payload_pass.decodeMessage(Response, response, pipe, arena, c.io, &op_context);
-            }
-            const CallbackInfo = proto.temporal.api.nexusoperation.v1.CallbackInfo;
-            const callbacks = try arena.dupe(CallbackInfo, response.completion_callbacks.items);
+            const op_context = if (response.info) |info| nexusOperationContext(base, info) else base.*;
+            const callbacks = response.completion_callbacks;
             response.completion_callbacks = .empty;
             try payload_pass.decodeMessage(Response, response, pipe, arena, c.io, &op_context);
-            for (callbacks) |*cb| {
-                const cb_ctx = nexusHandlerCallbackContext(base, cb.*) orelse op_context;
-                try payload_pass.decodeMessage(CallbackInfo, cb, pipe, arena, c.io, &cb_ctx);
+            for (callbacks.items) |*cb| {
+                const cb_ctx = nexusHandlerCallbackContext(base, if (cb.info) |ci| ci.callback else null) orelse op_context;
+                try payload_pass.decodeMessage(proto.temporal.api.nexusoperation.v1.CallbackInfo, cb, pipe, arena, c.io, &cb_ctx);
             }
-            response.completion_callbacks = .fromOwnedSlice(callbacks);
+            response.completion_callbacks = callbacks;
             return;
         }
         if (comptime carriesSchedule(Response)) return c.codeScheduleMessage(Response, response, arena, base, &.{}, .decode);
@@ -4600,33 +4580,25 @@ pub const Client = struct {
     fn encodeStartNexusOperationRequest(c: *Client, coded: *wfs.StartNexusOperationExecutionRequest, arena: Allocator, codec_context: *const converter.Context, header_fields: []const []const u8) converter.StoredPayloadsError!void {
         const pipe = c.pipeline();
         if (pipe.isEmpty()) return;
-        if (coded.completion_callbacks.items.len == 0) {
-            return payload_pass.encodeMessage(wfs.StartNexusOperationExecutionRequest, coded, pipe, arena, c.io, codec_context, header_fields);
-        }
-        const Callback = proto.temporal.api.common.v1.Callback;
-        const callbacks = try arena.dupe(Callback, coded.completion_callbacks.items);
+        const callbacks = coded.completion_callbacks;
         coded.completion_callbacks = .empty;
         try payload_pass.encodeMessage(wfs.StartNexusOperationExecutionRequest, coded, pipe, arena, c.io, codec_context, header_fields);
-        for (callbacks) |*cb| {
-            const cb_ctx: converter.Context = if (cb.variant) |v| switch (v) {
-                .nexus_handler => |nh| .{
-                    .values = codec_context.values,
-                    .namespace = codec_context.namespace,
-                    .nexus = .{ .endpoint = "", .service = nh.service, .operation = nh.operation },
-                },
-                else => codec_context.*,
-            } else codec_context.*;
-            try payload_pass.encodeMessage(Callback, cb, pipe, arena, c.io, &cb_ctx, header_fields);
+        for (callbacks.items) |*cb| {
+            const cb_ctx = nexusHandlerCallbackContext(codec_context, cb.*) orelse codec_context.*;
+            try payload_pass.encodeMessage(proto.temporal.api.common.v1.Callback, cb, pipe, arena, c.io, &cb_ctx, header_fields);
         }
-        coded.completion_callbacks = .fromOwnedSlice(callbacks);
+        coded.completion_callbacks = callbacks;
     }
 
-    /// The converter context for a `NexusHandler` completion callback described in `cb`, or
-    /// null when `cb` is not a `NexusHandler` callback. Borrows `base` and `cb`.
-    fn nexusHandlerCallbackContext(base: *const converter.Context, cb: proto.temporal.api.nexusoperation.v1.CallbackInfo) ?converter.Context {
-        const info = cb.info orelse return null;
-        const callback = info.callback orelse return null;
-        const variant = callback.variant orelse return null;
+    fn nexusOperationContext(base: *const converter.Context, info: proto.temporal.api.nexus.v1.NexusOperationExecutionInfo) converter.Context {
+        if (info.endpoint.len == 0 or std.mem.eql(u8, info.endpoint, nexus_system.endpoint)) return base.*;
+        return .{ .values = base.values, .namespace = base.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } };
+    }
+
+    /// The converter context for a `NexusHandler` completion callback, or null otherwise.
+    fn nexusHandlerCallbackContext(base: *const converter.Context, callback: ?proto.temporal.api.common.v1.Callback) ?converter.Context {
+        const cb = callback orelse return null;
+        const variant = cb.variant orelse return null;
         return switch (variant) {
             .nexus_handler => |nh| .{
                 .values = base.values,
@@ -6781,8 +6753,6 @@ pub const NexusCompletionCallback = struct {
             if (info != .pointer or info.pointer.size != .one)
                 return what ++ ": expected a single-item pointer (*const T or *T), not " ++ @typeName(Ptr);
             const p = info.pointer;
-            if (p.attrs.@"volatile" or p.attrs.@"allowzero" or p.attrs.@"addrspace" != .generic)
-                return what ++ ": pointer " ++ @typeName(Ptr) ++ " must be a non-volatile, non-allowzero pointer in the generic address space";
             if (converter.unconvertibleType(p.child, .encode)) |bad|
                 return what ++ ": " ++ @typeName(p.child) ++ " can't be encoded by the payload converter (because of " ++ @typeName(bad) ++ ")";
             return null;
@@ -6811,12 +6781,11 @@ pub const NexusCompletionCallback = struct {
     /// `nexus.OnCompleteResponse`).
     pub fn init(comptime NexusService: type, comptime Operation: type, options: InitOptions(callbackSourceContextType(Operation))) NexusCompletionCallback {
         if (comptime callbackInitError(NexusService, Operation)) |message| @compileError(message);
-        const SrcCtx = comptime callbackSourceContextType(Operation);
         return .{
             .task_queue = options.task_queue,
             .service = NexusService.service_name,
             .operation = Operation.operation_name,
-            .source_context = if (SrcCtx == void) null else if (options.source_context) |ctx_ptr| SourceContext.of(ctx_ptr) else null,
+            .source_context = if (Operation.Input.SourceContext == void) null else if (options.source_context) |ctx_ptr| SourceContext.of(ctx_ptr) else null,
             .links = options.links,
         };
     }
@@ -7212,32 +7181,24 @@ pub fn NexusOperationHandle(comptime T: type) type {
                 c.sdkLog().print(.err, "DescribeNexusOperationExecution for Nexus operation {f} returned no operation info", .{log_mod.escaped(h.id)});
                 return error.InvalidResponse;
             };
-            const completion_callbacks: []const NexusCallbackInfo = callbacks: {
-                const items = response.completion_callbacks.items;
-                if (items.len == 0) break :callbacks &.{};
-                const base_ctx: converter.Context = .{ .namespace = c.namespace };
-                const op_ctx: converter.Context = if (info.endpoint.len > 0 and !std.mem.eql(u8, info.endpoint, nexus_system.endpoint))
-                    .{ .namespace = c.namespace, .nexus = .{ .endpoint = info.endpoint, .service = info.service, .operation = info.operation } }
-                else
-                    base_ctx;
-                const out = try arena.alloc(NexusCallbackInfo, items.len);
-                for (items, out) |cb, *dst| {
-                    const ci = cb.info orelse proto.temporal.api.callback.v1.CallbackInfo{};
-                    const cb_ctx = Client.nexusHandlerCallbackContext(&base_ctx, cb) orelse op_ctx;
-                    dst.* = .{
-                        .state = @fromBackingInt(@intCast(@backingInt(ci.state))),
-                        .attempt = ci.attempt,
-                        .registration_time = proto_time.timestampFromProto(ci.registration_time),
-                        .last_attempt_complete_time = proto_time.timestampFromProto(ci.last_attempt_complete_time),
-                        .last_attempt_failure = if (ci.last_attempt_failure) |f| try c.receivedFailure(arena, &cb_ctx, f) else null,
-                        .next_attempt_schedule_time = proto_time.timestampFromProto(ci.next_attempt_schedule_time),
-                        .blocked_reason = ci.blocked_reason,
-                        .request_id = ci.request_id,
-                        .raw = cb,
-                    };
-                }
-                break :callbacks out;
-            };
+            const base_ctx: converter.Context = .{ .namespace = c.namespace };
+            const op_ctx = Client.nexusOperationContext(&base_ctx, info);
+            const completion_callbacks = try arena.alloc(NexusCallbackInfo, response.completion_callbacks.items.len);
+            for (response.completion_callbacks.items, completion_callbacks) |cb, *dst| {
+                const ci = cb.info orelse proto.temporal.api.callback.v1.CallbackInfo{};
+                const cb_ctx = Client.nexusHandlerCallbackContext(&base_ctx, ci.callback) orelse op_ctx;
+                dst.* = .{
+                    .state = @fromBackingInt(@intCast(@backingInt(ci.state))),
+                    .attempt = ci.attempt,
+                    .registration_time = proto_time.timestampFromProto(ci.registration_time),
+                    .last_attempt_complete_time = proto_time.timestampFromProto(ci.last_attempt_complete_time),
+                    .last_attempt_failure = if (ci.last_attempt_failure) |f| try c.receivedFailure(arena, &cb_ctx, f) else null,
+                    .next_attempt_schedule_time = proto_time.timestampFromProto(ci.next_attempt_schedule_time),
+                    .blocked_reason = ci.blocked_reason,
+                    .request_id = ci.request_id,
+                    .raw = cb,
+                };
+            }
             return .{
                 .operation_id = info.operation_id,
                 .run_id = info.run_id,
