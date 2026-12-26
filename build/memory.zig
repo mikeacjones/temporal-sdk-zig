@@ -114,6 +114,9 @@ pub const listed: []const Listed = &.{
     // (ReleaseSafe). The Linux peaks are estimated from readme-examples' Linux/macOS ratio
     // (1.2 Debug, 1.26 ReleaseSafe), then given the margin; re-measure on Linux as above.
     .{ .name = "contrib-workflowstreams-tests", .bound = .{ .debug = 2560, .safe = 4608 } },
+    // Measured 2026-12-26 on aarch64-linux-gnu (`zig build test-gcp-cloudrun --summary all`):
+    // MaxRSS ~2 GiB (Debug) and ~4 GiB (ReleaseSafe), rounded up with margin.
+    .{ .name = "contrib-gcp-cloudrun-tests", .bound = .{ .debug = 3072, .safe = 5632 } },
 };
 
 /// The bound of a compile that reaches src/temporal.zig through its module imports and is not
