@@ -202,6 +202,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "temporal", .module = temporal }},
     });
+    // The module temporal_aws_secrets_manager has no lazy dependency, so it is published in
+    // every configuration and its tests run directly in test, with no nested build.
+    const aws_secrets_manager = b.addModule("temporal_aws_secrets_manager", .{
+        .root_source_file = b.path("contrib/aws_secrets_manager/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
+    _ = aws_secrets_manager;
     const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
         .target = target,
         .optimize = optimize,
@@ -264,6 +273,24 @@ pub fn build(b: *std.Build) void {
         });
         const run = runTests(b, tests, hang_report);
         const step = b.step("test-workflowstreams", "Run contrib/workflowstreams' tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/aws_secrets_manager")) {
+        const tests = b.addTest(.{
+            .name = "contrib-aws-secrets-manager-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/aws_secrets_manager/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-aws-secrets-manager", "Run contrib/aws_secrets_manager's tests");
         step.dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
