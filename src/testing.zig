@@ -6778,7 +6778,7 @@ test "WorkflowEnvironment.getResultWithOptions: without following runs it stops 
         var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
         defer watch.deinit();
         const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
-        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{ .worker_interceptors = &interceptors });
+        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{ .worker_interceptors = &interceptors });
         defer env.deinit();
         try env.registerWorkflow(ChainFixtures.SleepThenContinue);
         try env.registerWorkflow(Fixtures.Queryable);
@@ -9203,7 +9203,7 @@ test "WorkflowEnvironment: a RawValue passes byte for byte through a workflow, a
 const env_kinds = [_]WorkflowEnvironment.OwnServer{ .dev, .time_skipping };
 
 fn startEnv(kind: WorkflowEnvironment.OwnServer) !*WorkflowEnvironment {
-    return WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{});
+    return WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{});
 }
 
 /// Whether the run's history has a fired timer.
@@ -14588,7 +14588,7 @@ test "WorkflowEnvironment.getResultWithOptions: without following runs a run han
         var watch: RunWatch = .{ .gpa = testing.allocator, .io = testing.io };
         defer watch.deinit();
         const interceptors = [_]interceptor.Worker{interceptor.Worker.from(RunWatch, &watch)};
-        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, .{ .worker_interceptors = &interceptors });
+        const env = try WorkflowEnvironment.create(testing.allocator, testing.io, kind, false, .{ .worker_interceptors = &interceptors });
         defer env.deinit();
         try env.registerWorkflow(ChainFixtures.SleepThenContinue);
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
