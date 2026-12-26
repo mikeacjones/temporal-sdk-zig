@@ -3227,6 +3227,16 @@ const StandaloneCallbackFixtures = struct {
         std.debug.print("expected workflow_event link to {s} in callback response links (got {d})\n", .{ workflow_id, cb.links.items.len });
         return error.TestExpectedCallbackLink;
     }
+
+    fn expectStoredZlibPayload(a: std.mem.Allocator, mem: *testing_mod.MemoryStorageDriver, p: converter.Payload) !void {
+        try testing.expect(converter.isStorageReference(p));
+        const ref = try converter.StorageReference.decode(a, p);
+        try testing.expectEqualStrings("memory", ref.driver_name);
+        const stored = try mem.driver().retrieve(a, testing.io, &.{ref.claim});
+        try testing.expectEqual(@as(usize, 1), stored.len);
+        const enc = converter.encodingOf(stored[0]) orelse return error.TestExpectedZlibEncoding;
+        try testing.expectEqualStrings(converter.ZlibCodec.encoding, enc);
+    }
 };
 
 test "nexus: standalone Nexus completion callback delivers sync and workflow-run success and failure with source_context, links, and describe state" {
@@ -3585,14 +3595,20 @@ test "nexus: standalone Nexus completion callback round-trips codecs, external s
         try testing.expect(calls.store > 0);
         try testing.expect(calls.retrieve > 0);
 
-        // Verify a raw client without codecs/storage does not see plaintext source_context on the wire.
+        // Verify a raw client without codecs/storage sees storage references wrapping zlib-encoded
+        // payloads for both source_context and the operation result (no plaintext on the wire).
         var raw_client = try client_mod.Client.connect(testing.allocator, testing.io, env.server.dev.clientOptions());
         defer raw_client.close();
-        var raw_handle = try raw_client.getNexusOperationHandle([]const u8, handle.id, handle.run_id);
+        var raw_handle = try raw_client.getNexusOperationHandle(converter.Payload, handle.id, handle.run_id);
         defer raw_handle.deinit();
         const raw_desc = try raw_handle.describe(a);
         const wire_src_ctx = raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?;
         try testing.expect(std.mem.find(u8, wire_src_ctx.data, "secret-ctx-ok") == null);
+        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_src_ctx);
+
+        const wire_result = try raw_handle.get(a);
+        try testing.expect(std.mem.find(u8, wire_result.data, "secret-payload") == null);
+        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_result);
     }
 
     // 2. Failure round-trip through encode_failure_attributes, failure_converter, codecs, and external storage.
@@ -3630,14 +3646,35 @@ test "nexus: standalone Nexus completion callback round-trips codecs, external s
         const desc = try StandaloneCallbackFixtures.awaitCallbackState(&handle, a, 1, .succeeded);
         try testing.expectEqual(client_mod.CallbackState.succeeded, desc.completion_callbacks[0].state);
 
-        // Verify a raw client sees the redacted wire message rather than the plaintext failure message.
+        // Verify a raw client without codecs/storage sees storage references wrapping zlib-encoded
+        // payloads for the callback source_context and the redacted application failure's
+        // encoded_attributes and details.
         var raw_client = try client_mod.Client.connect(testing.allocator, testing.io, env.server.dev.clientOptions());
         defer raw_client.close();
-        var raw_handle = try raw_client.getNexusOperationHandle([]const u8, handle.id, handle.run_id);
+        var raw_handle = try raw_client.getNexusOperationHandle(converter.Payload, handle.id, handle.run_id);
         defer raw_handle.deinit();
+        const raw_desc = try raw_handle.describe(a);
+        const wire_src_ctx = raw_desc.completion_callbacks[0].raw.info.?.callback.?.variant.?.nexus_handler.source_context.?;
+        try testing.expect(std.mem.find(u8, wire_src_ctx.data, "secret-ctx-fail") == null);
+        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, wire_src_ctx);
+
         try testing.expectError(error.NexusOperationFailed, raw_handle.get(a));
         const wire_fail = raw_handle.failure().?;
         try testing.expect(std.mem.find(u8, wire_fail.message, "secret-detail") == null);
+        const app_fail: *const failure_mod.Failure = blk: {
+            var cur: ?*const failure_mod.Failure = wire_fail;
+            while (cur) |f| : (cur = f.cause) {
+                if (f.failure_info) |info| {
+                    if (info == .application_failure_info) break :blk f;
+                }
+            }
+            return error.TestExpectedApplicationFailure;
+        };
+        try testing.expect(std.mem.find(u8, app_fail.message, "secret-detail") == null);
+        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, app_fail.encoded_attributes.?);
+        const details = app_fail.failure_info.?.application_failure_info.details.?;
+        try testing.expectEqual(@as(usize, 1), details.payloads.items.len);
+        try StandaloneCallbackFixtures.expectStoredZlibPayload(a, &mem, details.payloads.items[0]);
     }
 }
 
