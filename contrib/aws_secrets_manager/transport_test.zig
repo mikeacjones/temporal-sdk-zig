@@ -1309,3 +1309,231 @@ test "canceling stalled auto-mode Lambda fetch fails closed without falling back
         try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
     }
 }
+
+/// Loopback server that writes a raw response immediately (or after reading 1 byte)
+/// and closes the connection without reading the rest of the HTTP request.
+const EarlyRejectServer = struct {
+    listener: Io.net.Server,
+    raw: []const u8,
+    wait_first_byte: bool,
+    serving: ?Io.Future(void) = null,
+
+    fn start(s: *EarlyRejectServer, raw: []const u8, wait_first_byte: bool) anyerror!void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{
+            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+            .raw = raw,
+            .wait_first_byte = wait_first_byte,
+        };
+        errdefer s.listener.deinit(testing.io);
+        s.serving = try testing.io.concurrent(serve, .{s});
+    }
+
+    fn stop(s: *EarlyRejectServer) void {
+        if (s.serving) |*f| f.cancel(testing.io);
+        s.listener.deinit(testing.io);
+    }
+
+    fn port(s: *const EarlyRejectServer) u16 {
+        return s.listener.socket.address.getPort();
+    }
+
+    fn serve(s: *EarlyRejectServer) void {
+        while (true) {
+            const stream = s.listener.accept(testing.io) catch return;
+            defer stream.close(testing.io);
+            if (s.wait_first_byte) {
+                var rb: [1]u8 = undefined;
+                var r = stream.reader(testing.io, &rb);
+                _ = r.interface.takeByte() catch continue;
+            }
+            var wb: [256]u8 = undefined;
+            var w = stream.writer(testing.io, &wb);
+            w.interface.writeAll(s.raw) catch continue;
+            w.interface.flush() catch continue;
+        }
+    }
+};
+
+test "auto mode fails closed when Lambda sends HTTP 503 early reject before reading full request" {
+    const raw_503 = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    for ([_]usize{ 12, 1200, 4000, 16 << 20 }) |token_len| {
+        for ([_]bool{ false, true }) |wait_first_byte| {
+            var lambda: EarlyRejectServer = undefined;
+            try lambda.start(raw_503, wait_first_byte);
+            defer lambda.stop();
+
+            var direct: MockServer = undefined;
+            try direct.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
+            defer direct.stop();
+
+            var port_buf: [16]u8 = undefined;
+            var env_map: std.process.Environ.Map = .init(testing.allocator);
+            defer env_map.deinit();
+            const token = try testing.allocator.alloc(u8, token_len);
+            defer testing.allocator.free(token);
+            @memset(token, 't');
+            try env_map.put("AWS_SESSION_TOKEN", token);
+            try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda.port()}));
+
+            const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+            defer t.deinit();
+
+            const iterations: usize = if (token_len > 1 << 20) 3 else 50;
+            for (0..iterations) |_| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                try testing.expectError(error.HttpError, t.fetchSecret(arena_state.allocator(), .{
+                    .secret_id = "prod/secret",
+                    .mode = .auto,
+                    .explicit_direct_endpoint = direct.endpoint(""),
+                    .explicit_region = "us-east-1",
+                    .explicit_credentials = test_creds_no_token,
+                    .env = .{ .map = &env_map },
+                }));
+            }
+            try testing.expectEqual(@as(usize, 0), direct.requestCount());
+        }
+    }
+}
+
+fn expectAutoLambdaEarlyRejectFailsClosed(
+    raw: []const u8,
+    token_len: usize,
+    expected_err: HttpTransport.FetchError,
+) anyerror!void {
+    var lambda: EarlyRejectServer = undefined;
+    try lambda.start(raw, false);
+    defer lambda.stop();
+
+    var direct: MockServer = undefined;
+    try direct.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
+    defer direct.stop();
+
+    var port_buf: [16]u8 = undefined;
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    const token = try testing.allocator.alloc(u8, token_len);
+    defer testing.allocator.free(token);
+    @memset(token, 't');
+    try env_map.put("AWS_SESSION_TOKEN", token);
+    try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda.port()}));
+
+    const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+    defer t.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(expected_err, t.fetchSecret(arena_state.allocator(), .{
+        .secret_id = "prod/secret",
+        .mode = .auto,
+        .explicit_direct_endpoint = direct.endpoint(""),
+        .explicit_region = "us-east-1",
+        .explicit_credentials = test_creds_no_token,
+        .env = .{ .map = &env_map },
+    }));
+    try testing.expectEqual(@as(usize, 0), direct.requestCount());
+}
+
+test "auto mode fails closed on early Lambda 403, oversize 431, truncated head, early 200, and non-HTTP bytes" {
+    // 403 without connection: close header (must not reuse broken connection)
+    try expectAutoLambdaEarlyRejectFailsClosed(
+        "HTTP/1.1 403 Forbidden\r\ncontent-length: 12\r\n\r\naccessdenied",
+        16 << 20,
+        error.HttpError,
+    );
+
+    // 431 with > 8 KiB headers -> HttpError, no fallback
+    try expectAutoLambdaEarlyRejectFailsClosed(
+        "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nx-detail: " ++
+            @as([9000]u8, @splat('d')) ++ "\r\n\r\n",
+        16 << 20,
+        error.HttpError,
+    );
+
+    // Truncated response head -> TransportFailed, no fallback
+    try expectAutoLambdaEarlyRejectFailsClosed(
+        "HTTP/1.1 503 Service Unavailable\r\n",
+        16 << 20,
+        error.TransportFailed,
+    );
+
+    // Early 200 OK sent before request write finishes -> fail closed (TransportFailed), no fallback
+    try expectAutoLambdaEarlyRejectFailsClosed(
+        "HTTP/1.1 200 OK\r\ncontent-length: 22\r\n\r\n{\"SecretString\":\"bad\"}",
+        16 << 20,
+        error.TransportFailed,
+    );
+
+    // Non-HTTP garbage bytes -> TransportFailed, no fallback
+    try expectAutoLambdaEarlyRejectFailsClosed(
+        "NOT-HTTP\r\n\r\n",
+        16 << 20,
+        error.TransportFailed,
+    );
+}
+
+test "auto mode still falls back to direct SigV4 when Lambda closes before head during large-token send" {
+    for ([_]usize{ 4000, 16 << 20 }) |token_len| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+
+        var lambda_server: MockServer = undefined;
+        try lambda_server.start(.close_before_head);
+        defer lambda_server.stop();
+
+        var direct_server: MockServer = undefined;
+        try direct_server.start(.{ .json_200 = "{\"SecretString\":\"fallback-large-token-ok\"}" });
+        defer direct_server.stop();
+
+        var port_buf: [16]u8 = undefined;
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        const token = try testing.allocator.alloc(u8, token_len);
+        defer testing.allocator.free(token);
+        @memset(token, 't');
+        try env_map.put("AWS_SESSION_TOKEN", token);
+        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda_server.port()}));
+
+        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+        defer t.deinit();
+
+        const secret = try t.fetchSecret(arena_state.allocator(), .{
+            .secret_id = "prod/fallback-large-token",
+            .mode = .auto,
+            .explicit_direct_endpoint = direct_server.endpoint(""),
+            .explicit_region = "us-east-1",
+            .explicit_credentials = test_creds_no_token,
+            .env = .{ .map = &env_map },
+        });
+        try testing.expectEqualStrings("fallback-large-token-ok", secret);
+        try testing.expectEqual(@as(usize, 1), direct_server.requestCount());
+    }
+}
+
+test "direct mode surfaces HttpError when server sends HTTP 503 early reject on large POST body" {
+    var server: EarlyRejectServer = undefined;
+    try server.start("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", false);
+    defer server.stop();
+
+    var endpoint_buf: [64]u8 = undefined;
+    const endpoint = try std.mem.print(&endpoint_buf, "http://127.0.0.1:{d}", .{server.port()});
+
+    const large_secret_id = try testing.allocator.alloc(u8, 16 << 20);
+    defer testing.allocator.free(large_secret_id);
+    @memset(large_secret_id, 's');
+
+    const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+    defer t.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.HttpError, t.fetchSecret(arena_state.allocator(), .{
+        .secret_id = large_secret_id,
+        .mode = .direct,
+        .explicit_direct_endpoint = endpoint,
+        .explicit_region = "us-east-1",
+        .explicit_credentials = test_creds_no_token,
+        .env = .disabled,
+    }));
+}

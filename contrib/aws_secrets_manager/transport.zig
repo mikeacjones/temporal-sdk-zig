@@ -705,11 +705,17 @@ pub const HttpTransport = struct {
             return error.Canceled;
         }
 
-        // Send request head and optional body.
+        // Send request head and optional body. If writing fails (for example, EPIPE/ECONNRESET
+        // because the server rejected the request early with an HTTP 4xx/5xx response and closed
+        // before reading all request bytes), still inspect for a response head already buffered
+        // on the socket before deciding whether the failure occurred before any server response.
+        var send_err: ?anyerror = null;
         sendRequestPayload(&request, spec.body) catch |err| {
+            request.keep_alive = false;
             if (request.connection) |c| c.closing = true;
             if (gave_up.load(.acquire)) return error.Canceled;
-            return transportFailure(err, request.connection, false);
+            if (transportErrorIsCanceled(err, request.connection)) return error.Canceled;
+            send_err = err;
         };
 
         // Inspect the response head before `receiveHead` so response-head errors raised
@@ -737,7 +743,8 @@ pub const HttpTransport = struct {
             .pre_head_read_failed => |err| {
                 if (request.connection) |c| c.closing = true;
                 if (gave_up.load(.acquire)) return error.Canceled;
-                return transportFailure(err, request.connection, false);
+                if (transportErrorIsCanceled(err, request.connection)) return error.Canceled;
+                return transportFailure(send_err orelse err, request.connection, false);
             },
         }
 
@@ -755,6 +762,12 @@ pub const HttpTransport = struct {
             // Non-200 bodies are never read or logged; close the connection instead of draining.
             if (request.connection) |c| c.closing = true;
             return .{ .response = .{ .status = status, .body = "" } };
+        }
+        if (send_err) |err| {
+            // Never accept an HTTP 200 payload for an incompletely written request, and never
+            // fall back to direct once the server has answered.
+            if (request.connection) |c| c.closing = true;
+            return transportFailure(err, request.connection, true);
         }
 
         const encoding = response.head.content_encoding;
@@ -934,7 +947,8 @@ fn isStalePoolError(err: anyerror) bool {
     return err == error.HttpConnectionClosing or
         err == error.EndOfStream or
         err == error.ConnectionResetByPeer or
-        err == error.BrokenPipe;
+        err == error.BrokenPipe or
+        err == error.SocketUnconnected;
 }
 
 fn bodyCutShort(reader: *const http.Reader) bool {
@@ -1026,6 +1040,19 @@ fn parseStatusLine(bytes: []const u8) ?http.Status {
     return @fromBackingInt(code);
 }
 
+fn effectiveTransportError(err: anyerror, connection: ?*http.Client.Connection) anyerror {
+    const cause: ?anyerror = if (connection) |c| switch (err) {
+        error.ReadFailed => c.stream_reader.err,
+        error.WriteFailed => c.stream_writer.err,
+        else => null,
+    } else null;
+    return cause orelse err;
+}
+
+fn transportErrorIsCanceled(err: anyerror, connection: ?*http.Client.Connection) bool {
+    return effectiveTransportError(err, connection) == error.Canceled;
+}
+
 fn transportFailure(
     err: anyerror,
     connection: ?*http.Client.Connection,
@@ -1036,12 +1063,7 @@ fn transportFailure(
         error.Canceled => return error.Canceled,
         else => {},
     }
-    const cause: ?anyerror = if (connection) |c| switch (err) {
-        error.ReadFailed => c.stream_reader.err,
-        error.WriteFailed => c.stream_writer.err,
-        else => null,
-    } else null;
-    const effective = cause orelse err;
+    const effective = effectiveTransportError(err, connection);
     if (effective == error.Canceled) return error.Canceled;
     return if (after_head)
         .{ .post_head_transport = effective }
