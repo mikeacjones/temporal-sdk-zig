@@ -46,10 +46,15 @@ const WireServer = struct {
     answers: []const Answer,
     repeat_last: bool = false,
     on_call_event: ?*Io.Event = null,
+    stop: Io.Event = .unset,
     record_arena: std.heap.ArenaAllocator = .init(testing.allocator),
     calls: std.ArrayList(RecordedCall) = .empty,
     mutex: Io.Mutex = .init,
     override: bridge.Connection.GrpcOverride = .{ .handle = handle },
+
+    fn cancelDelays(s: *WireServer) void {
+        s.stop.set(testing.io);
+    }
 
     fn deinit(s: *WireServer) void {
         s.mutex.lockUncancelable(testing.io);
@@ -60,6 +65,7 @@ const WireServer = struct {
     fn connect(s: *WireServer, options: struct {
         logger: ?@import("../log.zig").Sink = null,
         interceptors: []const interceptor_mod.Client = &.{},
+        retry: bridge.Connection.Options.Retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
     }) !Client {
         var c = try Client.init(testing.allocator, testing.io, .{
             .host_port = closed_port,
@@ -73,7 +79,7 @@ const WireServer = struct {
             .target_url = "http://" ++ closed_port,
             .identity = c.identity,
             .grpc_override = &s.override,
-            .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 0, .max_elapsed_time_ms = 0 },
+            .retry = options.retry,
         }, null);
         c.shared.connection_mutex.lockUncancelable(testing.io);
         c.shared.connection = conn;
@@ -99,8 +105,8 @@ const WireServer = struct {
             return req.respond(testing.allocator, .{ .status_code = 9, .message = "unexpected RPC method" });
         }
         if (answer.delay) |d| {
-            testing.io.sleep(d, .awake) catch {
-                // ignore cancellation in test server delay
+            s.stop.waitTimeout(testing.io, .{ .duration = .{ .raw = d, .clock = .awake } }) catch {
+                // ignore timeout or cancellation in test server delay
             };
         }
         if (answer.status_code != 0) {
@@ -547,13 +553,13 @@ test "TimeSkipper pollWorkflowFastForward handles failures, logging, timeouts, U
         // 8: unknown enum value -> logs error + error.InvalidResponse.
         .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = unknown_enum_resp },
         // 9: POLL_TIMEOUT exceeding overall timeout -> error.TimedOut.
-        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_timeout, .delay = .fromMilliseconds(15) },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_timeout, .delay = .fromMilliseconds(100) },
         // 10: DEADLINE_EXCEEDED exceeding overall timeout -> error.TimedOut.
-        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "deadline", .delay = .fromMilliseconds(15) },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "deadline", .delay = .fromMilliseconds(100) },
         // 11: CANCELLED (1) when overall deadline reached -> error.TimedOut.
-        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 1, .message = "canceled by client", .delay = .fromMilliseconds(15) },
+        .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 1, .message = "canceled by client", .delay = .fromMilliseconds(100) },
         // 12: fastForwardWorkflow whose update RPC consumes entire timeout -> error.TimedOut before poll.
-        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp, .delay = .fromMilliseconds(15) },
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp, .delay = .fromMilliseconds(100) },
     };
 
     var recorder: LogRecorder = .init(testing.allocator, testing.io);
@@ -562,6 +568,7 @@ test "TimeSkipper pollWorkflowFastForward handles failures, logging, timeouts, U
     defer server.deinit();
     var c = try server.connect(.{ .logger = recorder.sink() });
     defer c.close();
+    defer server.cancelDelays();
     const skipper = TimeSkipper.init(&c);
 
     // 0: FAST_FORWARD_FAILED with failure out-param.
@@ -633,10 +640,10 @@ test "TimeSkipper pollWorkflowFastForward handles failures, logging, timeouts, U
     try testing.expect(try hasLogContaining(&recorder, sa, .err, "unexpected fast_forward_polling_result 99"));
 
     // 9..12: Timeouts.
-    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-1", .{ .timeout = .fromMilliseconds(5) }, null));
-    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-2", .{ .timeout = .fromMilliseconds(5) }, null));
-    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-3", .{ .timeout = .fromMilliseconds(5) }, null));
-    try testing.expectError(error.TimedOut, skipper.fastForwardWorkflow(caller_arena.allocator(), "wf-to", "", .fromSeconds(10), .{ .timeout = .fromMilliseconds(5) }, null));
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-1", .{ .timeout = .fromMilliseconds(25) }, null));
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-2", .{ .timeout = .fromMilliseconds(25) }, null));
+    try testing.expectError(error.TimedOut, skipper.pollWorkflowFastForward(caller_arena.allocator(), "wf-to", "", "ff-to-3", .{ .timeout = .fromMilliseconds(25) }, null));
+    try testing.expectError(error.TimedOut, skipper.fastForwardWorkflow(caller_arena.allocator(), "wf-to", "", .fromSeconds(10), .{ .timeout = .fromMilliseconds(25) }, null));
 
     try testing.expectEqual(@as(usize, 13), server.callCount());
 }
@@ -726,19 +733,20 @@ test "TimeSkipper fastForwardSchedule generates UUID when fast_forward_id is emp
 
     // Delay PatchSchedule past timeout so we can verify the generated UUID on the wire.
     const answers = [_]Answer{
-        .{ .rpc = "PatchSchedule", .delay = .fromMilliseconds(15) },
+        .{ .rpc = "PatchSchedule", .delay = .fromMilliseconds(100) },
     };
     var server: WireServer = .{ .answers = &answers };
     defer server.deinit();
     var c = try server.connect(.{});
     defer c.close();
+    defer server.cancelDelays();
     const skipper = TimeSkipper.init(&c);
 
     try testing.expectError(error.TimedOut, skipper.fastForwardSchedule(
         sa,
         "sched-uuid",
         .fromSeconds(60),
-        .{ .poll_interval = .fromMilliseconds(1), .timeout = .fromMilliseconds(5) },
+        .{ .poll_interval = .fromMilliseconds(1), .timeout = .fromMilliseconds(25) },
         null,
     ));
     try testing.expectEqual(@as(usize, 1), server.callCount());
@@ -1079,8 +1087,8 @@ test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves v
     const a = arena_state.allocator();
     const base_sched = try baseScheduleProto(a);
 
-    const late: Io.Duration = .fromMilliseconds(40);
-    const short_timeout: Io.Duration = .fromMilliseconds(15);
+    const late: Io.Duration = .fromMilliseconds(100);
+    const short_timeout: Io.Duration = .fromMilliseconds(25);
     const long_timeout: Io.Duration = .fromSeconds(5);
 
     const upd_resp = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{});
@@ -1106,10 +1114,10 @@ test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves v
         .{ .rpc = "PatchSchedule", .status_code = 4, .message = "deadline exceeded", .delay = late },
         .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 4, .message = "deadline exceeded", .delay = late },
         .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 4, .message = "deadline exceeded", .delay = late },
-        // 5..7: non-timeout errors before deadline -> preserve error.RpcFailed; NOT_FOUND past deadline -> error.NotFound.
+        // 5..7: non-timeout errors before deadline -> preserve error.RpcFailed / error.NotFound.
         .{ .rpc = "DescribeSchedule", .status_code = 9, .message = "precondition failed" },
         .{ .rpc = "PatchSchedule", .status_code = 12, .message = "unimplemented" },
-        .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 5, .message = "missing", .delay = late },
+        .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 5, .message = "missing" },
         // 8..10: without options.timeout, deadline/cancel errors stay error.RpcFailed.
         .{ .rpc = "DescribeSchedule", .status_code = 4, .message = "deadline exceeded" },
         .{ .rpc = "PatchSchedule", .status_code = 4, .message = "deadline exceeded" },
@@ -1125,6 +1133,7 @@ test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves v
     defer server.deinit();
     var c = try server.connect(.{});
     defer c.close();
+    defer server.cancelDelays();
     const sk = TimeSkipper.init(&c);
 
     // 0..4: post-deadline RpcFailed maps to error.TimedOut across every fast-forward/poll method.
@@ -1138,13 +1147,13 @@ test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves v
         const rec = try server.call(i);
         const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
         try testing.expect(timeout_us > 0);
-        try testing.expect(timeout_us <= 15_000);
+        try testing.expect(timeout_us <= 25_000);
     }
 
-    // 5..7: errors before deadline or NOT_FOUND are not swallowed as TimedOut.
+    // 5..7: errors before deadline are not swallowed as TimedOut.
     try testing.expectError(error.RpcFailed, sk.pollScheduleFastForward(a, "s", "ff", .{ .timeout = long_timeout }, null));
     try testing.expectError(error.RpcFailed, sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{ .timeout = long_timeout }, null));
-    try testing.expectError(error.NotFound, sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{ .timeout = short_timeout }, null));
+    try testing.expectError(error.NotFound, sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{ .timeout = long_timeout }, null));
 
     // 8..10: null timeout leaves RpcFailed intact.
     try testing.expectError(error.RpcFailed, sk.pollScheduleFastForward(a, "s", "ff", .{}, null));
@@ -1175,5 +1184,227 @@ test "TimeSkipper overall timeout bounds update/patch/describe RPCs, preserves v
         const timeout_us = try parseGrpcTimeoutMicros(rec.grpc_timeout.?);
         try testing.expect(timeout_us > 0);
         try testing.expect(timeout_us <= 250_000);
+    }
+}
+
+fn expectBoundedUnavailableRetry(
+    comptime which: enum { poll_wf, ff_wf, poll_sched, ff_sched },
+    rpc: []const u8,
+    retry: bridge.Connection.Options.Retry,
+    timeout: Io.Duration,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const answers = [_]Answer{.{ .rpc = rpc, .status_code = 14, .message = "unavailable" }};
+    var server: WireServer = .{ .answers = &answers, .repeat_last = true };
+    defer server.deinit();
+    var c = try server.connect(.{ .retry = retry });
+    defer c.close();
+    const sk = TimeSkipper.init(&c);
+
+    const start = Io.Clock.awake.now(testing.io);
+    const result = switch (which) {
+        .poll_wf => sk.pollWorkflowFastForward(a, "w", "", "ff", .{ .timeout = timeout }, null),
+        .ff_wf => sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{ .timeout = timeout }, null),
+        .poll_sched => sk.pollScheduleFastForward(a, "s", "ff", .{ .timeout = timeout }, null),
+        .ff_sched => sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{ .timeout = timeout }, null),
+    };
+    const elapsed_ms = @divTrunc(start.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds, std.time.ns_per_ms);
+    try testing.expectError(error.TimedOut, result);
+    try testing.expect(server.callCount() >= 1);
+    try testing.expect(elapsed_ms < 1500);
+}
+
+test "TimeSkipper overall timeout bounds sdk-core retries on UNAVAILABLE for default and unlimited retry policies" {
+    const default_retry: bridge.Connection.Options.Retry = .{};
+    const unlimited_retry: bridge.Connection.Options.Retry = .{
+        .initial_interval_ms = 20,
+        .max_interval_ms = 40,
+        .max_retries = 0,
+        .max_elapsed_time_ms = 0,
+    };
+
+    try expectBoundedUnavailableRetry(.poll_wf, "PollWorkflowExecutionTimeSkipping", default_retry, .fromMilliseconds(200));
+    try expectBoundedUnavailableRetry(.ff_wf, "UpdateWorkflowExecutionOptions", default_retry, .fromMilliseconds(200));
+    try expectBoundedUnavailableRetry(.poll_sched, "DescribeSchedule", default_retry, .fromMilliseconds(200));
+    try expectBoundedUnavailableRetry(.ff_sched, "PatchSchedule", default_retry, .fromMilliseconds(200));
+
+    try expectBoundedUnavailableRetry(.poll_wf, "PollWorkflowExecutionTimeSkipping", unlimited_retry, .fromMilliseconds(150));
+    try expectBoundedUnavailableRetry(.ff_wf, "UpdateWorkflowExecutionOptions", unlimited_retry, .fromMilliseconds(150));
+    try expectBoundedUnavailableRetry(.poll_sched, "DescribeSchedule", unlimited_retry, .fromMilliseconds(150));
+    try expectBoundedUnavailableRetry(.ff_sched, "PatchSchedule", unlimited_retry, .fromMilliseconds(150));
+}
+
+test "TimeSkipper preserves transient sdk-core retries before deadline and returns RpcFailed when retries exhaust early" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base_sched = try baseScheduleProto(a);
+
+    const upd_resp = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{});
+    const poll_completed = try encodeProto(a, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = .{ .fast_forward_id = "ff-retry-ok", .has_completed = true },
+    });
+    const sched_completed = try encodeScheduleDescribe(a, base_sched, .{
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = .{ .fast_forward_id = "ff-retry-ok", .has_completed = true },
+    });
+
+    // Transient UNAVAILABLE on first attempt recovers via sdk-core retry within timeout.
+    {
+        const answers = [_]Answer{
+            .{ .rpc = "UpdateWorkflowExecutionOptions", .status_code = 14, .message = "transient" },
+            .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 14, .message = "transient" },
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+            .{ .rpc = "PatchSchedule", .status_code = 14, .message = "transient" },
+            .{ .rpc = "PatchSchedule" },
+            .{ .rpc = "DescribeSchedule", .status_code = 14, .message = "transient" },
+            .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        };
+        var server: WireServer = .{ .answers = &answers };
+        defer server.deinit();
+        var c = try server.connect(.{ .retry = .{ .initial_interval_ms = 5, .max_interval_ms = 10, .max_retries = 3, .max_elapsed_time_ms = 1000 } });
+        defer c.close();
+        const sk = TimeSkipper.init(&c);
+
+        const wf_info = try sk.fastForwardWorkflow(a, "w", "", .fromSeconds(60), .{
+            .fast_forward_id = "ff-retry-ok",
+            .timeout = .fromSeconds(5),
+        }, null);
+        try testing.expect(wf_info.has_completed);
+
+        const sched_info = try sk.fastForwardSchedule(a, "s", .fromSeconds(60), .{
+            .fast_forward_id = "ff-retry-ok",
+            .timeout = .fromSeconds(5),
+        }, null);
+        try testing.expect(sched_info.has_completed);
+        try testing.expectEqual(@as(usize, 8), server.callCount());
+    }
+
+    // When retries exhaust well before deadline, pollWorkflowFastForward returns error.RpcFailed.
+    {
+        var recorder: LogRecorder = .init(testing.allocator, testing.io);
+        defer recorder.deinit();
+        const answers = [_]Answer{
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 14, .message = "still down" },
+        };
+        var server: WireServer = .{ .answers = &answers, .repeat_last = true };
+        defer server.deinit();
+        var c = try server.connect(.{
+            .logger = recorder.sink(),
+            .retry = .{ .initial_interval_ms = 1, .max_interval_ms = 2, .max_retries = 1, .max_elapsed_time_ms = 100 },
+        });
+        defer c.close();
+        const sk = TimeSkipper.init(&c);
+
+        try testing.expectError(error.RpcFailed, sk.pollWorkflowFastForward(a, "w", "", "ff", .{ .timeout = .fromSeconds(5) }, null));
+        try testing.expect(try hasLogContaining(&recorder, a, .warn, "still down"));
+    }
+}
+
+test "TimeSkipper supports Io.Duration.max timeout, caller cancellation with timeout, and OOM-safe failure out-param" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base_sched = try baseScheduleProto(a);
+
+    const upd_resp = try encodeProto(a, wfs.UpdateWorkflowExecutionOptionsResponse{});
+    const poll_completed = try encodeProto(a, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED,
+        .fast_forward_info = .{ .fast_forward_id = "ff-max", .has_completed = true },
+    });
+    const poll_failed = try encodeProto(a, wfs.PollWorkflowExecutionTimeSkippingResponse{
+        .fast_forward_polling_result = .FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+        .failed_reason = "workflow failed",
+        .fast_forward_info = .{ .fast_forward_id = "ff-oom", .has_completed = false },
+    });
+    const sched_completed = try encodeScheduleDescribe(a, base_sched, .{
+        .effective_config = .{ .enabled = false },
+        .fast_forward_info = .{ .fast_forward_id = "ff-max", .has_completed = true },
+    });
+
+    // Io.Duration.max timeout succeeds without timestamp overflow.
+    {
+        const answers = [_]Answer{
+            .{ .rpc = "UpdateWorkflowExecutionOptions", .proto = upd_resp },
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_completed },
+            .{ .rpc = "PatchSchedule" },
+            .{ .rpc = "DescribeSchedule", .proto = sched_completed },
+        };
+        var server: WireServer = .{ .answers = &answers };
+        defer server.deinit();
+        var c = try server.connect(.{});
+        defer c.close();
+        const sk = TimeSkipper.init(&c);
+
+        const wf_info = try sk.fastForwardWorkflow(a, "w", "", .fromSeconds(10), .{
+            .fast_forward_id = "ff-max",
+            .timeout = Io.Duration.max,
+        }, null);
+        try testing.expect(wf_info.has_completed);
+
+        const sched_info = try sk.fastForwardSchedule(a, "s", .fromSeconds(10), .{
+            .fast_forward_id = "ff-max",
+            .timeout = Io.Duration.max,
+        }, null);
+        try testing.expect(sched_info.has_completed);
+    }
+
+    // Caller cancellation while an RPC with options.timeout is in flight returns error.Canceled promptly.
+    {
+        var call_started: Io.Event = .unset;
+        const answers = [_]Answer{
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .status_code = 14, .message = "unavailable" },
+        };
+        var server: WireServer = .{
+            .answers = &answers,
+            .repeat_last = true,
+            .on_call_event = &call_started,
+        };
+        defer server.deinit();
+        var c = try server.connect(.{ .retry = .{} });
+        defer c.close();
+        const sk = TimeSkipper.init(&c);
+
+        const Runner = struct {
+            fn poll(skipper: TimeSkipper, alloc: Allocator) TimeSkipper.FastForwardError!testing_mod.TimeSkippingFastForwardInfo {
+                return skipper.pollWorkflowFastForward(alloc, "w", "", "ff-cancel", .{ .timeout = .fromSeconds(30) }, null);
+            }
+        };
+        var fut = try testing.io.concurrent(Runner.poll, .{ sk, a });
+        try call_started.wait(testing.io);
+        try testing.expectError(error.Canceled, fut.cancel(testing.io));
+    }
+
+    // OOM while copying failure details into caller arena leaves failure out-param null.
+    {
+        const answers = [_]Answer{
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_failed },
+            .{ .rpc = "PollWorkflowExecutionTimeSkipping", .proto = poll_failed },
+        };
+        var server: WireServer = .{ .answers = &answers };
+        defer server.deinit();
+        var c = try server.connect(.{});
+        defer c.close();
+        const sk = TimeSkipper.init(&c);
+
+        // fail_index 0 fails duping `reason`; fail_index 1 fails duping `fast_forward_info`.
+        for ([_]usize{ 0, 1 }) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+            var failure: ?TimeSkipper.FastForwardFailure = .{ .kind = .interrupted, .reason = "stale" };
+            try testing.expectError(error.OutOfMemory, sk.pollWorkflowFastForward(
+                failing.allocator(),
+                "w",
+                "",
+                "ff-oom",
+                .{},
+                &failure,
+            ));
+            try testing.expectEqual(@as(?TimeSkipper.FastForwardFailure, null), failure);
+        }
     }
 }
