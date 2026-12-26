@@ -9475,6 +9475,10 @@ pub const ConfigExtensionInput = struct {
     table: ?std.json.ObjectMap,
     /// The environment `loadOptions` reads; null with `LoadOptions.disable_env`.
     env: ?ConfigEnv,
+    /// True when the profile's `tls.disabled` or `TEMPORAL_TLS=false` explicitly disabled TLS.
+    tls_disabled: bool = false,
+    /// Mirrors `LoadOptions.strict`: extensions may reject unknown keys in their own table when true.
+    strict: bool = false,
 };
 
 /// Experimental: may change or be removed without notice. The environment a
@@ -9601,9 +9605,10 @@ fn loadOptionsLogged(arena: Allocator, options: LoadOptions, unsupported_log: lo
     var loaded: Options = .{};
     var ext: ?std.json.Value = null;
     var codec = false;
+    var tls_disabled = false;
     if (bridge.bytes.Owned.take(null, result.success)) |json| {
         defer json.deinit();
-        loaded = try profileOptions(arena, json.bytes(), &ext, &codec);
+        loaded = try profileOptions(arena, json.bytes(), &ext, &codec, &tls_disabled);
     }
     if (!options.disable_env) loaded.headers = try grpcMetaHeaders(arena, loaded.headers, env);
 
@@ -9626,6 +9631,8 @@ fn loadOptionsLogged(arena: Allocator, options: LoadOptions, unsupported_log: lo
             .profile = profile,
             .table = table,
             .env = if (options.disable_env) null else .{ .map = options.env },
+            .tls_disabled = tls_disabled,
+            .strict = options.strict,
         }, &loaded) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -9907,8 +9914,10 @@ fn tomlUncommented(line: []const u8) []const u8 {
 
 /// Options from sdk-core's JSON for a profile. A certificate's `data` is a JSON array of
 /// bytes. `ext` is set to the profile's `ext` object, its extensions' tables by name, if it
-/// has one; `codec` to whether the profile sets a remote codec, which the options leave out.
-fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value, codec: *bool) LoadError!Options {
+/// has one; `codec` to whether the profile sets a remote codec, which the options leave out;
+/// `tls_disabled` to whether `tls.disabled` (from TOML or `TEMPORAL_TLS=false`) explicitly
+/// disabled TLS.
+fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value, codec: *bool, tls_disabled: *bool) LoadError!Options {
     const Source = struct { path: ?[]const u8 = null, data: ?[]const u8 = null };
     const Profile = struct {
         address: ?[]const u8 = null,
@@ -9938,12 +9947,13 @@ fn profileOptions(arena: Allocator, json: []const u8, ext: *?std.json.Value, cod
 
     ext.* = profile.ext;
     codec.* = profile.codec != null;
+    tls_disabled.* = if (profile.tls) |t| (t.disabled orelse false) else false;
     var options: Options = .{};
     if (profile.address) |v| options.host_port = v;
     if (profile.namespace) |v| options.namespace = v;
     if (profile.api_key) |v| options.api_key = v;
     if (profile.tls) |t| {
-        if (!(t.disabled orelse false)) {
+        if (!tls_disabled.*) {
             const none: Source = .{};
             const ca = t.server_ca_cert orelse none;
             const cert = t.client_cert orelse none;

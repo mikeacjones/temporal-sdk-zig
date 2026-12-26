@@ -2395,6 +2395,8 @@ const RecordingExtension = struct {
     profile: []const u8 = "",
     had_table: bool = false,
     had_env: bool = false,
+    tls_disabled: bool = false,
+    strict: bool = false,
     seen_api_key: []const u8 = "",
 
     fn extension(r: *RecordingExtension, name: []const u8) client_mod.ConfigExtension {
@@ -2407,6 +2409,8 @@ const RecordingExtension = struct {
         r.profile = input.profile;
         r.had_table = input.table != null;
         r.had_env = input.env != null;
+        r.tls_disabled = input.tls_disabled;
+        r.strict = input.strict;
         r.seen_api_key = options.api_key;
         const table = input.table orelse return;
         if (table.get("fail")) |f| if (f == .bool and f.bool) return error.NoApiKey;
@@ -2621,6 +2625,110 @@ test "a config extension reads LoadOptions.env, and none with disable_env" {
     try testing.expectError(error.InvalidConfig, client_mod.loadOptions(arena.allocator(), .{ .env = &env, .config_data = toml, .disable_env = true, .extensions = &.{no_env.extension("secrets")} }));
     try testing.expectEqualStrings("default", no_env.profile);
     try testing.expect(!no_env.had_env);
+}
+
+test "a config extension sees tls_disabled from TOML and TEMPORAL_TLS, distinct from omitted TLS" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // Omitted TLS in both TOML and env leaves options.tls null and tls_disabled false.
+    var empty_env: std.process.Environ.Map = .init(testing.allocator);
+    defer empty_env.deinit();
+    var omitted: RecordingExtension = .{};
+    const omitted_opts = try client_mod.loadOptions(arena.allocator(), .{
+        .env = &empty_env,
+        .config_data =
+        \\[profile.default]
+        \\address = "localhost:7233"
+        ,
+        .extensions = &.{omitted.extension("secrets")},
+    });
+    try testing.expectEqual(1, omitted.calls);
+    try testing.expect(omitted_opts.tls == null);
+    try testing.expect(!omitted.tls_disabled);
+
+    // Explicit TOML tls.disabled = true sets tls_disabled while leaving options.tls null.
+    const toml_disabled =
+        \\[profile.default]
+        \\address = "localhost:7233"
+        \\[profile.default.tls]
+        \\disabled = true
+    ;
+    var from_toml: RecordingExtension = .{};
+    const toml_opts = try client_mod.loadOptions(arena.allocator(), .{
+        .disable_env = true,
+        .config_data = toml_disabled,
+        .extensions = &.{from_toml.extension("secrets")},
+    });
+    try testing.expectEqual(1, from_toml.calls);
+    try testing.expect(toml_opts.tls == null);
+    try testing.expect(from_toml.tls_disabled);
+
+    // TEMPORAL_TLS=false and TEMPORAL_TLS=0 set tls_disabled even without a TOML tls table.
+    for ([_][]const u8{ "false", "0" }) |val| {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("TEMPORAL_TLS", val);
+        var from_env: RecordingExtension = .{};
+        const opts = try client_mod.loadOptions(arena.allocator(), .{
+            .env = &env,
+            .disable_file = true,
+            .extensions = &.{from_env.extension("secrets")},
+        });
+        try testing.expectEqual(1, from_env.calls);
+        try testing.expect(opts.tls == null);
+        try testing.expect(from_env.tls_disabled);
+    }
+
+    // TEMPORAL_TLS=true and TEMPORAL_TLS=1 override TOML tls.disabled = true.
+    for ([_][]const u8{ "true", "1" }) |val| {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("TEMPORAL_TLS", val);
+        var overridden: RecordingExtension = .{};
+        const opts = try client_mod.loadOptions(arena.allocator(), .{
+            .env = &env,
+            .config_data = toml_disabled,
+            .extensions = &.{overridden.extension("secrets")},
+        });
+        try testing.expectEqual(1, overridden.calls);
+        try testing.expect(opts.tls != null);
+        try testing.expect(!overridden.tls_disabled);
+    }
+}
+
+test "a config extension sees LoadOptions.strict and ConfigExtensionInput defaults" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var default_ext: RecordingExtension = .{};
+    _ = try client_mod.loadOptions(arena.allocator(), .{
+        .disable_env = true,
+        .config_data = "",
+        .extensions = &.{default_ext.extension("secrets")},
+    });
+    try testing.expectEqual(1, default_ext.calls);
+    try testing.expect(!default_ext.strict);
+
+    var strict_ext: RecordingExtension = .{};
+    _ = try client_mod.loadOptions(arena.allocator(), .{
+        .disable_env = true,
+        .strict = true,
+        .config_data = "",
+        .extensions = &.{strict_ext.extension("secrets")},
+    });
+    try testing.expectEqual(1, strict_ext.calls);
+    try testing.expect(strict_ext.strict);
+
+    // Struct literals omitting tls_disabled and strict continue to compile with false defaults.
+    const input: client_mod.ConfigExtensionInput = .{
+        .arena = arena.allocator(),
+        .profile = "default",
+        .table = null,
+        .env = null,
+    };
+    try testing.expect(!input.tls_disabled);
+    try testing.expect(!input.strict);
 }
 
 test "ConfigEnv reads a map, or the process environment without one" {
