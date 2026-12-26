@@ -211,11 +211,21 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "temporal", .module = temporal }},
     });
     _ = aws_secrets_manager;
+    // The module temporal_aws_lambdaworker has no lazy dependency, so it is published in every
+    // configuration, its tests run directly in test, with no nested build, and every sample
+    // may import it.
+    const aws_lambdaworker = b.addModule("temporal_aws_lambdaworker", .{
+        .root_source_file = b.path("contrib/aws/lambdaworker/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
     const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
         .target = target,
         .optimize = optimize,
         .temporal = temporal,
         .workflowstreams = workflowstreams,
+        .aws_lambdaworker = aws_lambdaworker,
         .test_step = test_step,
         .test_filters = test_filters,
         .have_conformance = have_conformance,
@@ -224,7 +234,7 @@ pub fn build(b: *std.Build) void {
         .core_lib = core.lib,
         .forwarded = forwarded,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, test_step, test_filters, hang_report);
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_lambdaworker, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -291,6 +301,24 @@ pub fn build(b: *std.Build) void {
         });
         const run = runTests(b, tests, hang_report);
         const step = b.step("test-aws-secrets-manager", "Run contrib/aws_secrets_manager's tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/aws/lambdaworker")) {
+        const tests = b.addTest(.{
+            .name = "contrib-aws-lambdaworker-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/aws/lambdaworker/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-aws-lambdaworker", "Run contrib/aws/lambdaworker's tests");
         step.dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
@@ -694,6 +722,7 @@ fn addReadmeSteps(
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
     workflowstreams: *std.Build.Module,
+    aws_lambdaworker: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     hang_report: u32,
@@ -708,6 +737,7 @@ fn addReadmeSteps(
             .imports = &.{
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = workflowstreams },
+                .{ .name = "temporal_aws_lambdaworker", .module = aws_lambdaworker },
             },
         }),
         .filters = test_filters,
@@ -1956,6 +1986,8 @@ const SampleInputs = struct {
     temporal: *std.Build.Module,
     /// temporal_workflowstreams, which every sample may import.
     workflowstreams: *std.Build.Module,
+    /// temporal_aws_lambdaworker, which every sample may import.
+    aws_lambdaworker: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     have_conformance: bool,
@@ -2136,18 +2168,20 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             .imports = &.{
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+                .{ .name = "temporal_aws_lambdaworker", .module = in.aws_lambdaworker },
             },
         }),
     }) else null;
 
     for (samples) |sample| {
-        // The temporal and temporal_workflowstreams modules, the OpenTelemetry modules for a
-        // sample that traces, plus other samples' modules this sample shares code with, which
-        // get the same modules.
+        // The temporal, temporal_workflowstreams, and temporal_aws_lambdaworker modules, the
+        // OpenTelemetry modules for a sample that traces, plus other samples' modules this sample
+        // shares code with, which get the same modules.
         var base: std.ArrayList(std.Build.Module.Import) = .empty;
         base.appendSlice(b.allocator, &.{
             .{ .name = "temporal", .module = temporal },
             .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+            .{ .name = "temporal_aws_lambdaworker", .module = in.aws_lambdaworker },
         }) catch @panic("OOM");
         if (sample.opentelemetry) {
             const modules = otel orelse continue;

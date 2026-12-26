@@ -1,0 +1,188 @@
+//! Unit tests for `idle.zig`: slot tracking across workflow, activity, local activity, and Nexus
+//! slot types, idle-timer postponing/resetting/expiry, and wrapping custom slot suppliers.
+
+const std = @import("std");
+const temporal = @import("temporal");
+const idle = @import("idle.zig");
+const testing = std.testing;
+const Io = std.Io;
+const SlotReserveContext = temporal.worker.SlotReserveContext;
+const SlotInfo = temporal.worker.SlotInfo;
+const SlotPermit = temporal.worker.SlotPermit;
+const SlotReservation = temporal.worker.SlotReservation;
+const SlotType = temporal.worker.SlotType;
+const CustomSlotSupplier = temporal.worker.CustomSlotSupplier;
+
+fn reserveCtx(slot_type: SlotType) SlotReserveContext {
+    return .{
+        .slot_type = slot_type,
+        .task_queue = "tq",
+        .worker_identity = "id",
+        .worker_build_id = "",
+        .is_sticky = false,
+    };
+}
+
+test "IdleTracker tracks active tasks across all four slot types and ignores unused released permits" {
+    const tracker = try idle.IdleTracker.init(
+        testing.allocator,
+        testing.io,
+        .fromMilliseconds(200),
+        .{
+            .max_concurrent_workflow_task_executions = 2,
+            .max_concurrent_activity_executions = 2,
+            .max_concurrent_local_activity_executions = 2,
+            .max_concurrent_nexus_task_executions = 2,
+        },
+    );
+    defer tracker.deinit();
+
+    const wf_sup = tracker.supplier(.workflow);
+    const act_sup = tracker.supplier(.activity);
+    const la_sup = tracker.supplier(.local_activity);
+    const nx_sup = tracker.supplier(.nexus);
+
+    // Reserving and releasing without markUsed (e.g. an empty long-poll) keeps activeTasks at 0.
+    const unused_permit = wf_sup.vtable.tryReserve(wf_sup.ptr, reserveCtx(.workflow)).?;
+    try testing.expectEqual(@as(usize, 1), wf_sup.vtable.availableSlots.?(wf_sup.ptr).?);
+    try testing.expectEqual(@as(usize, 0), tracker.activeTasks());
+    try testing.expectEqual(@as(u64, 0), tracker.tasksExecuted());
+    wf_sup.vtable.release(wf_sup.ptr, unused_permit, null);
+    try testing.expectEqual(@as(usize, 2), wf_sup.vtable.availableSlots.?(wf_sup.ptr).?);
+    try testing.expectEqual(@as(usize, 0), tracker.activeTasks());
+
+    // Reserve and markUsed across all four slot types.
+    const p_wf = wf_sup.vtable.tryReserve(wf_sup.ptr, reserveCtx(.workflow)).?;
+    const p_act = act_sup.vtable.tryReserve(act_sup.ptr, reserveCtx(.activity)).?;
+    const p_la = la_sup.vtable.tryReserve(la_sup.ptr, reserveCtx(.local_activity)).?;
+    const p_nx = nx_sup.vtable.tryReserve(nx_sup.ptr, reserveCtx(.nexus)).?;
+
+    const wf_info: SlotInfo = .{ .workflow = .{ .workflow_type = "OrderWf", .is_sticky = false } };
+    const act_info: SlotInfo = .{ .activity = .{ .activity_type = "ChargeCard" } };
+    const la_info: SlotInfo = .{ .local_activity = .{ .activity_type = "Validate" } };
+    const nx_info: SlotInfo = .{ .nexus = .{ .service = "Payments", .operation = "Capture" } };
+
+    wf_sup.vtable.markUsed(wf_sup.ptr, p_wf, wf_info);
+    act_sup.vtable.markUsed(act_sup.ptr, p_act, act_info);
+    la_sup.vtable.markUsed(la_sup.ptr, p_la, la_info);
+    nx_sup.vtable.markUsed(nx_sup.ptr, p_nx, nx_info);
+
+    try testing.expectEqual(@as(usize, 4), tracker.activeTasks());
+    try testing.expectEqual(@as(u64, 4), tracker.tasksExecuted());
+
+    // While tasks are active, idleRemaining returns null (postpones idle shutdown).
+    const far_future = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(60));
+    try testing.expectEqual(@as(?Io.Duration, null), tracker.idleRemaining(far_future));
+
+    // Release 3 of the 4: still active, so idle shutdown remains postponed.
+    wf_sup.vtable.release(wf_sup.ptr, p_wf, wf_info);
+    act_sup.vtable.release(act_sup.ptr, p_act, act_info);
+    la_sup.vtable.release(la_sup.ptr, p_la, la_info);
+    try testing.expectEqual(@as(usize, 1), tracker.activeTasks());
+    try testing.expectEqual(@as(?Io.Duration, null), tracker.idleRemaining(far_future));
+
+    // Release final task: active count returns to 0 and idle timer resets to now.
+    nx_sup.vtable.release(nx_sup.ptr, p_nx, nx_info);
+    try testing.expectEqual(@as(usize, 0), tracker.activeTasks());
+    try testing.expectEqual(@as(u64, 4), tracker.tasksExecuted());
+
+    const after_release = Io.Clock.awake.now(testing.io);
+    const rem_now = tracker.idleRemaining(after_release).?;
+    try testing.expect(rem_now.nanoseconds > 0);
+    try testing.expect(rem_now.nanoseconds <= Io.Duration.fromMilliseconds(200).nanoseconds);
+
+    // After idle_timeout elapses from release time, idleRemaining reaches zero.
+    const expired_at = after_release.addDuration(.fromMilliseconds(250));
+    try testing.expectEqual(Io.Duration.zero, tracker.idleRemaining(expired_at).?);
+}
+
+test "IdleTracker enforces fixed slot capacity via tryReserve and release" {
+    const tracker = try idle.IdleTracker.init(
+        testing.allocator,
+        testing.io,
+        null,
+        .{ .max_concurrent_activity_executions = 1 },
+    );
+    defer tracker.deinit();
+
+    // Idle timeout disabled -> idleRemaining is always null.
+    const far_future = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(300));
+    try testing.expectEqual(@as(?Io.Duration, null), tracker.idleRemaining(far_future));
+
+    const act_sup = tracker.supplier(.activity);
+    const p1 = act_sup.vtable.tryReserve(act_sup.ptr, reserveCtx(.activity)).?;
+    try testing.expectEqual(@as(?SlotPermit, null), act_sup.vtable.tryReserve(act_sup.ptr, reserveCtx(.activity)));
+    try testing.expectEqual(@as(usize, 0), act_sup.vtable.availableSlots.?(act_sup.ptr).?);
+
+    act_sup.vtable.release(act_sup.ptr, p1, null);
+    try testing.expectEqual(@as(usize, 1), act_sup.vtable.availableSlots.?(act_sup.ptr).?);
+    const p2 = act_sup.vtable.tryReserve(act_sup.ptr, reserveCtx(.activity)).?;
+    try testing.expect(@backingInt(p2) != 0);
+    act_sup.vtable.release(act_sup.ptr, p2, null);
+}
+
+test "IdleTracker wraps a caller-provided CustomSlotSupplier and delegates all callbacks" {
+    const FakeInner = struct {
+        next_permit: usize = 10,
+        used_calls: usize = 0,
+        release_calls: usize = 0,
+        available: ?usize = 7,
+
+        const vtable: CustomSlotSupplier.VTable = .{
+            .reserve = onReserve,
+            .cancelReserve = onCancel,
+            .tryReserve = onTry,
+            .markUsed = onUsed,
+            .release = onRelease,
+            .availableSlots = onAvail,
+        };
+
+        fn of(ptr: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr.?));
+        }
+
+        fn onReserve(_: ?*anyopaque, _: SlotReserveContext, _: SlotReservation) void {}
+        fn onCancel(_: ?*anyopaque, _: SlotReservation) void {}
+        fn onTry(ptr: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
+            const self = of(ptr);
+            const p: SlotPermit = @fromBackingInt(@intCast(self.next_permit));
+            self.next_permit += 1;
+            return p;
+        }
+        fn onUsed(ptr: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {
+            of(ptr).used_calls += 1;
+        }
+        fn onRelease(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+            of(ptr).release_calls += 1;
+        }
+        fn onAvail(ptr: ?*anyopaque) ?usize {
+            return of(ptr).available;
+        }
+    };
+
+    var inner: FakeInner = .{};
+    const base_opts: temporal.worker.Options = .{
+        .tuner = .{
+            .activity = .{ .custom = .{ .ptr = &inner, .vtable = &FakeInner.vtable } },
+        },
+    };
+
+    const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, .fromMilliseconds(100), base_opts);
+    defer tracker.deinit();
+
+    const wrapped = tracker.supplier(.activity);
+    try testing.expectEqual(@as(?usize, 7), wrapped.vtable.availableSlots.?(wrapped.ptr));
+
+    const permit = wrapped.vtable.tryReserve(wrapped.ptr, reserveCtx(.activity)).?;
+    try testing.expectEqual(@as(usize, 10), @backingInt(permit));
+
+    const info: SlotInfo = .{ .activity = .{ .activity_type = "CustomAct" } };
+    wrapped.vtable.markUsed(wrapped.ptr, permit, info);
+    try testing.expectEqual(@as(usize, 1), inner.used_calls);
+    try testing.expectEqual(@as(usize, 1), tracker.activeTasks());
+    try testing.expectEqual(@as(u64, 1), tracker.tasksExecuted());
+
+    wrapped.vtable.release(wrapped.ptr, permit, info);
+    try testing.expectEqual(@as(usize, 1), inner.release_calls);
+    try testing.expectEqual(@as(usize, 0), tracker.activeTasks());
+}

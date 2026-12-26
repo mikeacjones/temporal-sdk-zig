@@ -1,0 +1,345 @@
+//! Serverless worker lifecycle management (`Handler`, `runInvocation`, and `runRuntime`).
+//!
+//! `Handler` keeps a single reusable `temporal.client.Client` across warm Lambda invocations and
+//! creates a fresh `temporal.worker.Worker` per invocation (since `Worker.stop` permanently marks
+//! a worker stopped).
+
+const std = @import("std");
+const temporal = @import("temporal");
+const options_mod = @import("options.zig");
+const idle_mod = @import("idle.zig");
+const runtime_mod = @import("runtime.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const Options = options_mod.Options;
+const Invocation = options_mod.Invocation;
+const InvocationResult = options_mod.InvocationResult;
+const StopReason = options_mod.StopReason;
+const Registrar = options_mod.Registrar;
+const ShutdownHook = options_mod.ShutdownHook;
+const InitError = options_mod.InitError;
+const InvokeError = options_mod.InvokeError;
+const RuntimeError = options_mod.RuntimeError;
+const RuntimeOptions = runtime_mod.RuntimeOptions;
+const IdleTracker = idle_mod.IdleTracker;
+
+const log = std.log.scoped(.temporal_aws_lambdaworker);
+
+/// Experimental: may change or be removed without notice.
+/// Reusable serverless worker handler that owns (or borrows) a Temporal `Client` across warm AWS
+/// Lambda invocations and runs a fresh `temporal.worker.Worker` per invocation.
+pub const Handler = struct {
+    gpa: Allocator,
+    io: Io,
+    arena: std.heap.ArenaAllocator,
+    client: *temporal.client.Client,
+    owns_client: bool,
+    task_queue: []const u8,
+    registrar: Registrar,
+    worker_options: temporal.worker.Options,
+    shutdown_deadline_buffer: Io.Duration,
+    idle_timeout: ?Io.Duration,
+    shutdown_hooks: []const ShutdownHook,
+
+    /// Experimental: may change or be removed without notice.
+    /// Validates `options`, resolves worker and idle settings, and connects a Temporal client via
+    /// `options.client_options` or `temporal.client.loadOptions` when `options.client` is null.
+    /// When `options.client` is provided, `Handler` borrows it and never closes it.
+    pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Handler {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const resolved_worker = try options_mod.resolveWorkerOptions(a, options, options.load_options.env);
+        const idle_timeout = try options_mod.resolveIdleTimeout(options, options.load_options.env);
+        const task_queue = try a.dupe(u8, options.task_queue);
+        const hooks = try a.dupe(ShutdownHook, options.shutdown_hooks);
+
+        const client_pair: struct { ptr: *temporal.client.Client, owned: bool } = if (options.client) |borrowed|
+            .{ .ptr = borrowed, .owned = false }
+        else blk: {
+            var connect_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer connect_arena.deinit();
+            const ca = connect_arena.allocator();
+
+            var client_opts = if (options.client_options) |explicit|
+                explicit
+            else
+                try temporal.client.loadOptions(ca, options.load_options);
+
+            if (client_opts.identity.len == 0) {
+                const lambda_id = try options_mod.resolveLambdaIdentity(ca, options.load_options.env, options.load_options.disable_env);
+                if (lambda_id.len > 0) client_opts.identity = lambda_id;
+            }
+
+            const owned_client = try gpa.create(temporal.client.Client);
+            errdefer gpa.destroy(owned_client);
+            owned_client.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| {
+                return mapConnectError(err);
+            };
+            break :blk .{ .ptr = owned_client, .owned = true };
+        };
+
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .arena = arena,
+            .client = client_pair.ptr,
+            .owns_client = client_pair.owned,
+            .task_queue = task_queue,
+            .registrar = options.registrar,
+            .worker_options = resolved_worker,
+            .shutdown_deadline_buffer = options.shutdown_deadline_buffer,
+            .idle_timeout = idle_timeout,
+            .shutdown_hooks = hooks,
+        };
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Closes the owned Temporal client (borrowed clients are left open) and frees handler state.
+    pub fn deinit(h: *Handler) void {
+        if (h.owns_client) {
+            h.client.close();
+            h.gpa.destroy(h.client);
+        }
+        h.arena.deinit();
+        h.* = undefined;
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Runs a fresh `temporal.worker.Worker` for a single Lambda invocation until the invocation
+    /// deadline minus `shutdown_deadline_buffer` elapses, `idle_timeout` expires with zero active
+    /// tasks, or the worker stops/fails. Executes registered `shutdown_hooks` in order after drain.
+    pub fn invoke(h: *Handler, invocation: Invocation) InvokeError!InvocationResult {
+        if (invocation.deadline_ms != null and invocation.remaining != null) {
+            log.warn("aws.lambdaworker: Invocation.deadline_ms and Invocation.remaining cannot both be set", .{});
+            return error.InvalidDeadline;
+        }
+
+        const remaining: ?Io.Duration = if (invocation.remaining) |r|
+            r
+        else if (invocation.deadline_ms) |deadline_ms| blk: {
+            const now_real = Io.Clock.real.now(h.io);
+            const deadline_ns: i96 = @as(i96, deadline_ms) * std.time.ns_per_ms;
+            break :blk Io.Duration.fromNanoseconds(deadline_ns - now_real.nanoseconds);
+        } else null;
+
+        if (remaining) |rem| {
+            if (rem.nanoseconds <= h.shutdown_deadline_buffer.nanoseconds) {
+                log.warn(
+                    "aws.lambdaworker: remaining invocation time ({f}) is at or below shutdown_deadline_buffer ({f}); skipping polling",
+                    .{ rem, h.shutdown_deadline_buffer },
+                );
+                return error.DeadlineExceeded;
+            }
+        }
+
+        const start_awake = Io.Clock.awake.now(h.io);
+        const overall_deadline: ?Io.Timestamp = if (remaining) |rem| start_awake.addDuration(rem) else null;
+        const stop_deadline: ?Io.Timestamp = if (remaining) |rem|
+            start_awake.addDuration(.fromNanoseconds(rem.nanoseconds - h.shutdown_deadline_buffer.nanoseconds))
+        else
+            null;
+
+        return h.runWorker(.{
+            .use_signals = false,
+            .overall_deadline = overall_deadline,
+            .stop_deadline = stop_deadline,
+        });
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Runs a fresh `temporal.worker.Worker` until `SIGINT`/`SIGTERM` or `idle_timeout` expires,
+    /// then drains and executes registered `shutdown_hooks` in order.
+    pub fn runUntilSignal(h: *Handler) InvokeError!InvocationResult {
+        return h.runWorker(.{
+            .use_signals = true,
+            .overall_deadline = null,
+            .stop_deadline = null,
+        });
+    }
+
+    /// Experimental: may change or be removed without notice.
+    /// Runs the AWS Lambda Custom Runtime API polling loop against `AWS_LAMBDA_RUNTIME_API` (or
+    /// `runtime_options.runtime_api`), invoking this handler for each received event.
+    pub fn runRuntime(h: *Handler, runtime_options: RuntimeOptions) RuntimeError!void {
+        return runtime_mod.runLoop(h, runtime_options);
+    }
+
+    const RunSpec = struct {
+        use_signals: bool,
+        overall_deadline: ?Io.Timestamp,
+        stop_deadline: ?Io.Timestamp,
+    };
+
+    const WorkerRunState = struct {
+        worker: *temporal.worker.Worker,
+        tracker: *IdleTracker,
+        use_signals: bool,
+        result: temporal.worker.Worker.RunError!void = {},
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *WorkerRunState) void {
+            s.result = if (s.use_signals) s.worker.runUntilSignal() else s.worker.run();
+            s.finished.store(true, .release);
+            s.tracker.notifyChange();
+        }
+    };
+
+    fn runWorker(h: *Handler, spec: RunSpec) InvokeError!InvocationResult {
+        const tracker = try IdleTracker.init(h.gpa, h.io, h.idle_timeout, h.worker_options);
+        defer tracker.deinit();
+
+        const effective_opts = tracker.applyToWorkerOptions(h.worker_options);
+        var worker = try temporal.worker.Worker.init(h.gpa, h.io, h.client, h.task_queue, effective_opts);
+        defer worker.deinit();
+
+        try h.registrar.register(h.registrar.ptr, &worker);
+
+        tracker.resetIdleStart(Io.Clock.awake.now(h.io));
+
+        var run_state: WorkerRunState = .{
+            .worker = &worker,
+            .tracker = tracker,
+            .use_signals = spec.use_signals,
+        };
+        var worker_future = try h.io.concurrent(WorkerRunState.run, .{&run_state});
+
+        var requested_stop: ?StopReason = null;
+        while (!run_state.finished.load(.acquire)) {
+            const gen = tracker.currentGeneration();
+            if (run_state.finished.load(.acquire)) break;
+
+            const now = Io.Clock.awake.now(h.io);
+
+            const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
+                const rem = now.durationTo(dl);
+                if (rem.nanoseconds <= 0) {
+                    requested_stop = .deadline;
+                    worker.stop();
+                    break;
+                }
+                break :blk rem;
+            } else null;
+
+            const idle_wait: ?Io.Duration = if (tracker.idleRemaining(now)) |rem| blk: {
+                if (rem.nanoseconds <= 0) {
+                    requested_stop = .idle;
+                    worker.stop();
+                    break;
+                }
+                break :blk rem;
+            } else null;
+
+            const next_wait = minOptionalDuration(deadline_wait, idle_wait);
+            tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
+                error.Canceled => {
+                    requested_stop = .signal;
+                    worker.stop();
+                    break;
+                },
+            };
+        }
+
+        // Always await worker completion with cancel protection blocked so `worker` and `tracker`
+        // stay alive until sdk-core finishes draining and detaching slot suppliers.
+        {
+            const prev = h.io.swapCancelProtection(.blocked);
+            defer _ = h.io.swapCancelProtection(prev);
+            worker_future.await(h.io);
+        }
+
+        var worker_err: ?temporal.worker.Worker.RunError = null;
+        const final_reason: StopReason = if (run_state.result) |_|
+            requested_stop orelse if (spec.use_signals) .signal else .worker_stopped
+        else |err| blk: {
+            worker_err = err;
+            break :blk .worker_failed;
+        };
+
+        const hook_err = h.runShutdownHooks(final_reason, spec.overall_deadline);
+
+        if (worker_err) |err| return err;
+        if (hook_err) |err| return err;
+
+        return .{
+            .stop_reason = final_reason,
+            .tasks_executed = tracker.tasksExecuted(),
+        };
+    }
+
+    fn runShutdownHooks(h: *Handler, stop_reason: StopReason, overall_deadline: ?Io.Timestamp) ?error{ShutdownHookFailed} {
+        var failed = false;
+        for (h.shutdown_hooks) |hook| {
+            const rem: Io.Duration = if (overall_deadline) |dl| blk: {
+                const d = Io.Clock.awake.now(h.io).durationTo(dl);
+                break :blk if (d.nanoseconds > 0) d else .zero;
+            } else .zero;
+            hook.run(hook.ptr, .{
+                .io = h.io,
+                .allocator = h.gpa,
+                .stop_reason = stop_reason,
+                .remaining = rem,
+            }) catch |err| {
+                log.warn("aws.lambdaworker: shutdown hook \"{f}\" failed: {t}", .{ std.zig.fmtString(hook.name), err });
+                failed = true;
+            };
+        }
+        return if (failed) error.ShutdownHookFailed else null;
+    }
+};
+
+/// Experimental: may change or be removed without notice.
+/// Convenience helper that initializes a `Handler`, runs a single `invocation`, and cleans up.
+pub fn runInvocation(
+    gpa: Allocator,
+    io: Io,
+    options: Options,
+    invocation: Invocation,
+) (InitError || InvokeError)!InvocationResult {
+    var handler = try Handler.init(gpa, io, options);
+    defer handler.deinit();
+    return handler.invoke(invocation);
+}
+
+/// Experimental: may change or be removed without notice.
+/// Convenience helper that validates `AWS_LAMBDA_RUNTIME_API` (or `runtime_options.runtime_api`),
+/// initializes a `Handler` (reporting initialization errors to `/2018-06-01/runtime/init/error`),
+/// and runs the Lambda Custom Runtime API loop.
+pub fn runRuntime(
+    gpa: Allocator,
+    io: Io,
+    options: Options,
+    runtime_options: RuntimeOptions,
+) RuntimeError!void {
+    var api_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer api_arena.deinit();
+    const base_url = try runtime_mod.resolveBaseUrl(api_arena.allocator(), runtime_options);
+
+    var handler = Handler.init(gpa, io, options) catch |err| {
+        runtime_mod.postInitErrorBestEffort(gpa, io, base_url, err);
+        return err;
+    };
+    defer handler.deinit();
+    return runtime_mod.runLoopWithBaseUrl(&handler, base_url, runtime_options.max_invocations);
+}
+
+fn mapConnectError(err: temporal.client.ConnectError) InitError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidOptions => error.InvalidOptions,
+        error.RuntimeInitFailed => error.RuntimeInitFailed,
+        error.ConnectFailed, error.Canceled => error.ConnectFailed,
+    };
+}
+
+fn minOptionalDuration(a: ?Io.Duration, b: ?Io.Duration) ?Io.Duration {
+    if (a) |da| {
+        if (b) |db| {
+            return if (da.nanoseconds <= db.nanoseconds) da else db;
+        }
+        return da;
+    }
+    return b;
+}
