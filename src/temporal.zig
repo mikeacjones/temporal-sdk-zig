@@ -74,6 +74,7 @@ test {
     _ = @import("client_service_test.zig");
     _ = @import("client_cloud_operations_test.zig");
     _ = @import("client_activity_operations_test.zig");
+    _ = @import("client_time_skipping_test.zig");
     _ = @import("client_test.zig");
     _ = @import("plugin_test.zig");
     _ = @import("nexus_test.zig");
