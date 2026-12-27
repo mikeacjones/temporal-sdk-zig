@@ -28,4 +28,5 @@ test {
     _ = @import("sigv4_test.zig");
     _ = @import("aws_config_test.zig");
     _ = @import("payload_test.zig");
+    _ = @import("transport_test.zig");
 }
