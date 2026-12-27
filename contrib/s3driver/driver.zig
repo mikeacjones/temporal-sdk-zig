@@ -535,15 +535,15 @@ const State = struct {
             );
             if (resp.body_error) |err| {
                 log.warn(
-                    "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{s}\": HTTP {d} body could not be decoded ({t})",
-                    .{ s.driver_name, item.bucket, item.key, @backingInt(resp.status), err },
+                    "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{f}\": HTTP {d} body could not be decoded ({t})",
+                    .{ s.driver_name, item.bucket, std.zig.fmtString(item.key), @backingInt(resp.status), err },
                 );
                 return error.StorageFailed;
             }
             if (resp.status != .ok) {
                 log.warn(
-                    "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{s}\": HTTP {d}",
-                    .{ s.driver_name, item.bucket, item.key, @backingInt(resp.status) },
+                    "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{f}\": HTTP {d}",
+                    .{ s.driver_name, item.bucket, std.zig.fmtString(item.key), @backingInt(resp.status) },
                 );
                 return error.StorageFailed;
             }
@@ -551,16 +551,16 @@ const State = struct {
             const actual_hash = key_mod.sha256Hex(resp.body);
             if (!std.mem.eql(u8, &actual_hash, item.hash_value)) {
                 log.warn(
-                    "s3driver \"{s}\": integrity check failed for bucket \"{s}\" key \"{s}\": expected sha256:{s}, got sha256:{s}",
-                    .{ s.driver_name, item.bucket, item.key, item.hash_value, actual_hash },
+                    "s3driver \"{s}\": integrity check failed for bucket \"{s}\" key \"{f}\": expected sha256:{f}, got sha256:{s}",
+                    .{ s.driver_name, item.bucket, std.zig.fmtString(item.key), std.zig.fmtString(item.hash_value), actual_hash },
                 );
                 return error.StorageFailed;
             }
 
             validateProtobufWire(resp.body) catch {
                 log.warn(
-                    "s3driver \"{s}\": invalid protobuf wire framing for bucket \"{s}\" key \"{s}\"",
-                    .{ s.driver_name, item.bucket, item.key },
+                    "s3driver \"{s}\": invalid protobuf wire framing for bucket \"{s}\" key \"{f}\"",
+                    .{ s.driver_name, item.bucket, std.zig.fmtString(item.key) },
                 );
                 return error.StorageFailed;
             };
@@ -570,16 +570,16 @@ const State = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     log.warn(
-                        "s3driver \"{s}\": failed to decode protobuf payload for bucket \"{s}\" key \"{s}\": {t}",
-                        .{ s.driver_name, item.bucket, item.key, err },
+                        "s3driver \"{s}\": failed to decode protobuf payload for bucket \"{s}\" key \"{f}\": {t}",
+                        .{ s.driver_name, item.bucket, std.zig.fmtString(item.key), err },
                     );
                     return error.StorageFailed;
                 },
             };
             if (reader.bufferedLen() != 0) {
                 log.warn(
-                    "s3driver \"{s}\": protobuf decode left {d} trailing bytes for bucket \"{s}\" key \"{s}\"",
-                    .{ s.driver_name, reader.bufferedLen(), item.bucket, item.key },
+                    "s3driver \"{s}\": protobuf decode left {d} trailing bytes for bucket \"{s}\" key \"{f}\"",
+                    .{ s.driver_name, reader.bufferedLen(), item.bucket, std.zig.fmtString(item.key) },
                 );
                 return error.StorageFailed;
             }
@@ -611,8 +611,8 @@ const State = struct {
             .not_found => {},
             else => {
                 log.warn(
-                    "s3driver \"{s}\": HEAD failed for bucket \"{s}\" key \"{s}\": HTTP {d}",
-                    .{ s.driver_name, bucket, object_key, @backingInt(head_resp.status) },
+                    "s3driver \"{s}\": HEAD failed for bucket \"{s}\" key \"{f}\": HTTP {d}",
+                    .{ s.driver_name, bucket, std.zig.fmtString(object_key), @backingInt(head_resp.status) },
                 );
                 return error.StorageFailed;
             },
@@ -631,8 +631,8 @@ const State = struct {
             .ok, .no_content, .precondition_failed => return,
             else => {
                 log.warn(
-                    "s3driver \"{s}\": PUT failed for bucket \"{s}\" key \"{s}\": HTTP {d}",
-                    .{ s.driver_name, bucket, object_key, @backingInt(put_resp.status) },
+                    "s3driver \"{s}\": PUT failed for bucket \"{s}\" key \"{f}\": HTTP {d}",
+                    .{ s.driver_name, bucket, std.zig.fmtString(object_key), @backingInt(put_resp.status) },
                 );
                 return error.StorageFailed;
             },
@@ -739,8 +739,8 @@ const State = struct {
         switch (exchange) {
             .transport => |err| {
                 log.warn(
-                    "s3driver \"{s}\": {s} failed for bucket \"{s}\" key \"{s}\": {t} (after retry)",
-                    .{ s.driver_name, @tagName(method), bucket, object_key, err },
+                    "s3driver \"{s}\": {s} failed for bucket \"{s}\" key \"{f}\": {t} (after retry)",
+                    .{ s.driver_name, @tagName(method), bucket, std.zig.fmtString(object_key), err },
                 );
                 return error.StorageFailed;
             },
@@ -817,8 +817,8 @@ const State = struct {
         var future = started catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
                 log.warn(
-                    "s3driver \"{s}\": {s} for bucket \"{s}\" key \"{s}\" failed: Options.timeout requires an Io supporting concurrent tasks ({t})",
-                    .{ s.driver_name, @tagName(method), bucket, object_key, err },
+                    "s3driver \"{s}\": {s} for bucket \"{s}\" key \"{f}\" failed: Options.timeout requires an Io supporting concurrent tasks ({t})",
+                    .{ s.driver_name, @tagName(method), bucket, std.zig.fmtString(object_key), err },
                 );
                 return error.StorageFailed;
             },
@@ -834,8 +834,8 @@ const State = struct {
                         if (exchange == .response) return;
                     }
                     log.warn(
-                        "s3driver \"{s}\": {s} for bucket \"{s}\" key \"{s}\" timed out after {f}",
-                        .{ s.driver_name, @tagName(method), bucket, object_key, timeout },
+                        "s3driver \"{s}\": {s} for bucket \"{s}\" key \"{f}\" timed out after {f}",
+                        .{ s.driver_name, @tagName(method), bucket, std.zig.fmtString(object_key), timeout },
                     );
                     return error.StorageFailed;
                 },

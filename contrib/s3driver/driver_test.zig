@@ -33,6 +33,7 @@ const MockS3Server = struct {
     head_count: usize = 0,
     put_count: usize = 0,
     get_count: usize = 0,
+    connection_count: usize = 0,
     sig_verified_count: usize = 0,
     sig_failed_count: usize = 0,
     put_content_type_ok: bool = true,
@@ -40,8 +41,9 @@ const MockS3Server = struct {
     override_put_status: ?http.Status = null,
     override_get_status: ?http.Status = null,
     corrupt_get_body: bool = false,
-    close_after_first_request: bool = false,
-    handled_requests: usize = 0,
+    /// When true, responds with keep-alive (omitting `Connection: close`) and then silently
+    /// closes the socket after each handled request, leaving a stale pooled connection on the client.
+    close_after_one: bool = false,
     silent_mode: bool = false,
     never: Io.Event = .unset,
     endpoint_buf: [128]u8 = @splat(0),
@@ -106,13 +108,14 @@ const MockS3Server = struct {
         return s.objects.contains(map_key);
     }
 
-    fn counts(s: *MockS3Server) struct { head: usize, put: usize, get: usize, verified: usize, failed: usize, objects: usize } {
+    fn counts(s: *MockS3Server) struct { head: usize, put: usize, get: usize, connections: usize, verified: usize, failed: usize, objects: usize } {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         return .{
             .head = s.head_count,
             .put = s.put_count,
             .get = s.get_count,
+            .connections = s.connection_count,
             .verified = s.sig_verified_count,
             .failed = s.sig_failed_count,
             .objects = s.objects.count(),
@@ -135,6 +138,11 @@ const MockS3Server = struct {
 
     fn handleConnection(s: *MockS3Server, stream: Io.net.Stream) void {
         defer stream.close(s.io);
+        {
+            s.mutex.lockUncancelable(s.io);
+            defer s.mutex.unlock(s.io);
+            s.connection_count += 1;
+        }
         var read_buf: [16 * 1024]u8 = undefined;
         var write_buf: [16 * 1024]u8 = undefined;
         var reader = stream.reader(s.io, &read_buf);
@@ -207,9 +215,7 @@ const MockS3Server = struct {
         const expected_token = s.expected_session_token;
         const region = s.expected_region;
         const base_prefix = s.base_prefix;
-        const close_after_first = s.close_after_first_request;
-        const req_num = s.handled_requests;
-        s.handled_requests += 1;
+        const close_after_one = s.close_after_one;
         s.mutex.unlock(s.io);
 
         const sig_ok = verifySigV4(
@@ -258,7 +264,7 @@ const MockS3Server = struct {
         const bucket = try percentDecode(arena, rest[0..slash]);
         const object_key = try percentDecode(arena, rest[slash + 1 ..]);
 
-        const keep_alive = !(close_after_first and req_num == 0);
+        const keep_going = !close_after_one;
 
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
@@ -267,16 +273,16 @@ const MockS3Server = struct {
             .HEAD => {
                 s.head_count += 1;
                 if (s.override_head_status) |st| {
-                    try req.respond("", .{ .status = st, .keep_alive = keep_alive });
-                    return keep_alive;
+                    try req.respond("", .{ .status = st, .keep_alive = true });
+                    return keep_going;
                 }
                 const map_key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ bucket, object_key });
                 if (s.objects.get(map_key)) |data| {
                     // `std.http.Server.Request.respond` emits `content-length: data.len` and
                     // omits the body automatically for HEAD, matching real S3 responses.
-                    try req.respond(data, .{ .status = .ok, .keep_alive = keep_alive });
+                    try req.respond(data, .{ .status = .ok, .keep_alive = true });
                 } else {
-                    try req.respond("", .{ .status = .not_found, .keep_alive = keep_alive });
+                    try req.respond("", .{ .status = .not_found, .keep_alive = true });
                 }
             },
             .PUT => {
@@ -285,29 +291,29 @@ const MockS3Server = struct {
                     s.put_content_type_ok = false;
                 }
                 if (s.override_put_status) |st| {
-                    try req.respond("", .{ .status = st, .keep_alive = keep_alive });
-                    return keep_alive;
+                    try req.respond("", .{ .status = st, .keep_alive = true });
+                    return keep_going;
                 }
                 try s.putObjectLocked(bucket, object_key, body);
-                try req.respond("", .{ .status = .ok, .keep_alive = keep_alive });
+                try req.respond("", .{ .status = .ok, .keep_alive = true });
             },
             .GET => {
                 s.get_count += 1;
                 if (s.override_get_status) |st| {
-                    try req.respond("", .{ .status = st, .keep_alive = keep_alive });
-                    return keep_alive;
+                    try req.respond("", .{ .status = st, .keep_alive = true });
+                    return keep_going;
                 }
                 const map_key = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ bucket, object_key });
                 if (s.objects.get(map_key)) |data| {
                     if (s.corrupt_get_body and data.len > 0) {
                         const bad = try arena.dupe(u8, data);
                         bad[0] ^= 0xff;
-                        try req.respond(bad, .{ .status = .ok, .keep_alive = keep_alive });
+                        try req.respond(bad, .{ .status = .ok, .keep_alive = true });
                     } else {
-                        try req.respond(data, .{ .status = .ok, .keep_alive = keep_alive });
+                        try req.respond(data, .{ .status = .ok, .keep_alive = true });
                     }
                 } else {
-                    try req.respond("", .{ .status = .not_found, .keep_alive = keep_alive });
+                    try req.respond("", .{ .status = .not_found, .keep_alive = true });
                 }
             },
             else => {
@@ -315,7 +321,7 @@ const MockS3Server = struct {
                 return false;
             },
         }
-        return keep_alive;
+        return keep_going;
     }
 };
 
@@ -983,7 +989,7 @@ test "Driver retries once after stale pooled connection and honors timeout" {
     var mock: MockS3Server = undefined;
     try mock.start(testing.allocator, testing.io);
     defer mock.stop();
-    mock.close_after_first_request = true;
+    mock.close_after_one = true;
 
     var opts = defaultOptions(mock.endpoint(""));
     opts.timeout = .fromMilliseconds(200);
@@ -995,11 +1001,19 @@ test "Driver retries once after stale pooled connection and honors timeout" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // First request (HEAD) succeeds and server closes connection; PUT opens fresh connection or retries.
+    // Each response omits `Connection: close` so the client pools the connection, then the server
+    // silently closes the socket; PUT and GET must each hit the stale pooled connection and retry
+    // on a fresh connection (3 connections total for HEAD, PUT, GET).
     const p = try temporal.converter.toPayload(a, @as([]const u8, "retry-me"));
     const claims = try iface.store(a, testing.io, &.{}, &.{p});
     const got = try iface.retrieve(a, testing.io, claims);
     try testing.expectEqualStrings("retry-me", try temporal.converter.fromPayload([]const u8, a, got[0]));
+
+    const stats = mock.counts();
+    try testing.expectEqual(@as(usize, 1), stats.head);
+    try testing.expectEqual(@as(usize, 1), stats.put);
+    try testing.expectEqual(@as(usize, 1), stats.get);
+    try testing.expectEqual(@as(usize, 3), stats.connections);
 
     // Silent server triggers bounded timeout -> error.StorageFailed.
     mock.mutex.lockUncancelable(testing.io);
