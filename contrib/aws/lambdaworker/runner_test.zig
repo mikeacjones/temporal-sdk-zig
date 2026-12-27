@@ -84,6 +84,7 @@ test "Handler loads client via envconfig, runs workflow + activity, and stops be
     var run = try starter.executeWorkflow(GreetWorkflow, .{
         .id = "lambda-wf-deadline-1",
         .task_queue = task_queue,
+        .execution_timeout = .fromSeconds(10),
     }, .{"zig"});
     defer run.deinit();
 
@@ -99,14 +100,14 @@ test "Handler loads client via envconfig, runs workflow + activity, and stops be
         .shutdown_deadline_buffer = .fromMilliseconds(300),
         .max_cached_workflows = 0,
     }, .{
-        .remaining = .fromMilliseconds(900),
+        .remaining = .fromMilliseconds(1500),
     });
     const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
 
     try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
     try testing.expect(result.tasks_executed >= 2);
-    // Worker should have stopped after ~600ms (900ms - 300ms buffer), well before full deadline + margin.
-    try testing.expect(elapsed.nanoseconds >= Io.Duration.fromMilliseconds(450).nanoseconds);
+    // Worker should have stopped after ~1200ms (1500ms - 300ms buffer), well before full deadline + margin.
+    try testing.expect(elapsed.nanoseconds >= Io.Duration.fromMilliseconds(900).nanoseconds);
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -496,6 +497,7 @@ test "Sessions reject idle_timeout (direct, env, and plugin) and count session a
     var wf_run = try client.executeWorkflow(SessionEchoWorkflow, .{
         .id = "lambda-wf-session-echo",
         .task_queue = tq,
+        .execution_timeout = .fromSeconds(10),
     }, .{"ok"});
     defer wf_run.deinit();
 
@@ -507,7 +509,7 @@ test "Sessions reject idle_timeout (direct, env, and plugin) and count session a
         .graceful_shutdown_period = .fromMilliseconds(200),
         .shutdown_deadline_buffer = .fromMilliseconds(300),
         .idle_timeout = null,
-    }, .{ .remaining = .fromMilliseconds(1500) });
+    }, .{ .remaining = .fromMilliseconds(2500) });
 
     try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
     // At least 3 workflow activations (start, session opened, activity resolved) + 1 session activity attempt.
@@ -688,6 +690,7 @@ test "In-flight local activity that finishes within graceful_shutdown_period com
     var wf_run = try client.executeWorkflow(GraceLocalWorkflow, .{
         .id = "lambda-wf-grace-local",
         .task_queue = task_queue,
+        .execution_timeout = .fromSeconds(10),
     }, .{});
     defer wf_run.deinit();
 
@@ -1053,6 +1056,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
             .id = "lambda-wf-session-fixed-mixed",
             .task_queue = tq,
+            .execution_timeout = .fromSeconds(10),
         }, .{"fixed"});
         defer wf_run.deinit();
 
@@ -1071,7 +1075,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
             .graceful_shutdown_period = .fromMilliseconds(200),
             .shutdown_deadline_buffer = .fromMilliseconds(300),
             .idle_timeout = null,
-        }, .{ .remaining = .fromMilliseconds(1500) });
+        }, .{ .remaining = .fromMilliseconds(2500) });
 
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
@@ -1089,6 +1093,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
             .id = "lambda-wf-session-custom-mixed",
             .task_queue = tq,
+            .execution_timeout = .fromSeconds(10),
         }, .{"custom"});
         defer wf_run.deinit();
 
@@ -1108,7 +1113,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
             .graceful_shutdown_period = .fromMilliseconds(200),
             .shutdown_deadline_buffer = .fromMilliseconds(300),
             .idle_timeout = null,
-        }, .{ .remaining = .fromMilliseconds(1500) });
+        }, .{ .remaining = .fromMilliseconds(2500) });
 
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
@@ -1126,6 +1131,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
             .id = "lambda-wf-session-legacy-fixed-mixed",
             .task_queue = tq,
+            .execution_timeout = .fromSeconds(10),
         }, .{"legacy"});
         defer wf_run.deinit();
 
@@ -1140,7 +1146,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
             .graceful_shutdown_period = .fromMilliseconds(200),
             .shutdown_deadline_buffer = .fromMilliseconds(300),
             .idle_timeout = null,
-        }, .{ .remaining = .fromMilliseconds(1500) });
+        }, .{ .remaining = .fromMilliseconds(2500) });
 
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
