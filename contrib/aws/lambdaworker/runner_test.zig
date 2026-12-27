@@ -505,3 +505,153 @@ test "Handler.invoke saturates extreme remaining = Duration.max without overflow
     try testing.expectEqual(root.StopReason.idle, res2.stop_reason);
     try testing.expect(probe.saw_positive_remaining);
 }
+
+const LocalActivityProbe = struct {
+    started: std.atomic.Value(bool) = .init(false),
+    saw_worker_stopping: std.atomic.Value(bool) = .init(false),
+    cancel_reason_raw: std.atomic.Value(u8) = .init(std.math.maxInt(u8)),
+
+    fn slowSleep(probe: *LocalActivityProbe, ctx: *temporal.activity.Context) error{Canceled}![]const u8 {
+        probe.started.store(true, .release);
+        ctx.io().sleep(.fromSeconds(12), .awake) catch |err| {
+            probe.saw_worker_stopping.store(ctx.isWorkerStopping(), .release);
+            if (ctx.cancelReason()) |r| {
+                probe.cancel_reason_raw.store(@backingInt(r), .release);
+            }
+            return err;
+        };
+        return "slept-full-duration";
+    }
+
+    fn finishDuringGrace(probe: *LocalActivityProbe, ctx: *temporal.activity.Context) error{Canceled}![]const u8 {
+        probe.started.store(true, .release);
+        try ctx.waitForWorkerStop();
+        probe.saw_worker_stopping.store(ctx.isWorkerStopping(), .release);
+        try ctx.io().sleep(.fromMilliseconds(40), .awake);
+        return "finished-within-grace";
+    }
+
+    fn cancelReason(probe: *const LocalActivityProbe) ?temporal.activity.CancelReason {
+        const raw = probe.cancel_reason_raw.load(.acquire);
+        return if (raw == std.math.maxInt(u8)) null else @fromBackingInt(@intCast(raw));
+    }
+};
+const SlowLocalActivity = temporal.activity.Def("LambdaSlowLocalActivity", LocalActivityProbe.slowSleep);
+const GraceLocalActivity = temporal.activity.Def("LambdaGraceLocalActivity", LocalActivityProbe.finishDuringGrace);
+
+fn slowLocalWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
+    var fut = ctx.executeLocalActivity(SlowLocalActivity, .{
+        .start_to_close_timeout = .fromSeconds(15),
+        .retry_policy = .{ .maximum_attempts = 3 },
+    }, .{});
+    return fut.get();
+}
+const SlowLocalWorkflow = temporal.workflow.Def("LambdaSlowLocalWorkflow", slowLocalWorkflow);
+
+fn graceLocalWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
+    var fut = ctx.executeLocalActivity(GraceLocalActivity, .{
+        .start_to_close_timeout = .fromSeconds(15),
+    }, .{});
+    return fut.get();
+}
+const GraceLocalWorkflow = temporal.workflow.Def("LambdaGraceLocalWorkflow", graceLocalWorkflow);
+
+fn registerLocalActivities(ptr: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    const probe: *LocalActivityProbe = @ptrCast(@alignCast(ptr.?));
+    try w.registerWorkflow(SlowLocalWorkflow);
+    try w.registerWorkflow(GraceLocalWorkflow);
+    try w.registerActivityWith(SlowLocalActivity, probe);
+    try w.registerActivityWith(GraceLocalActivity, probe);
+}
+
+test "In-flight cooperative local activity is canceled after graceful_shutdown_period and drains before deadline with positive hook budget" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const task_queue = "lambda-local-activity-shutdown-tq";
+
+    var wf_run = try client.executeWorkflow(SlowLocalWorkflow, .{
+        .id = "lambda-wf-slow-local",
+        .task_queue = task_queue,
+    }, .{});
+    defer wf_run.deinit();
+
+    const HookProbe = struct {
+        ran: bool = false,
+        stop_reason: ?root.StopReason = null,
+        remaining: Io.Duration = .zero,
+
+        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ran = true;
+            self.stop_reason = ctx.stop_reason;
+            self.remaining = ctx.remaining;
+        }
+    };
+    var probe: LocalActivityProbe = .{};
+    var hook_probe: HookProbe = .{};
+
+    const invocation_remaining: Io.Duration = .fromSeconds(4);
+    const start_time = Io.Clock.awake.now(testing.io);
+    const result = try root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = task_queue,
+        .registrar = .{ .ptr = &probe, .register = registerLocalActivities },
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(250),
+        .shutdown_deadline_buffer = .fromMilliseconds(1500),
+        .shutdown_hooks = &.{.{ .name = "budget-probe", .ptr = &hook_probe, .run = HookProbe.run }},
+    }, .{
+        .remaining = invocation_remaining,
+    });
+    const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
+
+    try testing.expect(probe.started.load(.acquire));
+    try testing.expect(probe.saw_worker_stopping.load(.acquire));
+    try testing.expectEqual(@as(?temporal.activity.CancelReason, .worker_shutdown), probe.cancelReason());
+    try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+    try testing.expect(result.tasks_executed >= 2);
+    try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
+    try testing.expect(hook_probe.ran);
+    try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
+    try testing.expect(hook_probe.remaining.nanoseconds > 0);
+}
+
+test "In-flight local activity that finishes within graceful_shutdown_period completes without being canceled" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const task_queue = "lambda-local-activity-grace-tq";
+
+    var wf_run = try client.executeWorkflow(GraceLocalWorkflow, .{
+        .id = "lambda-wf-grace-local",
+        .task_queue = task_queue,
+    }, .{});
+    defer wf_run.deinit();
+
+    var probe: LocalActivityProbe = .{};
+    const result = try root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = task_queue,
+        .registrar = .{ .ptr = &probe, .register = registerLocalActivities },
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(800),
+        .shutdown_deadline_buffer = .fromMilliseconds(1500),
+    }, .{
+        .remaining = .fromSeconds(3),
+    });
+
+    try testing.expect(probe.started.load(.acquire));
+    try testing.expect(probe.saw_worker_stopping.load(.acquire));
+    try testing.expectEqual(@as(?temporal.activity.CancelReason, null), probe.cancelReason());
+    try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try wf_run.get(arena.allocator());
+    try testing.expectEqualStrings("finished-within-grace", out);
+}
