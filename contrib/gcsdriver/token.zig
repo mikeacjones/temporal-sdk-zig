@@ -131,6 +131,10 @@ pub fn validateMetadataUrl(url: []const u8) error{InvalidOptions}!std.Uri {
         );
         return error.InvalidOptions;
     };
+    if (uri.user != null or uri.password != null) {
+        log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" must not contain credentials", .{redactedUrl(url)});
+        return error.InvalidOptions;
+    }
     if (uri.fragment != null) {
         log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" must not have a fragment", .{redactedUrl(url)});
         return error.InvalidOptions;
@@ -190,7 +194,8 @@ pub const TokenCache = struct {
 
         fn currentNowNs(ms: *const MetadataState, io: Io) i96 {
             if (ms.now_fn) |f| return f(ms.now_ctx, io);
-            return Io.Clock.awake.now(io).nanoseconds;
+            // `boot` is monotonic and includes suspended time for OAuth2 TTL tracking.
+            return Io.Clock.boot.now(io).nanoseconds;
         }
     };
 
@@ -542,7 +547,10 @@ fn attemptMetadata(
     }
     const requested = ms.client.request(.GET, ms.uri, .{
         .redirect_behavior = .unhandled,
-        .headers = .{ .accept_encoding = .omit },
+        .headers = .{
+            .authorization = .omit,
+            .accept_encoding = .omit,
+        },
         .extra_headers = &.{
             .{ .name = "Metadata-Flavor", .value = "Google" },
         },

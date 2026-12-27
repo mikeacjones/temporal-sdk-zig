@@ -242,6 +242,9 @@ const State = struct {
         var host_buf: [Io.net.HostName.max_len]u8 = undefined;
         _ = Io.net.HostName.fromUri(uri, &host_buf) catch |err|
             return reject("Options.endpoint \"{f}\" has an unsupported host ({t})", .{ redactedUrl(endpoint), err });
+        if (uri.user != null or uri.password != null) {
+            return reject("Options.endpoint \"{f}\" must not contain credentials", .{redactedUrl(endpoint)});
+        }
         if (uri.query != null or uri.fragment != null) {
             return reject("Options.endpoint \"{f}\" must not have a query or fragment", .{redactedUrl(endpoint)});
         }

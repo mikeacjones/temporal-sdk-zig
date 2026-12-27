@@ -387,6 +387,9 @@ test "Driver.init rejects invalid options with error.InvalidOptions and makes ze
     };
 
     // Invalid endpoints
+    const long_user: [300]u8 = @splat('u');
+    const long_pass: [300]u8 = @splat('p');
+    const long_userinfo_endpoint = "http://" ++ long_user ++ ":" ++ long_pass ++ "@127.0.0.1:8080";
     const bad_endpoints = [_][]const u8{
         "",
         "ftp://storage.googleapis.com",
@@ -396,6 +399,10 @@ test "Driver.init rejects invalid options with error.InvalidOptions and makes ze
         "http://127.0.0.1:8080#frag",
         "http://127.0.0.1:8080/bad path",
         "http://[::1]:8080",
+        "http://user@127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://:pass@127.0.0.1:8080",
+        long_userinfo_endpoint,
     };
     for (bad_endpoints) |ep| {
         var opts = valid_opts;
@@ -431,6 +438,8 @@ test "Driver.init rejects invalid options with error.InvalidOptions and makes ze
     {
         var opts = valid_opts;
         opts.token_provider = .{ .metadata_server = .{ .url = "not-a-url" } };
+        try testing.expectError(error.InvalidOptions, gcs.Driver.init(testing.allocator, testing.io, opts));
+        opts.token_provider = .{ .metadata_server = .{ .url = "http://user:pass@127.0.0.1:1/token" } };
         try testing.expectError(error.InvalidOptions, gcs.Driver.init(testing.allocator, testing.io, opts));
         opts.token_provider = .{ .metadata_server = .{ .url = "http://127.0.0.1:1/token", .timeout = .fromNanoseconds(0) } };
         try testing.expectError(error.InvalidOptions, gcs.Driver.init(testing.allocator, testing.io, opts));
@@ -844,7 +853,6 @@ test "Driver retries once on dropped transport connection and enforces request t
         .bucket = .{ .name = "retry-bucket" },
         .endpoint = server.endpoint(),
         .token_provider = .none,
-        .timeout = .fromMilliseconds(200),
     });
     defer d.deinit();
     const sd = d.driver();
@@ -864,10 +872,18 @@ test "Driver retries once on dropped transport connection and enforces request t
     try testing.expectEqualStrings("retried-payload", try temporal.converter.fromPayload([]const u8, a, got[0]));
 
     // Silent server triggers bounded timeout -> error.StorageFailed without hanging.
+    var timeout_driver = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "retry-bucket" },
+        .endpoint = server.endpoint(),
+        .token_provider = .none,
+        .timeout = .fromMilliseconds(200),
+    });
+    defer timeout_driver.deinit();
+
     server.mutex.lockUncancelable(testing.io);
     server.silent = true;
     server.mutex.unlock(testing.io);
-    try testing.expectError(error.StorageFailed, sd.retrieve(a, testing.io, claims));
+    try testing.expectError(error.StorageFailed, timeout_driver.driver().retrieve(a, testing.io, claims));
 }
 
 fn echoLargeActivity(ctx: *temporal.activity.Context, input: []const u8) error{OutOfMemory}![]const u8 {

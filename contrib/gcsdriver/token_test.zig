@@ -301,6 +301,9 @@ test "TokenProvider.custom invokes callback and validates returned token" {
 }
 
 test "TokenProvider.metadata_server validates URL and timeout in init without network calls" {
+    const long_user: [300]u8 = @splat('u');
+    const long_pass: [300]u8 = @splat('p');
+    const long_userinfo_url = "http://" ++ long_user ++ ":" ++ long_pass ++ "@127.0.0.1:8080/token";
     const bad_urls = [_][]const u8{
         "",
         "ftp://metadata.google.internal/token",
@@ -309,6 +312,10 @@ test "TokenProvider.metadata_server validates URL and timeout in init without ne
         "http://127.0.0.1:8080/token#frag",
         "http://127.0.0.1:8080/bad path",
         "http://[::1]:8080/token",
+        "http://user@127.0.0.1:8080/token",
+        "http://user:pass@127.0.0.1:8080/token",
+        "http://:pass@127.0.0.1:8080/token",
+        long_userinfo_url,
     };
     for (bad_urls) |bad_url| {
         try testing.expectError(
