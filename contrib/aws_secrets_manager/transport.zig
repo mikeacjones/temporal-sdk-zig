@@ -575,6 +575,9 @@ pub const HttpTransport = struct {
                     "aws_secrets_manager: request to \"{f}\" canceled for secret \"{f}\"",
                     .{ redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id) },
                 );
+                // Re-arm cancel only when `job.run()` ran on the caller's task (`timeout == null`);
+                // with a timeout, `job.result == error.Canceled` belongs to the child task.
+                if (t.timeout == null) t.io.recancel();
                 return error.TransportFailed;
             },
         };
@@ -605,6 +608,7 @@ pub const HttpTransport = struct {
                         "aws_secrets_manager: request to \"{f}\" canceled for secret \"{f}\"",
                         .{ redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id) },
                     );
+                    io.recancel();
                     return error.TransportFailed;
                 },
                 error.Timeout => {

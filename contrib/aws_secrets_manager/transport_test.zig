@@ -1133,22 +1133,31 @@ const RawResponseServer = struct {
     }
 
     fn serve(s: *RawResponseServer) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
         while (true) {
             const stream = s.listener.accept(testing.io) catch return;
-            defer stream.close(testing.io);
-            var rb: [8192]u8 = undefined;
-            var wb: [4096]u8 = undefined;
-            var r = stream.reader(testing.io, &rb);
-            var w = stream.writer(testing.io, &wb);
-            var server = http.Server.init(&r.interface, &w.interface);
-            _ = server.receiveHead() catch continue;
-            _ = s.hits.fetchAdd(1, .release);
-            w.interface.writeAll(s.raw) catch continue;
-            w.interface.flush() catch continue;
-            if (!s.close_immediately) {
-                // Wait for the client to close so response bytes are not lost to a reset.
-                _ = r.interface.discardRemaining() catch {};
-            }
+            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
+                stream.close(testing.io);
+                return;
+            };
+        }
+    }
+
+    fn serveConnection(s: *RawResponseServer, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        var rb: [8192]u8 = undefined;
+        var wb: [4096]u8 = undefined;
+        var r = stream.reader(testing.io, &rb);
+        var w = stream.writer(testing.io, &wb);
+        var server = http.Server.init(&r.interface, &w.interface);
+        _ = server.receiveHead() catch return;
+        _ = s.hits.fetchAdd(1, .release);
+        w.interface.writeAll(s.raw) catch return;
+        w.interface.flush() catch return;
+        if (!s.close_immediately) {
+            // Wait for the client to close so response bytes are not lost to a reset.
+            _ = r.interface.discardRemaining() catch return;
         }
     }
 };
@@ -1255,6 +1264,7 @@ const CanceledFetchTask = struct {
     direct_endpoint: []const u8,
     env: aws_config.EnvLookup,
     result: HttpTransport.FetchError!void = {},
+    after_fetch_cancel: Io.Cancelable!void = {},
 
     fn run(task: *CanceledFetchTask) void {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1268,8 +1278,10 @@ const CanceledFetchTask = struct {
             .env = task.env,
         }) catch |err| {
             task.result = err;
+            task.after_fetch_cancel = testing.io.checkCancel();
             return;
         };
+        task.after_fetch_cancel = testing.io.checkCancel();
     }
 };
 
@@ -1305,6 +1317,7 @@ test "canceling stalled auto-mode Lambda fetch fails closed without falling back
         future.cancel(testing.io);
 
         try testing.expectError(error.TransportFailed, task.result);
+        try testing.expectError(error.Canceled, task.after_fetch_cancel);
         try testing.expectEqual(@as(usize, 1), lambda_server.requestCount());
         try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
     }
@@ -1339,19 +1352,28 @@ const EarlyRejectServer = struct {
     }
 
     fn serve(s: *EarlyRejectServer) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
         while (true) {
             const stream = s.listener.accept(testing.io) catch return;
-            defer stream.close(testing.io);
-            if (s.wait_first_byte) {
-                var rb: [1]u8 = undefined;
-                var r = stream.reader(testing.io, &rb);
-                _ = r.interface.takeByte() catch continue;
-            }
-            var wb: [256]u8 = undefined;
-            var w = stream.writer(testing.io, &wb);
-            w.interface.writeAll(s.raw) catch continue;
-            w.interface.flush() catch continue;
+            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
+                stream.close(testing.io);
+                return;
+            };
         }
+    }
+
+    fn serveConnection(s: *EarlyRejectServer, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        if (s.wait_first_byte) {
+            var rb: [1]u8 = undefined;
+            var r = stream.reader(testing.io, &rb);
+            _ = r.interface.takeByte() catch return;
+        }
+        var wb: [256]u8 = undefined;
+        var w = stream.writer(testing.io, &wb);
+        w.interface.writeAll(s.raw) catch return;
+        w.interface.flush() catch return;
     }
 };
 
