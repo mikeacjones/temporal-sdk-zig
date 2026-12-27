@@ -122,7 +122,7 @@ pub const Handler = struct {
         else if (invocation.deadline_ms) |deadline_ms| blk: {
             const now_real = Io.Clock.real.now(h.io);
             const deadline_ns: i96 = @as(i96, deadline_ms) * std.time.ns_per_ms;
-            break :blk Io.Duration.fromNanoseconds(deadline_ns - now_real.nanoseconds);
+            break :blk Io.Duration.fromNanoseconds(deadline_ns -| now_real.nanoseconds);
         } else null;
 
         if (remaining) |rem| {
@@ -136,9 +136,12 @@ pub const Handler = struct {
         }
 
         const start_awake = Io.Clock.awake.now(h.io);
-        const overall_deadline: ?Io.Timestamp = if (remaining) |rem| start_awake.addDuration(rem) else null;
+        const overall_deadline: ?Io.Timestamp = if (remaining) |rem|
+            addDurationSaturating(start_awake, rem)
+        else
+            null;
         const stop_deadline: ?Io.Timestamp = if (remaining) |rem|
-            start_awake.addDuration(.fromNanoseconds(rem.nanoseconds - h.shutdown_deadline_buffer.nanoseconds))
+            addDurationSaturating(start_awake, .fromNanoseconds(rem.nanoseconds -| h.shutdown_deadline_buffer.nanoseconds))
         else
             null;
 
@@ -267,7 +270,7 @@ pub const Handler = struct {
             const now = Io.Clock.awake.now(h.io);
 
             const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
-                const rem = now.durationTo(dl);
+                const rem = durationToSaturating(now, dl);
                 if (rem.nanoseconds <= 0) {
                     requested_stop = .deadline;
                     worker.stop();
@@ -326,7 +329,7 @@ pub const Handler = struct {
         var failed = false;
         for (h.shutdown_hooks) |hook| {
             const rem: Io.Duration = if (overall_deadline) |dl| blk: {
-                const d = Io.Clock.awake.now(h.io).durationTo(dl);
+                const d = durationToSaturating(Io.Clock.awake.now(h.io), dl);
                 break :blk if (d.nanoseconds > 0) d else .zero;
             } else .zero;
             hook.run(hook.ptr, .{
@@ -385,6 +388,14 @@ fn mapConnectError(err: temporal.client.ConnectError) InitError {
         error.RuntimeInitFailed => error.RuntimeInitFailed,
         error.ConnectFailed, error.Canceled => error.ConnectFailed,
     };
+}
+
+fn addDurationSaturating(ts: Io.Timestamp, d: Io.Duration) Io.Timestamp {
+    return .fromNanoseconds(ts.nanoseconds +| d.nanoseconds);
+}
+
+fn durationToSaturating(from: Io.Timestamp, to: Io.Timestamp) Io.Duration {
+    return .fromNanoseconds(to.nanoseconds -| from.nanoseconds);
 }
 
 fn minOptionalDuration(a: ?Io.Duration, b: ?Io.Duration) ?Io.Duration {

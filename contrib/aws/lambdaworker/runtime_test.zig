@@ -46,11 +46,16 @@ const MockRuntimeApi = struct {
     mutex: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator,
     script: []const ScriptedInvocation,
+    keep_alive_ms: ?i32 = null,
     next_index: usize = 0,
     posts: std.ArrayList(RecordedPost) = .empty,
     api_buf: [64]u8 = undefined,
 
     fn start(s: *MockRuntimeApi, script: []const ScriptedInvocation) error{ OutOfMemory, ConcurrencyUnavailable, AddressInUse, AccessDenied, AddressNotAvailable, ProcessFdQuotaExceeded, SystemFdQuotaExceeded, SystemResources, ProtocolNotSupported, SocketTypeNotSupported, AddressFamilyUnsupported, NetworkDown, SymLinkLoop, NameTooLong, Unexpected, InvalidCharacter, Overflow, NonCanonical }!void {
+        return s.startWithKeepAlive(script, null);
+    }
+
+    fn startWithKeepAlive(s: *MockRuntimeApi, script: []const ScriptedInvocation, keep_alive_ms: ?i32) error{ OutOfMemory, ConcurrencyUnavailable, AddressInUse, AccessDenied, AddressNotAvailable, ProcessFdQuotaExceeded, SystemFdQuotaExceeded, SystemResources, ProtocolNotSupported, SocketTypeNotSupported, AddressFamilyUnsupported, NetworkDown, SymLinkLoop, NameTooLong, Unexpected, InvalidCharacter, Overflow, NonCanonical }!void {
         const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
         const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
         s.* = .{
@@ -59,6 +64,7 @@ const MockRuntimeApi = struct {
             .serving = undefined,
             .arena = .init(testing.allocator),
             .script = script,
+            .keep_alive_ms = keep_alive_ms,
         };
         errdefer {
             s.listener.deinit(s.io);
@@ -97,6 +103,17 @@ const MockRuntimeApi = struct {
         var conn_writer = stream.writer(s.io, &send_buf);
         var server = http.Server.init(&conn_reader.interface, &conn_writer.interface);
         while (server.reader.state == .ready) {
+            if (s.keep_alive_ms) |timeout_ms| {
+                if (conn_reader.interface.bufferedLen() == 0) {
+                    var pfd = [_]std.posix.pollfd{.{
+                        .fd = stream.socket.handle,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    const ready = std.posix.poll(&pfd, timeout_ms) catch return;
+                    if (ready == 0) return;
+                }
+            }
             var request = server.receiveHead() catch return;
             var req_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer req_arena.deinit();
@@ -123,6 +140,7 @@ const MockRuntimeApi = struct {
             const deadline_str = try std.fmt.allocPrint(req_arena, "{d}", .{now_ms + inv.deadline_offset_ms});
             request.respond(inv.payload, .{
                 .status = .ok,
+                .keep_alive = if (s.keep_alive_ms != null) true else request.head.keep_alive,
                 .extra_headers = &.{
                     .{ .name = "Lambda-Runtime-Aws-Request-Id", .value = inv.request_id },
                     .{ .name = "Lambda-Runtime-Deadline-Ms", .value = deadline_str },
@@ -288,4 +306,48 @@ test "top-level runRuntime reports Handler.init failure to /init/error and propa
     try testing.expectEqualStrings("/2018-06-01/runtime/init/error", post.target);
     try testing.expectEqualStrings("TemporalWorker.InvalidOptions", post.error_type_header.?);
     try testing.expect(std.mem.find(u8, post.body, "\"errorMessage\":\"InvalidOptions\"") != null);
+}
+
+test "runRuntime posts /response even when the server closes idle keep-alive connections mid-invocation" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const script = [_]ScriptedInvocation{
+        .{
+            .request_id = "req-ka-1",
+            .deadline_offset_ms = 5_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+        .{
+            .request_id = "req-ka-2",
+            .deadline_offset_ms = 5_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+    };
+
+    // Server closes idle keep-alive connections after 50ms, well before the 250ms idle_timeout.
+    var mock: MockRuntimeApi = undefined;
+    try mock.startWithKeepAlive(&script, 50);
+    defer mock.stop();
+
+    try root.runRuntime(testing.allocator, testing.io, .{
+        .task_queue = "lambda-runtime-keepalive-tq",
+        .registrar = noop_registrar,
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(200),
+        .idle_timeout = .fromMilliseconds(250),
+    }, .{
+        .runtime_api = mock.hostPort(),
+        .max_invocations = 2,
+    });
+
+    try testing.expectEqual(@as(usize, 2), mock.posts.items.len);
+    try testing.expectEqualStrings("/2018-06-01/runtime/invocation/req-ka-1/response", mock.posts.items[0].target);
+    try testing.expectEqualStrings("/2018-06-01/runtime/invocation/req-ka-2/response", mock.posts.items[1].target);
 }

@@ -186,3 +186,25 @@ test "IdleTracker wraps a caller-provided CustomSlotSupplier and delegates all c
     try testing.expectEqual(@as(usize, 1), inner.release_calls);
     try testing.expectEqual(@as(usize, 0), tracker.activeTasks());
 }
+
+test "IdleTracker.idleRemaining handles Duration.max and extreme timestamps without overflow" {
+    const tracker = try idle.IdleTracker.init(
+        testing.allocator,
+        testing.io,
+        .max,
+        .{},
+    );
+    defer tracker.deinit();
+
+    const now = Io.Clock.awake.now(testing.io);
+    tracker.resetIdleStart(now);
+
+    // Timestamp earlier than last_idle_start returns the full timeout without overflowing.
+    try testing.expectEqual(Io.Duration.max, tracker.idleRemaining(.zero).?);
+    try testing.expectEqual(Io.Duration.max, tracker.idleRemaining(now).?);
+
+    // Far-future timestamp saturates cleanly without overflow.
+    const max_ts: Io.Timestamp = .fromNanoseconds(std.math.maxInt(i96));
+    const rem_at_max = tracker.idleRemaining(max_ts).?;
+    try testing.expect(rem_at_max.nanoseconds >= 0);
+}

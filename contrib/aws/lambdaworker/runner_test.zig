@@ -462,3 +462,46 @@ test "Sessions reject idle_timeout (direct, env, and plugin) and count session a
     const out = try wf_run.get(arena.allocator());
     try testing.expectEqualStrings("session:ok", out);
 }
+
+test "Handler.invoke saturates extreme remaining = Duration.max without overflow and stops on idle" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const HookProbe = struct {
+        saw_positive_remaining: bool = false,
+
+        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.saw_positive_remaining = ctx.remaining.nanoseconds > 0;
+        }
+    };
+    var probe: HookProbe = .{};
+
+    // Default buffer (7s) with remaining = .max.
+    const res1 = try root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-max-remaining-tq",
+        .registrar = greet_registrar,
+        .client = &client,
+        .idle_timeout = .fromMilliseconds(200),
+        .shutdown_hooks = &.{.{ .name = "probe", .ptr = &probe, .run = HookProbe.run }},
+    }, .{ .remaining = .max });
+    try testing.expectEqual(root.StopReason.idle, res1.stop_reason);
+    try testing.expect(probe.saw_positive_remaining);
+
+    // Zero buffer with remaining = .max (both overall_deadline and stop_deadline saturate).
+    probe.saw_positive_remaining = false;
+    const res2 = try root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-max-remaining-zero-buf-tq",
+        .registrar = greet_registrar,
+        .client = &client,
+        .graceful_shutdown_period = .zero,
+        .shutdown_deadline_buffer = .zero,
+        .idle_timeout = .fromMilliseconds(200),
+        .shutdown_hooks = &.{.{ .name = "probe", .ptr = &probe, .run = HookProbe.run }},
+    }, .{ .remaining = .max });
+    try testing.expectEqual(root.StopReason.idle, res2.stop_reason);
+    try testing.expect(probe.saw_positive_remaining);
+}

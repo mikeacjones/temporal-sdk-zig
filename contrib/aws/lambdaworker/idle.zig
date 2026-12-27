@@ -133,8 +133,9 @@ pub const IdleTracker = struct {
         t.lockState();
         defer t.state_mutex.unlock();
         if (t.active_tasks > 0) return null;
-        const elapsed = t.last_idle_start.durationTo(now);
-        const rem = timeout.nanoseconds - elapsed.nanoseconds;
+        const elapsed_ns = now.nanoseconds -| t.last_idle_start.nanoseconds;
+        if (elapsed_ns <= 0) return timeout;
+        const rem = timeout.nanoseconds -| elapsed_ns;
         if (rem <= 0) return .zero;
         return .fromNanoseconds(rem);
     }
@@ -152,13 +153,24 @@ pub const IdleTracker = struct {
         t.io.futexWake(u32, &t.generation.raw, std.math.maxInt(u32));
     }
 
+    /// Upper bound on a single futex wait slice so arbitrarily large durations (such as
+    /// `Io.Duration.max`) never overflow OS `timespec` / `ktime_t` limits and trigger `EINVAL`
+    /// busy-loops. Callers loop until their deadline or idle expiry elapses.
+    const max_wait_slice: Io.Duration = .fromSeconds(3600);
+
     /// Experimental: may change or be removed without notice.
     /// Waits until `generation` differs from `expected_gen`, `timeout` elapses, or the task is
     /// canceled.
     pub fn waitForChange(t: *IdleTracker, expected_gen: u32, timeout: ?Io.Duration) Io.Cancelable!void {
         if (timeout) |d| {
+            const clamped: Io.Duration = if (d.nanoseconds > max_wait_slice.nanoseconds)
+                max_wait_slice
+            else if (d.nanoseconds < 0)
+                .zero
+            else
+                d;
             try t.io.futexWaitTimeout(u32, &t.generation.raw, expected_gen, .{
-                .duration = .{ .raw = d, .clock = .awake },
+                .duration = .{ .raw = clamped, .clock = .awake },
             });
         } else {
             try t.io.futexWait(u32, &t.generation.raw, expected_gen);

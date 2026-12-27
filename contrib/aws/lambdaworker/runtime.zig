@@ -145,7 +145,11 @@ pub fn postInitErrorBestEffort(gpa: Allocator, io: Io, base_url: []const u8, ini
 }
 
 fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri) RuntimeError!Invocation {
+    // Do not pool the `/next` connection across the invocation: a Lambda invocation can run
+    // longer than the Runtime API server's keep-alive idle timeout, leaving a half-closed
+    // socket in the pool that would fail the subsequent `/response` or `/error` POST.
     var request = client.request(.GET, next_uri, .{
+        .keep_alive = false,
         .redirect_behavior = .unhandled,
         .headers = .{
             .accept_encoding = .omit,
@@ -270,7 +274,10 @@ fn postJson(
     body: []const u8,
     extra_headers: []const http.Header,
 ) error{ OutOfMemory, RuntimeResponseFailed }!void {
+    // Use a fresh non-pooled connection so neither this POST nor the next `/next` poll can hit
+    // a stale keep-alive socket closed by the server while idle.
     var request = client.request(.POST, uri, .{
+        .keep_alive = false,
         .redirect_behavior = .unhandled,
         .headers = .{
             .content_type = .{ .override = "application/json" },
