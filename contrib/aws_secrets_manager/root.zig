@@ -1,7 +1,12 @@
 //! AWS Secrets Manager integration for Temporal SDK for Zig.
 //!
-//! Provides AWS Signature Version 4 request signing, AWS credential/region/endpoint
-//! resolution and validation, and Secrets Manager payload decoding.
+//! Fetches Temporal client API keys and TLS certificates/keys from AWS Secrets Manager
+//! via the AWS Parameters and Secrets Lambda Extension or direct SigV4 `GetSecretValue`,
+//! exposed as both a `temporal.client.ConfigExtension` (`Extension.configExtension()`) and
+//! a `temporal.Plugin` (`Extension.plugin()`).
+
+const std = @import("std");
+const extension_mod = @import("extension.zig");
 
 pub const extension_name = "aws_secrets_manager";
 pub const plugin_name = "temporal-sdk-zig.aws-secrets-manager";
@@ -22,11 +27,34 @@ pub const Credentials = struct {
     session_token: []const u8 = "",
 };
 
+pub const Options = struct {
+    transport: TransportMode = .auto,
+    region: []const u8 = "",
+    endpoint_url: []const u8 = "",
+    lambda_extension_endpoint: []const u8 = "",
+    credentials: ?Credentials = null,
+    lambda_session_token: []const u8 = "",
+    api_key_id: []const u8 = "",
+    api_key_json_key: []const u8 = "",
+    tls_client_cert_id: []const u8 = "",
+    tls_client_cert_json_key: []const u8 = "",
+    tls_client_key_id: []const u8 = "",
+    tls_client_key_json_key: []const u8 = "",
+    tls_server_ca_cert_id: []const u8 = "",
+    tls_server_ca_cert_json_key: []const u8 = "",
+    timeout: ?std.Io.Duration = .fromSeconds(10),
+    env: ?*const std.process.Environ.Map = null,
+    disable_env: bool = false,
+};
+
 pub const InitError = error{ OutOfMemory, InvalidOptions };
+
+pub const Extension = extension_mod.Extension;
 
 test {
     _ = @import("sigv4_test.zig");
     _ = @import("aws_config_test.zig");
     _ = @import("payload_test.zig");
     _ = @import("transport_test.zig");
+    _ = @import("extension_test.zig");
 }
