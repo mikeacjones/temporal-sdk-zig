@@ -502,6 +502,11 @@ pub const Handler = struct {
         };
         var worker_future = try h.io.concurrent(WorkerRunState.run, .{&run_state});
 
+        // `InvokeError` omits `error.Canceled`; re-arm a consumed cancel request only as
+        // `runWorker` exits so drain and shutdown hooks finish uninterrupted.
+        var canceled = false;
+        defer if (canceled) h.io.recancel();
+
         var requested_stop: ?StopReason = null;
         var stop_started_at: ?Io.Timestamp = null;
         while (!run_state.finished.load(.acquire)) {
@@ -537,6 +542,7 @@ pub const Handler = struct {
                         const next_wait = minOptionalDuration(deadline_wait, idle_wait);
                         tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
                             error.Canceled => {
+                                canceled = true;
                                 requested_stop = .signal;
                                 stop_started_at = local_activity_interceptor.recordStopStarted(Io.Clock.awake.now(h.io));
                                 worker.stop();

@@ -83,6 +83,12 @@ const MockRuntimeApi = struct {
         return std.fmt.bufPrint(&s.api_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
     }
 
+    fn servedCount(s: *MockRuntimeApi) usize {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        return s.next_index;
+    }
+
     fn serve(s: *MockRuntimeApi) void {
         var group: Io.Group = .init;
         defer group.cancel(s.io);
@@ -350,4 +356,128 @@ test "runRuntime posts /response even when the server closes idle keep-alive con
     try testing.expectEqual(@as(usize, 2), mock.posts.items.len);
     try testing.expectEqualStrings("/2018-06-01/runtime/invocation/req-ka-1/response", mock.posts.items[0].target);
     try testing.expectEqualStrings("/2018-06-01/runtime/invocation/req-ka-2/response", mock.posts.items[1].target);
+}
+
+const CancelGate = struct {
+    io: Io,
+    started: Io.Event = .unset,
+
+    fn run(gate: *CancelGate, ctx: *temporal.activity.Context) error{Canceled}!void {
+        gate.started.set(gate.io);
+        try ctx.waitForWorkerStop();
+    }
+};
+const CancelGateActivity = temporal.activity.Def("LambdaRuntimeCancelGate", CancelGate.run);
+
+fn cancelGateWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError!void {
+    var fut = ctx.executeActivity(CancelGateActivity, .{
+        .start_to_close_timeout = .fromSeconds(15),
+    }, .{});
+    return fut.get();
+}
+const CancelGateWorkflow = temporal.workflow.Def("LambdaRuntimeCancelGateWorkflow", cancelGateWorkflow);
+
+fn registerCancelGate(ptr: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    const gate: *CancelGate = @ptrCast(@alignCast(ptr.?));
+    try w.registerWorkflow(CancelGateWorkflow);
+    try w.registerActivityWith(CancelGateActivity, gate);
+}
+
+fn runRuntimeForever(handler: *root.Handler, api: []const u8) root.RuntimeError!void {
+    return handler.runRuntime(.{
+        .runtime_api = api,
+        .max_invocations = null,
+    });
+}
+
+test "canceling runRuntime mid-invocation stops after the active invocation without polling further" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const task_queue = "lambda-runtime-cancel-tq";
+    var wf_run = try client.executeWorkflow(CancelGateWorkflow, .{
+        .id = "lambda-wf-runtime-cancel",
+        .task_queue = task_queue,
+    }, .{});
+    defer wf_run.deinit();
+
+    const script = [_]ScriptedInvocation{
+        .{
+            .request_id = "req-cancel-1",
+            .deadline_offset_ms = 3_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+        .{
+            .request_id = "req-cancel-2",
+            .deadline_offset_ms = 3_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+        .{
+            .request_id = "req-cancel-3",
+            .deadline_offset_ms = 3_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+        .{
+            .request_id = "req-cancel-4",
+            .deadline_offset_ms = 3_000,
+            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+            .payload = "{}",
+        },
+    };
+
+    var mock: MockRuntimeApi = undefined;
+    try mock.start(&script);
+    defer mock.stop();
+
+    const HookProbe = struct {
+        ran: bool = false,
+        interrupted: bool = false,
+        stop_reason: ?root.StopReason = null,
+
+        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ran = true;
+            self.stop_reason = ctx.stop_reason;
+            ctx.io.checkCancel() catch {
+                self.interrupted = true;
+            };
+        }
+    };
+    var gate: CancelGate = .{ .io = testing.io };
+    var hook_probe: HookProbe = .{};
+
+    var handler = try root.Handler.init(testing.allocator, testing.io, .{
+        .task_queue = task_queue,
+        .registrar = .{ .ptr = &gate, .register = registerCancelGate },
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(200),
+        .shutdown_deadline_buffer = .fromMilliseconds(300),
+        .idle_timeout = null,
+        .shutdown_hooks = &.{
+            .{ .name = "probe", .ptr = &hook_probe, .run = HookProbe.run },
+        },
+    });
+    defer handler.deinit();
+
+    var fut = try testing.io.concurrent(runRuntimeForever, .{ &handler, mock.hostPort() });
+    errdefer _ = fut.cancel(testing.io) catch {};
+
+    try gate.started.wait(testing.io);
+
+    const cancel_start = Io.Clock.awake.now(testing.io);
+    const run_res = fut.cancel(testing.io);
+    const cancel_elapsed = cancel_start.durationTo(Io.Clock.awake.now(testing.io));
+
+    try testing.expectError(error.RuntimeResponseFailed, run_res);
+    try testing.expectEqual(@as(usize, 1), mock.servedCount());
+    try testing.expect(hook_probe.ran);
+    try testing.expect(!hook_probe.interrupted);
+    try testing.expectEqual(@as(?root.StopReason, .signal), hook_probe.stop_reason);
+    try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(2).nanoseconds);
 }
