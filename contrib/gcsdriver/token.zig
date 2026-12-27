@@ -322,7 +322,7 @@ fn fetchOrGetCached(ms: *TokenCache.MetadataState, call_arena: Allocator, io: Io
     else
         fetched.expires_in;
     const ttl_ns: i96 = @as(i96, effective_secs) * std.time.ns_per_s;
-    ms.expires_at_ns = fetch_started_ns + ttl_ns;
+    ms.expires_at_ns = fetch_started_ns +| ttl_ns;
 
     return result;
 }
@@ -510,7 +510,9 @@ fn parseMetadataTokenJson(url: []const u8, arena: Allocator, body: []const u8) T
             expires_in = n;
         },
         .float => |f| {
-            if (!std.math.isFinite(f) or f < 0 or f > @as(f64, @floatFromInt(std.math.maxInt(i64)))) {
+            // `@floatFromInt(maxInt(i64))` rounds up to 2^63 in f64, so `>=` is required to
+            // keep `@intFromFloat(f)` strictly within `i64` bounds.
+            if (!std.math.isFinite(f) or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) {
                 log.warn("gcsdriver: metadata token response from \"{f}\" had invalid expires_in", .{redactedUrl(url)});
                 return error.TokenFailed;
             }

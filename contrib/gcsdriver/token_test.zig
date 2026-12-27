@@ -35,6 +35,9 @@ pub const MockMetadataServer = struct {
         empty_access_token,
         crlf_access_token,
         negative_expires_in,
+        overflow_float_expires_in,
+        huge_int_expires_in,
+        max_valid_float_expires_in,
         wrong_token_type,
         silent,
     };
@@ -179,6 +182,18 @@ pub const MockMetadataServer = struct {
                 },
                 .negative_expires_in => {
                     request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":-5}", .{}) catch return;
+                    return;
+                },
+                .overflow_float_expires_in => {
+                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854775808e18}", .{}) catch return;
+                    return;
+                },
+                .huge_int_expires_in => {
+                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9223372036854775808}", .{}) catch return;
+                    return;
+                },
+                .max_valid_float_expires_in => {
+                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854774784e18}", .{}) catch return;
                     return;
                 },
                 .wrong_token_type => {
@@ -398,6 +413,8 @@ test "TokenProvider.metadata_server rejects HTTP errors, malformed JSON, invalid
         .empty_access_token,
         .crlf_access_token,
         .negative_expires_in,
+        .overflow_float_expires_in,
+        .huge_int_expires_in,
         .wrong_token_type,
     };
 
@@ -428,4 +445,27 @@ test "TokenProvider.metadata_server rejects HTTP errors, malformed JSON, invalid
     defer cache.deinit();
 
     try testing.expectError(error.TokenFailed, cache.authorizationHeader(arena.allocator(), testing.io));
+}
+
+test "TokenProvider.metadata_server handles maximum representable float expires_in without overflow" {
+    var server: MockMetadataServer = undefined;
+    try server.start(.max_valid_float_expires_in, 0);
+    defer server.stop();
+
+    var clock: FakeClock = .{ .now_ns = 1_000 * std.time.ns_per_s };
+    var cache = try TokenCache.initWithClock(
+        testing.allocator,
+        testing.io,
+        .{ .metadata_server = .{ .url = server.url(), .timeout = .fromSeconds(5) } },
+        FakeClock.now,
+        &clock,
+    );
+    defer cache.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const header = (try cache.authorizationHeader(arena.allocator(), testing.io)).?;
+    try testing.expectEqualStrings("Bearer ok-tok", header);
+    try testing.expectEqual(@as(usize, 1), server.snapshot().count);
 }

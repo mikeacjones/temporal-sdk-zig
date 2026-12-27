@@ -342,7 +342,9 @@ const State = struct {
             const claim = try key.buildClaim(arena, bucket, object_key, &hash_hex);
 
             item.* = .{
-                .bucket = bucket,
+                // Use the arena-owned copy in `claim` so selectors reusing a scratch buffer
+                // across payloads in one batch cannot overwrite earlier items' bucket names.
+                .bucket = claim.get(key.claim_bucket).?,
                 .object_key = object_key,
                 .bytes = bytes,
                 .claim = claim,
@@ -498,6 +500,14 @@ const State = struct {
                 );
                 return error.StorageFailed;
             }
+
+            validateProtobufWire(body) catch {
+                log.warn(
+                    "gcsdriver: retrieving object \"{f}\" from bucket \"{s}\" failed: malformed protobuf wire framing",
+                    .{ std.zig.fmtString(parsed.key), parsed.bucket },
+                );
+                return error.StorageFailed;
+            };
 
             var reader: Io.Reader = .fixed(body);
             payload_out.* = Payload.decode(&reader, arena) catch |err| switch (err) {
@@ -682,13 +692,12 @@ const State = struct {
                 }
                 if (status == .ok or status == .precondition_failed) {
                     // Drain small fixed-length JSON responses so the connection stays pooled.
-                    if (response.head.content_encoding == .identity) {
+                    if (response.head.content_encoding == .identity and response.head.transfer_encoding == .none) {
                         const drainable = if (response.head.content_length) |len| len <= spec.max_response_bytes else false;
                         if (drainable) {
                             var drain_buf: [1024]u8 = undefined;
                             const r = response.reader(&drain_buf);
-                            var discard: Io.Writer.Discarding = .init(&.{});
-                            if (r.streamRemaining(&discard.writer)) |_| {
+                            if (r.discardRemaining()) |_| {
                                 if (!bodyCutShort(&request.reader)) keep_connection = true;
                             } else |_| {
                                 keep_connection = false;
@@ -832,4 +841,86 @@ fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ 
     const effective = effectiveTransportError(err, connection);
     if (effective == error.Canceled) return error.Canceled;
     return .{ .transport = effective };
+}
+
+const max_protobuf_group_depth: u32 = 100;
+
+/// Strictly validates top-level protobuf wire framing before `Payload.decode`.
+///
+/// zig-protobuf's top-level `decodeMessage` treats `error.EndOfStream` from `Tag.decode` as clean
+/// EOF even after consuming continuation bytes of an unterminated field tag varint.
+fn validateProtobufWire(bytes: []const u8) error{InvalidProtobuf}!void {
+    var pos: usize = 0;
+    try validateProtobufFields(bytes, &pos, null, 0);
+    if (pos != bytes.len) return error.InvalidProtobuf;
+}
+
+fn validateProtobufFields(
+    bytes: []const u8,
+    pos: *usize,
+    group_field: ?u29,
+    depth: u32,
+) error{InvalidProtobuf}!void {
+    while (pos.* < bytes.len) {
+        const raw_tag = try readProtobufTag(bytes, pos);
+        const wire_type: u3 = @intCast(raw_tag & 0x7);
+        const field_num: u29 = @intCast(raw_tag >> 3);
+        if (field_num == 0 or wire_type > 5) return error.InvalidProtobuf;
+
+        switch (wire_type) {
+            0 => _ = try readProtobufVarint(bytes, pos),
+            1 => {
+                if (bytes.len - pos.* < 8) return error.InvalidProtobuf;
+                pos.* += 8;
+            },
+            2 => {
+                const len_u64 = try readProtobufVarint(bytes, pos);
+                const len = std.math.cast(usize, len_u64) orelse return error.InvalidProtobuf;
+                if (len > bytes.len - pos.*) return error.InvalidProtobuf;
+                pos.* += len;
+            },
+            3 => {
+                if (depth >= max_protobuf_group_depth) return error.InvalidProtobuf;
+                try validateProtobufFields(bytes, pos, field_num, depth + 1);
+            },
+            4 => {
+                if (group_field) |gf| {
+                    if (gf == field_num) return;
+                }
+                return error.InvalidProtobuf;
+            },
+            5 => {
+                if (bytes.len - pos.* < 4) return error.InvalidProtobuf;
+                pos.* += 4;
+            },
+            else => return error.InvalidProtobuf,
+        }
+    }
+    if (group_field != null) return error.InvalidProtobuf;
+}
+
+fn readProtobufTag(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u32 {
+    var val: u32 = 0;
+    for (0..5) |i| {
+        if (pos.* >= bytes.len) return error.InvalidProtobuf;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        if (i == 4 and b > 0x0f) return error.InvalidProtobuf;
+        val |= @as(u32, b & 0x7f) << @intCast(7 * i);
+        if ((b & 0x80) == 0) return val;
+    }
+    return error.InvalidProtobuf;
+}
+
+fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64 {
+    var val: u64 = 0;
+    for (0..10) |i| {
+        if (pos.* >= bytes.len) return error.InvalidProtobuf;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        if (i == 9 and b > 0x01) return error.InvalidProtobuf;
+        val |= @as(u64, b & 0x7f) << @intCast(7 * i);
+        if ((b & 0x80) == 0) return val;
+    }
+    return error.InvalidProtobuf;
 }

@@ -820,11 +820,19 @@ test "Driver rejects invalid claims, corrupted bodies, malformed protobufs, HTTP
     server.mutex.unlock(testing.io);
 
     // Malformed protobuf bytes whose SHA-256 DOES match claim hash_value -> fails Payload.decode
-    const malformed_proto = "\x0a\x99\x01abc";
-    const malformed_hash = key.sha256Hex(malformed_proto);
-    try server.seedObject("neg-bucket", "v0/d/sha256/malformed", malformed_proto);
-    const malformed_claim = try key.buildClaim(a, "neg-bucket", "v0/d/sha256/malformed", &malformed_hash);
-    try testing.expectError(error.StorageFailed, sd.retrieve(a, testing.io, &.{malformed_claim}));
+    const malformed_protos = [_][]const u8{
+        "\x0a\x99\x01abc",
+        "\x80",
+        "\xff\xff",
+        "\x12\x03abc\x80",
+    };
+    for (malformed_protos, 0..) |malformed_proto, idx| {
+        const malformed_hash = key.sha256Hex(malformed_proto);
+        const obj_key = try a.print("v0/d/sha256/malformed-{d}", .{idx});
+        try server.seedObject("neg-bucket", obj_key, malformed_proto);
+        const malformed_claim = try key.buildClaim(a, "neg-bucket", obj_key, &malformed_hash);
+        try testing.expectError(error.StorageFailed, sd.retrieve(a, testing.io, &.{malformed_claim}));
+    }
 }
 
 test "Driver retries once on dropped transport connection and enforces request timeout" {
@@ -930,4 +938,119 @@ test "WorkflowEnvironment end-to-end offloads large workflow and activity payloa
     server.mutex.unlock(testing.io);
     try testing.expect(saw_wf_key);
     try testing.expect(saw_act_key);
+}
+
+fn serveSplitUploadResponses(listener: *Io.net.Server, head: []const u8, body: []const u8) void {
+    const stream = listener.accept(testing.io) catch return;
+    defer stream.close(testing.io);
+    var recv_buf: [8192]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var reader = stream.reader(testing.io, &recv_buf);
+    var writer = stream.writer(testing.io, &send_buf);
+    var server = http.Server.init(&reader.interface, &writer.interface);
+    // Serve two requests on the same connection to also verify keep-alive after draining.
+    for (0..2) |_| {
+        var request = server.receiveHead() catch return;
+        var body_buf: [1024]u8 = undefined;
+        _ = request.readerExpectNone(&body_buf).discardRemaining() catch return;
+        writer.interface.writeAll(head) catch return;
+        writer.interface.flush() catch return;
+        testing.io.sleep(.fromMilliseconds(50), .awake) catch return;
+        writer.interface.writeAll(body) catch return;
+        writer.interface.flush() catch return;
+    }
+}
+
+fn expectSplitUploadSucceeds(head: []const u8, body: []const u8) !void {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(testing.io, .{ .reuse_address = true });
+    defer listener.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveSplitUploadResponses, .{ &listener, head, body });
+    defer serving.cancel(testing.io);
+
+    var url_buf: [64]u8 = undefined;
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "split-bucket" },
+        .endpoint = try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()}),
+        .token_provider = .none,
+    });
+    defer d.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p1 = try makePayload(a, "first");
+    const p2 = try makePayload(a, "second");
+    const claims = try d.driver().store(a, testing.io, &.{}, &.{ p1, p2 });
+    try testing.expectEqual(@as(usize, 2), claims.len);
+}
+
+test "Driver.store succeeds when HTTP 200 or 412 upload response body arrives in a later TCP segment" {
+    try expectSplitUploadSucceeds("HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\n", "{\"kind\":\"storage#object\"}");
+    try expectSplitUploadSucceeds("HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\n\r\n", "{}");
+}
+
+test "Driver.store isolates Bucket.selector results when selector reuses a scratch buffer across a batch" {
+    var server: MockGcsServer = undefined;
+    try server.start();
+    defer server.stop();
+
+    const ScratchSelector = struct {
+        buf: [32]u8 = undefined,
+        next: usize = 0,
+
+        fn select(ptr: *anyopaque, _: Allocator, _: *const Context, _: Payload) gcs.BucketSelectError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.next += 1;
+            return std.mem.print(&self.buf, "scratch-bucket-{d}", .{self.next}) catch unreachable;
+        }
+    };
+
+    var selector: ScratchSelector = .{};
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .selector = .{ .ptr = &selector, .select = ScratchSelector.select } },
+        .endpoint = server.endpoint(),
+        .token_provider = .none,
+    });
+    defer d.deinit();
+    const sd = d.driver();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p1 = try makePayload(a, "item-one");
+    const p2 = try makePayload(a, "item-two");
+    const claims = try sd.store(a, testing.io, &.{}, &.{ p1, p2 });
+    try testing.expectEqual(@as(usize, 2), claims.len);
+    try testing.expectEqualStrings("scratch-bucket-1", claims[0].get("bucket").?);
+    try testing.expectEqualStrings("scratch-bucket-2", claims[1].get("bucket").?);
+
+    // Retrieving both claims proves each payload was uploaded to its own bucket, not the last scratch value.
+    const retrieved = try sd.retrieve(a, testing.io, claims);
+    try testing.expectEqualStrings("item-one", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
+    try testing.expectEqualStrings("item-two", try temporal.converter.fromPayload([]const u8, a, retrieved[1]));
+}
+
+test "Driver.store returns StorageFailed when metadata server returns out-of-range float expires_in" {
+    var gcs_server: MockGcsServer = undefined;
+    try gcs_server.start();
+    defer gcs_server.stop();
+
+    var meta_server: token_test.MockMetadataServer = undefined;
+    try meta_server.start(.overflow_float_expires_in, 0);
+    defer meta_server.stop();
+
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "meta-overflow-bucket" },
+        .endpoint = gcs_server.endpoint(),
+        .token_provider = .{ .metadata_server = .{ .url = meta_server.url(), .timeout = .fromSeconds(5) } },
+    });
+    defer d.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const p = try makePayload(arena.allocator(), "payload");
+    try testing.expectError(error.StorageFailed, d.driver().store(arena.allocator(), testing.io, &.{}, &.{p}));
 }
