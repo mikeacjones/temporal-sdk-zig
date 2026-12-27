@@ -2,6 +2,7 @@
 //! Extension local HTTP endpoint or direct AWS Secrets Manager `GetSecretValue` calls
 //! signed with AWS Signature Version 4.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -421,10 +422,15 @@ pub const HttpTransport = struct {
         body_error: ?anyerror = null,
     };
 
+    const PreHeadTransportError = struct {
+        err: anyerror,
+        during_send: bool = false,
+    };
+
     const Exchange = union(enum) {
         response: ResponseData,
         response_too_large: http.Status,
-        pre_head_transport: anyerror,
+        pre_head_transport: PreHeadTransportError,
         post_head_transport: anyerror,
     };
 
@@ -446,8 +452,8 @@ pub const HttpTransport = struct {
             const first = try job.transport.attempt(job.arena, job.spec, &job.gave_up, &may_have_reused);
             if (!may_have_reused or job.gave_up.load(.acquire)) return first;
             switch (first) {
-                .pre_head_transport => |err| {
-                    if (!isStalePoolError(err)) return first;
+                .pre_head_transport => |failure| {
+                    if (!isStalePoolError(builtin.os.tag, failure.err, failure.during_send)) return first;
                     job.transport.closeIdleConnections();
                     return job.transport.attempt(job.arena, job.spec, &job.gave_up, null);
                 },
@@ -463,7 +469,7 @@ pub const HttpTransport = struct {
             if (spec.isTls()) {
                 t.loadCertificateBundle(&t.client) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => break :blk .{ .pre_head_transport = err },
+                    else => break :blk .{ .pre_head_transport = .{ .err = err } },
                 };
             }
 
@@ -493,10 +499,10 @@ pub const HttpTransport = struct {
         };
 
         switch (exchange) {
-            .pre_head_transport => |err| {
+            .pre_head_transport => |failure| {
                 log.warn(
                     "aws_secrets_manager: {s} request to \"{f}\" failed before response head for secret \"{f}\": {t}",
-                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), err },
+                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), failure.err },
                 );
                 return null;
             },
@@ -645,7 +651,7 @@ pub const HttpTransport = struct {
         } else if (is_tls) {
             t.loadCertificateBundle(client) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .pre_head_transport = err },
+                else => return .{ .pre_head_transport = .{ .err = err } },
             };
             if (gave_up.load(.acquire)) return error.Canceled;
         }
@@ -673,7 +679,7 @@ pub const HttpTransport = struct {
                 client.connection_pool.release(c, t.io);
             }
             if (gave_up.load(.acquire)) return error.Canceled;
-            return transportFailure(err, null, false);
+            return transportFailure(err, null, .pre_head);
         };
         defer {
             const may_pool = pooled and if (request.connection) |c| !c.closing else false;
@@ -722,12 +728,15 @@ pub const HttpTransport = struct {
             } },
             .response_head_failed => |err| {
                 if (gave_up.load(.acquire)) return error.Canceled;
-                return transportFailure(err, request.connection, true);
+                return transportFailure(err, request.connection, .post_head);
             },
             .pre_head_read_failed => |err| {
                 if (gave_up.load(.acquire)) return error.Canceled;
                 if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
-                return transportFailure(send_err orelse err, request.connection, false);
+                if (send_err) |write_err| {
+                    return transportFailure(write_err, request.connection, .pre_head_send);
+                }
+                return transportFailure(err, request.connection, .pre_head);
             },
         }
 
@@ -736,7 +745,7 @@ pub const HttpTransport = struct {
             if (gave_up.load(.acquire)) return error.Canceled;
             // At least one complete HTTP response head already arrived in `inspectResponseHead`,
             // so any subsequent `receiveHead` failure (e.g. after a 100 Continue) must fail closed.
-            return transportFailure(err, request.connection, true);
+            return transportFailure(err, request.connection, .post_head);
         };
 
         const status = response.head.status;
@@ -747,7 +756,7 @@ pub const HttpTransport = struct {
         if (send_err) |err| {
             // Never accept an HTTP 200 payload for an incompletely written request, and never
             // fall back to direct once the server has answered.
-            return transportFailure(err, request.connection, true);
+            return transportFailure(err, request.connection, .post_head);
         }
 
         const encoding = response.head.content_encoding;
@@ -793,7 +802,7 @@ pub const HttpTransport = struct {
                     }
                 }
                 if (gave_up.load(.acquire)) return error.Canceled;
-                return transportFailure(response.bodyErr() orelse error.ReadFailed, request.connection, true);
+                return transportFailure(response.bodyErr() orelse error.ReadFailed, request.connection, .post_head);
             },
         };
 
@@ -919,12 +928,24 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     return if (v.len > 0) v else null;
 }
 
-fn isStalePoolError(err: anyerror) bool {
-    return err == error.HttpConnectionClosing or
+/// Reports whether a pre-head transport failure on `os_tag` indicates a stale pooled
+/// keep-alive socket that may be retried once on a fresh connection.
+///
+/// On Darwin (XNU `bsd/kern/uipc_socket.c`), `sendmsg()` on a TCP socket whose peer is
+/// concurrently tearing down the connection can fail with `EPROTOTYPE` (errno 41), which
+/// Zig's `std.Io.Threaded.netWritePosix` maps to `error.Unexpected`. Only write-phase
+/// (`during_send == true`) `error.Unexpected` failures on Darwin qualify; connect, TLS
+/// setup, and pre-head read failures stay fail-closed.
+pub fn isStalePoolError(os_tag: std.Target.Os.Tag, err: anyerror, during_send: bool) bool {
+    if (err == error.HttpConnectionClosing or
         err == error.EndOfStream or
         err == error.ConnectionResetByPeer or
         err == error.BrokenPipe or
-        err == error.SocketUnconnected;
+        err == error.SocketUnconnected)
+    {
+        return true;
+    }
+    return os_tag.isDarwin() and during_send and err == error.Unexpected;
 }
 
 fn bodyCutShort(reader: *const http.Reader) bool {
@@ -1020,10 +1041,16 @@ fn effectiveTransportError(err: anyerror, connection: ?*http.Client.Connection) 
     return cause orelse err;
 }
 
+const FailurePhase = enum {
+    pre_head,
+    pre_head_send,
+    post_head,
+};
+
 fn transportFailure(
     err: anyerror,
     connection: ?*http.Client.Connection,
-    after_head: bool,
+    phase: FailurePhase,
 ) error{ OutOfMemory, Canceled }!HttpTransport.Exchange {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1032,8 +1059,9 @@ fn transportFailure(
     }
     const effective = effectiveTransportError(err, connection);
     if (effective == error.Canceled) return error.Canceled;
-    return if (after_head)
-        .{ .post_head_transport = effective }
-    else
-        .{ .pre_head_transport = effective };
+    return switch (phase) {
+        .pre_head => .{ .pre_head_transport = .{ .err = effective, .during_send = false } },
+        .pre_head_send => .{ .pre_head_transport = .{ .err = effective, .during_send = true } },
+        .post_head => .{ .post_head_transport = effective },
+    };
 }
