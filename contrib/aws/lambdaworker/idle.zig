@@ -49,13 +49,18 @@ pub const IdleTracker = struct {
             .io = io,
             .idle_timeout = if (idle_timeout) |d| (if (d.nanoseconds > 0) d else null) else null,
             .last_idle_start = now,
-            .wrappers = .{
-                initWrapper(gpa, tracker, slotSupplierFor(worker_options, .workflow)),
-                initWrapper(gpa, tracker, slotSupplierFor(worker_options, .activity)),
-                initWrapper(gpa, tracker, slotSupplierFor(worker_options, .local_activity)),
-                initWrapper(gpa, tracker, slotSupplierFor(worker_options, .nexus)),
-            },
+            .wrappers = undefined,
         };
+
+        const slot_types = [_]SlotType{ .workflow, .activity, .local_activity, .nexus };
+        var initialized: usize = 0;
+        errdefer for (tracker.wrappers[0..initialized]) |*w| w.deinit();
+
+        inline for (slot_types, 0..) |slot_type, i| {
+            comptime std.debug.assert(@backingInt(slot_type) == i);
+            tracker.wrappers[i] = try initWrapper(gpa, tracker, slotSupplierFor(worker_options, slot_type));
+            initialized = i + 1;
+        }
         return tracker;
     }
 
@@ -241,9 +246,28 @@ pub const IdleTracker = struct {
         };
     }
 
-    fn initWrapper(gpa: Allocator, tracker: *IdleTracker, orig: temporal.worker.SlotSupplier) SlotWrapper {
+    /// Cap on preallocated pending reservation capacity per fixed slot wrapper.
+    const max_preallocated_pending: usize = 1024;
+
+    fn preallocatedPendingCapacity(max_slots: usize) usize {
+        return @min(@max(max_slots, 16), max_preallocated_pending);
+    }
+
+    fn initWrapper(
+        gpa: Allocator,
+        tracker: *IdleTracker,
+        orig: temporal.worker.SlotSupplier,
+    ) error{OutOfMemory}!SlotWrapper {
         const kind: SlotWrapper.Kind = switch (orig) {
-            .fixed => |n| .{ .fixed = .{ .max_slots = n } },
+            .fixed => |n| .{
+                .fixed = .{
+                    .max_slots = n,
+                    .pending = try std.ArrayListUnmanaged(SlotReservation).initCapacity(
+                        gpa,
+                        preallocatedPendingCapacity(n),
+                    ),
+                },
+            },
             .custom => |inner| .{ .custom = inner },
             .resource_based => .passthrough,
         };
@@ -330,7 +354,18 @@ const SlotWrapper = struct {
                     }
                     return;
                 }
-                f.pending.append(w.gpa, reservation) catch return;
+                f.pending.append(w.gpa, reservation) catch {
+                    // Local-activity reservations are never canceled by sdk-core until they
+                    // complete; if the preallocated pending queue overflows under OOM, grant
+                    // immediately (temporarily oversubscribing by 1 slot) rather than dropping.
+                    if (ctx.slot_type == .local_activity) {
+                        const permit = f.peekPermit();
+                        if (reservation.complete(permit)) {
+                            f.advancePermit();
+                            f.in_use += 1;
+                        }
+                    }
+                };
             },
             .custom => |inner| inner.vtable.reserve(inner.ptr, ctx, reservation),
             .passthrough => unreachable,

@@ -400,6 +400,62 @@ fn enableSessionsPlugin(
     options.sessions = .{};
 }
 
+fn oversizeGracePeriodPlugin(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: []const u8,
+    options: *temporal.worker.Options,
+) temporal.Plugin.ConfigureError!void {
+    options.graceful_shutdown_period = .fromSeconds(5);
+}
+
+fn negativeGracePeriodPlugin(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: []const u8,
+    options: *temporal.worker.Options,
+) temporal.Plugin.ConfigureError!void {
+    options.graceful_shutdown_period = .fromMilliseconds(-100);
+}
+
+test "Plugin overriding graceful_shutdown_period beyond shutdown_deadline_buffer or negative returns error.InvalidOptions" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const oversize_plugins = [_]temporal.Plugin{
+        .{
+            .name = "oversize-grace-period-test",
+            .configureWorker = oversizeGracePeriodPlugin,
+        },
+    };
+    try testing.expectError(error.InvalidOptions, root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-plugin-oversize-grace-tq",
+        .registrar = greet_registrar,
+        .client = &client,
+        .worker_options = .{ .plugins = &oversize_plugins },
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(200),
+    }, .{ .remaining = .fromSeconds(5) }));
+
+    const negative_plugins = [_]temporal.Plugin{
+        .{
+            .name = "negative-grace-period-test",
+            .configureWorker = negativeGracePeriodPlugin,
+        },
+    };
+    try testing.expectError(error.InvalidOptions, root.runInvocation(testing.allocator, testing.io, .{
+        .task_queue = "lambda-plugin-negative-grace-tq",
+        .registrar = greet_registrar,
+        .client = &client,
+        .worker_options = .{ .plugins = &negative_plugins },
+        .graceful_shutdown_period = .fromMilliseconds(100),
+        .shutdown_deadline_buffer = .fromMilliseconds(200),
+    }, .{ .remaining = .fromSeconds(5) }));
+}
+
 test "Sessions reject idle_timeout (direct, env, and plugin) and count session activities when idle_timeout is disabled" {
     var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);

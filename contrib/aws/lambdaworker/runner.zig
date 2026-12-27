@@ -452,7 +452,9 @@ pub const Handler = struct {
         defer worker.deinit();
 
         // Re-validate post-plugin options before wrapping slot suppliers so plugins that enable
-        // `sessions` or `.resource_based` slots with `idle_timeout` are rejected cleanly.
+        // `sessions`, `.resource_based` slots with `idle_timeout`, or an invalid
+        // `graceful_shutdown_period` are rejected cleanly.
+        try options_mod.validateGracefulShutdownPeriod(worker.options.graceful_shutdown_period, h.shutdown_deadline_buffer);
         try options_mod.validateWorkerOptionsForTracking(worker.options, h.idle_timeout);
 
         const tracker = try IdleTracker.init(h.gpa, h.io, h.idle_timeout, worker.options);

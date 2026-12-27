@@ -96,6 +96,10 @@ pub const Invocation = struct {
 /// Summary returned after an invocation's worker has stopped, drained, and run shutdown hooks.
 pub const InvocationResult = struct {
     stop_reason: StopReason,
+    /// Number of tasks started (`markUsed`) on wrapped fixed and custom slot suppliers during this
+    /// invocation, plus session activity attempts when `worker_options.sessions` is enabled.
+    /// Tasks executed on unwrapped `.resource_based` slot suppliers (permitted only when
+    /// `idle_timeout` is disabled) are omitted from this count.
     tasks_executed: u64,
 };
 
@@ -341,6 +345,32 @@ pub fn validateWorkerOptionsForTracking(
 }
 
 /// Experimental: may change or be removed without notice.
+/// Validates that `graceful_shutdown_period` is non-negative and does not exceed
+/// `shutdown_deadline_buffer` when positive. Used both in `resolveWorkerOptions` and after
+/// `temporal.worker.Worker.init` applies worker plugins.
+pub fn validateGracefulShutdownPeriod(
+    graceful_shutdown_period: Io.Duration,
+    shutdown_deadline_buffer: Io.Duration,
+) error{InvalidOptions}!void {
+    if (graceful_shutdown_period.nanoseconds < 0) {
+        log.warn(
+            "aws.lambdaworker: graceful_shutdown_period ({f}) must not be negative",
+            .{graceful_shutdown_period},
+        );
+        return error.InvalidOptions;
+    }
+    if (graceful_shutdown_period.nanoseconds > 0 and
+        shutdown_deadline_buffer.nanoseconds < graceful_shutdown_period.nanoseconds)
+    {
+        log.warn(
+            "aws.lambdaworker: Options.shutdown_deadline_buffer ({f}) must be at least graceful_shutdown_period ({f}) so in-flight activity attempts can drain before the Lambda deadline",
+            .{ shutdown_deadline_buffer, graceful_shutdown_period },
+        );
+        return error.InvalidOptions;
+    }
+}
+
+/// Experimental: may change or be removed without notice.
 /// Validates `options` and produces the resolved `temporal.worker.Options` with serverless defaults
 /// (`max_cached_workflows`, `graceful_shutdown_period`, and pinned worker deployment versioning
 /// when `deployment_version` is set). Any allocated strings live in `arena`.
@@ -353,23 +383,11 @@ pub fn resolveWorkerOptions(
         log.warn("aws.lambdaworker: Options.task_queue must not be empty", .{});
         return error.InvalidOptions;
     }
-    if (options.graceful_shutdown_period.nanoseconds < 0) {
-        log.warn("aws.lambdaworker: Options.graceful_shutdown_period ({f}) must not be negative", .{options.graceful_shutdown_period});
-        return error.InvalidOptions;
-    }
     if (options.shutdown_deadline_buffer.nanoseconds < 0) {
         log.warn("aws.lambdaworker: Options.shutdown_deadline_buffer ({f}) must not be negative", .{options.shutdown_deadline_buffer});
         return error.InvalidOptions;
     }
-    if (options.graceful_shutdown_period.nanoseconds > 0 and
-        options.shutdown_deadline_buffer.nanoseconds < options.graceful_shutdown_period.nanoseconds)
-    {
-        log.warn(
-            "aws.lambdaworker: Options.shutdown_deadline_buffer ({f}) must be at least Options.graceful_shutdown_period ({f}) so in-flight activity attempts can drain before the Lambda deadline",
-            .{ options.shutdown_deadline_buffer, options.graceful_shutdown_period },
-        );
-        return error.InvalidOptions;
-    }
+    try validateGracefulShutdownPeriod(options.graceful_shutdown_period, options.shutdown_deadline_buffer);
     if (options.deployment_version != null and options.worker_options.deployment != null) {
         log.warn("aws.lambdaworker: Options.deployment_version and Options.worker_options.deployment cannot both be set; set only one", .{});
         return error.InvalidOptions;

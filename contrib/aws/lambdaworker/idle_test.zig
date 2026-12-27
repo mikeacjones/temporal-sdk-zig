@@ -208,3 +208,49 @@ test "IdleTracker.idleRemaining handles Duration.max and extreme timestamps with
     const rem_at_max = tracker.idleRemaining(max_ts).?;
     try testing.expect(rem_at_max.nanoseconds >= 0);
 }
+
+test "IdleTracker.init preallocates FixedPool pending capacity and handles OOM with zero leaks" {
+    const tracker = try idle.IdleTracker.init(
+        testing.allocator,
+        testing.io,
+        null,
+        .{
+            .tuner = .{
+                .workflow = .{ .fixed = 2 },
+                .activity = .{ .fixed = 64 },
+                .local_activity = .{ .fixed = 5000 },
+                .nexus = .{ .resource_based = .{ .maximum_slots = 10 } },
+                .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.8 },
+            },
+        },
+    );
+    defer tracker.deinit();
+
+    // Small fixed pool floors at 16, medium matches max_slots, large caps at 1024, resource_based passes through.
+    try testing.expectEqual(@as(usize, 16), tracker.wrappers[@backingInt(SlotType.workflow)].kind.fixed.pending.capacity);
+    try testing.expectEqual(@as(usize, 64), tracker.wrappers[@backingInt(SlotType.activity)].kind.fixed.pending.capacity);
+    try testing.expectEqual(@as(usize, 1024), tracker.wrappers[@backingInt(SlotType.local_activity)].kind.fixed.pending.capacity);
+    try testing.expect(tracker.wrappers[@backingInt(SlotType.nexus)].kind == .passthrough);
+
+    // Every partial allocation failure during IdleTracker.init returns error.OutOfMemory with zero leaks.
+    const fixed_opts: temporal.worker.Options = .{
+        .max_concurrent_workflow_task_executions = 4,
+        .max_concurrent_activity_executions = 4,
+        .max_concurrent_local_activity_executions = 4,
+        .max_concurrent_nexus_task_executions = 4,
+    };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        const t = idle.IdleTracker.init(failing.allocator(), testing.io, .fromMilliseconds(100), fixed_opts) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer t.deinit();
+        // 1 IdleTracker struct + 4 preallocated FixedPool.pending buffers.
+        try testing.expectEqual(@as(usize, 5), fail_index);
+        break;
+    }
+}
