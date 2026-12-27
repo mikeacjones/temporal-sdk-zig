@@ -1,0 +1,1 @@
+**Experimental**: The GCP Cloud Run worker pool sample demonstrates `temporal_gcp_cloudrun` end to end with envconfig loading, Cloud Run identity resolution, optional worker deployment versioning, and `SIGTERM`/`SIGINT` graceful shutdown, as [samples/gcp](https://github.com/mikeacjones/temporal-sdk-zig/tree/main/samples/gcp) shows.
