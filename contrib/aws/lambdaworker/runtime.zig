@@ -155,6 +155,7 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
             .accept_encoding = .omit,
         },
     }) catch |err| {
+        recancelIfCanceled(client.io, err, null);
         log.warn("aws.lambdaworker: GET /runtime/invocation/next failed: {t}", .{err});
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeRequestFailed;
     };
@@ -162,11 +163,13 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
     if (request.connection) |c| c.closing = true;
 
     request.sendBodiless() catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
         log.warn("aws.lambdaworker: sending GET /runtime/invocation/next failed: {t}", .{err});
         return error.RuntimeRequestFailed;
     };
 
     var response = request.receiveHead(&.{}) catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
         log.warn("aws.lambdaworker: receiving /runtime/invocation/next response head failed: {t}", .{err});
         return error.RuntimeRequestFailed;
     };
@@ -204,6 +207,7 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
     var transfer_buf: [4096]u8 = undefined;
     const reader = response.reader(&transfer_buf);
     const payload = reader.allocRemaining(arena, .limited(max_invocation_payload_bytes)) catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
         log.warn("aws.lambdaworker: reading /runtime/invocation/next payload failed: {t}", .{err});
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeRequestFailed;
     };
@@ -271,6 +275,7 @@ fn postJson(
         },
         .extra_headers = extra_headers,
     }) catch |err| {
+        recancelIfCanceled(client.io, err, null);
         log.warn("aws.lambdaworker: POST {f} failed: {t}", .{ uri.fmt(.{ .path = true }), err });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeResponseFailed;
     };
@@ -278,23 +283,38 @@ fn postJson(
     if (request.connection) |c| c.closing = true;
 
     request.sendBodyComplete(body) catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
         log.warn("aws.lambdaworker: sending POST body failed: {t}", .{err});
         return error.RuntimeResponseFailed;
     };
 
     var response = request.receiveHead(&.{}) catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
         log.warn("aws.lambdaworker: receiving POST response head failed: {t}", .{err});
         return error.RuntimeResponseFailed;
     };
 
     const status_code = @backingInt(response.head.status);
     var transfer_buf: [1024]u8 = undefined;
-    _ = response.reader(&transfer_buf).discardRemaining() catch {};
+    _ = response.reader(&transfer_buf).discardRemaining() catch |err| {
+        recancelIfCanceled(client.io, err, request.connection);
+    };
 
     if (status_code < 200 or status_code >= 300) {
         log.warn("aws.lambdaworker: Lambda Runtime API POST returned HTTP {d}", .{status_code});
         return error.RuntimeResponseFailed;
     }
+}
+
+/// Re-arms task cancellation when `err` (or the connection's underlying socket error behind
+/// `ReadFailed`/`WriteFailed`) was `error.Canceled`, since `RuntimeError` omits `Canceled`.
+fn recancelIfCanceled(io: Io, err: anyerror, connection: ?*http.Client.Connection) void {
+    const cause: ?anyerror = if (connection) |c| switch (err) {
+        error.ReadFailed => c.stream_reader.err,
+        error.WriteFailed => c.stream_writer.err,
+        else => null,
+    } else null;
+    if ((cause orelse err) == error.Canceled) io.recancel();
 }
 
 fn isValidRequestId(id: []const u8) bool {
