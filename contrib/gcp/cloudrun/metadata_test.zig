@@ -8,7 +8,7 @@ const Io = std.Io;
 const http = std.http;
 const testing = std.testing;
 
-const MockMetadataServer = struct {
+pub const MockMetadataServer = struct {
     io: Io,
     listener: Io.net.Server,
     mode: Mode,
@@ -23,7 +23,7 @@ const MockMetadataServer = struct {
     release_silent: Io.Event = .unset,
     url_buf: [96]u8 = undefined,
 
-    const Mode = enum {
+    pub const Mode = enum {
         ok,
         status_500,
         gzip_encoded,
@@ -34,7 +34,7 @@ const MockMetadataServer = struct {
 
     const StartError = Io.net.IpAddress.ListenError || Io.ConcurrentError;
 
-    fn start(s: *MockMetadataServer, mode: Mode) StartError!void {
+    pub fn start(s: *MockMetadataServer, mode: Mode) StartError!void {
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         s.* = .{
             .io = testing.io,
@@ -49,14 +49,14 @@ const MockMetadataServer = struct {
         s.serving = try s.io.concurrent(serve, .{s});
     }
 
-    fn stop(s: *MockMetadataServer) void {
+    pub fn stop(s: *MockMetadataServer) void {
         s.release_silent.set(s.io);
         s.serving.cancel(s.io);
         s.listener.deinit(s.io);
         s.arena.deinit();
     }
 
-    fn url(s: *MockMetadataServer) []const u8 {
+    pub fn url(s: *MockMetadataServer) []const u8 {
         return std.mem.print(&s.url_buf, "http://127.0.0.1:{d}/computeMetadata/v1/instance/id", .{
             s.listener.socket.address.getPort(),
         }) catch unreachable;
@@ -133,7 +133,7 @@ const MockMetadataServer = struct {
     }
 };
 
-fn makeEnv(entries: []const struct { []const u8, []const u8 }) error{OutOfMemory}!std.process.Environ.Map {
+pub fn makeEnv(entries: []const struct { []const u8, []const u8 }) error{OutOfMemory}!std.process.Environ.Map {
     var env: std.process.Environ.Map = .init(testing.allocator);
     errdefer env.deinit();
     for (entries) |entry| try env.put(entry[0], entry[1]);
@@ -409,10 +409,14 @@ test "resolveMetadata falls back cleanly on non-200, timeout, bad body, invalid 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    // Non-200 status.
-    {
+    // Non-200 status and invalid bodies (control characters / whitespace only).
+    inline for (.{
+        MockMetadataServer.Mode.status_500,
+        MockMetadataServer.Mode.control_chars,
+        MockMetadataServer.Mode.whitespace_only,
+    }) |mode| {
         var server: MockMetadataServer = undefined;
-        try server.start(.status_500);
+        try server.start(mode);
         defer server.stop();
 
         const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
@@ -452,21 +456,6 @@ test "resolveMetadata falls back cleanly on non-200, timeout, bad body, invalid 
             .query_metadata_server = true,
             .metadata_url = server.url(),
             .metadata_timeout = .fromMilliseconds(50),
-        });
-        try testing.expectEqualStrings("", meta.instance_id);
-        try testing.expectEqualStrings("pool-fallback@rev-fallback", meta.identity);
-    }
-
-    // Invalid body (control characters / whitespace only).
-    inline for (.{ MockMetadataServer.Mode.control_chars, MockMetadataServer.Mode.whitespace_only }) |mode| {
-        var server: MockMetadataServer = undefined;
-        try server.start(mode);
-        defer server.stop();
-
-        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
-            .env = &env,
-            .query_metadata_server = true,
-            .metadata_url = server.url(),
         });
         try testing.expectEqualStrings("", meta.instance_id);
         try testing.expectEqualStrings("pool-fallback@rev-fallback", meta.identity);

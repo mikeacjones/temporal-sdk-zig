@@ -229,14 +229,17 @@ pub const Runner = struct {
 
         var worker_opts = try resolveWorkerOptions(arena, options, meta);
         const task_queue = try arena.dupe(u8, options.task_queue);
-        const shutdown_hooks = try dupeShutdownHooks(arena, options.shutdown_hooks);
+        const shutdown_hooks = try arena.dupe(ShutdownHook, options.shutdown_hooks);
+        for (shutdown_hooks) |*h| {
+            if (h.name.len > 0) h.name = try arena.dupe(u8, h.name);
+        }
 
         const owned_client = options.client == null;
         const client_ptr: *temporal.client.Client = if (options.client) |borrowed| blk: {
             if (!hasPluginName(borrowed.plugins, metadata_mod.id_plugin_name) and
                 !hasPluginName(worker_opts.plugins, metadata_mod.id_plugin_name))
             {
-                worker_opts.plugins = try appendPlugin(arena, worker_opts.plugins, id_plugin.plugin());
+                worker_opts.plugins = try std.mem.concat(arena, temporal.Plugin, &.{ worker_opts.plugins, &.{id_plugin.plugin()} });
             }
             break :blk borrowed;
         } else blk: {
@@ -256,23 +259,20 @@ pub const Runner = struct {
                 try temporal.client.loadOptions(arena, options.load_options);
 
             if (!hasPluginName(client_opts.plugins, metadata_mod.id_plugin_name)) {
-                client_opts.plugins = try appendPlugin(arena, client_opts.plugins, id_plugin.plugin());
+                client_opts.plugins = try std.mem.concat(arena, temporal.Plugin, &.{ client_opts.plugins, &.{id_plugin.plugin()} });
             }
 
             const ptr = try gpa.create(temporal.client.Client);
             errdefer gpa.destroy(ptr);
 
-            ptr.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.InvalidOptions => error.InvalidOptions,
-                error.RuntimeInitFailed => error.RuntimeInitFailed,
-                error.ConnectFailed => error.ConnectFailed,
+            ptr.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| switch (err) {
                 error.Canceled => {
                     // `init` cannot return Canceled: keep the request for the caller's next
                     // cancelation point.
                     io.recancel();
                     return error.ConnectFailed;
                 },
+                else => |e| return e,
             };
             errdefer ptr.close();
 
@@ -353,9 +353,12 @@ pub const Runner = struct {
 
         if (r.stop_handle) |handle| handle.attach(r.io, &w);
         const worker_result = if (r.handle_signals) w.runUntilSignal() else w.run();
-        const handle_stop_ts = if (r.stop_handle) |handle| handle.detach() else null;
-
-        const shutdown_start = earliestTimestamp(handle_stop_ts, observer.stopTimestamp()) orelse Io.Clock.awake.now(r.io);
+        const shutdown_start: Io.Timestamp = blk: {
+            const a = if (r.stop_handle) |handle| handle.detach() else null;
+            const b = observer.stopTimestamp();
+            if (a != null and b != null) break :blk .{ .nanoseconds = @min(a.?.nanoseconds, b.?.nanoseconds) };
+            break :blk a orelse b orelse Io.Clock.awake.now(r.io);
+        };
 
         const worker_err: ?temporal.worker.Worker.RunError = if (worker_result) |_| null else |err| blk: {
             logWorkerRunError(inner_logger, r.task_queue, err, w.fatalMessage());
@@ -364,7 +367,8 @@ pub const Runner = struct {
 
         var hook_failed = false;
         for (r.shutdown_hooks, 0..) |hook, i| {
-            const remaining = remainingGracePeriod(r.io, shutdown_start, r.shutdown_grace_period);
+            const elapsed_ns = @max(@as(i96, 0), shutdown_start.durationTo(Io.Clock.awake.now(r.io)).nanoseconds);
+            const remaining: Io.Duration = .fromNanoseconds(@max(@as(i96, 0), r.shutdown_grace_period.nanoseconds - elapsed_ns));
             hook.run(hook.ptr, .{
                 .io = r.io,
                 .allocator = r.gpa,
@@ -481,17 +485,13 @@ pub fn resolveWorkerOptions(
         }
     }
 
-    if (options.deployment_version) |dv| {
+    if (options.deployment_version orelse if (has_name) temporal.deployment.Version{
+        .deployment_name = options.deployment_name,
+        .build_id = meta.revision,
+    } else null) |dv| {
         worker_opts.deployment = .{
             .deployment_name = try arena.dupe(u8, dv.deployment_name),
             .build_id = try arena.dupe(u8, dv.build_id),
-            .use_worker_versioning = true,
-            .default_versioning_behavior = options.default_versioning_behavior,
-        };
-    } else if (has_name) {
-        worker_opts.deployment = .{
-            .deployment_name = try arena.dupe(u8, options.deployment_name),
-            .build_id = try arena.dupe(u8, meta.revision),
             .use_worker_versioning = true,
             .default_versioning_behavior = options.default_versioning_behavior,
         };
@@ -570,23 +570,6 @@ const ShutdownObserver = struct {
     }
 };
 
-fn earliestTimestamp(a: ?Io.Timestamp, b: ?Io.Timestamp) ?Io.Timestamp {
-    if (a) |ta| {
-        if (b) |tb| {
-            return if (ta.nanoseconds <= tb.nanoseconds) ta else tb;
-        }
-        return ta;
-    }
-    return b;
-}
-
-fn remainingGracePeriod(io: Io, shutdown_start: Io.Timestamp, grace_period: Io.Duration) Io.Duration {
-    const now = Io.Clock.awake.now(io);
-    const elapsed_ns = @max(@as(i96, 0), shutdown_start.durationTo(now).nanoseconds);
-    const remaining_ns = grace_period.nanoseconds - elapsed_ns;
-    return if (remaining_ns <= 0) .zero else .fromNanoseconds(remaining_ns);
-}
-
 fn isDefaultClientIdentity(identity: []const u8) bool {
     var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const host = std.posix.gethostname(&host_buf) catch "unknown-host";
@@ -600,24 +583,4 @@ fn hasPluginName(plugins: []const temporal.Plugin, name: []const u8) bool {
         if (std.mem.eql(u8, p.name, name)) return true;
     }
     return false;
-}
-
-fn appendPlugin(arena: Allocator, existing: []const temporal.Plugin, extra: temporal.Plugin) error{OutOfMemory}![]const temporal.Plugin {
-    const out = try arena.alloc(temporal.Plugin, existing.len + 1);
-    @memcpy(out[0..existing.len], existing);
-    out[existing.len] = extra;
-    return out;
-}
-
-fn dupeShutdownHooks(arena: Allocator, hooks: []const ShutdownHook) error{OutOfMemory}![]const ShutdownHook {
-    if (hooks.len == 0) return &.{};
-    const out = try arena.alloc(ShutdownHook, hooks.len);
-    for (hooks, out) |h, *dst| {
-        dst.* = .{
-            .name = if (h.name.len > 0) try arena.dupe(u8, h.name) else "",
-            .ptr = h.ptr,
-            .run = h.run,
-        };
-    }
-    return out;
 }

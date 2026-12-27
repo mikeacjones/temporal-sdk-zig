@@ -149,39 +149,24 @@ pub fn resolveMetadata(arena: Allocator, io: Io, options: IdentityOptions) error
 fn resolveMetadataWithScratch(scratch: Allocator, arena: Allocator, io: Io, options: IdentityOptions) error{OutOfMemory}!Metadata {
     const env: temporal.client.ConfigEnv = .{ .map = options.env };
 
-    const service = try dupeEnv(arena, env, "K_SERVICE");
-    const k_revision = try dupeEnv(arena, env, "K_REVISION");
-    const revision = if (k_revision.len > 0) k_revision else try dupeEnv(arena, env, "CLOUD_RUN_REVISION");
-    const configuration = try dupeEnv(arena, env, "K_CONFIGURATION");
-    const worker_pool = try dupeEnv(arena, env, "CLOUD_RUN_WORKER_POOL");
-    const execution = try dupeEnv(arena, env, "CLOUD_RUN_EXECUTION");
-    const task_index = try dupeEnv(arena, env, "CLOUD_RUN_TASK_INDEX");
-
-    const should_query = options.query_metadata_server orelse (revision.len > 0 or worker_pool.len > 0);
-    const instance_id: []const u8 = if (should_query)
-        try fetchMetadataInstanceId(scratch, arena, io, options.metadata_url, options.metadata_timeout)
-    else
-        "";
-
-    const identity = try formatIdentity(arena, .{
-        .instance_id = instance_id,
-        .revision = revision,
-        .service = service,
-        .worker_pool = worker_pool,
-        .execution = execution,
-        .task_index = task_index,
-    });
-
-    return .{
-        .instance_id = instance_id,
-        .revision = revision,
-        .service = service,
-        .worker_pool = worker_pool,
-        .configuration = configuration,
-        .execution = execution,
-        .task_index = task_index,
-        .identity = identity,
+    var meta: Metadata = .{
+        .service = try dupeEnv(arena, env, "K_SERVICE"),
+        .revision = try dupeEnv(arena, env, "K_REVISION"),
+        .configuration = try dupeEnv(arena, env, "K_CONFIGURATION"),
+        .worker_pool = try dupeEnv(arena, env, "CLOUD_RUN_WORKER_POOL"),
+        .execution = try dupeEnv(arena, env, "CLOUD_RUN_EXECUTION"),
+        .task_index = try dupeEnv(arena, env, "CLOUD_RUN_TASK_INDEX"),
     };
+    if (meta.revision.len == 0) {
+        meta.revision = try dupeEnv(arena, env, "CLOUD_RUN_REVISION");
+    }
+
+    const should_query = options.query_metadata_server orelse (meta.revision.len > 0 or meta.worker_pool.len > 0);
+    if (should_query) {
+        meta.instance_id = try fetchMetadataInstanceId(scratch, arena, io, options.metadata_url, options.metadata_timeout);
+    }
+    meta.identity = try formatIdentity(arena, meta);
+    return meta;
 }
 
 fn dupeEnv(arena: Allocator, env: temporal.client.ConfigEnv, name: []const u8) error{OutOfMemory}![]const u8 {
@@ -190,44 +175,27 @@ fn dupeEnv(arena: Allocator, env: temporal.client.ConfigEnv, name: []const u8) e
     return arena.dupe(u8, value);
 }
 
-const IdentityParts = struct {
-    instance_id: []const u8,
-    revision: []const u8,
-    service: []const u8,
-    worker_pool: []const u8,
-    execution: []const u8,
-    task_index: []const u8,
-};
-
-fn formatIdentity(arena: Allocator, parts: IdentityParts) error{OutOfMemory}![]const u8 {
-    if (parts.instance_id.len > 0) {
-        if (parts.revision.len > 0) return arena.print("{s}@{s}", .{ parts.instance_id, parts.revision });
-        if (parts.worker_pool.len > 0) return arena.print("{s}@{s}", .{ parts.instance_id, parts.worker_pool });
-        if (parts.service.len > 0) return arena.print("{s}@{s}", .{ parts.instance_id, parts.service });
-        if (parts.execution.len > 0) {
-            if (parts.task_index.len > 0) {
-                return arena.print("{s}@{s}-{s}", .{ parts.instance_id, parts.execution, parts.task_index });
-            }
-            return arena.print("{s}@{s}", .{ parts.instance_id, parts.execution });
-        }
-        return arena.dupe(u8, parts.instance_id);
+fn formatIdentity(arena: Allocator, meta: Metadata) error{OutOfMemory}![]const u8 {
+    const name = if (meta.worker_pool.len > 0) meta.worker_pool else meta.service;
+    if (meta.instance_id.len > 0) {
+        const suffix = if (meta.revision.len > 0)
+            meta.revision
+        else if (name.len > 0)
+            name
+        else if (meta.execution.len > 0 and meta.task_index.len > 0)
+            return arena.print("{s}@{s}-{s}", .{ meta.instance_id, meta.execution, meta.task_index })
+        else
+            meta.execution;
+        return if (suffix.len > 0) arena.print("{s}@{s}", .{ meta.instance_id, suffix }) else meta.instance_id;
     }
-
-    if (parts.revision.len > 0) {
-        if (parts.worker_pool.len > 0) return arena.print("{s}@{s}", .{ parts.worker_pool, parts.revision });
-        if (parts.service.len > 0) return arena.print("{s}@{s}", .{ parts.service, parts.revision });
-        return arena.dupe(u8, parts.revision);
+    if (meta.revision.len > 0) {
+        return if (name.len > 0) arena.print("{s}@{s}", .{ name, meta.revision }) else meta.revision;
     }
-
-    if (parts.worker_pool.len > 0) return arena.dupe(u8, parts.worker_pool);
-    if (parts.service.len > 0) return arena.dupe(u8, parts.service);
-    if (parts.execution.len > 0) {
-        if (parts.task_index.len > 0) {
-            return arena.print("{s}-{s}", .{ parts.execution, parts.task_index });
-        }
-        return arena.dupe(u8, parts.execution);
+    if (name.len > 0) return name;
+    if (meta.execution.len > 0 and meta.task_index.len > 0) {
+        return arena.print("{s}-{s}", .{ meta.execution, meta.task_index });
     }
-    return "";
+    return meta.execution;
 }
 
 /// Blocks `std.Io` cancellation around backing allocator calls so a Debug allocator waiting on
@@ -282,7 +250,6 @@ const FetchJob = struct {
     scratch: Allocator,
     uri: std.Uri,
     done: Io.Event = .unset,
-    gave_up: std.atomic.Value(bool) = .init(false),
     result: FetchResult = .{ .failed = "canceled" },
 
     fn run(job: *FetchJob) void {
@@ -305,43 +272,25 @@ const FetchJob = struct {
             },
         }) catch |err| {
             if (err == error.OutOfMemory) return .oom;
-            if (job.gave_up.load(.acquire)) return .{ .failed = "timeout" };
             return .{ .failed = @errorName(err) };
         };
-        defer request.deinit();
-
-        if (job.gave_up.load(.acquire)) {
+        defer {
             if (request.connection) |c| c.closing = true;
-            return .{ .failed = "timeout" };
+            request.deinit();
         }
 
-        request.sendBodiless() catch |err| {
-            if (request.connection) |c| c.closing = true;
-            return .{ .failed = @errorName(err) };
-        };
+        request.sendBodiless() catch |err| return .{ .failed = @errorName(err) };
+        var response = request.receiveHead(&.{}) catch |err| return .{ .failed = @errorName(err) };
 
-        var response = request.receiveHead(&.{}) catch |err| {
-            if (request.connection) |c| c.closing = true;
-            return .{ .failed = @errorName(err) };
-        };
-
-        if (response.head.status != .ok) {
-            if (request.connection) |c| c.closing = true;
-            return .{ .failed = "non-200 status" };
-        }
-        if (response.head.content_encoding != .identity) {
-            if (request.connection) |c| c.closing = true;
-            return .{ .failed = "unsupported content-encoding" };
-        }
+        if (response.head.status != .ok) return .{ .failed = "non-200 status" };
+        if (response.head.content_encoding != .identity) return .{ .failed = "unsupported content-encoding" };
 
         var transfer_buffer: [1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
         const raw = reader.allocRemaining(alloc, .limited(max_metadata_body_bytes)) catch |err| {
-            if (request.connection) |c| c.closing = true;
             if (err == error.OutOfMemory) return .oom;
             return .{ .failed = @errorName(err) };
         };
-        if (request.connection) |c| c.closing = true;
         return .{ .ok = raw };
     }
 };
@@ -387,7 +336,6 @@ fn fetchMetadataInstanceId(
 
     var timed_out = false;
     job.done.waitTimeout(io, .{ .duration = .{ .raw = clamped_timeout, .clock = .awake } }) catch |err| {
-        job.gave_up.store(true, .release);
         future.cancel(io);
         timed_out = true;
         switch (err) {

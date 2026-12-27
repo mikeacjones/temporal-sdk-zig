@@ -5,21 +5,16 @@
 const std = @import("std");
 const temporal = @import("temporal");
 const cloudrun = @import("root.zig");
+const metadata_test = @import("metadata_test.zig");
 const runner_mod = @import("runner.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
+const makeEnv = metadata_test.makeEnv;
 
 fn noopRegister(_: ?*anyopaque, _: *temporal.worker.Worker) cloudrun.RegisterError!void {}
 
 const noop_registrar: cloudrun.Registrar = .{ .register = noopRegister };
-
-fn makeEnv(entries: []const struct { []const u8, []const u8 }) error{OutOfMemory}!std.process.Environ.Map {
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    errdefer env.deinit();
-    for (entries) |entry| try env.put(entry[0], entry[1]);
-    return env;
-}
 
 const BasicWorkflow = struct {
     fn greetActivity(ctx: *temporal.activity.Context, name: []const u8) error{OutOfMemory}![]const u8 {
@@ -237,92 +232,35 @@ test "resolveWorkerOptions and Runner.init reject invalid options with error.Inv
     defer arena.deinit();
     const meta: cloudrun.Metadata = .{ .revision = "rev-1" };
     const base_worker_opts: temporal.worker.Options = .{ .logger = recorder.sink() };
+    const deployment_worker_opts: temporal.worker.Options = .{
+        .logger = recorder.sink(),
+        .deployment = .{ .deployment_name = "b", .build_id = "2" },
+    };
 
-    // Empty task_queue.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "",
-        .registrar = noop_registrar,
-        .worker_options = base_worker_opts,
-    }, meta));
-
-    // Negative graceful_shutdown_period.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .graceful_shutdown_period = .fromSeconds(-1),
-        .worker_options = base_worker_opts,
-    }, meta));
-
-    // Negative shutdown_grace_period.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .graceful_shutdown_period = .zero,
-        .shutdown_grace_period = .fromSeconds(-1),
-        .worker_options = base_worker_opts,
-    }, meta));
-
-    // graceful_shutdown_period > shutdown_grace_period.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .graceful_shutdown_period = .fromSeconds(11),
-        .shutdown_grace_period = .fromSeconds(10),
-        .worker_options = base_worker_opts,
-    }, meta));
-
-    // Conflicting deployment_version + worker_options.deployment.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_version = .{ .deployment_name = "a", .build_id = "1" },
-        .worker_options = .{
-            .logger = recorder.sink(),
-            .deployment = .{ .deployment_name = "b", .build_id = "2" },
-        },
-    }, meta));
-
-    // Conflicting deployment_version + deployment_name.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_version = .{ .deployment_name = "a", .build_id = "1" },
-        .deployment_name = "b",
-        .worker_options = base_worker_opts,
-    }, meta));
-
-    // Conflicting deployment_name + worker_options.deployment.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_name = "a",
-        .worker_options = .{
-            .logger = recorder.sink(),
-            .deployment = .{ .deployment_name = "b", .build_id = "2" },
-        },
-    }, meta));
-
-    // deployment_name without K_REVISION or CLOUD_RUN_REVISION.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_name = "orders-pool",
-        .worker_options = base_worker_opts,
-    }, .{}));
-
-    // deployment_version with empty deployment_name or empty build_id.
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_version = .{ .deployment_name = "", .build_id = "b1" },
-        .worker_options = base_worker_opts,
-    }, meta));
-    try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
-        .task_queue = "tq",
-        .registrar = noop_registrar,
-        .deployment_version = .{ .deployment_name = "dep", .build_id = "" },
-        .worker_options = base_worker_opts,
-    }, meta));
+    const invalid_cases = [_]struct { opts: cloudrun.Options, meta: cloudrun.Metadata = meta }{
+        // Empty task_queue.
+        .{ .opts = .{ .task_queue = "", .registrar = noop_registrar, .worker_options = base_worker_opts } },
+        // Negative graceful_shutdown_period.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .graceful_shutdown_period = .fromSeconds(-1), .worker_options = base_worker_opts } },
+        // Negative shutdown_grace_period.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .graceful_shutdown_period = .zero, .shutdown_grace_period = .fromSeconds(-1), .worker_options = base_worker_opts } },
+        // graceful_shutdown_period > shutdown_grace_period.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .graceful_shutdown_period = .fromSeconds(11), .shutdown_grace_period = .fromSeconds(10), .worker_options = base_worker_opts } },
+        // Conflicting deployment_version + worker_options.deployment.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_version = .{ .deployment_name = "a", .build_id = "1" }, .worker_options = deployment_worker_opts } },
+        // Conflicting deployment_version + deployment_name.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_version = .{ .deployment_name = "a", .build_id = "1" }, .deployment_name = "b", .worker_options = base_worker_opts } },
+        // Conflicting deployment_name + worker_options.deployment.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_name = "a", .worker_options = deployment_worker_opts } },
+        // deployment_name without K_REVISION or CLOUD_RUN_REVISION.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_name = "orders-pool", .worker_options = base_worker_opts }, .meta = .{} },
+        // deployment_version with empty deployment_name or empty build_id.
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_version = .{ .deployment_name = "", .build_id = "b1" }, .worker_options = base_worker_opts } },
+        .{ .opts = .{ .task_queue = "tq", .registrar = noop_registrar, .deployment_version = .{ .deployment_name = "dep", .build_id = "" }, .worker_options = base_worker_opts } },
+    };
+    for (invalid_cases) |tc| {
+        try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), tc.opts, tc.meta));
+    }
 
     // Runner.init fails fast with InvalidOptions before any connection attempt.
     var empty_env = try makeEnv(&.{});
@@ -596,20 +534,25 @@ test "Runner graceful shutdown via StopHandle drains in-flight activity attempt 
     // Borrowed client remains usable after runner.deinit() (tested explicitly below).
 }
 
-test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity attempt, and runs shutdown hooks" {
+fn verifySigtermDrain(
+    env_var: []const u8,
+    revision: []const u8,
+    task_queue: []const u8,
+    workflow_id: []const u8,
+    label: []const u8,
+    worker_options: temporal.worker.Options,
+    log_recorder: *temporal.testing.LogRecorder,
+) anyerror!void {
     var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
 
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    var log_recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
-    defer log_recorder.deinit();
-
-    var env = try makeEnv(&.{.{ "K_REVISION", "sigterm-rev-1" }});
+    var env = try makeEnv(&.{.{ env_var, revision }});
     defer env.deinit();
 
-    var fixture: DrainFixture = .{ .delay = .fromMilliseconds(40), .label = "drained-via-sigterm" };
+    var fixture: DrainFixture = .{ .delay = .fromMilliseconds(40), .label = label };
     var activities: DrainFixture.Activities = .{ .fixture = &fixture };
     var hook_recorder: HookRecorder = .{ .io = testing.io };
     var hook_entry: HookRecorder.Entry = .{ .recorder = &hook_recorder, .id = 1 };
@@ -619,10 +562,10 @@ test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity att
 
     const grace: Io.Duration = .fromSeconds(5);
     var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-        .task_queue = "cloudrun-sigterm-tq",
+        .task_queue = task_queue,
         .registrar = .{ .ptr = &activities, .register = DrainFixture.register },
         .client = &client,
-        .worker_options = .{ .logger = log_recorder.sink() },
+        .worker_options = worker_options,
         .graceful_shutdown_period = .fromSeconds(4),
         .shutdown_grace_period = grace,
         .identity_options = .{ .env = &env, .query_metadata_server = false },
@@ -639,8 +582,8 @@ test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity att
     };
 
     var wf = try client.executeWorkflow(DrainFixture.Workflow, .{
-        .id = "cloudrun-sigterm-wf",
-        .task_queue = "cloudrun-sigterm-tq",
+        .id = workflow_id,
+        .task_queue = task_queue,
     }, .{});
     defer wf.deinit();
 
@@ -655,7 +598,7 @@ test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity att
     defer arena.deinit();
     try testing.expect(fixture.completed.load(.acquire));
     const completed_result = try activityCompletedResult(arena.allocator(), &client, wf.id, wf.run_id);
-    try testing.expectEqualStrings("drained-via-sigterm", completed_result orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings(label, completed_result orelse return error.TestUnexpectedResult);
 
     try testing.expectEqual(@as(usize, 1), hook_recorder.count);
     try testing.expectEqual(@as(usize, 1), hook_recorder.order[0]);
@@ -672,13 +615,21 @@ test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity att
     try testing.expect(saw_signal);
 }
 
+test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity attempt, and runs shutdown hooks" {
+    var log_recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
+    defer log_recorder.deinit();
+    try verifySigtermDrain(
+        "K_REVISION",
+        "sigterm-rev-1",
+        "cloudrun-sigterm-tq",
+        "cloudrun-sigterm-wf",
+        "drained-via-sigterm",
+        .{ .logger = log_recorder.sink() },
+        &log_recorder,
+    );
+}
+
 test "Runner preserves ShutdownObserver and forwards logs when a plugin replaces worker options.logger under SIGTERM" {
-    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
-    defer server.stop(testing.io);
-
-    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
-    defer client.close();
-
     var plugin_log_recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
     defer plugin_log_recorder.deinit();
 
@@ -700,69 +651,15 @@ test "Runner preserves ShutdownObserver and forwards logs when a plugin replaces
         .configureWorker = LoggerPlugin.configureWorker,
     }};
 
-    var env = try makeEnv(&.{.{ "CLOUD_RUN_REVISION", "sigterm-plugin-rev-1" }});
-    defer env.deinit();
-
-    var fixture: DrainFixture = .{ .delay = .fromMilliseconds(40), .label = "drained-with-plugin-logger" };
-    var activities: DrainFixture.Activities = .{ .fixture = &fixture };
-    var hook_recorder: HookRecorder = .{ .io = testing.io };
-    var hook_entry: HookRecorder.Entry = .{ .recorder = &hook_recorder, .id = 1 };
-    const hooks = [_]cloudrun.ShutdownHook{
-        .{ .name = "after-plugin-sigterm", .ptr = &hook_entry, .run = HookRecorder.runHook },
-    };
-
-    const grace: Io.Duration = .fromSeconds(5);
-    var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-        .task_queue = "cloudrun-sigterm-plugin-logger-tq",
-        .registrar = .{ .ptr = &activities, .register = DrainFixture.register },
-        .client = &client,
-        .worker_options = .{ .plugins = &plugins },
-        .graceful_shutdown_period = .fromSeconds(4),
-        .shutdown_grace_period = grace,
-        .identity_options = .{ .env = &env, .query_metadata_server = false },
-        .handle_signals = true,
-        .shutdown_hooks = &hooks,
-    });
-    defer runner.deinit();
-
-    var running = try testing.io.concurrent(runRunnerTask, .{&runner});
-    var signaled = false;
-    defer if (!signaled) {
-        std.posix.kill(std.c.getpid(), .TERM) catch {};
-        running.await(testing.io) catch {};
-    };
-
-    var wf = try client.executeWorkflow(DrainFixture.Workflow, .{
-        .id = "cloudrun-sigterm-plugin-logger-wf",
-        .task_queue = "cloudrun-sigterm-plugin-logger-tq",
-    }, .{});
-    defer wf.deinit();
-
-    try fixture.started.wait(testing.io);
-    signaled = true;
-    try std.posix.kill(std.c.getpid(), .TERM);
-
-    try running.await(testing.io);
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expect(fixture.completed.load(.acquire));
-    const completed_result = try activityCompletedResult(arena.allocator(), &client, wf.id, wf.run_id);
-    try testing.expectEqualStrings("drained-with-plugin-logger", completed_result orelse return error.TestUnexpectedResult);
-
-    try testing.expectEqual(@as(usize, 1), hook_recorder.count);
-    try testing.expectEqual(@as(usize, 1), hook_recorder.order[0]);
-    try testing.expect(hook_recorder.remaining[0].nanoseconds > 0);
-    try testing.expect(hook_recorder.remaining[0].nanoseconds <= grace.nanoseconds - fixture.delay.nanoseconds);
-
-    var saw_started = false;
-    var saw_signal = false;
-    for (try plugin_log_recorder.records(arena.allocator())) |rec| {
-        if (std.mem.eql(u8, rec.message, "Started Worker")) saw_started = true;
-        if (std.mem.eql(u8, rec.message, "Worker received a stop signal, shutting down")) saw_signal = true;
-    }
-    try testing.expect(saw_started);
-    try testing.expect(saw_signal);
+    try verifySigtermDrain(
+        "CLOUD_RUN_REVISION",
+        "sigterm-plugin-rev-1",
+        "cloudrun-sigterm-plugin-logger-tq",
+        "cloudrun-sigterm-plugin-logger-wf",
+        "drained-with-plugin-logger",
+        .{ .plugins = &plugins },
+        &plugin_log_recorder,
+    );
 }
 
 test "pre-stopped StopHandle returns promptly via top-level cloudrun.run and does not close borrowed client" {
@@ -919,48 +816,18 @@ test "worker errors NothingRegistered and ValidationFailed are logged and return
     var env = try makeEnv(&.{});
     defer env.deinit();
 
-    // Case 1: NothingRegistered is not masked by a failing shutdown hook.
-    {
-        var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
-        defer client.close();
-
-        var log_recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
-        defer log_recorder.deinit();
-
-        var hook_recorder: HookRecorder = .{ .io = testing.io };
-        var failing: HookRecorder.Entry = .{ .recorder = &hook_recorder, .id = 1, .fail = true };
-        const hooks = [_]cloudrun.ShutdownHook{
-            .{ .name = "cleanup", .ptr = &failing, .run = HookRecorder.runHook },
-        };
-
-        try testing.expectError(error.NothingRegistered, cloudrun.run(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-nothing-reg-tq",
-            .registrar = noop_registrar,
-            .client = &client,
-            .worker_options = .{ .logger = log_recorder.sink() },
-            .identity_options = .{ .env = &env, .query_metadata_server = false },
-            .handle_signals = false,
-            .shutdown_hooks = &hooks,
-        }));
-        try testing.expectEqual(@as(usize, 1), hook_recorder.count);
-
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        var saw_msg = false;
-        for (try log_recorder.records(arena.allocator())) |rec| {
-            if (std.mem.find(u8, rec.message, "cloudrun-nothing-reg-tq") != null and
-                std.mem.find(u8, rec.message, "NothingRegistered") != null)
-            {
-                saw_msg = true;
-            }
-        }
-        try testing.expect(saw_msg);
-    }
-
-    // Case 2: ValidationFailed on nonexistent namespace is logged and returned without masking.
-    {
+    const cases = [_]struct {
+        namespace: ?[]const u8 = null,
+        tq: []const u8,
+        registrar: cloudrun.Registrar,
+        err: cloudrun.RunError,
+    }{
+        .{ .tq = "cloudrun-nothing-reg-tq", .registrar = noop_registrar, .err = error.NothingRegistered },
+        .{ .namespace = "cloudrun-no-such-namespace", .tq = "cloudrun-bad-ns-tq", .registrar = BasicWorkflow.registrar, .err = error.ValidationFailed },
+    };
+    for (cases) |tc| {
         var opts = server.clientOptions();
-        opts.namespace = "cloudrun-no-such-namespace";
+        if (tc.namespace) |ns| opts.namespace = ns;
         var client = try temporal.client.Client.connect(testing.allocator, testing.io, opts);
         defer client.close();
 
@@ -973,9 +840,9 @@ test "worker errors NothingRegistered and ValidationFailed are logged and return
             .{ .name = "cleanup", .ptr = &failing, .run = HookRecorder.runHook },
         };
 
-        try testing.expectError(error.ValidationFailed, cloudrun.run(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-bad-ns-tq",
-            .registrar = BasicWorkflow.registrar,
+        try testing.expectError(tc.err, cloudrun.run(testing.allocator, testing.io, .{
+            .task_queue = tc.tq,
+            .registrar = tc.registrar,
             .client = &client,
             .worker_options = .{ .logger = log_recorder.sink() },
             .identity_options = .{ .env = &env, .query_metadata_server = false },
@@ -988,8 +855,8 @@ test "worker errors NothingRegistered and ValidationFailed are logged and return
         defer arena.deinit();
         var saw_msg = false;
         for (try log_recorder.records(arena.allocator())) |rec| {
-            if (std.mem.find(u8, rec.message, "cloudrun-bad-ns-tq") != null and
-                std.mem.find(u8, rec.message, "ValidationFailed") != null)
+            if (std.mem.find(u8, rec.message, tc.tq) != null and
+                std.mem.find(u8, rec.message, @errorName(tc.err)) != null)
             {
                 saw_msg = true;
             }
@@ -1035,27 +902,67 @@ test "Runner preserves explicit client identity on worker for client_options and
     var caller = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer caller.close();
 
-    // Case 1: Explicit client_options.identity is preserved on both client and worker tasks.
-    {
-        var env = try makeEnv(&.{.{ "K_REVISION", "rev-1" }});
-        defer env.deinit();
+    const IdentityExt = struct {
+        fn apply(_: ?*anyopaque, input: temporal.client.ConfigExtensionInput, options: *temporal.client.Options) anyerror!void {
+            options.identity = try input.arena.dupe(u8, "ext-client-id");
+        }
+    };
+    const extensions = [_]temporal.client.ConfigExtension{
+        .{ .name = "custom_identity", .apply = IdentityExt.apply },
+    };
 
-        var client_opts = server.clientOptions();
-        client_opts.identity = "custom-client-id";
+    var env = try makeEnv(&.{
+        .{ "TEMPORAL_ADDRESS", server.clientOptions().host_port },
+        .{ "TEMPORAL_NAMESPACE", server.namespace },
+        .{ "K_REVISION", "rev-1" },
+    });
+    defer env.deinit();
 
+    var explicit_client_opts = server.clientOptions();
+    explicit_client_opts.identity = "custom-client-id";
+
+    const cases = [_]struct {
+        tq: []const u8,
+        wf_id: []const u8,
+        input: []const u8,
+        expected_id: []const u8,
+        expected_greeting: []const u8,
+        client_options: ?temporal.client.Options = null,
+        load_options: temporal.client.LoadOptions = .{},
+    }{
+        .{
+            .tq = "cloudrun-explicit-client-id-tq",
+            .wf_id = "cloudrun-explicit-client-id-wf",
+            .input = "explicit",
+            .expected_id = "custom-client-id",
+            .expected_greeting = "hello explicit",
+            .client_options = explicit_client_opts,
+        },
+        .{
+            .tq = "cloudrun-ext-client-id-tq",
+            .wf_id = "cloudrun-ext-client-id-wf",
+            .input = "extension",
+            .expected_id = "ext-client-id",
+            .expected_greeting = "hello extension",
+            .load_options = .{ .disable_file = true, .env = &env, .extensions = &extensions },
+        },
+    };
+
+    for (cases) |tc| {
         var stop_handle = cloudrun.StopHandle.init();
         var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-explicit-client-id-tq",
+            .task_queue = tc.tq,
             .registrar = BasicWorkflow.registrar,
-            .client_options = client_opts,
+            .client_options = tc.client_options,
+            .load_options = tc.load_options,
             .identity_options = .{ .env = &env, .query_metadata_server = false },
             .handle_signals = false,
             .stop_handle = &stop_handle,
         });
         defer runner.deinit();
 
-        try testing.expectEqualStrings("custom-client-id", runner.client.identity);
-        try testing.expectEqualStrings("custom-client-id", runner.worker_options.identity);
+        try testing.expectEqualStrings(tc.expected_id, runner.client.identity);
+        try testing.expectEqualStrings(tc.expected_id, runner.worker_options.identity);
 
         var running = try testing.io.concurrent(runRunnerTask, .{&runner});
         var stopped = false;
@@ -1068,80 +975,16 @@ test "Runner preserves explicit client identity on worker for client_options and
         defer arena.deinit();
 
         var wf = try caller.executeWorkflow(BasicWorkflow.Workflow, .{
-            .id = "cloudrun-explicit-client-id-wf",
-            .task_queue = "cloudrun-explicit-client-id-tq",
-        }, .{"explicit"});
+            .id = tc.wf_id,
+            .task_queue = tc.tq,
+        }, .{tc.input});
         defer wf.deinit();
 
-        try testing.expectEqualStrings("hello explicit", try wf.get(arena.allocator()));
+        try testing.expectEqualStrings(tc.expected_greeting, try wf.get(arena.allocator()));
 
         const ids = try historyTaskIdentities(arena.allocator(), &caller, wf.id, wf.run_id);
-        try testing.expectEqualStrings("custom-client-id", ids.workflow_task orelse return error.TestUnexpectedResult);
-        try testing.expectEqualStrings("custom-client-id", ids.activity_task orelse return error.TestUnexpectedResult);
-
-        stop_handle.stop();
-        stopped = true;
-        try running.await(testing.io);
-    }
-
-    // Case 2: Client identity set by a load_options ConfigExtension is preserved on both client and worker tasks.
-    {
-        const IdentityExt = struct {
-            fn apply(_: ?*anyopaque, input: temporal.client.ConfigExtensionInput, options: *temporal.client.Options) anyerror!void {
-                options.identity = try input.arena.dupe(u8, "ext-client-id");
-            }
-        };
-
-        var env = try makeEnv(&.{
-            .{ "TEMPORAL_ADDRESS", server.clientOptions().host_port },
-            .{ "TEMPORAL_NAMESPACE", server.namespace },
-            .{ "K_REVISION", "rev-1" },
-        });
-        defer env.deinit();
-
-        const extensions = [_]temporal.client.ConfigExtension{
-            .{ .name = "custom_identity", .apply = IdentityExt.apply },
-        };
-
-        var stop_handle = cloudrun.StopHandle.init();
-        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-ext-client-id-tq",
-            .registrar = BasicWorkflow.registrar,
-            .load_options = .{
-                .disable_file = true,
-                .env = &env,
-                .extensions = &extensions,
-            },
-            .identity_options = .{ .env = &env, .query_metadata_server = false },
-            .handle_signals = false,
-            .stop_handle = &stop_handle,
-        });
-        defer runner.deinit();
-
-        try testing.expectEqualStrings("ext-client-id", runner.client.identity);
-        try testing.expectEqualStrings("ext-client-id", runner.worker_options.identity);
-
-        var running = try testing.io.concurrent(runRunnerTask, .{&runner});
-        var stopped = false;
-        defer if (!stopped) {
-            stop_handle.stop();
-            running.await(testing.io) catch {};
-        };
-
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-
-        var wf = try caller.executeWorkflow(BasicWorkflow.Workflow, .{
-            .id = "cloudrun-ext-client-id-wf",
-            .task_queue = "cloudrun-ext-client-id-tq",
-        }, .{"extension"});
-        defer wf.deinit();
-
-        try testing.expectEqualStrings("hello extension", try wf.get(arena.allocator()));
-
-        const ids = try historyTaskIdentities(arena.allocator(), &caller, wf.id, wf.run_id);
-        try testing.expectEqualStrings("ext-client-id", ids.workflow_task orelse return error.TestUnexpectedResult);
-        try testing.expectEqualStrings("ext-client-id", ids.activity_task orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings(tc.expected_id, ids.workflow_task orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings(tc.expected_id, ids.activity_task orelse return error.TestUnexpectedResult);
 
         stop_handle.stop();
         stopped = true;
@@ -1150,52 +993,8 @@ test "Runner preserves explicit client identity on worker for client_options and
 }
 
 test "Runner.init preserves task cancellation when canceled during metadata query" {
-    const SilentServer = struct {
-        io: Io,
-        listener: Io.net.Server,
-        serving: Io.Future(void) = undefined,
-        received: Io.Event = .unset,
-        release: Io.Event = .unset,
-        url_buf: [96]u8 = undefined,
-
-        fn start(s: *@This()) (Io.net.IpAddress.ListenError || Io.ConcurrentError)!void {
-            const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-            s.* = .{
-                .io = testing.io,
-                .listener = try addr.listen(testing.io, .{ .reuse_address = true }),
-            };
-            errdefer s.listener.deinit(s.io);
-            s.serving = try s.io.concurrent(serve, .{s});
-        }
-
-        fn stop(s: *@This()) void {
-            s.release.set(s.io);
-            s.serving.cancel(s.io);
-            s.listener.deinit(s.io);
-        }
-
-        fn url(s: *@This()) []const u8 {
-            return std.mem.print(&s.url_buf, "http://127.0.0.1:{d}/computeMetadata/v1/instance/id", .{
-                s.listener.socket.address.getPort(),
-            }) catch unreachable;
-        }
-
-        fn serve(s: *@This()) void {
-            const stream = s.listener.accept(s.io) catch return;
-            defer stream.close(s.io);
-            var recv_buf: [1024]u8 = undefined;
-            var send_buf: [1024]u8 = undefined;
-            var r = stream.reader(s.io, &recv_buf);
-            var w = stream.writer(s.io, &send_buf);
-            var srv = std.http.Server.init(&r.interface, &w.interface);
-            _ = srv.receiveHead() catch return;
-            s.received.set(s.io);
-            s.release.wait(s.io) catch return;
-        }
-    };
-
-    var server: SilentServer = undefined;
-    try server.start();
+    var server: metadata_test.MockMetadataServer = undefined;
+    try server.start(.silent);
     defer server.stop();
 
     var env = try makeEnv(&.{.{ "K_REVISION", "rev-cancel-init" }});
@@ -1315,7 +1114,14 @@ test "Runner preserves a borrowed client's explicit identity on the worker and a
     var env = try makeEnv(&.{.{ "K_REVISION", "rev-1" }});
     defer env.deinit();
 
-    // Case 1: Borrowed client with explicit identity and without IdPlugin.
+    var id_plugin = try cloudrun.IdPlugin.init(testing.allocator, testing.io, .{
+        .env = &env,
+        .query_metadata_server = false,
+    });
+    defer id_plugin.deinit();
+    const plugins = [_]temporal.Plugin{id_plugin.plugin()};
+
+    // Verify resolveWorkerOptions directly for a borrowed client with explicit identity.
     {
         var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
             .host_port = "127.0.0.1:1",
@@ -1332,11 +1138,35 @@ test "Runner preserves a borrowed client's explicit identity on the worker and a
             .client = &client,
         }, .{ .revision = "rev-1", .identity = "rev-1" });
         try testing.expectEqualStrings("custom-client-id", resolved.identity);
+    }
+
+    const cases = [_]struct {
+        tq: []const u8,
+        client_identity: []const u8 = "",
+        client_plugins: []const temporal.Plugin = &.{},
+        worker_identity: []const u8 = "",
+        expected: []const u8,
+    }{
+        .{ .tq = "cloudrun-borrowed-explicit-id-tq", .client_identity = "custom-client-id", .expected = "custom-client-id" },
+        .{ .tq = "cloudrun-borrowed-plugin-id-tq", .client_identity = "custom-client-with-plugin", .client_plugins = &plugins, .expected = "custom-client-with-plugin" },
+        .{ .tq = "cloudrun-borrowed-worker-override-tq", .client_identity = "custom-client-id", .worker_identity = "custom-worker-id", .expected = "custom-worker-id" },
+        .{ .tq = "cloudrun-borrowed-default-id-tq", .expected = "rev-1" },
+    };
+
+    for (cases) |tc| {
+        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
+            .host_port = "127.0.0.1:1",
+            .identity = tc.client_identity,
+            .core_log_level = null,
+            .plugins = tc.client_plugins,
+        });
+        defer client.close();
 
         var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-borrowed-explicit-id-tq",
+            .task_queue = tc.tq,
             .registrar = noop_registrar,
             .client = &client,
+            .worker_options = .{ .identity = tc.worker_identity },
             .identity_options = .{ .env = &env, .query_metadata_server = false },
             .handle_signals = false,
         });
@@ -1345,84 +1175,6 @@ test "Runner preserves a borrowed client's explicit identity on the worker and a
         var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
         defer w.deinit();
         const effective = if (w.options.identity.len > 0) w.options.identity else client.identity;
-        try testing.expectEqualStrings("custom-client-id", effective);
-    }
-
-    // Case 2: Borrowed client with explicit identity AND IdPlugin attached.
-    {
-        var id_plugin = try cloudrun.IdPlugin.init(testing.allocator, testing.io, .{
-            .env = &env,
-            .query_metadata_server = false,
-        });
-        defer id_plugin.deinit();
-        const plugins = [_]temporal.Plugin{id_plugin.plugin()};
-
-        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
-            .host_port = "127.0.0.1:1",
-            .identity = "custom-client-with-plugin",
-            .core_log_level = null,
-            .plugins = &plugins,
-        });
-        defer client.close();
-
-        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-borrowed-plugin-id-tq",
-            .registrar = noop_registrar,
-            .client = &client,
-            .identity_options = .{ .env = &env, .query_metadata_server = false },
-            .handle_signals = false,
-        });
-        defer runner.deinit();
-
-        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
-        defer w.deinit();
-        const effective = if (w.options.identity.len > 0) w.options.identity else client.identity;
-        try testing.expectEqualStrings("custom-client-with-plugin", effective);
-    }
-
-    // Case 3: Borrowed client with explicit identity AND explicit worker_options.identity -> worker identity wins.
-    {
-        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
-            .host_port = "127.0.0.1:1",
-            .identity = "custom-client-id",
-            .core_log_level = null,
-        });
-        defer client.close();
-
-        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-borrowed-worker-override-tq",
-            .registrar = noop_registrar,
-            .client = &client,
-            .worker_options = .{ .identity = "custom-worker-id" },
-            .identity_options = .{ .env = &env, .query_metadata_server = false },
-            .handle_signals = false,
-        });
-        defer runner.deinit();
-
-        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
-        defer w.deinit();
-        try testing.expectEqualStrings("custom-worker-id", w.options.identity);
-    }
-
-    // Case 4: Borrowed client with default (unspecified) identity -> worker receives Cloud Run metadata identity.
-    {
-        var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
-            .host_port = "127.0.0.1:1",
-            .core_log_level = null,
-        });
-        defer client.close();
-
-        var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
-            .task_queue = "cloudrun-borrowed-default-id-tq",
-            .registrar = noop_registrar,
-            .client = &client,
-            .identity_options = .{ .env = &env, .query_metadata_server = false },
-            .handle_signals = false,
-        });
-        defer runner.deinit();
-
-        var w = try temporal.worker.Worker.init(testing.allocator, testing.io, runner.client, runner.task_queue, runner.worker_options);
-        defer w.deinit();
-        try testing.expectEqualStrings("rev-1", w.options.identity);
+        try testing.expectEqualStrings(tc.expected, effective);
     }
 }
