@@ -512,7 +512,7 @@ fn hourlySchedule(a: Allocator, task_queue: []const u8, wf_prefix: []const u8) !
             .id = try a.print("{s}-{s}", .{ wf_prefix, task_queue }),
             .task_queue = task_queue,
         }),
-        .spec = .{ .intervals = &hourly_intervals },
+        .spec = .{ .intervals = &hourly_intervals, .jitter = .zero },
         .policies = .{ .overlap = .allow_all },
     };
 }
@@ -520,8 +520,10 @@ fn hourlySchedule(a: Allocator, task_queue: []const u8, wf_prefix: []const u8) !
 test "WorkflowEnvironment time skipping v2 schedule fastForwardSchedule and setTimeSkippingConfig" {
     const env = try WorkflowEnvironment.startTimeSkippingV2(testing.allocator, testing.io);
     defer env.deinit();
-    try env.registerWorkflow(Fixtures.ScheduledTick);
-    try env.startWorker();
+    // Do not start a worker serving instant-completing `Fixtures.ScheduledTick` here:
+    // Temporal Server's CHASM scheduler can race `Invoker.recordCompletedAction` against
+    // `Invoker.recordExecuteResult` when a triggered workflow completes before execution
+    // metadata is persisted, permanently undercounting `info.action_count`.
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
