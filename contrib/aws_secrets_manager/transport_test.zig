@@ -1559,3 +1559,272 @@ test "direct mode surfaces HttpError when server sends HTTP 503 early reject on 
         .env = .disabled,
     }));
 }
+
+/// Loopback server that answers one request per connection with a complete HTTP/1.1 200
+/// response without `Connection: close`, then immediately closes the socket (allowed by
+/// RFC 9112 section 9.5). This leaves idle connections in `HttpTransport`'s pool stale.
+const OneShotKeepAliveServer = struct {
+    listener: Io.net.Server,
+    body: []const u8,
+    serving: ?Io.Future(void) = null,
+
+    fn start(s: *OneShotKeepAliveServer, body: []const u8) anyerror!void {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{
+            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+            .body = body,
+        };
+        errdefer s.listener.deinit(testing.io);
+        s.serving = try testing.io.concurrent(serve, .{s});
+    }
+
+    fn stop(s: *OneShotKeepAliveServer) void {
+        if (s.serving) |*f| f.cancel(testing.io);
+        s.listener.deinit(testing.io);
+    }
+
+    fn port(s: *const OneShotKeepAliveServer) u16 {
+        return s.listener.socket.address.getPort();
+    }
+
+    fn serve(s: *OneShotKeepAliveServer) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        while (true) {
+            const stream = s.listener.accept(testing.io) catch return;
+            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
+                stream.close(testing.io);
+                return;
+            };
+        }
+    }
+
+    fn serveConnection(s: *OneShotKeepAliveServer, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        var rb: [8192]u8 = undefined;
+        var wb: [512]u8 = undefined;
+        var r = stream.reader(testing.io, &rb);
+        var w = stream.writer(testing.io, &wb);
+        var server = http.Server.init(&r.interface, &w.interface);
+        var request = server.receiveHead() catch return;
+        if (request.head.content_length != null or request.head.transfer_encoding != .none) {
+            var transfer: [1024]u8 = undefined;
+            const body_reader = request.readerExpectContinue(&transfer) catch return;
+            _ = body_reader.discardRemaining() catch return;
+        }
+        w.interface.print("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n{s}", .{ s.body.len, s.body }) catch return;
+        w.interface.flush() catch return;
+    }
+};
+
+const StalePoolWorker = struct {
+    fn run(
+        t: *HttpTransport,
+        req: HttpTransport.FetchRequest,
+        expected_value: []const u8,
+        calls: usize,
+        failures: *std.atomic.Value(usize),
+    ) Io.Cancelable!void {
+        for (0..calls) |_| {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const val = t.fetchSecret(arena_state.allocator(), req) catch {
+                _ = failures.fetchAdd(1, .monotonic);
+                continue;
+            };
+            if (!std.mem.eql(u8, expected_value, val)) {
+                _ = failures.fetchAdd(1, .monotonic);
+            }
+        }
+    }
+};
+
+test "concurrent fetches survive stale pooled connections without spurious errors or auto fallback" {
+    var server: OneShotKeepAliveServer = undefined;
+    try server.start("{\"SecretString\":\"from-one-shot\"}");
+    defer server.stop();
+
+    var ep_buf: [64]u8 = undefined;
+    const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.port()});
+
+    // 1. Explicit Lambda Extension mode: sequential (1 worker) and concurrent (16 workers).
+    for ([_]usize{ 1, 16 }) |workers| {
+        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+        defer t.deinit();
+
+        const req: HttpTransport.FetchRequest = .{
+            .secret_id = "prod/secret",
+            .mode = .lambda_extension,
+            .explicit_lambda_endpoint = endpoint,
+            .lambda_session_token = "tok",
+            .env = .disabled,
+        };
+        var failures: std.atomic.Value(usize) = .init(0);
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        for (0..workers) |_| {
+            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 100, &failures });
+        }
+        try group.await(testing.io);
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+    }
+
+    // 2. Auto mode with healthy Lambda Extension closing idle connections must never fall back to direct.
+    {
+        var direct_server: MockServer = undefined;
+        try direct_server.start(.{ .json_200 = "{\"SecretString\":\"unwarranted-direct-fallback\"}" });
+        defer direct_server.stop();
+
+        var port_buf: [16]u8 = undefined;
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
+        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{server.port()}));
+
+        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+        defer t.deinit();
+
+        const req: HttpTransport.FetchRequest = .{
+            .secret_id = "prod/secret",
+            .mode = .auto,
+            .explicit_direct_endpoint = direct_server.endpoint(""),
+            .explicit_region = "us-east-1",
+            .explicit_credentials = test_creds_no_token,
+            .env = .{ .map = &env_map },
+        };
+        var failures: std.atomic.Value(usize) = .init(0);
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        for (0..16) |_| {
+            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 50, &failures });
+        }
+        try group.await(testing.io);
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
+    }
+
+    // 3. Direct SigV4 mode under concurrency with stale pooled connections (with timeout = null).
+    {
+        const t = try HttpTransport.init(testing.allocator, testing.io, null);
+        defer t.deinit();
+
+        const req: HttpTransport.FetchRequest = .{
+            .secret_id = "prod/secret",
+            .mode = .direct,
+            .explicit_direct_endpoint = endpoint,
+            .explicit_region = "us-east-1",
+            .explicit_credentials = test_creds_no_token,
+            .env = .disabled,
+        };
+        var failures: std.atomic.Value(usize) = .init(0);
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        for (0..16) |_| {
+            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 50, &failures });
+        }
+        try group.await(testing.io);
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+    }
+}
+
+test "keep-alive pooling reuses one socket sequentially and fresh close_before_head does not retry" {
+    const CountingServer = struct {
+        listener: Io.net.Server,
+        close_before_head: bool,
+        accepts: std.atomic.Value(usize) = .init(0),
+        serving: ?Io.Future(void) = null,
+
+        fn start(s: *@This(), close_before_head: bool) anyerror!void {
+            const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+            s.* = .{
+                .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+                .close_before_head = close_before_head,
+            };
+            errdefer s.listener.deinit(testing.io);
+            s.serving = try testing.io.concurrent(serve, .{s});
+        }
+
+        fn stop(s: *@This()) void {
+            if (s.serving) |*f| f.cancel(testing.io);
+            s.listener.deinit(testing.io);
+        }
+
+        fn serve(s: *@This()) void {
+            var group: Io.Group = .init;
+            defer group.cancel(testing.io);
+            while (true) {
+                const stream = s.listener.accept(testing.io) catch return;
+                _ = s.accepts.fetchAdd(1, .acq_rel);
+                group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
+                    stream.close(testing.io);
+                    return;
+                };
+            }
+        }
+
+        fn serveConnection(s: *@This(), stream: Io.net.Stream) Io.Cancelable!void {
+            defer stream.close(testing.io);
+            if (s.close_before_head) return;
+            var rb: [8192]u8 = undefined;
+            var wb: [512]u8 = undefined;
+            var r = stream.reader(testing.io, &rb);
+            var w = stream.writer(testing.io, &wb);
+            var server = http.Server.init(&r.interface, &w.interface);
+            while (server.reader.state == .ready) {
+                var request = server.receiveHead() catch return;
+                request.respond("{\"SecretString\":\"pooled-ok\"}", .{}) catch return;
+            }
+        }
+    };
+
+    // 1. Sequential calls reuse a single pooled keep-alive connection.
+    {
+        var server: CountingServer = undefined;
+        try server.start(false);
+        defer server.stop();
+
+        var ep_buf: [64]u8 = undefined;
+        const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+
+        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+        defer t.deinit();
+
+        for (0..5) |_| {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const val = try t.fetchSecret(arena_state.allocator(), .{
+                .secret_id = "prod/pooled",
+                .mode = .lambda_extension,
+                .explicit_lambda_endpoint = endpoint,
+                .lambda_session_token = "tok",
+                .env = .disabled,
+            });
+            try testing.expectEqualStrings("pooled-ok", val);
+        }
+        try testing.expectEqual(@as(usize, 1), server.accepts.load(.acquire));
+    }
+
+    // 2. Fresh connection closed before head on an unused pool makes only 1 attempt (no retry).
+    {
+        var server: CountingServer = undefined;
+        try server.start(true);
+        defer server.stop();
+
+        var ep_buf: [64]u8 = undefined;
+        const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+
+        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+        defer t.deinit();
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        try testing.expectError(error.TransportFailed, t.fetchSecret(arena_state.allocator(), .{
+            .secret_id = "prod/fresh-close",
+            .mode = .lambda_extension,
+            .explicit_lambda_endpoint = endpoint,
+            .lambda_session_token = "tok",
+            .env = .disabled,
+        }));
+        try testing.expectEqual(@as(usize, 1), server.accepts.load(.acquire));
+    }
+}

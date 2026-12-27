@@ -97,9 +97,19 @@ const Redacted = struct {
 pub const HttpTransport = struct {
     gpa: Allocator,
     io: Io,
-    /// Embedded on the heap-pinned `HttpTransport` so `client.allocator` remains valid.
+    /// Embedded on the heap-pinned `HttpTransport` so `client.allocator` and
+    /// `fresh_client.allocator` remain valid.
     allocator: CancelBlockingAllocator,
     client: http.Client,
+    /// Non-pooling HTTP client (`connection_pool.free_size = 0`) used for stale-pool retries
+    /// so concurrent releases into `client.connection_pool` cannot hand a retry another stale
+    /// socket.
+    fresh_client: http.Client,
+    /// Tracks releases of keep-alive connections into `client.connection_pool.free` so a call
+    /// whose initial pool lookup missed can detect if a concurrent release could have fed
+    /// `client.request` a reused pooled socket.
+    pool_releases_in_flight: std.atomic.Value(u64) = .init(0),
+    pool_releases_done: std.atomic.Value(u64) = .init(0),
     /// Held shared across `client.request` on HTTPS calls where `std.crypto.tls.Client` reads
     /// `client.now` without a lock, and exclusively via `tryLock` in `refreshCertificateClock`.
     handshake_lock: Io.RwLock = .init,
@@ -147,10 +157,16 @@ pub const HttpTransport = struct {
             .io = io,
             .allocator = .{ .io = io, .backing = gpa },
             .client = undefined,
+            .fresh_client = undefined,
             .handshake_lock = .init,
             .timeout = clamped_timeout,
         };
         t.client = .{ .allocator = t.allocator.allocator(), .io = io };
+        t.fresh_client = .{
+            .allocator = t.allocator.allocator(),
+            .io = io,
+            .connection_pool = .{ .free_size = 0 },
+        };
         return t;
     }
 
@@ -158,6 +174,7 @@ pub const HttpTransport = struct {
     pub fn deinit(t: *HttpTransport) void {
         const gpa = t.gpa;
         t.client.deinit();
+        t.fresh_client.deinit();
         gpa.destroy(t);
     }
 
@@ -536,23 +553,22 @@ pub const HttpTransport = struct {
         }
 
         fn exchange(job: *Job) error{ OutOfMemory, Canceled }!Exchange {
-            const had_idle = job.transport.hasIdleConnections();
-            const first = try job.transport.attempt(job.arena, job.spec, &job.gave_up);
-            if (!had_idle or job.gave_up.load(.acquire)) return first;
-            switch (first) {
+            const first = try job.transport.attemptPooled(job.arena, job.spec, &job.gave_up);
+            if (!first.may_have_reused or job.gave_up.load(.acquire)) return first.exchange;
+            switch (first.exchange) {
                 .pre_head_transport => |err| {
-                    if (!isStalePoolError(err)) return first;
+                    if (!isStalePoolError(err)) return first.exchange;
                     job.transport.closeIdleConnections();
-                    return job.transport.attempt(job.arena, job.spec, &job.gave_up);
+                    return job.transport.attemptFresh(job.arena, job.spec, &job.gave_up);
                 },
-                else => return first,
+                else => return first.exchange,
             }
         }
     };
 
     fn executeHttpRequest(t: *HttpTransport, arena: Allocator, spec: HttpSpec) FetchError!Exchange {
         if (spec.is_tls) {
-            t.loadCertificateBundle() catch |err| switch (err) {
+            t.loadCertificateBundle(&t.client) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .pre_head_transport = err },
             };
@@ -626,44 +642,52 @@ pub const HttpTransport = struct {
         future.await(io);
     }
 
-    /// Preloads the system CA bundle once on the first HTTPS request, with cancels blocked so
-    /// a timeout cancel cannot be swallowed inside local file reads during certificate rescan.
-    fn loadCertificateBundle(t: *HttpTransport) std.crypto.Certificate.Bundle.RescanError!void {
+    /// Preloads the system CA bundle once on the first HTTPS request for `client`, with cancels
+    /// blocked so a timeout cancel cannot be swallowed inside local file reads during rescan.
+    fn loadCertificateBundle(t: *HttpTransport, client: *http.Client) std.crypto.Certificate.Bundle.RescanError!void {
         const io = t.io;
         const prev = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev);
-        const ca_lock = &t.client.ca_bundle_lock;
+        const ca_lock = &client.ca_bundle_lock;
         ca_lock.lockUncancelable(io);
         defer ca_lock.unlock(io);
-        if (t.client.now != null) return;
+        if (client.now != null) return;
         const now = Io.Clock.real.now(io);
-        try t.client.ca_bundle.rescan(t.client.allocator, io, now);
-        t.client.now = now;
+        try client.ca_bundle.rescan(client.allocator, io, now);
+        client.now = now;
     }
 
     /// Refreshes `client.now` when at least 1 minute stale so long-lived transports verify
     /// renewed/expired TLS certificates against current wall-clock time.
-    fn refreshCertificateClock(t: *HttpTransport) void {
-        const ca_lock = &t.client.ca_bundle_lock;
+    fn refreshCertificateClock(t: *HttpTransport, client: *http.Client) void {
+        const ca_lock = &client.ca_bundle_lock;
         const now = Io.Clock.real.now(t.io);
         {
             ca_lock.lockSharedUncancelable(t.io);
             defer ca_lock.unlockShared(t.io);
-            const as_of = t.client.now orelse return;
+            const as_of = client.now orelse return;
             if (@abs(as_of.durationTo(now).nanoseconds) < std.time.ns_per_min) return;
         }
         if (!t.handshake_lock.tryLock(t.io)) return;
         defer t.handshake_lock.unlock(t.io);
         ca_lock.lockUncancelable(t.io);
         defer ca_lock.unlock(t.io);
-        if (t.client.now != null) t.client.now = now;
+        if (client.now != null) client.now = now;
     }
 
-    fn hasIdleConnections(t: *HttpTransport) bool {
-        const pool = &t.client.connection_pool;
-        pool.mutex.lockUncancelable(t.io);
-        defer pool.mutex.unlock(t.io);
-        return pool.free_len > 0;
+    fn findPooledConnection(t: *HttpTransport, uri: std.Uri) Io.Cancelable!?*http.Client.Connection {
+        const protocol = http.Client.Protocol.fromUri(uri) orelse return null;
+        var host_name_buffer: [Io.net.HostName.max_len]u8 = undefined;
+        const host_name = Io.net.HostName.fromUri(uri, &host_name_buffer) catch return null;
+        const port: u16 = uri.port orelse switch (protocol) {
+            .plain => 80,
+            .tls => 443,
+        };
+        return t.client.connection_pool.findConnection(t.io, .{
+            .host = host_name,
+            .port = port,
+            .protocol = protocol,
+        });
     }
 
     fn closeIdleConnections(t: *HttpTransport) void {
@@ -677,17 +701,76 @@ pub const HttpTransport = struct {
         }
     }
 
-    fn attempt(
+    const AttemptOutcome = struct {
+        exchange: Exchange,
+        may_have_reused: bool,
+    };
+
+    const AttemptMode = struct {
+        pooled_conn: ?*http.Client.Connection,
+        releases_before: u64,
+        keep_alive: bool,
+        may_have_reused_out: ?*bool,
+    };
+
+    fn attemptPooled(
+        t: *HttpTransport,
+        arena: Allocator,
+        spec: HttpSpec,
+        gave_up: *const std.atomic.Value(bool),
+    ) error{ OutOfMemory, Canceled }!AttemptOutcome {
+        if (gave_up.load(.acquire)) return error.Canceled;
+        const releases_before = t.pool_releases_done.load(.seq_cst);
+        const pooled_conn = t.findPooledConnection(spec.uri) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+        };
+        var may_have_reused = false;
+        const exchange = try t.attemptOnClient(&t.client, arena, spec, gave_up, .{
+            .pooled_conn = pooled_conn,
+            .releases_before = releases_before,
+            .keep_alive = true,
+            .may_have_reused_out = &may_have_reused,
+        });
+        return .{ .exchange = exchange, .may_have_reused = may_have_reused };
+    }
+
+    fn attemptFresh(
         t: *HttpTransport,
         arena: Allocator,
         spec: HttpSpec,
         gave_up: *const std.atomic.Value(bool),
     ) error{ OutOfMemory, Canceled }!Exchange {
+        if (gave_up.load(.acquire)) return error.Canceled;
         if (spec.is_tls) {
-            t.refreshCertificateClock();
+            t.loadCertificateBundle(&t.fresh_client) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .pre_head_transport = err },
+            };
+            if (gave_up.load(.acquire)) return error.Canceled;
+        }
+        return t.attemptOnClient(&t.fresh_client, arena, spec, gave_up, .{
+            .pooled_conn = null,
+            .releases_before = 0,
+            .keep_alive = false,
+            .may_have_reused_out = null,
+        });
+    }
+
+    fn attemptOnClient(
+        t: *HttpTransport,
+        client: *http.Client,
+        arena: Allocator,
+        spec: HttpSpec,
+        gave_up: *const std.atomic.Value(bool),
+        mode: AttemptMode,
+    ) error{ OutOfMemory, Canceled }!Exchange {
+        if (spec.is_tls) {
+            t.refreshCertificateClock(client);
             t.handshake_lock.lockSharedUncancelable(t.io);
         }
-        const requested = t.client.request(spec.method, spec.uri, .{
+        const requested = client.request(spec.method, spec.uri, .{
+            .connection = mode.pooled_conn,
+            .keep_alive = mode.keep_alive,
             .redirect_behavior = .unhandled,
             .headers = .{
                 .host = .{ .override = spec.host_header },
@@ -699,10 +782,30 @@ pub const HttpTransport = struct {
         if (spec.is_tls) t.handshake_lock.unlockShared(t.io);
 
         var request = requested catch |err| {
+            if (mode.pooled_conn) |c| {
+                c.closing = true;
+                client.connection_pool.release(c, t.io);
+            }
             if (gave_up.load(.acquire)) return error.Canceled;
             return transportFailure(err, null, false);
         };
-        defer request.deinit();
+        defer {
+            const may_pool = mode.may_have_reused_out != null and if (request.connection) |c| !c.closing else false;
+            if (may_pool) _ = t.pool_releases_in_flight.fetchAdd(1, .seq_cst);
+            request.deinit();
+            if (may_pool) {
+                _ = t.pool_releases_done.fetchAdd(1, .seq_cst);
+                _ = t.pool_releases_in_flight.fetchSub(1, .seq_cst);
+            }
+        }
+
+        if (mode.may_have_reused_out) |out| {
+            out.* = if (mode.pooled_conn != null) true else blk: {
+                const in_flight_after = t.pool_releases_in_flight.load(.seq_cst);
+                const releases_after = t.pool_releases_done.load(.seq_cst);
+                break :blk in_flight_after != 0 or releases_after != mode.releases_before;
+            };
+        }
 
         if (gave_up.load(.acquire)) {
             if (request.connection) |c| c.closing = true;
