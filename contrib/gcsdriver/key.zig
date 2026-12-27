@@ -9,6 +9,8 @@ const Context = temporal.converter.Context;
 
 pub const hash_algorithm = "sha256";
 pub const sha256_hex_len: usize = 64;
+/// Maximum GCS object name length in UTF-8 bytes.
+pub const max_object_name_bytes: usize = 1024;
 
 pub const claim_bucket = "bucket";
 pub const claim_key = "key";
@@ -122,22 +124,32 @@ pub fn encodeQueryValue(arena: Allocator, value: []const u8) error{OutOfMemory}!
 ///   `v0/ns/{ns}/d/sha256/{hash_hex}`
 /// - Empty context:
 ///   `v0/d/sha256/{hash_hex}`
+///
+/// When an activity- or workflow-scoped key exceeds `max_object_name_bytes` (1024 bytes),
+/// the activity/workflow segments are dropped and the key falls back to the namespace-scoped
+/// form `v0/ns/{ns}/d/sha256/{hash_hex}` (or `v0/d/sha256/{hash_hex}` when the namespace is
+/// empty or itself exceeds the limit).
 pub fn buildObjectKey(arena: Allocator, context: *const Context, hash_hex: []const u8) error{OutOfMemory}![]const u8 {
+    const encoded_ns: ?[]const u8 = if (context.namespace.len > 0)
+        try encodeKeySegment(arena, context.namespace)
+    else
+        null;
+    const ns = encoded_ns orelse "null";
+
     if (context.activity_type.len > 0 or context.activity_id.len > 0) {
-        const ns = try encodeKeySegment(arena, context.namespace);
         const at = try encodeKeySegment(arena, context.activity_type);
         const ai = try encodeKeySegment(arena, context.activity_id);
-        return arena.print("v0/ns/{s}/at/{s}/ai/{s}/ri/null/d/{s}/{s}", .{ ns, at, ai, hash_algorithm, hash_hex });
-    }
-    if (context.workflow_type.len > 0 or context.workflow_id.len > 0) {
-        const ns = try encodeKeySegment(arena, context.namespace);
+        const full = try arena.print("v0/ns/{s}/at/{s}/ai/{s}/ri/null/d/{s}/{s}", .{ ns, at, ai, hash_algorithm, hash_hex });
+        if (full.len <= max_object_name_bytes) return full;
+    } else if (context.workflow_type.len > 0 or context.workflow_id.len > 0) {
         const wt = try encodeKeySegment(arena, context.workflow_type);
         const wi = try encodeKeySegment(arena, context.workflow_id);
-        return arena.print("v0/ns/{s}/wt/{s}/wi/{s}/ri/null/d/{s}/{s}", .{ ns, wt, wi, hash_algorithm, hash_hex });
+        const full = try arena.print("v0/ns/{s}/wt/{s}/wi/{s}/ri/null/d/{s}/{s}", .{ ns, wt, wi, hash_algorithm, hash_hex });
+        if (full.len <= max_object_name_bytes) return full;
     }
-    if (context.namespace.len > 0) {
-        const ns = try encodeKeySegment(arena, context.namespace);
-        return arena.print("v0/ns/{s}/d/{s}/{s}", .{ ns, hash_algorithm, hash_hex });
+    if (encoded_ns) |ns_seg| {
+        const ns_key = try arena.print("v0/ns/{s}/d/{s}/{s}", .{ ns_seg, hash_algorithm, hash_hex });
+        if (ns_key.len <= max_object_name_bytes) return ns_key;
     }
     return arena.print("v0/d/{s}/{s}", .{ hash_algorithm, hash_hex });
 }

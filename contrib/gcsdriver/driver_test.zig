@@ -242,6 +242,12 @@ const MockGcsServer = struct {
             return true;
         }
 
+        if (object_key.len == 0 or object_key.len > key.max_object_name_bytes) {
+            s.mutex.unlock(s.io);
+            request.respond("object name exceeds 1024-byte GCS limit", .{ .status = .bad_request }) catch return false;
+            return true;
+        }
+
         const map_key = a.print("{s}\x00{s}", .{ bucket, object_key }) catch {
             s.mutex.unlock(s.io);
             return false;
@@ -325,6 +331,12 @@ const MockGcsServer = struct {
         if (has_unencoded_slash) {
             s.mutex.unlock(s.io);
             request.respond("object key path segment must encode / as %2F", .{ .status = .bad_request }) catch return false;
+            return true;
+        }
+
+        if (object_key.len == 0 or object_key.len > key.max_object_name_bytes) {
+            s.mutex.unlock(s.io);
+            request.respond("object name exceeds 1024-byte GCS limit", .{ .status = .bad_request }) catch return false;
             return true;
         }
 
@@ -1069,4 +1081,81 @@ test "Driver.store returns StorageFailed when metadata server returns out-of-ran
     defer arena.deinit();
     const p = try makePayload(arena.allocator(), "payload");
     try testing.expectError(error.StorageFailed, d.driver().store(arena.allocator(), testing.io, &.{}, &.{p}));
+}
+
+test "Driver offloads and retrieves payloads when workflow or activity IDs hit or exceed GCS 1024-byte limit" {
+    var server: MockGcsServer = undefined;
+    try server.start();
+    defer server.stop();
+
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "long-id-bucket" },
+        .endpoint = server.endpoint(),
+        .token_provider = .none,
+    });
+    defer d.deinit();
+    const sd = d.driver();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Exact 1024-byte workflow key (including percent-encoded multi-byte UTF-8) stays target-scoped and round-trips.
+    {
+        const p = try makePayload(a, "exact-1024-utf8");
+        var wf_id: [308]u8 = undefined;
+        for (0..100) |i| @memcpy(wf_id[i * 3 ..][0..3], "中");
+        @memset(wf_id[300..], 'a');
+        const ctx: Context = .{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = &wf_id,
+        };
+        const claims = try sd.store(a, testing.io, &ctx, &.{p});
+        const obj_key = claims[0].get("key").?;
+        try testing.expectEqual(key.max_object_name_bytes, obj_key.len);
+        try testing.expect(std.mem.startsWith(u8, obj_key, "v0/ns/default/wt/OrderWorkflow/wi/"));
+
+        const retrieved = try sd.retrieve(a, testing.io, claims);
+        try testing.expectEqualStrings("exact-1024-utf8", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
+    }
+
+    // 1000-byte ASCII workflow ID (1116-byte full key) falls back to namespace-scoped key and succeeds against 1024-byte limit.
+    {
+        const p = try makePayload(a, "long-workflow-id");
+        const long_wf_id: []const u8 = &@as([1000]u8, @splat('w'));
+        const ctx: Context = .{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = long_wf_id,
+        };
+        const claims = try sd.store(a, testing.io, &ctx, &.{p});
+        const obj_key = claims[0].get("key").?;
+        try testing.expect(obj_key.len <= key.max_object_name_bytes);
+        try testing.expect(std.mem.startsWith(u8, obj_key, "v0/ns/default/d/sha256/"));
+
+        const retrieved = try sd.retrieve(a, testing.io, claims);
+        try testing.expectEqualStrings("long-workflow-id", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
+    }
+
+    // Long non-ASCII activity ID falls back to namespace-scoped key (not workflow-scoped) and round-trips.
+    {
+        const p = try makePayload(a, "long-activity-id");
+        var act_id: [315]u8 = undefined;
+        for (0..105) |i| @memcpy(act_id[i * 3 ..][0..3], "中");
+        const ctx: Context = .{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = "short",
+            .activity_type = "ChargeCard",
+            .activity_id = &act_id,
+        };
+        const claims = try sd.store(a, testing.io, &ctx, &.{p});
+        const obj_key = claims[0].get("key").?;
+        try testing.expect(obj_key.len <= key.max_object_name_bytes);
+        try testing.expect(std.mem.startsWith(u8, obj_key, "v0/ns/default/d/sha256/"));
+
+        const retrieved = try sd.retrieve(a, testing.io, claims);
+        try testing.expectEqualStrings("long-activity-id", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
+    }
 }

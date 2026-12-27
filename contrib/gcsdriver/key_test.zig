@@ -7,6 +7,14 @@ const key = @import("key.zig");
 const testing = std.testing;
 const Context = temporal.converter.Context;
 
+fn repeatBytes(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {
+    var out: [s.len * n]u8 = undefined;
+    for (0..n) |i| {
+        @memcpy(out[i * s.len ..][0..s.len], s);
+    }
+    return out;
+}
+
 test "sha256Hex computes 64-character lowercase hex digests" {
     const empty_hex = key.sha256Hex("");
     try testing.expectEqualStrings(
@@ -112,6 +120,129 @@ test "buildObjectKey percent-encodes unsafe characters in key segments" {
         "v0/ns/ns%2F1/wt/Wf%20Type%3Fv%3D1%26x%3D2/wi/id%2520with%2Bplus%23hash~ok_.-/ri/null/d/sha256/" ++ hash,
         got,
     );
+}
+
+test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace scope at 1025 bytes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const expected_ns_fallback = "v0/ns/default/d/sha256/" ++ hash;
+    const expected_bare_fallback = "v0/d/sha256/" ++ hash;
+
+    // Workflow target: "v0/ns/default/wt/OrderWorkflow/wi/" (34) + wi + "/ri/null/d/sha256/" (18) + hash (64) = 116 + wi.len.
+    {
+        const wi_1024: []const u8 = &@as([908]u8, @splat('w'));
+        const got_1024 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = wi_1024,
+        }, hash);
+        try testing.expectEqual(key.max_object_name_bytes, got_1024.len);
+        try testing.expectEqualStrings(
+            "v0/ns/default/wt/OrderWorkflow/wi/" ++ wi_1024 ++ "/ri/null/d/sha256/" ++ hash,
+            got_1024,
+        );
+
+        const wi_1025: []const u8 = &@as([909]u8, @splat('w'));
+        const got_1025 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = wi_1025,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_1025);
+
+        // Temporal's default 1000-byte ASCII workflow ID limit (1116-byte full key).
+        const wi_1000: []const u8 = &@as([1000]u8, @splat('w'));
+        const got_1000 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = wi_1000,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_1000);
+    }
+
+    // Activity target: "v0/ns/default/at/ChargeCard/ai/" (31) + ai + "/ri/null/d/sha256/" (18) + hash (64) = 113 + ai.len.
+    {
+        const ai_1024: []const u8 = &@as([911]u8, @splat('a'));
+        const got_1024 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = "short",
+            .activity_type = "ChargeCard",
+            .activity_id = ai_1024,
+        }, hash);
+        try testing.expectEqual(key.max_object_name_bytes, got_1024.len);
+        try testing.expectEqualStrings(
+            "v0/ns/default/at/ChargeCard/ai/" ++ ai_1024 ++ "/ri/null/d/sha256/" ++ hash,
+            got_1024,
+        );
+
+        // At 1025 bytes, drops activity segments and falls back to namespace scope (not workflow scope).
+        const ai_1025: []const u8 = &@as([912]u8, @splat('a'));
+        const got_1025 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = "short",
+            .activity_type = "ChargeCard",
+            .activity_id = ai_1025,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_1025);
+    }
+
+    // Multi-byte UTF-8 characters expand 3x under percent-encoding (3 UTF-8 bytes -> 9 encoded bytes).
+    {
+        const cjk = "中";
+        const cjk_100 = comptime repeatBytes(cjk, 100);
+        const wi_utf8_1024 = cjk_100 ++ "aaaaaaaa".*; // 116 + 900 + 8 = 1024
+        const got_utf8_1024 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = &wi_utf8_1024,
+        }, hash);
+        try testing.expectEqual(key.max_object_name_bytes, got_utf8_1024.len);
+        try testing.expect(std.mem.startsWith(u8, got_utf8_1024, "v0/ns/default/wt/OrderWorkflow/wi/"));
+
+        const wi_utf8_1025 = comptime repeatBytes(cjk, 101); // 116 + 909 = 1025
+        const got_utf8_1025 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = &wi_utf8_1025,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_utf8_1025);
+
+        const ai_utf8_over = comptime repeatBytes(cjk, 102); // 113 + 918 = 1031
+        const got_act_utf8 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .activity_type = "ChargeCard",
+            .activity_id = &ai_utf8_over,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_act_utf8);
+    }
+
+    // Empty namespace or overlong namespace falls back to bare content-addressed key.
+    {
+        const long_id: []const u8 = &@as([1000]u8, @splat('x'));
+        try testing.expectEqualStrings(
+            expected_bare_fallback,
+            try key.buildObjectKey(a, &.{ .workflow_id = long_id }, hash),
+        );
+        try testing.expectEqualStrings(
+            expected_bare_fallback,
+            try key.buildObjectKey(a, &.{ .activity_id = long_id }, hash),
+        );
+
+        // "v0/ns/" (6) + ns + "/d/sha256/" (10) + hash (64) = 80 + ns.len.
+        const ns_1024: []const u8 = &@as([944]u8, @splat('n'));
+        const got_ns_1024 = try key.buildObjectKey(a, &.{ .namespace = ns_1024 }, hash);
+        try testing.expectEqual(key.max_object_name_bytes, got_ns_1024.len);
+        try testing.expectEqualStrings("v0/ns/" ++ ns_1024 ++ "/d/sha256/" ++ hash, got_ns_1024);
+
+        const ns_1025: []const u8 = &@as([945]u8, @splat('n'));
+        const got_ns_1025 = try key.buildObjectKey(a, &.{ .namespace = ns_1025 }, hash);
+        try testing.expectEqualStrings(expected_bare_fallback, got_ns_1025);
+    }
 }
 
 test "encodePathSegment and encodeQueryValue encode slashes, percents, and delimiters" {
