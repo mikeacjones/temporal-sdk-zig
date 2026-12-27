@@ -254,11 +254,6 @@ pub const Handler = struct {
         tracker_opt = tracker;
         worker.options = tracker.applyToWorkerOptions(worker.options);
 
-        const grace_period: Io.Duration = if (worker.options.graceful_shutdown_period.nanoseconds > 0)
-            worker.options.graceful_shutdown_period
-        else
-            .zero;
-
         // Session host cores use internal slot suppliers that bypass `tuner.activity`, and when
         // sessions run (only permitted with `idle_timeout == null`) a fixed activity supplier is
         // left unwrapped so `Worker` preserves its limit when sizing the session host queue.
@@ -344,13 +339,12 @@ pub const Handler = struct {
                 }
             }
 
-            // Worker stop has been requested; wait out `grace_period` while the worker drains,
-            // then evict active workflow runs via `purgeWorkflowCache`. sdk-core cancels in-flight
-            // local activities and aborts queued / backing-off local activities at its eviction
-            // boundary, discarding their resolutions so healthy workflows stay running and replay
-            // cleanly on the next invocation rather than recording Canceled markers in history.
-            const stop_at = stop_started_at orelse now;
-            const grace_deadline = addDurationSaturating(stop_at, grace_period);
+            // Worker stop has been requested; wait out `graceful_shutdown_period` while the worker
+            // drains, then evict active workflow runs via `purgeWorkflowCache`. sdk-core cancels
+            // in-flight local activities and aborts queued / backing-off local activities at its
+            // eviction boundary, discarding their resolutions so healthy workflows stay running and
+            // replay cleanly on the next invocation rather than recording Canceled markers in history.
+            const grace_deadline = addDurationSaturating(stop_started_at.?, worker.options.graceful_shutdown_period);
             const grace_rem = durationToSaturating(now, grace_deadline);
             const prev = h.io.swapCancelProtection(.blocked);
             defer _ = h.io.swapCancelProtection(prev);

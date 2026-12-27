@@ -170,12 +170,7 @@ pub const IdleTracker = struct {
     /// canceled.
     pub fn waitForChange(t: *IdleTracker, expected_gen: u32, timeout: ?Io.Duration) Io.Cancelable!void {
         if (timeout) |d| {
-            const clamped: Io.Duration = if (d.nanoseconds > max_wait_slice.nanoseconds)
-                max_wait_slice
-            else if (d.nanoseconds < 0)
-                .zero
-            else
-                d;
+            const clamped: Io.Duration = .fromNanoseconds(std.math.clamp(d.nanoseconds, 0, max_wait_slice.nanoseconds));
             try t.io.futexWaitTimeout(u32, &t.generation.raw, expected_gen, .{
                 .duration = .{ .raw = clamped, .clock = .awake },
             });

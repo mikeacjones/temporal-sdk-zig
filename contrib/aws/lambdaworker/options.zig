@@ -263,14 +263,16 @@ pub fn validateWorkerOptionsForTracking(
         return error.InvalidOptions;
     }
 
+    const max_concurrent_fields = .{
+        "max_concurrent_workflow_task_executions",
+        "max_concurrent_activity_executions",
+        "max_concurrent_local_activity_executions",
+        "max_concurrent_nexus_task_executions",
+    };
+
     if (worker_options.tuner) |tuner| {
         const defaults: temporal.worker.Options = .{};
-        inline for (.{
-            "max_concurrent_workflow_task_executions",
-            "max_concurrent_activity_executions",
-            "max_concurrent_local_activity_executions",
-            "max_concurrent_nexus_task_executions",
-        }) |field| {
+        inline for (max_concurrent_fields) |field| {
             if (@field(worker_options, field) != @field(defaults, field)) {
                 log.warn("aws.lambdaworker: Options.worker_options.{s} cannot be changed when Options.worker_options.tuner is set", .{field});
                 return error.InvalidOptions;
@@ -283,12 +285,10 @@ pub fn validateWorkerOptionsForTracking(
                         log.warn("aws.lambdaworker: Options.worker_options.tuner.{s}.fixed must be positive", .{slot_field});
                         return error.InvalidOptions;
                     }
-                    if (comptime std.mem.eql(u8, slot_field, "workflow")) {
-                        if (worker_options.max_cached_workflows > 0 and n < 2) {
-                            log.warn("aws.lambdaworker: Options.worker_options.tuner.workflow.fixed must be at least 2 when max_cached_workflows > 0", .{});
-                            return error.InvalidOptions;
-                        }
-                    }
+                    if (comptime std.mem.eql(u8, slot_field, "workflow")) if (worker_options.max_cached_workflows > 0 and n < 2) {
+                        log.warn("aws.lambdaworker: Options.worker_options.tuner.workflow.fixed must be at least 2 when max_cached_workflows > 0", .{});
+                        return error.InvalidOptions;
+                    };
                 },
                 .resource_based => if (idle_timeout != null) {
                     log.warn("aws.lambdaworker: idle_timeout cannot be combined with a resource_based slot supplier; use fixed or custom slots", .{});
@@ -298,12 +298,7 @@ pub fn validateWorkerOptionsForTracking(
             }
         }
     } else {
-        inline for (.{
-            "max_concurrent_workflow_task_executions",
-            "max_concurrent_activity_executions",
-            "max_concurrent_local_activity_executions",
-            "max_concurrent_nexus_task_executions",
-        }) |field| {
+        inline for (max_concurrent_fields) |field| {
             if (@field(worker_options, field) == 0) {
                 log.warn("aws.lambdaworker: Options.worker_options.{s} must be positive", .{field});
                 return error.InvalidOptions;

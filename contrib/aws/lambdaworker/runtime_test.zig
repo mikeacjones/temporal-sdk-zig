@@ -29,8 +29,8 @@ const noop_registrar: root.Registrar = .{
 const ScriptedInvocation = struct {
     request_id: []const u8,
     deadline_offset_ms: i64,
-    invoked_function_arn: []const u8,
-    payload: []const u8,
+    invoked_function_arn: []const u8 = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
+    payload: []const u8 = "{}",
 };
 
 const RecordedPost = struct {
@@ -47,15 +47,17 @@ const MockRuntimeApi = struct {
     arena: std.heap.ArenaAllocator,
     script: []const ScriptedInvocation,
     keep_alive_ms: ?i32 = null,
-    stall_post: bool = false,
-    post_received: Io.Event = .unset,
+    stall: Stall = .none,
+    stalled: Io.Event = .unset,
     next_index: usize = 0,
     posts: std.ArrayList(RecordedPost) = .empty,
     api_buf: [64]u8 = undefined,
 
+    const Stall = enum { none, accept, next, post };
+
     const StartOptions = struct {
         keep_alive_ms: ?i32 = null,
-        stall_post: bool = false,
+        stall: Stall = .none,
     };
 
     fn start(s: *MockRuntimeApi, script: []const ScriptedInvocation, opts: StartOptions) error{ ConcurrencyUnavailable, Unexpected }!void {
@@ -68,7 +70,7 @@ const MockRuntimeApi = struct {
             .arena = .init(testing.allocator),
             .script = script,
             .keep_alive_ms = opts.keep_alive_ms,
-            .stall_post = opts.stall_post,
+            .stall = opts.stall,
         };
         errdefer {
             s.listener.deinit(s.io);
@@ -107,6 +109,10 @@ const MockRuntimeApi = struct {
 
     fn serveConnection(s: *MockRuntimeApi, stream: Io.net.Stream) Io.Cancelable!void {
         defer stream.close(s.io);
+        if (s.stall == .accept) {
+            s.waitStalled();
+            return;
+        }
         var recv_buf: [8192]u8 = undefined;
         var send_buf: [4096]u8 = undefined;
         var conn_reader = stream.reader(s.io, &recv_buf);
@@ -131,8 +137,18 @@ const MockRuntimeApi = struct {
         }
     }
 
+    fn waitStalled(s: *MockRuntimeApi) void {
+        s.stalled.set(s.io);
+        var never: Io.Event = .unset;
+        never.wait(s.io) catch {};
+    }
+
     fn handleRequest(s: *MockRuntimeApi, req_arena: Allocator, request: *http.Server.Request) error{ OutOfMemory, ReadFailed, WriteFailed, HttpExpectationFailed }!void {
         if (request.head.method == .GET and std.mem.eql(u8, request.head.target, "/2018-06-01/runtime/invocation/next")) {
+            if (s.stall == .next) {
+                s.waitStalled();
+                return;
+            }
             const item: ?ScriptedInvocation = blk: {
                 s.mutex.lockUncancelable(s.io);
                 defer s.mutex.unlock(s.io);
@@ -185,10 +201,8 @@ const MockRuntimeApi = struct {
                 });
             }
 
-            if (s.stall_post) {
-                s.post_received.set(s.io);
-                var never: Io.Event = .unset;
-                never.wait(s.io) catch {};
+            if (s.stall == .post) {
+                s.waitStalled();
                 return;
             }
 
@@ -254,15 +268,12 @@ test "runRuntime polls /next, parses headers, posts /response on success and /er
         .{
             .request_id = "req-ok-1",
             .deadline_offset_ms = 5_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
             .payload = "{\"trigger\":\"poll\"}",
         },
         // Invocation 2: expired deadline -> Handler.invoke returns DeadlineExceeded -> POST /error.
         .{
             .request_id = "req-err-2",
             .deadline_offset_ms = -1_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
         },
     };
 
@@ -333,18 +344,8 @@ test "runRuntime posts /response even when the server closes idle keep-alive con
     defer client.close();
 
     const script = [_]ScriptedInvocation{
-        .{
-            .request_id = "req-ka-1",
-            .deadline_offset_ms = 5_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
-        .{
-            .request_id = "req-ka-2",
-            .deadline_offset_ms = 5_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
+        .{ .request_id = "req-ka-1", .deadline_offset_ms = 5_000 },
+        .{ .request_id = "req-ka-2", .deadline_offset_ms = 5_000 },
     };
 
     // Server closes idle keep-alive connections after 50ms, well before the 250ms idle_timeout.
@@ -426,18 +427,8 @@ test "canceling runRuntime mid-invocation stops after the active invocation with
     defer wf_run.deinit();
 
     const script = [_]ScriptedInvocation{
-        .{
-            .request_id = "req-cancel-1",
-            .deadline_offset_ms = 3_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
-        .{
-            .request_id = "req-cancel-2",
-            .deadline_offset_ms = 3_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
+        .{ .request_id = "req-cancel-1", .deadline_offset_ms = 3_000 },
+        .{ .request_id = "req-cancel-2", .deadline_offset_ms = 3_000 },
     };
 
     var mock: MockRuntimeApi = undefined;
@@ -493,57 +484,9 @@ test "canceling runRuntime mid-invocation stops after the active invocation with
 }
 
 test "canceling runRuntime during /next polling preserves task cancellation" {
-    const StallingNextServer = struct {
-        io: Io,
-        listener: Io.net.Server,
-        request_received: Io.Event = .unset,
-        received_next_get: bool = false,
-        accept_future: Io.Future(void),
-        addr_buf: [64]u8 = undefined,
-
-        fn start(s: *@This()) error{ ConcurrencyUnavailable, Unexpected }!void {
-            const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
-            const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
-            s.* = .{
-                .io = testing.io,
-                .listener = listener,
-                .accept_future = undefined,
-            };
-            errdefer s.listener.deinit(s.io);
-            s.accept_future = try s.io.concurrent(serveOne, .{s});
-        }
-
-        fn stop(s: *@This()) void {
-            s.accept_future.cancel(s.io);
-            s.listener.deinit(s.io);
-        }
-
-        fn hostPort(s: *@This()) []const u8 {
-            return std.fmt.bufPrint(&s.addr_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
-        }
-
-        fn serveOne(s: *@This()) void {
-            const stream = s.listener.accept(s.io) catch return;
-            defer stream.close(s.io);
-
-            var recv_buf: [2048]u8 = undefined;
-            var send_buf: [64]u8 = undefined;
-            var conn_reader = stream.reader(s.io, &recv_buf);
-            var conn_writer = stream.writer(s.io, &send_buf);
-            var server = http.Server.init(&conn_reader.interface, &conn_writer.interface);
-            const req = server.receiveHead() catch return;
-            s.received_next_get = req.head.method == .GET and
-                std.mem.eql(u8, req.head.target, "/2018-06-01/runtime/invocation/next");
-            s.request_received.set(s.io);
-
-            var never: Io.Event = .unset;
-            never.wait(s.io) catch {};
-        }
-    };
-
-    var stalling: StallingNextServer = undefined;
-    try stalling.start();
-    defer stalling.stop();
+    var mock: MockRuntimeApi = undefined;
+    try mock.start(&.{}, .{ .stall = .next });
+    defer mock.stop();
 
     var client = try temporal.client.Client.init(testing.allocator, testing.io, .{
         .core_log_level = null,
@@ -559,11 +502,10 @@ test "canceling runRuntime during /next polling preserves task cancellation" {
     });
     defer handler.deinit();
 
-    var fut = try testing.io.concurrent(runRuntimeForeverCheckingCancel, .{ testing.io, &handler, stalling.hostPort() });
+    var fut = try testing.io.concurrent(runRuntimeForeverCheckingCancel, .{ testing.io, &handler, mock.hostPort() });
     errdefer _ = fut.cancel(testing.io);
 
-    try stalling.request_received.wait(testing.io);
-    try testing.expect(stalling.received_next_get);
+    try mock.stalled.wait(testing.io);
 
     const cancel_start = Io.Clock.awake.now(testing.io);
     const outcome = fut.cancel(testing.io);
@@ -582,16 +524,11 @@ test "canceling runRuntime during /response POST preserves task cancellation" {
     defer client.close();
 
     const script = [_]ScriptedInvocation{
-        .{
-            .request_id = "req-cancel-post-1",
-            .deadline_offset_ms = 5_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
+        .{ .request_id = "req-cancel-post-1", .deadline_offset_ms = 5_000 },
     };
 
     var mock: MockRuntimeApi = undefined;
-    try mock.start(&script, .{ .stall_post = true });
+    try mock.start(&script, .{ .stall = .post });
     defer mock.stop();
 
     var handler = try root.Handler.init(testing.allocator, testing.io, .{
@@ -607,7 +544,7 @@ test "canceling runRuntime during /response POST preserves task cancellation" {
     var fut = try testing.io.concurrent(runRuntimeForeverCheckingCancel, .{ testing.io, &handler, mock.hostPort() });
     errdefer _ = fut.cancel(testing.io);
 
-    try mock.post_received.wait(testing.io);
+    try mock.stalled.wait(testing.io);
 
     const cancel_start = Io.Clock.awake.now(testing.io);
     const outcome = fut.cancel(testing.io);
@@ -619,59 +556,17 @@ test "canceling runRuntime during /response POST preserves task cancellation" {
 }
 
 test "canceling runRuntime during Handler.init skips /init/error and preserves task cancellation" {
-    const SilentTcpListener = struct {
-        io: Io,
-        listener: Io.net.Server,
-        accepted: Io.Event = .unset,
-        accept_future: Io.Future(void),
-        addr_buf: [64]u8 = undefined,
-
-        fn start(s: *@This()) error{ ConcurrencyUnavailable, Unexpected }!void {
-            const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
-            const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
-            s.* = .{
-                .io = testing.io,
-                .listener = listener,
-                .accept_future = undefined,
-            };
-            errdefer s.listener.deinit(s.io);
-            s.accept_future = try s.io.concurrent(acceptOne, .{s});
-        }
-
-        fn stop(s: *@This()) void {
-            s.accept_future.cancel(s.io);
-            s.listener.deinit(s.io);
-        }
-
-        fn hostPort(s: *@This()) []const u8 {
-            return std.fmt.bufPrint(&s.addr_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
-        }
-
-        fn acceptOne(s: *@This()) void {
-            const stream = s.listener.accept(s.io) catch return;
-            defer stream.close(s.io);
-            s.accepted.set(s.io);
-            var never: Io.Event = .unset;
-            never.wait(s.io) catch {};
-        }
-    };
-
     var mock: MockRuntimeApi = undefined;
     try mock.start(&.{}, .{});
     defer mock.stop();
 
-    var silent: SilentTcpListener = undefined;
-    try silent.start();
+    var silent: MockRuntimeApi = undefined;
+    try silent.start(&.{}, .{ .stall = .accept });
     defer silent.stop();
 
-    const Outcome = struct {
-        run_err: ?root.RuntimeError = null,
-        cancel_preserved: bool = false,
-    };
-
     const Task = struct {
-        fn run(io: Io, host_port: []const u8, runtime_api: []const u8) Outcome {
-            var outcome: Outcome = .{};
+        fn run(io: Io, host_port: []const u8, runtime_api: []const u8) CancelOutcome {
+            var outcome: CancelOutcome = .{};
             root.runRuntime(testing.allocator, io, .{
                 .task_queue = "lambda-runtime-cancel-init-tq",
                 .registrar = noop_registrar,
@@ -693,7 +588,7 @@ test "canceling runRuntime during Handler.init skips /init/error and preserves t
 
     var future = try testing.io.concurrent(Task.run, .{ testing.io, silent.hostPort(), mock.hostPort() });
     errdefer _ = future.cancel(testing.io);
-    try silent.accepted.wait(testing.io);
+    try silent.stalled.wait(testing.io);
 
     const cancel_start = Io.Clock.awake.now(testing.io);
     const outcome = future.cancel(testing.io);
