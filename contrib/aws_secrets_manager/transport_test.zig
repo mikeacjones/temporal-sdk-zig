@@ -1492,44 +1492,38 @@ test "keep-alive pooling reuses one socket sequentially and fresh close_before_h
         try server.start(.close_before_head);
         defer server.stop();
 
-        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
-        defer t.deinit();
-
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        try testing.expectError(error.TransportFailed, t.fetchSecret(arena_state.allocator(), .{
-            .secret_id = "prod/fresh-close",
-            .mode = .lambda_extension,
-            .explicit_lambda_endpoint = server.endpoint(""),
-            .lambda_session_token = "tok",
-            .env = .disabled,
-        }));
-        try testing.expectEqual(@as(usize, 1), server.accepts.load(.acquire));
-    }
-
-    {
-        var server: MockServer = undefined;
-        try server.start(.close_before_head);
-        defer server.stop();
-
         const large_secret_id = try testing.allocator.alloc(u8, 16 << 20);
         defer testing.allocator.free(large_secret_id);
         @memset(large_secret_id, 's');
 
-        const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
-        defer t.deinit();
+        const endpoint = server.endpoint("");
+        const requests = [_]HttpTransport.FetchRequest{
+            .{
+                .secret_id = "prod/fresh-close",
+                .mode = .lambda_extension,
+                .explicit_lambda_endpoint = endpoint,
+                .lambda_session_token = "tok",
+                .env = .disabled,
+            },
+            .{
+                .secret_id = large_secret_id,
+                .mode = .direct,
+                .explicit_direct_endpoint = endpoint,
+                .explicit_region = "us-east-1",
+                .explicit_credentials = test_creds_no_token,
+                .env = .disabled,
+            },
+        };
 
-        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena_state.deinit();
-        try testing.expectError(error.TransportFailed, t.fetchSecret(arena_state.allocator(), .{
-            .secret_id = large_secret_id,
-            .mode = .direct,
-            .explicit_direct_endpoint = server.endpoint(""),
-            .explicit_region = "us-east-1",
-            .explicit_credentials = test_creds_no_token,
-            .env = .disabled,
-        }));
-        try testing.expectEqual(@as(usize, 1), server.accepts.load(.acquire));
+        for (requests, 1..) |req, expected_accepts| {
+            const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
+            defer t.deinit();
+
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            try testing.expectError(error.TransportFailed, t.fetchSecret(arena_state.allocator(), req));
+            try testing.expectEqual(expected_accepts, server.accepts.load(.acquire));
+        }
     }
 }
 
@@ -1551,27 +1545,18 @@ test "isStalePoolError classifies Darwin send-phase error.Unexpected while keepi
         error.WriteFailed,
         error.Canceled,
     };
-    const darwin_targets = [_]std.Target.Os.Tag{ .macos, .ios };
-    const non_darwin_targets = [_]std.Target.Os.Tag{ .linux, .windows, .freebsd };
+    const targets = [_]struct { std.Target.Os.Tag, bool }{
+        .{ .macos, true },
+        .{ .ios, true },
+        .{ .linux, false },
+        .{ .windows, false },
+        .{ .freebsd, false },
+    };
 
-    for (darwin_targets) |os_tag| {
+    for (targets) |case| {
+        const os_tag, const retry_unexpected_on_send = case;
         // Darwin EPROTOTYPE on sendmsg() maps to error.Unexpected only during send.
-        try testing.expect(transport.isStalePoolError(os_tag, error.Unexpected, true));
-        try testing.expect(!transport.isStalePoolError(os_tag, error.Unexpected, false));
-
-        for ([_]bool{ false, true }) |during_send| {
-            for (standard_stale_errors) |err| {
-                try testing.expect(transport.isStalePoolError(os_tag, err, during_send));
-            }
-            for (non_stale_errors) |err| {
-                try testing.expect(!transport.isStalePoolError(os_tag, err, during_send));
-            }
-        }
-    }
-
-    for (non_darwin_targets) |os_tag| {
-        // Non-Darwin OSes never treat error.Unexpected as stale-pool, even during send.
-        try testing.expect(!transport.isStalePoolError(os_tag, error.Unexpected, true));
+        try testing.expectEqual(retry_unexpected_on_send, transport.isStalePoolError(os_tag, error.Unexpected, true));
         try testing.expect(!transport.isStalePoolError(os_tag, error.Unexpected, false));
 
         for ([_]bool{ false, true }) |during_send| {

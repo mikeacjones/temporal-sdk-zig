@@ -422,15 +422,11 @@ pub const HttpTransport = struct {
         body_error: ?anyerror = null,
     };
 
-    const PreHeadTransportError = struct {
-        err: anyerror,
-        during_send: bool = false,
-    };
-
     const Exchange = union(enum) {
         response: ResponseData,
         response_too_large: http.Status,
-        pre_head_transport: PreHeadTransportError,
+        pre_head_transport: anyerror,
+        pre_head_send_transport: anyerror,
         post_head_transport: anyerror,
     };
 
@@ -452,8 +448,8 @@ pub const HttpTransport = struct {
             const first = try job.transport.attempt(job.arena, job.spec, &job.gave_up, &may_have_reused);
             if (!may_have_reused or job.gave_up.load(.acquire)) return first;
             switch (first) {
-                .pre_head_transport => |failure| {
-                    if (!isStalePoolError(builtin.os.tag, failure.err, failure.during_send)) return first;
+                .pre_head_transport, .pre_head_send_transport => |err| {
+                    if (!isStalePoolError(builtin.os.tag, err, first == .pre_head_send_transport)) return first;
                     job.transport.closeIdleConnections();
                     return job.transport.attempt(job.arena, job.spec, &job.gave_up, null);
                 },
@@ -469,7 +465,7 @@ pub const HttpTransport = struct {
             if (spec.isTls()) {
                 t.loadCertificateBundle(&t.client) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => break :blk .{ .pre_head_transport = .{ .err = err } },
+                    else => break :blk .{ .pre_head_transport = err },
                 };
             }
 
@@ -499,10 +495,10 @@ pub const HttpTransport = struct {
         };
 
         switch (exchange) {
-            .pre_head_transport => |failure| {
+            .pre_head_transport, .pre_head_send_transport => |err| {
                 log.warn(
                     "aws_secrets_manager: {s} request to \"{f}\" failed before response head for secret \"{f}\": {t}",
-                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), failure.err },
+                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), err },
                 );
                 return null;
             },
@@ -651,7 +647,7 @@ pub const HttpTransport = struct {
         } else if (is_tls) {
             t.loadCertificateBundle(client) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .pre_head_transport = .{ .err = err } },
+                else => return .{ .pre_head_transport = err },
             };
             if (gave_up.load(.acquire)) return error.Canceled;
         }
@@ -733,9 +729,7 @@ pub const HttpTransport = struct {
             .pre_head_read_failed => |err| {
                 if (gave_up.load(.acquire)) return error.Canceled;
                 if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
-                if (send_err) |write_err| {
-                    return transportFailure(write_err, request.connection, .pre_head_send);
-                }
+                if (send_err) |write_err| return transportFailure(write_err, request.connection, .pre_head_send);
                 return transportFailure(err, request.connection, .pre_head);
             },
         }
@@ -937,15 +931,12 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 /// (`during_send == true`) `error.Unexpected` failures on Darwin qualify; connect, TLS
 /// setup, and pre-head read failures stay fail-closed.
 pub fn isStalePoolError(os_tag: std.Target.Os.Tag, err: anyerror, during_send: bool) bool {
-    if (err == error.HttpConnectionClosing or
+    return err == error.HttpConnectionClosing or
         err == error.EndOfStream or
         err == error.ConnectionResetByPeer or
         err == error.BrokenPipe or
-        err == error.SocketUnconnected)
-    {
-        return true;
-    }
-    return os_tag.isDarwin() and during_send and err == error.Unexpected;
+        err == error.SocketUnconnected or
+        (os_tag.isDarwin() and during_send and err == error.Unexpected);
 }
 
 fn bodyCutShort(reader: *const http.Reader) bool {
@@ -1060,8 +1051,8 @@ fn transportFailure(
     const effective = effectiveTransportError(err, connection);
     if (effective == error.Canceled) return error.Canceled;
     return switch (phase) {
-        .pre_head => .{ .pre_head_transport = .{ .err = effective, .during_send = false } },
-        .pre_head_send => .{ .pre_head_transport = .{ .err = effective, .during_send = true } },
+        .pre_head => .{ .pre_head_transport = effective },
+        .pre_head_send => .{ .pre_head_send_transport = effective },
         .post_head => .{ .post_head_transport = effective },
     };
 }
