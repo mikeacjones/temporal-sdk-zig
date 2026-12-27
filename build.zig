@@ -233,6 +233,8 @@ pub fn build(b: *std.Build) void {
         .otel = if (b.isRoot()) otel else null,
         .core_lib = core.lib,
         .forwarded = forwarded,
+        .budget = budget,
+        .memory_limit = memory_limit_opt,
     }) else null;
     if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, gcp_cloudrun, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
@@ -2000,6 +2002,10 @@ const SampleInputs = struct {
     /// This build's core library, which a nested build waits for.
     core_lib: std.Build.LazyPath,
     forwarded: ForwardedOptions,
+    /// The memory budget computed for this build, applied to sample build steps in direct mode.
+    budget: ?memory.Budget,
+    /// Explicit -Dmemory-limit from the command line, forwarded to nested sample builds.
+    memory_limit: ?u64,
 };
 
 /// Returns the run of the OTLP collector fixture's tests, which test-opentelemetry depends on,
@@ -2055,6 +2061,12 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "samples-runner", .root_module = runner.root_module, .filters = test_filters })).step);
     const only = b.option([]const u8, "sample", "Only validate this sample in samples-test and samples-cross");
     const samples = findSamples(b);
+    const unknown_sample: ?[]const u8 = if (only) |name| blk: {
+        for (samples) |sample| {
+            if (std.mem.eql(u8, sample.name, name)) break :blk null;
+        }
+        break :blk unknownSampleMessage(b, name, samples);
+    } else null;
     // The samples that trace need opentelemetry-zig, which only a configuration with
     // -Dopentelemetry requests (Zig 0.17.1 configures one graph for all steps without telling
     // build.zig which were requested). Without it, in a root checkout, samples and samples-test
@@ -2064,7 +2076,9 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     } else false;
     const direct = in.opentelemetry or !tracing or !b.isRoot();
     var run_samples: ?*std.Build.Step.Run = null;
-    if (direct) {
+    if (unknown_sample) |msg| {
+        samples_test_step.dependOn(&b.addFail(msg).step);
+    } else if (direct) {
         const run = b.addRunArtifact(runner);
         run.addDirectoryArg(b.path("."));
         run.addDirectoryArg(b.addWriteFiles().getDirectory());
@@ -2075,11 +2089,15 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     } else {
         const nested_test = nestedBuild(b, "samples-test", "-Dopentelemetry=true", optimize, forwarded);
         if (only) |name| nested_test.addArg(b.fmt("-Dsample={s}", .{name}));
+        if (in.memory_limit) |limit| nested_test.addArg(b.fmt("-Dmemory-limit={d}", .{limit}));
         // After this build's core exists, so two cargo processes never build at once.
         in.core_lib.addStepDependencies(&nested_test.step);
         samples_test_step.dependOn(&nested_test.step);
+    }
+    if (!direct) {
         const nested_samples = nestedBuild(b, "samples", "-Dopentelemetry=true", optimize, forwarded);
         addTargetArgs(b, nested_samples, target);
+        if (in.memory_limit) |limit| nested_samples.addArg(b.fmt("-Dmemory-limit={d}", .{limit}));
         in.core_lib.addStepDependencies(&nested_samples.step);
         samples_step.dependOn(&nested_samples.step);
     }
@@ -2095,7 +2113,9 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     const with_samples_go = b.option(bool, "samples-go", "Internal option set by the samples-cross step on its nested build") orelse false;
     const no_go = "zig build samples-cross needs the Go toolchain to build the samples-go programs, and found no `go` on PATH. Install Go (https://go.dev/dl/) and run it again; zig build test and zig build samples-test do not need Go.";
     var run_cross: ?*std.Build.Step.Run = null;
-    if (!with_samples_go) {
+    if (unknown_sample) |msg| {
+        samples_cross_step.dependOn(&b.addFail(msg).step);
+    } else if (!with_samples_go) {
         if (b.findProgram(.{ .names = &.{"go"} }) == null) {
             samples_cross_step.dependOn(&b.addFail(no_go).step);
         } else {
@@ -2103,6 +2123,7 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             // The samples that trace are paired too, so the nested build builds them.
             nested.addArg("-Dopentelemetry=true");
             if (only) |name| nested.addArg(b.fmt("-Dsample={s}", .{name}));
+            if (in.memory_limit) |limit| nested.addArg(b.fmt("-Dmemory-limit={d}", .{limit}));
             samples_cross_step.dependOn(&nested.step);
         }
     } else if (b.findProgram(.{ .names = &.{"go"} })) |go| {
@@ -2158,8 +2179,9 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     // The samples/ listing is already a configure input, which covers dispatch.zig appearing.
     const committed: ?[]const u8 = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "samples/dispatch.zig" }), b.allocator, .limited(1024 * 1024)) catch null;
     if (committed != null) b.dependOnFileContents(b.path("samples/dispatch.zig"));
-    // While dispatch.zig is stale (a sample was just added), every sample runs its own programs.
-    const dispatch: ?*std.Build.Step.Compile = if (committed != null and std.mem.eql(u8, committed.?, dispatch_source)) b.addExecutable(.{
+    // While dispatch.zig is stale (a sample was just added) or -Dsample=<name> selects one
+    // sample, run each sample's own worker and starter executables instead of samples-dispatch.
+    const dispatch: ?*std.Build.Step.Compile = if (only == null and committed != null and std.mem.eql(u8, committed.?, dispatch_source)) b.addExecutable(.{
         .name = "samples-dispatch",
         .root_module = b.createModule(.{
             .root_source_file = b.path("samples/dispatch.zig"),
@@ -2174,6 +2196,7 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     }) else null;
 
     for (samples) |sample| {
+        const selected = if (only) |name| std.mem.eql(u8, sample.name, name) else true;
         // The temporal, temporal_workflowstreams, and temporal_gcp_cloudrun modules, the
         // OpenTelemetry modules for a sample that traces, plus other samples' modules this
         // sample shares code with, which get the same modules.
@@ -2215,7 +2238,7 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             const exe = b.addExecutable(.{ .name = b.fmt("{s}-{s}", .{ sample.name, program }), .root_module = module });
             // Without `direct`, samples' nested build installs them.
             if (direct) samples_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-            if (i >= run_programs.len) continue;
+            if (i >= run_programs.len or !selected) continue;
             const artifact = if (dispatch != null and inDispatch(sample)) dispatch.? else exe;
             for ([_]?*std.Build.Step.Run{ run_samples, run_cross }) |maybe_run| if (maybe_run) |run| {
                 run.addArg(b.fmt("{s}:{s}", .{ sample.name, program }));
@@ -2223,7 +2246,7 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             };
         }
         // Without `direct`, samples-test's nested build runs them.
-        if (direct) for (sample.tests) |test_file| {
+        if (direct and selected) for (sample.tests) |test_file| {
             const t = b.addTest(.{
                 .name = b.fmt("{s}-{s}", .{ sample.name, test_file }),
                 .root_module = b.createModule(.{
@@ -2236,7 +2259,23 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             samples_test_step.dependOn(&b.addRunArtifact(t).step);
         };
     }
+    if (direct) {
+        budgetCompileMemory(b, samples_step, in.budget);
+        budgetCompileMemory(b, samples_test_step, in.budget);
+    }
+    if (direct or run_cross != null) {
+        budgetCompileMemory(b, samples_cross_step, in.budget);
+    }
     return collector_tests;
+}
+
+fn unknownSampleMessage(b: *std.Build, name: []const u8, samples: []const Sample) []const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (samples, 0..) |sample, i| {
+        if (i > 0) names.appendSlice(b.allocator, ", ") catch @panic("OOM");
+        names.appendSlice(b.allocator, sample.name) catch @panic("OOM");
+    }
+    return b.fmt("-Dsample={s}: no sample has that name; the samples are: {s}", .{ name, names.items });
 }
 
 const ForwardedOptions = struct { core_lib: ?[]const u8, core_bundle: ?[]const u8, protoc: ?[]const u8 };
