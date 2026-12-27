@@ -822,3 +822,161 @@ test "Retrying local activity in local backoff drains before deadline with posit
         try testing.expect(hook_probe.remaining.nanoseconds > 0);
     }
 }
+
+test "Handler-loaded envconfig ConfigExtension slices stay valid across warm invocations" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TEMPORAL_ADDRESS", server.address());
+    try env.put("TEMPORAL_NAMESPACE", server.namespace);
+
+    var starter = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer starter.close();
+
+    const CountingInterceptor = struct {
+        activity_hits: std.atomic.Value(u32) = .init(0),
+
+        pub fn interceptActivity(
+            self: *@This(),
+            _: *temporal.activity.Context,
+        ) error{OutOfMemory}!temporal.interceptor.Activity {
+            _ = self.activity_hits.fetchAdd(1, .acq_rel);
+            return .{};
+        }
+
+        fn apply(
+            ptr: ?*anyopaque,
+            input: temporal.client.ConfigExtensionInput,
+            options: *temporal.client.Options,
+        ) anyerror!void {
+            // Allocate from `input.arena` as `ConfigExtensionInput.arena` specifies; `Handler`
+            // must keep this arena alive until after the owned client closes.
+            const list = try input.arena.alloc(temporal.interceptor.Worker, 1);
+            list[0] = temporal.interceptor.Worker.from(@This(), @ptrCast(@alignCast(ptr.?)));
+            options.worker_interceptors = list;
+        }
+    };
+
+    const task_queue = "lambda-envconfig-ext-lifetime-tq";
+    var counting: CountingInterceptor = .{};
+    var handler = try root.Handler.init(testing.allocator, testing.io, .{
+        .task_queue = task_queue,
+        .registrar = greet_registrar,
+        .load_options = .{
+            .disable_file = true,
+            .env = &env,
+            .extensions = &.{.{
+                .name = "counting-worker-interceptor",
+                .ptr = &counting,
+                .apply = CountingInterceptor.apply,
+            }},
+        },
+        .graceful_shutdown_period = .fromMilliseconds(150),
+        .shutdown_deadline_buffer = .fromMilliseconds(300),
+        .idle_timeout = .fromMilliseconds(250),
+    });
+    defer handler.deinit();
+
+    // Run two sequential warm invocations to ensure arena-allocated options remain valid across
+    // multiple Worker lifetimes on the same owned Client.
+    for ([_][]const u8{ "first", "second" }, 0..) |arg, idx| {
+        var id_buf: [64]u8 = undefined;
+        const wf_id = std.fmt.bufPrint(&id_buf, "lambda-wf-ext-lifetime-{d}", .{idx}) catch unreachable;
+        var run = try starter.executeWorkflow(GreetWorkflow, .{
+            .id = wf_id,
+            .task_queue = task_queue,
+        }, .{arg});
+        defer run.deinit();
+
+        const res = try handler.invoke(.{ .remaining = .fromSeconds(5) });
+        try testing.expectEqual(root.StopReason.idle, res.stop_reason);
+
+        var out_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer out_arena.deinit();
+        const out = try run.get(out_arena.allocator());
+        const expected = try std.fmt.allocPrint(out_arena.allocator(), "hello {s}", .{arg});
+        try testing.expectEqualStrings(expected, out);
+    }
+
+    try testing.expectEqual(@as(u32, 2), counting.activity_hits.load(.acquire));
+}
+
+test "Handler.runUntilSignal aborts retrying local activity backoff after graceful_shutdown_period on SIGTERM" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const BackoffProbe = struct {
+        io: Io,
+        attempt_finished: Io.Event = .unset,
+
+        pub fn interceptActivity(
+            self: *@This(),
+            ctx: *temporal.activity.Context,
+        ) error{OutOfMemory}!temporal.interceptor.Activity {
+            if (!ctx.info().is_local) return .{};
+            return .{ .inbound = temporal.interceptor.ActivityInbound.from(@This(), self) };
+        }
+
+        pub fn execute(
+            self: *@This(),
+            input: temporal.interceptor.ExecuteActivityInput,
+            next: temporal.interceptor.ActivityInbound.Next,
+        ) anyerror!temporal.converter.Payload {
+            defer self.attempt_finished.set(self.io);
+            return next.execute(input);
+        }
+    };
+
+    const task_queue = "lambda-signal-local-backoff-tq";
+    var wf_run = try client.executeWorkflow(RetryingLocalLongBackoffWorkflow, .{
+        .id = "lambda-wf-signal-local-backoff",
+        .task_queue = task_queue,
+    }, .{});
+    defer wf_run.deinit();
+
+    var probe: BackoffProbe = .{ .io = testing.io };
+    const interceptors = [_]temporal.interceptor.Worker{
+        temporal.interceptor.Worker.from(BackoffProbe, &probe),
+    };
+
+    var handler = try root.Handler.init(testing.allocator, testing.io, .{
+        .task_queue = task_queue,
+        .registrar = retrying_local_registrar,
+        .client = &client,
+        .worker_options = .{ .interceptors = &interceptors },
+        .graceful_shutdown_period = .fromMilliseconds(200),
+        .shutdown_deadline_buffer = .fromMilliseconds(500),
+    });
+    defer handler.deinit();
+
+    const SignalRunner = struct {
+        handler: *root.Handler,
+        result: root.InvokeError!root.InvocationResult = error.DeadlineExceeded,
+
+        fn run(self: *@This()) void {
+            self.result = self.handler.runUntilSignal();
+        }
+    };
+    var runner: SignalRunner = .{ .handler = &handler };
+    var fut = try testing.io.concurrent(SignalRunner.run, .{&runner});
+
+    // Wait until the first local activity attempt has executed and returned its failure so the
+    // signal handler is registered and the activity is transitioning into its 30s retry backoff.
+    try probe.attempt_finished.wait(testing.io);
+
+    const sig_time = Io.Clock.awake.now(testing.io);
+    try std.posix.kill(std.c.getpid(), .TERM);
+
+    fut.await(testing.io);
+    const elapsed = sig_time.durationTo(Io.Clock.awake.now(testing.io));
+
+    const res = try runner.result;
+    try testing.expectEqual(root.StopReason.signal, res.stop_reason);
+    try testing.expect(res.tasks_executed >= 2);
+    try testing.expect(elapsed.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
+}

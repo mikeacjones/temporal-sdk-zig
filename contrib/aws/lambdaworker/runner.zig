@@ -59,17 +59,17 @@ pub const Handler = struct {
         const client_pair: struct { ptr: *temporal.client.Client, owned: bool } = if (options.client) |borrowed|
             .{ .ptr = borrowed, .owned = false }
         else blk: {
-            var connect_arena: std.heap.ArenaAllocator = .init(gpa);
-            defer connect_arena.deinit();
-            const ca = connect_arena.allocator();
-
+            // Allocate loaded options in `arena` (freed in `deinit` after `client.close`) because
+            // `Client` borrows slices such as `worker_interceptors`, `codecs`, `interceptors`,
+            // `propagators`, `external_storage`, and `failure_converter` that `ConfigExtension`s
+            // allocate from `ConfigExtensionInput.arena`.
             var client_opts = if (options.client_options) |explicit|
                 explicit
             else
-                try temporal.client.loadOptions(ca, options.load_options);
+                try temporal.client.loadOptions(a, options.load_options);
 
             if (client_opts.identity.len == 0) {
-                const lambda_id = try options_mod.resolveLambdaIdentity(ca, options.load_options.env, options.load_options.disable_env);
+                const lambda_id = try options_mod.resolveLambdaIdentity(a, options.load_options.env, options.load_options.disable_env);
                 if (lambda_id.len > 0) client_opts.identity = lambda_id;
             }
 
@@ -515,6 +515,11 @@ pub const Handler = struct {
 
             const now = Io.Clock.awake.now(h.io);
 
+            if (requested_stop == null and worker.stopping.load(.acquire)) {
+                requested_stop = if (spec.use_signals) .signal else .worker_stopped;
+                stop_started_at = local_activity_interceptor.recordStopStarted(now);
+            }
+
             if (requested_stop == null) {
                 const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
                     const rem = durationToSaturating(now, dl);
@@ -539,7 +544,11 @@ pub const Handler = struct {
                     } else null;
 
                     if (requested_stop == null) {
-                        const next_wait = minOptionalDuration(deadline_wait, idle_wait);
+                        // Cap waits so an external stop (SIGINT/SIGTERM in `runUntilSignal` or a
+                        // fatal poll failure) is noticed promptly and still enforces the local
+                        // activity grace period and workflow cache eviction.
+                        const external_stop_poll: Io.Duration = .fromMilliseconds(50);
+                        const next_wait = minOptionalDuration(minOptionalDuration(deadline_wait, idle_wait), external_stop_poll);
                         tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
                             error.Canceled => {
                                 canceled = true;
