@@ -189,50 +189,39 @@ pub const HttpTransport = struct {
             return error.InvalidConfig;
         }
 
-        switch (req.mode) {
-            .lambda_extension => return switch (try t.fetchLambdaOutcome(arena, req)) {
-                .ok => |bytes| bytes,
-                .pre_head_transport => error.TransportFailed,
-            },
-            .direct => return t.fetchDirect(arena, req),
-            .auto => {
+        return switch (req.mode) {
+            .lambda_extension => (try t.fetchLambda(arena, req)) orelse error.TransportFailed,
+            .direct => t.fetchDirect(arena, req),
+            .auto => blk: {
                 if (req.explicit_lambda_endpoint.len > 0) {
                     // Explicit Lambda endpoint always fails closed; never falls back to direct.
-                    return switch (try t.fetchLambdaOutcome(arena, req)) {
-                        .ok => |bytes| bytes,
-                        .pre_head_transport => error.TransportFailed,
-                    };
+                    break :blk (try t.fetchLambda(arena, req)) orelse error.TransportFailed;
                 }
                 if (isLambdaAutoDetected(req)) {
-                    switch (try t.fetchLambdaOutcome(arena, req)) {
-                        .ok => |bytes| return bytes,
-                        .pre_head_transport => {
-                            const resolved = (try resolveDirectRegionAndCredentialsForFallback(arena, t.io, req)) orelse {
-                                log.warn(
-                                    "aws_secrets_manager: auto-detected Lambda extension failed before response head for secret \"{f}\", and direct AWS credentials/region are not resolvable for fallback",
-                                    .{std.zig.fmtString(req.secret_id)},
-                                );
-                                return error.TransportFailed;
-                            };
+                    if (try t.fetchLambda(arena, req)) |bytes| break :blk bytes;
+                    const resolved = resolveDirectConfig(arena, t.io, req) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
                             log.warn(
-                                "aws_secrets_manager: auto-detected Lambda extension unreachable for secret \"{f}\"; falling back to direct AWS Secrets Manager in region \"{s}\"",
-                                .{ std.zig.fmtString(req.secret_id), resolved.region },
+                                "aws_secrets_manager: auto-detected Lambda extension failed before response head for secret \"{f}\", and direct AWS credentials/region are not resolvable for fallback",
+                                .{std.zig.fmtString(req.secret_id)},
                             );
-                            return t.fetchDirectWithResolved(arena, req, resolved.region, resolved.credentials);
+                            return error.TransportFailed;
                         },
-                    }
+                    };
+                    log.warn(
+                        "aws_secrets_manager: auto-detected Lambda extension unreachable for secret \"{f}\"; falling back to direct AWS Secrets Manager in region \"{s}\"",
+                        .{ std.zig.fmtString(req.secret_id), resolved.region },
+                    );
+                    break :blk t.fetchDirectWithResolved(arena, req, resolved.region, resolved.credentials);
                 }
-                return t.fetchDirect(arena, req);
+                break :blk t.fetchDirect(arena, req);
             },
-        }
+        };
     }
 
-    const LambdaOutcome = union(enum) {
-        ok: []const u8,
-        pre_head_transport: void,
-    };
-
-    fn fetchLambdaOutcome(t: *HttpTransport, arena: Allocator, req: FetchRequest) FetchError!LambdaOutcome {
+    /// Returns `null` on a pre-head transport failure so `.auto` mode can fall back to direct.
+    fn fetchLambda(t: *HttpTransport, arena: Allocator, req: FetchRequest) FetchError!?[]const u8 {
         const token = nonEmpty(req.lambda_session_token) orelse
             nonEmpty(req.env.get("AWS_SESSION_TOKEN")) orelse {
             log.warn(
@@ -274,128 +263,58 @@ pub const HttpTransport = struct {
 
         const encoded_secret_id = try sigv4.uriEncode(arena, req.secret_id, true);
         const request_url = try arena.print("{s}/secretsmanager/get?secretId={s}", .{ base_endpoint, encoded_secret_id });
-        const uri = std.Uri.parse(request_url) catch {
-            log.warn(
-                "aws_secrets_manager: Lambda extension URL under \"{f}\" could not be parsed for secret \"{f}\"",
-                .{ redacted(base_endpoint), std.zig.fmtString(req.secret_id) },
-            );
-            return error.InvalidEndpoint;
-        };
-        const host_header = sigv4.formatHostHeader(arena, uri) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEndpoint => {
-                log.warn(
-                    "aws_secrets_manager: Lambda extension endpoint \"{f}\" has an invalid host for secret \"{f}\"",
-                    .{ redacted(base_endpoint), std.zig.fmtString(req.secret_id) },
-                );
-                return error.InvalidEndpoint;
-            },
-        };
+        const uri = std.Uri.parse(request_url) catch return error.InvalidEndpoint;
+        const host_header = try sigv4.formatHostHeader(arena, uri);
 
         const extra_headers = [_]http.Header{
             .{ .name = "X-Aws-Parameters-Secrets-Token", .value = token },
         };
-        const exchange = try t.executeHttpRequest(arena, .{
+        return t.executeHttpRequest(arena, .{
+            .source_name = "Lambda extension",
             .method = .GET,
             .uri = uri,
-            .is_tls = std.mem.eql(u8, uri.scheme, "https"),
             .host_header = host_header,
             .extra_headers = &extra_headers,
-            .body = null,
             .log_endpoint = base_endpoint,
             .secret_id = req.secret_id,
         });
-
-        switch (exchange) {
-            .pre_head_transport => |err| {
-                log.warn(
-                    "aws_secrets_manager: Lambda extension request to \"{f}\" failed before response head for secret \"{f}\": {t}",
-                    .{ redacted(base_endpoint), std.zig.fmtString(req.secret_id), err },
-                );
-                return .pre_head_transport;
-            },
-            .post_head_transport => |err| {
-                log.warn(
-                    "aws_secrets_manager: Lambda extension response from \"{f}\" failed while reading response for secret \"{f}\": {t}",
-                    .{ redacted(base_endpoint), std.zig.fmtString(req.secret_id), err },
-                );
-                return error.TransportFailed;
-            },
-            .response_too_large => |status| {
-                log.warn(
-                    "aws_secrets_manager: Lambda extension response from \"{f}\" (HTTP {d}) exceeded {d} byte limit for secret \"{f}\"",
-                    .{ redacted(base_endpoint), @backingInt(status), max_response_body_bytes, std.zig.fmtString(req.secret_id) },
-                );
-                return error.ResponseTooLarge;
-            },
-            .response => |resp| {
-                const decoded = try decodeHttpResponse(arena, "Lambda extension", base_endpoint, req.secret_id, resp);
-                return .{ .ok = decoded };
-            },
-        }
     }
 
     fn fetchDirect(t: *HttpTransport, arena: Allocator, req: FetchRequest) FetchError![]const u8 {
-        const resolved: ResolvedDirect = blk: {
-            // `aws_config.readAwsIniFile` maps `error.Canceled` to `error.ReadFailed`; block
-            // cancels across these short local INI reads so any pending caller cancel stays
-            // armed for the HTTP exchange or the caller's next cancellation point (matching
-            // `loadCertificateBundle`).
-            const prev = t.io.swapCancelProtection(.blocked);
-            defer _ = t.io.swapCancelProtection(prev);
-
-            const region = (aws_config.resolveRegion(
-                arena,
-                t.io,
-                req.explicit_region,
-                req.env_ext_region,
-                req.toml_region,
-                req.secret_id,
-                req.env,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidRegion, error.ConfigFileReadFailed => {
-                    log.warn(
-                        "aws_secrets_manager: direct Secrets Manager region resolution failed for secret \"{f}\": {t}",
-                        .{ std.zig.fmtString(req.secret_id), err },
-                    );
-                    return error.InvalidConfig;
-                },
-            }) orelse {
+        const resolved = resolveDirectConfig(arena, t.io, req) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MissingRegion => {
                 log.warn(
                     "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS region could not be resolved",
                     .{std.zig.fmtString(req.secret_id)},
                 );
                 return error.MissingRegion;
-            };
-
-            const credentials = (aws_config.resolveCredentials(
-                arena,
-                t.io,
-                req.explicit_credentials,
-                req.env,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidCredentials,
-                error.IncompleteEnvCredentials,
-                error.CredentialsFileReadFailed,
-                error.IncompleteFileCredentials,
-                => {
-                    log.warn(
-                        "aws_secrets_manager: direct Secrets Manager credentials resolution failed for secret \"{f}\": {t}",
-                        .{ std.zig.fmtString(req.secret_id), err },
-                    );
-                    return error.InvalidConfig;
-                },
-            }) orelse {
+            },
+            error.MissingCredentials => {
                 log.warn(
                     "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS credentials could not be resolved",
                     .{std.zig.fmtString(req.secret_id)},
                 );
                 return error.MissingCredentials;
-            };
-
-            break :blk .{ .region = region, .credentials = credentials };
+            },
+            error.InvalidRegion, error.ConfigFileReadFailed => {
+                log.warn(
+                    "aws_secrets_manager: direct Secrets Manager region resolution failed for secret \"{f}\": {t}",
+                    .{ std.zig.fmtString(req.secret_id), err },
+                );
+                return error.InvalidConfig;
+            },
+            error.InvalidCredentials,
+            error.IncompleteEnvCredentials,
+            error.CredentialsFileReadFailed,
+            error.IncompleteFileCredentials,
+            => {
+                log.warn(
+                    "aws_secrets_manager: direct Secrets Manager credentials resolution failed for secret \"{f}\": {t}",
+                    .{ std.zig.fmtString(req.secret_id), err },
+                );
+                return error.InvalidConfig;
+            },
         };
 
         return t.fetchDirectWithResolved(arena, req, resolved.region, resolved.credentials);
@@ -413,13 +332,7 @@ pub const HttpTransport = struct {
             nonEmpty(req.env.get("AWS_ENDPOINT_URL")) orelse
             (aws_config.defaultSecretsManagerEndpoint(arena, region) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidRegion => {
-                    log.warn(
-                        "aws_secrets_manager: direct Secrets Manager region \"{f}\" is invalid for secret \"{f}\"",
-                        .{ std.zig.fmtString(region), std.zig.fmtString(req.secret_id) },
-                    );
-                    return error.InvalidConfig;
-                },
+                error.InvalidRegion => return error.InvalidConfig,
             });
 
         const uri = aws_config.validateEndpointUrl(endpoint_url) catch {
@@ -430,16 +343,7 @@ pub const HttpTransport = struct {
             return error.InvalidEndpoint;
         };
 
-        const host_header = sigv4.formatHostHeader(arena, uri) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidEndpoint => {
-                log.warn(
-                    "aws_secrets_manager: direct Secrets Manager endpoint \"{f}\" has an invalid host for secret \"{f}\"",
-                    .{ redacted(endpoint_url), std.zig.fmtString(req.secret_id) },
-                );
-                return error.InvalidEndpoint;
-            },
-        };
+        const host_header = try sigv4.formatHostHeader(arena, uri);
 
         const GetSecretValueRequest = struct {
             SecretId: []const u8,
@@ -459,10 +363,9 @@ pub const HttpTransport = struct {
             return error.TransportFailed;
         };
 
-        const raw_path = switch (uri.path) {
+        const canonical_uri = switch (uri.path) {
             .raw, .percent_encoded => |p| p,
         };
-        const canonical_uri = if (raw_path.len == 0) "/" else raw_path;
 
         const signed = try sigv4.signGetSecretValue(arena, .{
             .method = "POST",
@@ -474,19 +377,17 @@ pub const HttpTransport = struct {
             .credentials = credentials,
         });
 
-        var extra_headers_buf: [3]http.Header = undefined;
-        var extra_len: usize = 2;
-        extra_headers_buf[0] = .{ .name = "X-Amz-Target", .value = "secretsmanager.GetSecretValue" };
-        extra_headers_buf[1] = .{ .name = "X-Amz-Date", .value = &signed.x_amz_date };
-        if (credentials.session_token.len > 0) {
-            extra_headers_buf[2] = .{ .name = "X-Amz-Security-Token", .value = credentials.session_token };
-            extra_len = 3;
-        }
+        const extra_headers_buf = [_]http.Header{
+            .{ .name = "X-Amz-Target", .value = "secretsmanager.GetSecretValue" },
+            .{ .name = "X-Amz-Date", .value = &signed.x_amz_date },
+            .{ .name = "X-Amz-Security-Token", .value = credentials.session_token },
+        };
+        const extra_len: usize = if (credentials.session_token.len > 0) 3 else 2;
 
-        const exchange = try t.executeHttpRequest(arena, .{
+        return (try t.executeHttpRequest(arena, .{
+            .source_name = "direct GetSecretValue",
             .method = .POST,
             .uri = uri,
-            .is_tls = std.mem.eql(u8, uri.scheme, "https"),
             .host_header = host_header,
             .content_type = .{ .override = "application/x-amz-json-1.1" },
             .authorization = .{ .override = signed.authorization },
@@ -494,40 +395,13 @@ pub const HttpTransport = struct {
             .body = request_body,
             .log_endpoint = endpoint_url,
             .secret_id = req.secret_id,
-        });
-
-        switch (exchange) {
-            .pre_head_transport => |err| {
-                log.warn(
-                    "aws_secrets_manager: direct GetSecretValue to \"{f}\" failed before response head for secret \"{f}\": {t}",
-                    .{ redacted(endpoint_url), std.zig.fmtString(req.secret_id), err },
-                );
-                return error.TransportFailed;
-            },
-            .post_head_transport => |err| {
-                log.warn(
-                    "aws_secrets_manager: direct GetSecretValue from \"{f}\" failed while reading response for secret \"{f}\": {t}",
-                    .{ redacted(endpoint_url), std.zig.fmtString(req.secret_id), err },
-                );
-                return error.TransportFailed;
-            },
-            .response_too_large => |status| {
-                log.warn(
-                    "aws_secrets_manager: direct GetSecretValue response from \"{f}\" (HTTP {d}) exceeded {d} byte limit for secret \"{f}\"",
-                    .{ redacted(endpoint_url), @backingInt(status), max_response_body_bytes, std.zig.fmtString(req.secret_id) },
-                );
-                return error.ResponseTooLarge;
-            },
-            .response => |resp| {
-                return decodeHttpResponse(arena, "direct GetSecretValue", endpoint_url, req.secret_id, resp);
-            },
-        }
+        })) orelse error.TransportFailed;
     }
 
     const HttpSpec = struct {
+        source_name: []const u8,
         method: http.Method,
         uri: std.Uri,
-        is_tls: bool,
         host_header: []const u8,
         content_type: http.Client.Request.Headers.Value = .default,
         authorization: http.Client.Request.Headers.Value = .default,
@@ -535,6 +409,10 @@ pub const HttpTransport = struct {
         body: ?[]const u8 = null,
         log_endpoint: []const u8,
         secret_id: []const u8,
+
+        fn isTls(spec: HttpSpec) bool {
+            return std.mem.eql(u8, spec.uri.scheme, "https");
+        }
     };
 
     const ResponseData = struct {
@@ -564,50 +442,82 @@ pub const HttpTransport = struct {
         }
 
         fn exchange(job: *Job) error{ OutOfMemory, Canceled }!Exchange {
-            const first = try job.transport.attemptPooled(job.arena, job.spec, &job.gave_up);
-            if (!first.may_have_reused or job.gave_up.load(.acquire)) return first.exchange;
-            switch (first.exchange) {
+            var may_have_reused = false;
+            const first = try job.transport.attempt(job.arena, job.spec, &job.gave_up, &may_have_reused);
+            if (!may_have_reused or job.gave_up.load(.acquire)) return first;
+            switch (first) {
                 .pre_head_transport => |err| {
-                    if (!isStalePoolError(err)) return first.exchange;
+                    if (!isStalePoolError(err)) return first;
                     job.transport.closeIdleConnections();
-                    return job.transport.attemptFresh(job.arena, job.spec, &job.gave_up);
+                    return job.transport.attempt(job.arena, job.spec, &job.gave_up, null);
                 },
-                else => return first.exchange,
+                else => return first,
             }
         }
     };
 
-    fn executeHttpRequest(t: *HttpTransport, arena: Allocator, spec: HttpSpec) FetchError!Exchange {
-        if (spec.is_tls) {
-            t.loadCertificateBundle(&t.client) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .pre_head_transport = err },
-            };
-        }
+    /// Executes `spec`, logs and decodes the response, or returns `null` if the exchange
+    /// failed before any response head arrived.
+    fn executeHttpRequest(t: *HttpTransport, arena: Allocator, spec: HttpSpec) FetchError!?[]const u8 {
+        const exchange: Exchange = blk: {
+            if (spec.isTls()) {
+                t.loadCertificateBundle(&t.client) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :blk .{ .pre_head_transport = err },
+                };
+            }
 
-        var job: Job = .{
-            .transport = t,
-            .arena = arena,
-            .spec = spec,
+            var job: Job = .{
+                .transport = t,
+                .arena = arena,
+                .spec = spec,
+            };
+            if (t.timeout) |timeout| {
+                try t.runWithTimeout(&job, spec, timeout);
+            } else {
+                job.run();
+            }
+            break :blk job.result catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => {
+                    log.warn(
+                        "aws_secrets_manager: request to \"{f}\" canceled for secret \"{f}\"",
+                        .{ redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id) },
+                    );
+                    // Re-arm cancel only when `job.run()` ran on the caller's task (`timeout == null`);
+                    // with a timeout, `job.result == error.Canceled` belongs to the child task.
+                    if (t.timeout == null) t.io.recancel();
+                    return error.TransportFailed;
+                },
+            };
         };
-        if (t.timeout) |timeout| {
-            try t.runWithTimeout(&job, spec, timeout);
-        } else {
-            job.run();
-        }
-        return job.result catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => {
+
+        switch (exchange) {
+            .pre_head_transport => |err| {
                 log.warn(
-                    "aws_secrets_manager: request to \"{f}\" canceled for secret \"{f}\"",
-                    .{ redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id) },
+                    "aws_secrets_manager: {s} request to \"{f}\" failed before response head for secret \"{f}\": {t}",
+                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), err },
                 );
-                // Re-arm cancel only when `job.run()` ran on the caller's task (`timeout == null`);
-                // with a timeout, `job.result == error.Canceled` belongs to the child task.
-                if (t.timeout == null) t.io.recancel();
+                return null;
+            },
+            .post_head_transport => |err| {
+                log.warn(
+                    "aws_secrets_manager: {s} response from \"{f}\" failed while reading response for secret \"{f}\": {t}",
+                    .{ spec.source_name, redacted(spec.log_endpoint), std.zig.fmtString(spec.secret_id), err },
+                );
                 return error.TransportFailed;
             },
-        };
+            .response_too_large => |status| {
+                log.warn(
+                    "aws_secrets_manager: {s} response from \"{f}\" (HTTP {d}) exceeded {d} byte limit for secret \"{f}\"",
+                    .{ spec.source_name, redacted(spec.log_endpoint), @backingInt(status), max_response_body_bytes, std.zig.fmtString(spec.secret_id) },
+                );
+                return error.ResponseTooLarge;
+            },
+            .response => |resp| {
+                return try decodeHttpResponse(arena, spec.source_name, spec.log_endpoint, spec.secret_id, resp);
+            },
+        }
     }
 
     fn runWithTimeout(t: *HttpTransport, job: *Job, spec: HttpSpec, timeout: Io.Duration) FetchError!void {
@@ -712,76 +622,41 @@ pub const HttpTransport = struct {
         }
     }
 
-    const AttemptOutcome = struct {
-        exchange: Exchange,
-        may_have_reused: bool,
-    };
-
-    const AttemptMode = struct {
-        pooled_conn: ?*http.Client.Connection,
-        releases_before: u64,
-        keep_alive: bool,
+    /// Executes a single HTTP attempt. When `may_have_reused_out` is non-null, runs on the
+    /// pooled `t.client` with keep-alive and reports whether a pooled socket may have been
+    /// reused; when null, runs a fresh non-pooled retry on `t.fresh_client`.
+    fn attempt(
+        t: *HttpTransport,
+        arena: Allocator,
+        spec: HttpSpec,
+        gave_up: *const std.atomic.Value(bool),
         may_have_reused_out: ?*bool,
-    };
-
-    fn attemptPooled(
-        t: *HttpTransport,
-        arena: Allocator,
-        spec: HttpSpec,
-        gave_up: *const std.atomic.Value(bool),
-    ) error{ OutOfMemory, Canceled }!AttemptOutcome {
-        if (gave_up.load(.acquire)) return error.Canceled;
-        const releases_before = t.pool_releases_done.load(.seq_cst);
-        const pooled_conn = t.findPooledConnection(spec.uri) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-        };
-        var may_have_reused = false;
-        const exchange = try t.attemptOnClient(&t.client, arena, spec, gave_up, .{
-            .pooled_conn = pooled_conn,
-            .releases_before = releases_before,
-            .keep_alive = true,
-            .may_have_reused_out = &may_have_reused,
-        });
-        return .{ .exchange = exchange, .may_have_reused = may_have_reused };
-    }
-
-    fn attemptFresh(
-        t: *HttpTransport,
-        arena: Allocator,
-        spec: HttpSpec,
-        gave_up: *const std.atomic.Value(bool),
     ) error{ OutOfMemory, Canceled }!Exchange {
         if (gave_up.load(.acquire)) return error.Canceled;
-        if (spec.is_tls) {
-            t.loadCertificateBundle(&t.fresh_client) catch |err| switch (err) {
+        const pooled = may_have_reused_out != null;
+        const client = if (pooled) &t.client else &t.fresh_client;
+        const is_tls = spec.isTls();
+
+        var pooled_conn: ?*http.Client.Connection = null;
+        var releases_before: u64 = 0;
+        if (pooled) {
+            releases_before = t.pool_releases_done.load(.seq_cst);
+            pooled_conn = try t.findPooledConnection(spec.uri);
+        } else if (is_tls) {
+            t.loadCertificateBundle(client) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .pre_head_transport = err },
             };
             if (gave_up.load(.acquire)) return error.Canceled;
         }
-        return t.attemptOnClient(&t.fresh_client, arena, spec, gave_up, .{
-            .pooled_conn = null,
-            .releases_before = 0,
-            .keep_alive = false,
-            .may_have_reused_out = null,
-        });
-    }
 
-    fn attemptOnClient(
-        t: *HttpTransport,
-        client: *http.Client,
-        arena: Allocator,
-        spec: HttpSpec,
-        gave_up: *const std.atomic.Value(bool),
-        mode: AttemptMode,
-    ) error{ OutOfMemory, Canceled }!Exchange {
-        if (spec.is_tls) {
+        if (is_tls) {
             t.refreshCertificateClock(client);
             t.handshake_lock.lockSharedUncancelable(t.io);
         }
         const requested = client.request(spec.method, spec.uri, .{
-            .connection = mode.pooled_conn,
-            .keep_alive = mode.keep_alive,
+            .connection = pooled_conn,
+            .keep_alive = pooled,
             .redirect_behavior = .unhandled,
             .headers = .{
                 .host = .{ .override = spec.host_header },
@@ -790,10 +665,10 @@ pub const HttpTransport = struct {
             },
             .extra_headers = spec.extra_headers,
         });
-        if (spec.is_tls) t.handshake_lock.unlockShared(t.io);
+        if (is_tls) t.handshake_lock.unlockShared(t.io);
 
         var request = requested catch |err| {
-            if (mode.pooled_conn) |c| {
+            if (pooled_conn) |c| {
                 c.closing = true;
                 client.connection_pool.release(c, t.io);
             }
@@ -801,7 +676,7 @@ pub const HttpTransport = struct {
             return transportFailure(err, null, false);
         };
         defer {
-            const may_pool = mode.may_have_reused_out != null and if (request.connection) |c| !c.closing else false;
+            const may_pool = pooled and if (request.connection) |c| !c.closing else false;
             if (may_pool) _ = t.pool_releases_in_flight.fetchAdd(1, .seq_cst);
             request.deinit();
             if (may_pool) {
@@ -809,19 +684,18 @@ pub const HttpTransport = struct {
                 _ = t.pool_releases_in_flight.fetchSub(1, .seq_cst);
             }
         }
-
-        if (mode.may_have_reused_out) |out| {
-            out.* = if (mode.pooled_conn != null) true else blk: {
-                const in_flight_after = t.pool_releases_in_flight.load(.seq_cst);
-                const releases_after = t.pool_releases_done.load(.seq_cst);
-                break :blk in_flight_after != 0 or releases_after != mode.releases_before;
-            };
-        }
-
-        if (gave_up.load(.acquire)) {
+        var keep_connection = false;
+        defer if (!keep_connection) {
             if (request.connection) |c| c.closing = true;
-            return error.Canceled;
+        };
+
+        if (may_have_reused_out) |out| {
+            out.* = pooled_conn != null or
+                t.pool_releases_in_flight.load(.seq_cst) != 0 or
+                t.pool_releases_done.load(.seq_cst) != releases_before;
         }
+
+        if (gave_up.load(.acquire)) return error.Canceled;
 
         // Send request head and optional body. If writing fails (for example, EPIPE/ECONNRESET
         // because the server rejected the request early with an HTTP 4xx/5xx response and closed
@@ -830,9 +704,8 @@ pub const HttpTransport = struct {
         var send_err: ?anyerror = null;
         sendRequestPayload(&request, spec.body) catch |err| {
             request.keep_alive = false;
-            if (request.connection) |c| c.closing = true;
             if (gave_up.load(.acquire)) return error.Canceled;
-            if (transportErrorIsCanceled(err, request.connection)) return error.Canceled;
+            if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
             send_err = err;
         };
 
@@ -841,34 +714,25 @@ pub const HttpTransport = struct {
         // unreachable, while pre-response EOF/reset still classifies as pre-head transport.
         switch (inspectResponseHead(&request.reader)) {
             .ok => {},
-            .non_ok_status => |status| {
-                if (request.connection) |c| c.closing = true;
-                return .{ .response = .{ .status = status, .body = "" } };
-            },
-            .ok_unsupported_content_encoding => {
-                if (request.connection) |c| c.closing = true;
-                return .{ .response = .{
-                    .status = .ok,
-                    .body = "",
-                    .body_error = error.HttpContentEncodingUnsupported,
-                } };
-            },
+            .non_ok_status => |status| return .{ .response = .{ .status = status, .body = "" } },
+            .ok_unsupported_content_encoding => return .{ .response = .{
+                .status = .ok,
+                .body = "",
+                .body_error = error.HttpContentEncodingUnsupported,
+            } },
             .response_head_failed => |err| {
-                if (request.connection) |c| c.closing = true;
                 if (gave_up.load(.acquire)) return error.Canceled;
                 return transportFailure(err, request.connection, true);
             },
             .pre_head_read_failed => |err| {
-                if (request.connection) |c| c.closing = true;
                 if (gave_up.load(.acquire)) return error.Canceled;
-                if (transportErrorIsCanceled(err, request.connection)) return error.Canceled;
+                if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
                 return transportFailure(send_err orelse err, request.connection, false);
             },
         }
 
         request.accept_encoding = @splat(true);
         var response = request.receiveHead(&.{}) catch |err| {
-            if (request.connection) |c| c.closing = true;
             if (gave_up.load(.acquire)) return error.Canceled;
             // At least one complete HTTP response head already arrived in `inspectResponseHead`,
             // so any subsequent `receiveHead` failure (e.g. after a 100 Continue) must fail closed.
@@ -878,19 +742,16 @@ pub const HttpTransport = struct {
         const status = response.head.status;
         if (status != .ok) {
             // Non-200 bodies are never read or logged; close the connection instead of draining.
-            if (request.connection) |c| c.closing = true;
             return .{ .response = .{ .status = status, .body = "" } };
         }
         if (send_err) |err| {
             // Never accept an HTTP 200 payload for an incompletely written request, and never
             // fall back to direct once the server has answered.
-            if (request.connection) |c| c.closing = true;
             return transportFailure(err, request.connection, true);
         }
 
         const encoding = response.head.content_encoding;
         if (encoding == .compress) {
-            if (request.connection) |c| c.closing = true;
             return .{ .response = .{
                 .status = status,
                 .body = "",
@@ -900,7 +761,6 @@ pub const HttpTransport = struct {
         if (encoding == .identity) {
             if (response.head.content_length) |content_len| {
                 if (content_len > max_response_body_bytes) {
-                    if (request.connection) |c| c.closing = true;
                     return .{ .response_too_large = status };
                 }
             }
@@ -915,35 +775,32 @@ pub const HttpTransport = struct {
         var transfer_buffer: [64]u8 = undefined;
         var decompress: http.Decompress = .{ .none = request.reader.in };
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-        const body = reader.allocRemaining(arena, .limited(max_response_body_bytes)) catch |err| {
-            if (request.connection) |c| c.closing = true;
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.StreamTooLong => return .{ .response_too_large = status },
-                error.ReadFailed => {
-                    const decompress_err: ?anyerror = switch (encoding) {
-                        .identity, .compress => null,
-                        .deflate, .gzip => decompress.flate.err,
-                        .zstd => decompress.zstd.err,
-                    };
-                    if (decompress_err) |e| {
-                        if (e != error.ReadFailed) {
-                            if (e == error.EndOfStream and bodyCutShort(&request.reader)) {
-                                return .{ .post_head_transport = error.ResponseBodyTruncated };
-                            }
-                            return .{ .response = .{ .status = status, .body = "", .body_error = e } };
+        const body = reader.allocRemaining(arena, .limited(max_response_body_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return .{ .response_too_large = status },
+            error.ReadFailed => {
+                const decompress_err: ?anyerror = switch (encoding) {
+                    .identity, .compress => null,
+                    .deflate, .gzip => decompress.flate.err,
+                    .zstd => decompress.zstd.err,
+                };
+                if (decompress_err) |e| {
+                    if (e != error.ReadFailed) {
+                        if (e == error.EndOfStream and bodyCutShort(&request.reader)) {
+                            return .{ .post_head_transport = error.ResponseBodyTruncated };
                         }
+                        return .{ .response = .{ .status = status, .body = "", .body_error = e } };
                     }
-                    if (gave_up.load(.acquire)) return error.Canceled;
-                    return transportFailure(response.bodyErr() orelse error.ReadFailed, request.connection, true);
-                },
-            }
+                }
+                if (gave_up.load(.acquire)) return error.Canceled;
+                return transportFailure(response.bodyErr() orelse error.ReadFailed, request.connection, true);
+            },
         };
 
         if (encoding == .identity and bodyCutShort(&request.reader)) {
-            if (request.connection) |c| c.closing = true;
             return .{ .post_head_transport = error.ResponseBodyTruncated };
         }
+        keep_connection = true;
         return .{ .response = .{ .status = status, .body = body } };
     }
 };
@@ -1014,18 +871,23 @@ const ResolvedDirect = struct {
     credentials: Credentials,
 };
 
-fn resolveDirectRegionAndCredentialsForFallback(
+const ResolveDirectConfigError = aws_config.ResolveRegionError || aws_config.ResolveCredentialsError || error{
+    MissingRegion,
+    MissingCredentials,
+};
+
+fn resolveDirectConfig(
     arena: Allocator,
     io: Io,
     req: HttpTransport.FetchRequest,
-) error{OutOfMemory}!?ResolvedDirect {
+) ResolveDirectConfigError!ResolvedDirect {
     // `aws_config.readAwsIniFile` maps `error.Canceled` to `error.ReadFailed`; block cancels
     // across these short local INI reads so any pending caller cancel stays armed for the
-    // fallback HTTP exchange or the caller's next cancellation point.
+    // HTTP exchange or the caller's next cancellation point (matching `loadCertificateBundle`).
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
 
-    const region = (aws_config.resolveRegion(
+    const region = (try aws_config.resolveRegion(
         arena,
         io,
         req.explicit_region,
@@ -1033,24 +895,14 @@ fn resolveDirectRegionAndCredentialsForFallback(
         req.toml_region,
         req.secret_id,
         req.env,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidRegion, error.ConfigFileReadFailed => return null,
-    }) orelse return null;
+    )) orelse return error.MissingRegion;
 
-    const credentials = (aws_config.resolveCredentials(
+    const credentials = (try aws_config.resolveCredentials(
         arena,
         io,
         req.explicit_credentials,
         req.env,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCredentials,
-        error.IncompleteEnvCredentials,
-        error.CredentialsFileReadFailed,
-        error.IncompleteFileCredentials,
-        => return null,
-    }) orelse return null;
+    )) orelse return error.MissingCredentials;
 
     return .{ .region = region, .credentials = credentials };
 }
@@ -1112,15 +964,11 @@ fn inspectResponseHead(reader: *http.Reader) HeadInspection {
         }
         const remaining = in.buffered()[head_len..];
         if (remaining.len == 0) {
-            in.fillMore() catch |err| switch (err) {
-                error.EndOfStream => return if (head_len == 0)
-                    .{ .pre_head_read_failed = error.HttpConnectionClosing }
-                else
-                    .{ .response_head_failed = error.HttpRequestTruncated },
-                error.ReadFailed => return if (head_len == 0)
-                    .{ .pre_head_read_failed = error.ReadFailed }
-                else
-                    .{ .response_head_failed = error.ReadFailed },
+            in.fillMore() catch |err| {
+                if (head_len == 0) {
+                    return .{ .pre_head_read_failed = if (err == error.EndOfStream) error.HttpConnectionClosing else error.ReadFailed };
+                }
+                return .{ .response_head_failed = if (err == error.EndOfStream) error.HttpRequestTruncated else error.ReadFailed };
             };
             continue;
         }
@@ -1146,12 +994,11 @@ fn parseStatusLine(bytes: []const u8) ?http.Status {
     const crlf = std.mem.find(u8, bytes, "\r\n") orelse return null;
     const first_line = bytes[0..crlf];
     if (first_line.len < 12) return null;
-    if (!std.mem.eql(u8, first_line[0..8], "HTTP/1.1") and
-        !std.mem.eql(u8, first_line[0..8], "HTTP/1.0"))
+    if (!std.mem.startsWith(u8, first_line, "HTTP/1.1 ") and
+        !std.mem.startsWith(u8, first_line, "HTTP/1.0 "))
     {
         return null;
     }
-    if (first_line[8] != ' ') return null;
     if (first_line.len > 12 and first_line[12] != ' ') return null;
     if (!std.ascii.isDigit(first_line[9]) or
         !std.ascii.isDigit(first_line[10]) or
@@ -1171,10 +1018,6 @@ fn effectiveTransportError(err: anyerror, connection: ?*http.Client.Connection) 
         else => null,
     } else null;
     return cause orelse err;
-}
-
-fn transportErrorIsCanceled(err: anyerror, connection: ?*http.Client.Connection) bool {
-    return effectiveTransportError(err, connection) == error.Canceled;
 }
 
 fn transportFailure(

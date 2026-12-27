@@ -33,6 +33,8 @@ const MockServer = struct {
     mutex: Io.Mutex = .init,
     record_arena: std.heap.ArenaAllocator,
     requests: std.ArrayList(RecordedRequest) = .empty,
+    accepts: std.atomic.Value(usize) = .init(0),
+    hits: std.atomic.Value(usize) = .init(0),
     received: Io.Event = .unset,
     never: Io.Event = .unset,
     endpoint_buf: [64]u8 = undefined,
@@ -57,6 +59,15 @@ const MockServer = struct {
         oversized_content_length: usize,
         /// Sends HTTP 200 with chunked transfer encoding exceeding `max_response_body_bytes`.
         oversized_chunked: usize,
+        /// Drains one HTTP request head per connection, writes `raw` verbatim, and optionally
+        /// waits for the client to close so response bytes are not lost to a reset.
+        raw_response: struct { raw: []const u8, close_immediately: bool = false },
+        /// Writes `raw` verbatim immediately (or after reading 1 byte) and closes without reading
+        /// the rest of the request.
+        early_reject: struct { raw: []const u8, wait_first_byte: bool = false },
+        /// Answers one request per connection with HTTP/1.1 200 without `Connection: close`,
+        /// then closes the socket (RFC 9112 section 9.5), leaving pooled connections stale.
+        one_shot_200: []const u8,
     };
 
     const RecordedRequest = struct {
@@ -121,6 +132,7 @@ const MockServer = struct {
         defer group.cancel(s.io);
         while (true) {
             const stream = s.listener.accept(s.io) catch return;
+            _ = s.accepts.fetchAdd(1, .acq_rel);
             group.concurrent(s.io, serveConnection, .{ s, stream }) catch {
                 stream.close(s.io);
                 return;
@@ -130,9 +142,56 @@ const MockServer = struct {
 
     fn serveConnection(s: *MockServer, stream: Io.net.Stream) Io.Cancelable!void {
         defer stream.close(s.io);
-        if (s.behavior == .close_before_head) {
-            s.received.set(s.io);
-            return;
+        switch (s.behavior) {
+            .close_before_head => {
+                s.received.set(s.io);
+                return;
+            },
+            .early_reject => |cfg| {
+                if (cfg.wait_first_byte) {
+                    var rb: [1]u8 = undefined;
+                    var r = stream.reader(s.io, &rb);
+                    _ = r.interface.takeByte() catch return;
+                }
+                var wb: [256]u8 = undefined;
+                var w = stream.writer(s.io, &wb);
+                w.interface.writeAll(cfg.raw) catch return;
+                w.interface.flush() catch return;
+                return;
+            },
+            .raw_response => |cfg| {
+                var rb: [8192]u8 = undefined;
+                var wb: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rb);
+                var w = stream.writer(s.io, &wb);
+                var server = http.Server.init(&r.interface, &w.interface);
+                _ = server.receiveHead() catch return;
+                _ = s.hits.fetchAdd(1, .release);
+                w.interface.writeAll(cfg.raw) catch return;
+                w.interface.flush() catch return;
+                if (!cfg.close_immediately) {
+                    // Wait for the client to close so response bytes are not lost to a reset.
+                    _ = r.interface.discardRemaining() catch return;
+                }
+                return;
+            },
+            .one_shot_200 => |body| {
+                var rb: [8192]u8 = undefined;
+                var wb: [512]u8 = undefined;
+                var r = stream.reader(s.io, &rb);
+                var w = stream.writer(s.io, &wb);
+                var server = http.Server.init(&r.interface, &w.interface);
+                var request = server.receiveHead() catch return;
+                if (request.head.content_length != null or request.head.transfer_encoding != .none) {
+                    var transfer: [1024]u8 = undefined;
+                    const body_reader = request.readerExpectContinue(&transfer) catch return;
+                    _ = body_reader.discardRemaining() catch return;
+                }
+                w.interface.print("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n{s}", .{ body.len, body }) catch return;
+                w.interface.flush() catch return;
+                return;
+            },
+            else => {},
         }
         var recv_buffer: [8192]u8 = undefined;
         var send_buffer: [4096]u8 = undefined;
@@ -153,62 +212,54 @@ const MockServer = struct {
 
     fn handle(s: *MockServer, arena: Allocator, request: *http.Server.Request) anyerror!void {
         // Read head fields and headers BEFORE calling readerExpectContinue, which invalidates head strings.
-        const method = request.head.method;
-        const target = try arena.dupe(u8, request.head.target);
-        var host: ?[]const u8 = null;
-        var host_count: usize = 0;
-        var content_type: ?[]const u8 = null;
-        var content_type_count: usize = 0;
-        var authorization: ?[]const u8 = null;
-        var authorization_count: usize = 0;
-        var amz_target: ?[]const u8 = null;
-        var amz_date: ?[]const u8 = null;
-        var amz_security_token: ?[]const u8 = null;
-        var lambda_token: ?[]const u8 = null;
+        var rec: RecordedRequest = .{
+            .method = request.head.method,
+            .target = try arena.dupe(u8, request.head.target),
+        };
 
         var it = request.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "host")) {
-                host = try arena.dupe(u8, h.value);
-                host_count += 1;
+                rec.host = try arena.dupe(u8, h.value);
+                rec.host_count += 1;
             } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
-                content_type = try arena.dupe(u8, h.value);
-                content_type_count += 1;
+                rec.content_type = try arena.dupe(u8, h.value);
+                rec.content_type_count += 1;
             } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-                authorization = try arena.dupe(u8, h.value);
-                authorization_count += 1;
+                rec.authorization = try arena.dupe(u8, h.value);
+                rec.authorization_count += 1;
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-amz-target")) {
-                amz_target = try arena.dupe(u8, h.value);
+                rec.amz_target = try arena.dupe(u8, h.value);
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-amz-date")) {
-                amz_date = try arena.dupe(u8, h.value);
+                rec.amz_date = try arena.dupe(u8, h.value);
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-amz-security-token")) {
-                amz_security_token = try arena.dupe(u8, h.value);
+                rec.amz_security_token = try arena.dupe(u8, h.value);
             } else if (std.ascii.eqlIgnoreCase(h.name, "x-aws-parameters-secrets-token")) {
-                lambda_token = try arena.dupe(u8, h.value);
+                rec.lambda_token = try arena.dupe(u8, h.value);
             }
         }
 
         var transfer: [4096]u8 = undefined;
-        const body = try (try request.readerExpectContinue(&transfer)).allocRemaining(arena, .unlimited);
+        rec.body = try (try request.readerExpectContinue(&transfer)).allocRemaining(arena, .unlimited);
 
         {
             s.mutex.lockUncancelable(s.io);
             defer s.mutex.unlock(s.io);
             const a = s.record_arena.allocator();
             try s.requests.append(a, .{
-                .method = method,
-                .target = try a.dupe(u8, target),
-                .host = if (host) |v| try a.dupe(u8, v) else null,
-                .host_count = host_count,
-                .content_type = if (content_type) |v| try a.dupe(u8, v) else null,
-                .content_type_count = content_type_count,
-                .authorization = if (authorization) |v| try a.dupe(u8, v) else null,
-                .authorization_count = authorization_count,
-                .amz_target = if (amz_target) |v| try a.dupe(u8, v) else null,
-                .amz_date = if (amz_date) |v| try a.dupe(u8, v) else null,
-                .amz_security_token = if (amz_security_token) |v| try a.dupe(u8, v) else null,
-                .lambda_token = if (lambda_token) |v| try a.dupe(u8, v) else null,
-                .body = try a.dupe(u8, body),
+                .method = rec.method,
+                .target = try a.dupe(u8, rec.target),
+                .host = if (rec.host) |v| try a.dupe(u8, v) else null,
+                .host_count = rec.host_count,
+                .content_type = if (rec.content_type) |v| try a.dupe(u8, v) else null,
+                .content_type_count = rec.content_type_count,
+                .authorization = if (rec.authorization) |v| try a.dupe(u8, v) else null,
+                .authorization_count = rec.authorization_count,
+                .amz_target = if (rec.amz_target) |v| try a.dupe(u8, v) else null,
+                .amz_date = if (rec.amz_date) |v| try a.dupe(u8, v) else null,
+                .amz_security_token = if (rec.amz_security_token) |v| try a.dupe(u8, v) else null,
+                .lambda_token = if (rec.lambda_token) |v| try a.dupe(u8, v) else null,
+                .body = try a.dupe(u8, rec.body),
             });
         }
 
@@ -219,7 +270,14 @@ const MockServer = struct {
                 });
             },
             .echo_secret_id => {
-                const secret_id = try extractSecretIdForEcho(arena, method, target, body);
+                const secret_id = if (rec.method == .GET)
+                    std.mem.cutPrefix(u8, rec.target, "/secretsmanager/get?secretId=") orelse
+                        return error.TestUnexpectedResult
+                else blk: {
+                    const parsed = try std.json.parseFromSlice(std.json.Value, arena, rec.body, .{});
+                    defer parsed.deinit();
+                    break :blk try arena.dupe(u8, parsed.value.object.get("SecretId").?.string);
+                };
                 const val = try arena.print("secret:{s}", .{secret_id});
                 const PayloadObj = struct { SecretString: []const u8 };
                 const resp_json = try std.json.Stringify.valueAlloc(arena, PayloadObj{ .SecretString = val }, .{});
@@ -232,7 +290,7 @@ const MockServer = struct {
                     .status = status,
                 });
             },
-            .close_before_head => unreachable,
+            .close_before_head, .early_reject, .raw_response, .one_shot_200 => unreachable,
             .silent_head => {
                 s.received.set(s.io);
                 try s.never.wait(s.io);
@@ -249,7 +307,13 @@ const MockServer = struct {
             },
             .oversized_content_length => |total_len| {
                 try request.server.out.print("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{total_len});
-                try writePaddingBytes(request.server.out, total_len);
+                var chunk: [4096]u8 = @splat('x');
+                var remaining = total_len;
+                while (remaining > 0) {
+                    const n = @min(remaining, chunk.len);
+                    try request.server.out.writeAll(chunk[0..n]);
+                    remaining -= n;
+                }
                 try request.server.out.flush();
             },
             .oversized_chunked => |total_len| {
@@ -270,27 +334,13 @@ const MockServer = struct {
     }
 };
 
-fn writePaddingBytes(w: *Io.Writer, total_len: usize) Io.Writer.Error!void {
-    var chunk: [4096]u8 = @splat('x');
-    var remaining = total_len;
-    while (remaining > 0) {
-        const n = @min(remaining, chunk.len);
-        try w.writeAll(chunk[0..n]);
-        remaining -= n;
-    }
-}
-
-fn extractSecretIdForEcho(arena: Allocator, method: http.Method, target: []const u8, body: []const u8) anyerror![]const u8 {
-    if (method == .GET) {
-        const prefix = "/secretsmanager/get?secretId=";
-        if (std.mem.cutPrefix(u8, target, prefix)) |encoded| {
-            return arena.dupe(u8, encoded);
-        }
-        return error.TestUnexpectedResult;
-    }
-    const parsed = try std.json.parseFromSlice(std.json.Value, arena, body, .{});
-    defer parsed.deinit();
-    return arena.dupe(u8, parsed.value.object.get("SecretId").?.string);
+fn initAutoLambdaEnv(port: u16, token: []const u8) anyerror!std.process.Environ.Map {
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    errdefer env_map.deinit();
+    var port_buf: [16]u8 = undefined;
+    try env_map.put("AWS_SESSION_TOKEN", token);
+    try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{port}));
+    return env_map;
 }
 
 fn allocateClosedLoopbackPort() anyerror!u16 {
@@ -686,17 +736,13 @@ test "auto mode falls back from unreachable auto-detected Lambda Extension to di
     // Case 1: closed loopback port (TCP connection refused)
     {
         const closed_port = try allocateClosedLoopbackPort();
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{closed_port});
 
         var direct_server: MockServer = undefined;
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"fallback-secret-refused\"}" });
         defer direct_server.stop();
 
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(closed_port, test_creds_with_token.session_token);
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", test_creds_with_token.session_token);
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
         try env_map.put("AWS_ACCESS_KEY_ID", test_creds_with_token.access_key_id);
         try env_map.put("AWS_SECRET_ACCESS_KEY", test_creds_with_token.secret_access_key);
         try env_map.put("AWS_REGION", "us-west-2");
@@ -722,17 +768,13 @@ test "auto mode falls back from unreachable auto-detected Lambda Extension to di
         var lambda_server: MockServer = undefined;
         try lambda_server.start(.close_before_head);
         defer lambda_server.stop();
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
 
         var direct_server: MockServer = undefined;
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"fallback-secret-reset\"}" });
         defer direct_server.stop();
 
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(lambda_server.port(), test_creds_with_token.session_token);
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", test_creds_with_token.session_token);
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
@@ -752,13 +794,9 @@ test "auto mode falls back from unreachable auto-detected Lambda Extension to di
     // Case 3: Auto-detected Lambda fails pre-head, but direct credentials are NOT resolvable -> TransportFailed
     {
         const closed_port = try allocateClosedLoopbackPort();
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{closed_port});
 
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(closed_port, "lambda-only-token");
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-only-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
         try env_map.put("AWS_REGION", "us-east-1");
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
@@ -773,92 +811,16 @@ test "auto mode falls back from unreachable auto-detected Lambda Extension to di
 }
 
 test "auto mode fails closed when auto-detected Lambda returns HTTP 4xx/5xx, malformed 200, or truncated body" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var direct_server: MockServer = undefined;
-    try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
-    defer direct_server.stop();
-
-    const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
-    defer t.deinit();
-
     // HTTP 403 and 500
     for ([_]http.Status{ .forbidden, .internal_server_error }) |status| {
-        var lambda_server: MockServer = undefined;
-        try lambda_server.start(.{ .http_status = status });
-        defer lambda_server.stop();
-
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
-
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
-        defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
-
-        try testing.expectError(error.HttpError, t.fetchSecret(arena, .{
-            .secret_id = "prod/secret",
-            .mode = .auto,
-            .explicit_direct_endpoint = direct_server.endpoint(""),
-            .explicit_region = "us-east-1",
-            .explicit_credentials = test_creds_no_token,
-            .env = .{ .map = &env_map },
-        }));
-        try testing.expectEqual(@as(usize, 1), lambda_server.requestCount());
-        try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
+        try expectAutoLambdaFailsClosed(.{ .http_status = status }, null, error.HttpError);
     }
 
     // Malformed HTTP 200 JSON payload
-    {
-        var lambda_server: MockServer = undefined;
-        try lambda_server.start(.{ .json_200 = "not-json" });
-        defer lambda_server.stop();
-
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
-
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
-        defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
-
-        try testing.expectError(error.InvalidSecretResponse, t.fetchSecret(arena, .{
-            .secret_id = "prod/secret",
-            .mode = .auto,
-            .explicit_direct_endpoint = direct_server.endpoint(""),
-            .explicit_region = "us-east-1",
-            .explicit_credentials = test_creds_no_token,
-            .env = .{ .map = &env_map },
-        }));
-        try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
-    }
+    try expectAutoLambdaFailsClosed(.{ .json_200 = "not-json" }, null, error.InvalidSecretResponse);
 
     // Post-head truncated body (HTTP 200 head arrived, connection closed mid-body -> no fallback)
-    {
-        var lambda_server: MockServer = undefined;
-        try lambda_server.start(.truncated_body);
-        defer lambda_server.stop();
-
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
-
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
-        defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
-
-        try testing.expectError(error.TransportFailed, t.fetchSecret(arena, .{
-            .secret_id = "prod/secret",
-            .mode = .auto,
-            .explicit_direct_endpoint = direct_server.endpoint(""),
-            .explicit_region = "us-east-1",
-            .explicit_credentials = test_creds_no_token,
-            .env = .{ .map = &env_map },
-        }));
-        try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
-    }
+    try expectAutoLambdaFailsClosed(.truncated_body, null, error.TransportFailed);
 }
 
 test "auto mode uses direct SigV4 when Lambda environment is not detected" {
@@ -928,13 +890,8 @@ test "per-request timeout cancels stalled exchange cleanly with zero leaks" {
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-fallback-on-timeout\"}" });
         defer direct_server.stop();
 
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
-
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(lambda_server.port(), "lambda-token");
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromMilliseconds(200));
         defer t.deinit();
@@ -1104,87 +1061,31 @@ test "concurrent fetchSecret calls share one HttpTransport safely without races 
     try testing.expectEqual(@as(usize, worker_count / 2), direct_server.requestCount());
 }
 
-/// Loopback server that drains one HTTP request head per connection and writes `raw` verbatim.
-const RawResponseServer = struct {
-    listener: Io.net.Server,
-    raw: []const u8,
-    close_immediately: bool = false,
-    hits: std.atomic.Value(usize) = .init(0),
-    serving: ?Io.Future(void) = null,
-
-    fn start(s: *RawResponseServer, raw: []const u8, close_immediately: bool) anyerror!void {
-        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        s.* = .{
-            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
-            .raw = raw,
-            .close_immediately = close_immediately,
-        };
-        errdefer s.listener.deinit(testing.io);
-        s.serving = try testing.io.concurrent(serve, .{s});
-    }
-
-    fn stop(s: *RawResponseServer) void {
-        if (s.serving) |*f| f.cancel(testing.io);
-        s.listener.deinit(testing.io);
-    }
-
-    fn port(s: *const RawResponseServer) u16 {
-        return s.listener.socket.address.getPort();
-    }
-
-    fn serve(s: *RawResponseServer) void {
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        while (true) {
-            const stream = s.listener.accept(testing.io) catch return;
-            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
-                stream.close(testing.io);
-                return;
-            };
-        }
-    }
-
-    fn serveConnection(s: *RawResponseServer, stream: Io.net.Stream) Io.Cancelable!void {
-        defer stream.close(testing.io);
-        var rb: [8192]u8 = undefined;
-        var wb: [4096]u8 = undefined;
-        var r = stream.reader(testing.io, &rb);
-        var w = stream.writer(testing.io, &wb);
-        var server = http.Server.init(&r.interface, &w.interface);
-        _ = server.receiveHead() catch return;
-        _ = s.hits.fetchAdd(1, .release);
-        w.interface.writeAll(s.raw) catch return;
-        w.interface.flush() catch return;
-        if (!s.close_immediately) {
-            // Wait for the client to close so response bytes are not lost to a reset.
-            _ = r.interface.discardRemaining() catch return;
-        }
-    }
-};
-
-fn expectAutoLambdaRawResponseFailsClosed(
-    raw: []const u8,
-    close_immediately: bool,
+fn expectAutoLambdaFailsClosed(
+    behavior: MockServer.Behavior,
+    token_len: ?usize,
     expected_err: HttpTransport.FetchError,
 ) anyerror!void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
-    var lambda_server: RawResponseServer = undefined;
-    try lambda_server.start(raw, close_immediately);
+    var lambda_server: MockServer = undefined;
+    try lambda_server.start(behavior);
     defer lambda_server.stop();
 
     var direct_server: MockServer = undefined;
     try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
     defer direct_server.stop();
 
-    var port_buf: [16]u8 = undefined;
-    const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
+    const owned_token: ?[]u8 = if (token_len) |len| blk: {
+        const buf = try testing.allocator.alloc(u8, len);
+        @memset(buf, 't');
+        break :blk buf;
+    } else null;
+    defer if (owned_token) |buf| testing.allocator.free(buf);
 
-    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    var env_map = try initAutoLambdaEnv(lambda_server.port(), owned_token orelse "lambda-token");
     defer env_map.deinit();
-    try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-    try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
 
     const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
     defer t.deinit();
@@ -1197,64 +1098,68 @@ fn expectAutoLambdaRawResponseFailsClosed(
         .explicit_credentials = test_creds_no_token,
         .env = .{ .map = &env_map },
     }));
-    try testing.expectEqual(@as(usize, 1), lambda_server.hits.load(.acquire));
+    switch (behavior) {
+        .raw_response => try testing.expectEqual(@as(usize, 1), lambda_server.hits.load(.acquire)),
+        .http_status => try testing.expectEqual(@as(usize, 1), lambda_server.requestCount()),
+        else => {},
+    }
     try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
 }
 
 test "auto mode fails closed on Lambda response-head size, encoding, transfer-coding, and framing errors" {
     // 403 with > 8 KiB headers (HttpHeadersOversize) -> HttpError, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n" } },
+        null,
         error.HttpError,
     );
 
     // 503 with unsupported transfer-encoding -> HttpError, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 503 Service Unavailable\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 503 Service Unavailable\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n" } },
+        null,
         error.HttpError,
     );
 
     // 403 with unsupported content-encoding -> HttpError, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 403 Forbidden\r\ncontent-encoding: br\r\ncontent-length: 0\r\n\r\n",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 403 Forbidden\r\ncontent-encoding: br\r\ncontent-length: 0\r\n\r\n" } },
+        null,
         error.HttpError,
     );
 
     // 200 with > 8 KiB headers -> TransportFailed, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n{}",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx-detail: " ++ @as([9000]u8, @splat('d')) ++ "\r\n\r\n{}" } },
+        null,
         error.TransportFailed,
     );
 
     // 200 with unsupported transfer-encoding -> TransportFailed, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 200 OK\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 200 OK\r\ntransfer-encoding: foo, chunked\r\n\r\n0\r\n\r\n" } },
+        null,
         error.TransportFailed,
     );
 
     // 200 with unsupported content-encoding -> InvalidSecretResponse, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 200 OK\r\ncontent-encoding: br\r\ncontent-length: 2\r\n\r\n{}",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 200 OK\r\ncontent-encoding: br\r\ncontent-length: 2\r\n\r\n{}" } },
+        null,
         error.InvalidSecretResponse,
     );
 
     // Truncated response head after bytes arrived -> TransportFailed, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "HTTP/1.1 500 Internal Server Error\r\n",
-        true,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "HTTP/1.1 500 Internal Server Error\r\n", .close_immediately = true } },
+        null,
         error.TransportFailed,
     );
 
     // Non-HTTP response bytes -> TransportFailed, no fallback
-    try expectAutoLambdaRawResponseFailsClosed(
-        "NOT-HTTP\r\n\r\n",
-        false,
+    try expectAutoLambdaFailsClosed(
+        .{ .raw_response = .{ .raw = "NOT-HTTP\r\n\r\n" } },
+        null,
         error.TransportFailed,
     );
 }
@@ -1295,13 +1200,8 @@ test "canceling stalled auto-mode Lambda fetch fails closed without falling back
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
         defer direct_server.stop();
 
-        var port_buf: [16]u8 = undefined;
-        const port_str = try std.mem.print(&port_buf, "{d}", .{lambda_server.port()});
-
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(lambda_server.port(), "lambda-token");
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", port_str);
 
         const t = try HttpTransport.init(testing.allocator, testing.io, timeout);
         defer t.deinit();
@@ -1323,80 +1223,23 @@ test "canceling stalled auto-mode Lambda fetch fails closed without falling back
     }
 }
 
-/// Loopback server that writes a raw response immediately (or after reading 1 byte)
-/// and closes the connection without reading the rest of the HTTP request.
-const EarlyRejectServer = struct {
-    listener: Io.net.Server,
-    raw: []const u8,
-    wait_first_byte: bool,
-    serving: ?Io.Future(void) = null,
-
-    fn start(s: *EarlyRejectServer, raw: []const u8, wait_first_byte: bool) anyerror!void {
-        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        s.* = .{
-            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
-            .raw = raw,
-            .wait_first_byte = wait_first_byte,
-        };
-        errdefer s.listener.deinit(testing.io);
-        s.serving = try testing.io.concurrent(serve, .{s});
-    }
-
-    fn stop(s: *EarlyRejectServer) void {
-        if (s.serving) |*f| f.cancel(testing.io);
-        s.listener.deinit(testing.io);
-    }
-
-    fn port(s: *const EarlyRejectServer) u16 {
-        return s.listener.socket.address.getPort();
-    }
-
-    fn serve(s: *EarlyRejectServer) void {
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        while (true) {
-            const stream = s.listener.accept(testing.io) catch return;
-            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
-                stream.close(testing.io);
-                return;
-            };
-        }
-    }
-
-    fn serveConnection(s: *EarlyRejectServer, stream: Io.net.Stream) Io.Cancelable!void {
-        defer stream.close(testing.io);
-        if (s.wait_first_byte) {
-            var rb: [1]u8 = undefined;
-            var r = stream.reader(testing.io, &rb);
-            _ = r.interface.takeByte() catch return;
-        }
-        var wb: [256]u8 = undefined;
-        var w = stream.writer(testing.io, &wb);
-        w.interface.writeAll(s.raw) catch return;
-        w.interface.flush() catch return;
-    }
-};
-
 test "auto mode fails closed when Lambda sends HTTP 503 early reject before reading full request" {
     const raw_503 = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     for ([_]usize{ 12, 1200, 4000, 16 << 20 }) |token_len| {
         for ([_]bool{ false, true }) |wait_first_byte| {
-            var lambda: EarlyRejectServer = undefined;
-            try lambda.start(raw_503, wait_first_byte);
+            var lambda: MockServer = undefined;
+            try lambda.start(.{ .early_reject = .{ .raw = raw_503, .wait_first_byte = wait_first_byte } });
             defer lambda.stop();
 
             var direct: MockServer = undefined;
             try direct.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
             defer direct.stop();
 
-            var port_buf: [16]u8 = undefined;
-            var env_map: std.process.Environ.Map = .init(testing.allocator);
-            defer env_map.deinit();
             const token = try testing.allocator.alloc(u8, token_len);
             defer testing.allocator.free(token);
             @memset(token, 't');
-            try env_map.put("AWS_SESSION_TOKEN", token);
-            try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda.port()}));
+            var env_map = try initAutoLambdaEnv(lambda.port(), token);
+            defer env_map.deinit();
 
             const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
             defer t.deinit();
@@ -1419,77 +1262,39 @@ test "auto mode fails closed when Lambda sends HTTP 503 early reject before read
     }
 }
 
-fn expectAutoLambdaEarlyRejectFailsClosed(
-    raw: []const u8,
-    token_len: usize,
-    expected_err: HttpTransport.FetchError,
-) anyerror!void {
-    var lambda: EarlyRejectServer = undefined;
-    try lambda.start(raw, false);
-    defer lambda.stop();
-
-    var direct: MockServer = undefined;
-    try direct.start(.{ .json_200 = "{\"SecretString\":\"must-not-be-reached\"}" });
-    defer direct.stop();
-
-    var port_buf: [16]u8 = undefined;
-    var env_map: std.process.Environ.Map = .init(testing.allocator);
-    defer env_map.deinit();
-    const token = try testing.allocator.alloc(u8, token_len);
-    defer testing.allocator.free(token);
-    @memset(token, 't');
-    try env_map.put("AWS_SESSION_TOKEN", token);
-    try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda.port()}));
-
-    const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
-    defer t.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectError(expected_err, t.fetchSecret(arena_state.allocator(), .{
-        .secret_id = "prod/secret",
-        .mode = .auto,
-        .explicit_direct_endpoint = direct.endpoint(""),
-        .explicit_region = "us-east-1",
-        .explicit_credentials = test_creds_no_token,
-        .env = .{ .map = &env_map },
-    }));
-    try testing.expectEqual(@as(usize, 0), direct.requestCount());
-}
-
 test "auto mode fails closed on early Lambda 403, oversize 431, truncated head, early 200, and non-HTTP bytes" {
     // 403 without connection: close header (must not reuse broken connection)
-    try expectAutoLambdaEarlyRejectFailsClosed(
-        "HTTP/1.1 403 Forbidden\r\ncontent-length: 12\r\n\r\naccessdenied",
+    try expectAutoLambdaFailsClosed(
+        .{ .early_reject = .{ .raw = "HTTP/1.1 403 Forbidden\r\ncontent-length: 12\r\n\r\naccessdenied" } },
         16 << 20,
         error.HttpError,
     );
 
     // 431 with > 8 KiB headers -> HttpError, no fallback
-    try expectAutoLambdaEarlyRejectFailsClosed(
-        "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nx-detail: " ++
-            @as([9000]u8, @splat('d')) ++ "\r\n\r\n",
+    try expectAutoLambdaFailsClosed(
+        .{ .early_reject = .{ .raw = "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nx-detail: " ++
+            @as([9000]u8, @splat('d')) ++ "\r\n\r\n" } },
         16 << 20,
         error.HttpError,
     );
 
     // Truncated response head -> TransportFailed, no fallback
-    try expectAutoLambdaEarlyRejectFailsClosed(
-        "HTTP/1.1 503 Service Unavailable\r\n",
+    try expectAutoLambdaFailsClosed(
+        .{ .early_reject = .{ .raw = "HTTP/1.1 503 Service Unavailable\r\n" } },
         16 << 20,
         error.TransportFailed,
     );
 
     // Early 200 OK sent before request write finishes -> fail closed (TransportFailed), no fallback
-    try expectAutoLambdaEarlyRejectFailsClosed(
-        "HTTP/1.1 200 OK\r\ncontent-length: 22\r\n\r\n{\"SecretString\":\"bad\"}",
+    try expectAutoLambdaFailsClosed(
+        .{ .early_reject = .{ .raw = "HTTP/1.1 200 OK\r\ncontent-length: 22\r\n\r\n{\"SecretString\":\"bad\"}" } },
         16 << 20,
         error.TransportFailed,
     );
 
     // Non-HTTP garbage bytes -> TransportFailed, no fallback
-    try expectAutoLambdaEarlyRejectFailsClosed(
-        "NOT-HTTP\r\n\r\n",
+    try expectAutoLambdaFailsClosed(
+        .{ .early_reject = .{ .raw = "NOT-HTTP\r\n\r\n" } },
         16 << 20,
         error.TransportFailed,
     );
@@ -1508,14 +1313,11 @@ test "auto mode still falls back to direct SigV4 when Lambda closes before head 
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"fallback-large-token-ok\"}" });
         defer direct_server.stop();
 
-        var port_buf: [16]u8 = undefined;
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
-        defer env_map.deinit();
         const token = try testing.allocator.alloc(u8, token_len);
         defer testing.allocator.free(token);
         @memset(token, 't');
-        try env_map.put("AWS_SESSION_TOKEN", token);
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{lambda_server.port()}));
+        var env_map = try initAutoLambdaEnv(lambda_server.port(), token);
+        defer env_map.deinit();
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
@@ -1534,12 +1336,11 @@ test "auto mode still falls back to direct SigV4 when Lambda closes before head 
 }
 
 test "direct mode surfaces HttpError when server sends HTTP 503 early reject on large POST body" {
-    var server: EarlyRejectServer = undefined;
-    try server.start("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", false);
+    var server: MockServer = undefined;
+    try server.start(.{ .early_reject = .{
+        .raw = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    } });
     defer server.stop();
-
-    var endpoint_buf: [64]u8 = undefined;
-    const endpoint = try std.mem.print(&endpoint_buf, "http://127.0.0.1:{d}", .{server.port()});
 
     const large_secret_id = try testing.allocator.alloc(u8, 16 << 20);
     defer testing.allocator.free(large_secret_id);
@@ -1553,120 +1354,71 @@ test "direct mode surfaces HttpError when server sends HTTP 503 early reject on 
     try testing.expectError(error.HttpError, t.fetchSecret(arena_state.allocator(), .{
         .secret_id = large_secret_id,
         .mode = .direct,
-        .explicit_direct_endpoint = endpoint,
+        .explicit_direct_endpoint = server.endpoint(""),
         .explicit_region = "us-east-1",
         .explicit_credentials = test_creds_no_token,
         .env = .disabled,
     }));
 }
 
-/// Loopback server that answers one request per connection with a complete HTTP/1.1 200
-/// response without `Connection: close`, then immediately closes the socket (allowed by
-/// RFC 9112 section 9.5). This leaves idle connections in `HttpTransport`'s pool stale.
-const OneShotKeepAliveServer = struct {
-    listener: Io.net.Server,
-    body: []const u8,
-    serving: ?Io.Future(void) = null,
-
-    fn start(s: *OneShotKeepAliveServer, body: []const u8) anyerror!void {
-        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        s.* = .{
-            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
-            .body = body,
-        };
-        errdefer s.listener.deinit(testing.io);
-        s.serving = try testing.io.concurrent(serve, .{s});
-    }
-
-    fn stop(s: *OneShotKeepAliveServer) void {
-        if (s.serving) |*f| f.cancel(testing.io);
-        s.listener.deinit(testing.io);
-    }
-
-    fn port(s: *const OneShotKeepAliveServer) u16 {
-        return s.listener.socket.address.getPort();
-    }
-
-    fn serve(s: *OneShotKeepAliveServer) void {
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        while (true) {
-            const stream = s.listener.accept(testing.io) catch return;
-            group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
-                stream.close(testing.io);
-                return;
-            };
-        }
-    }
-
-    fn serveConnection(s: *OneShotKeepAliveServer, stream: Io.net.Stream) Io.Cancelable!void {
-        defer stream.close(testing.io);
-        var rb: [8192]u8 = undefined;
-        var wb: [512]u8 = undefined;
-        var r = stream.reader(testing.io, &rb);
-        var w = stream.writer(testing.io, &wb);
-        var server = http.Server.init(&r.interface, &w.interface);
-        var request = server.receiveHead() catch return;
-        if (request.head.content_length != null or request.head.transfer_encoding != .none) {
-            var transfer: [1024]u8 = undefined;
-            const body_reader = request.readerExpectContinue(&transfer) catch return;
-            _ = body_reader.discardRemaining() catch return;
-        }
-        w.interface.print("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n{s}", .{ s.body.len, s.body }) catch return;
-        w.interface.flush() catch return;
-    }
-};
-
-const StalePoolWorker = struct {
-    fn run(
-        t: *HttpTransport,
-        req: HttpTransport.FetchRequest,
-        expected_value: []const u8,
-        calls: usize,
-        failures: *std.atomic.Value(usize),
-    ) Io.Cancelable!void {
-        for (0..calls) |_| {
-            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena_state.deinit();
-            const val = t.fetchSecret(arena_state.allocator(), req) catch {
-                _ = failures.fetchAdd(1, .monotonic);
-                continue;
-            };
-            if (!std.mem.eql(u8, expected_value, val)) {
-                _ = failures.fetchAdd(1, .monotonic);
+fn runStalePoolWorkers(
+    t: *HttpTransport,
+    req: HttpTransport.FetchRequest,
+    expected_value: []const u8,
+    workers: usize,
+    calls_per_worker: usize,
+) anyerror!void {
+    const Worker = struct {
+        fn run(
+            transport_ptr: *HttpTransport,
+            fetch_req: HttpTransport.FetchRequest,
+            expected: []const u8,
+            calls: usize,
+            failures: *std.atomic.Value(usize),
+        ) Io.Cancelable!void {
+            for (0..calls) |_| {
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const val = transport_ptr.fetchSecret(arena_state.allocator(), fetch_req) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (!std.mem.eql(u8, expected, val)) {
+                    _ = failures.fetchAdd(1, .monotonic);
+                }
             }
         }
+    };
+
+    var failures: std.atomic.Value(usize) = .init(0);
+    var group: Io.Group = .init;
+    defer group.cancel(testing.io);
+    for (0..workers) |_| {
+        try group.concurrent(testing.io, Worker.run, .{ t, req, expected_value, calls_per_worker, &failures });
     }
-};
+    try group.await(testing.io);
+    try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+}
 
 test "concurrent fetches survive stale pooled connections without spurious errors or auto fallback" {
-    var server: OneShotKeepAliveServer = undefined;
-    try server.start("{\"SecretString\":\"from-one-shot\"}");
+    var server: MockServer = undefined;
+    try server.start(.{ .one_shot_200 = "{\"SecretString\":\"from-one-shot\"}" });
     defer server.stop();
 
-    var ep_buf: [64]u8 = undefined;
-    const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.port()});
+    const endpoint = server.endpoint("");
 
     // 1. Explicit Lambda Extension mode: sequential (1 worker) and concurrent (16 workers).
     for ([_]usize{ 1, 16 }) |workers| {
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
 
-        const req: HttpTransport.FetchRequest = .{
+        try runStalePoolWorkers(t, .{
             .secret_id = "prod/secret",
             .mode = .lambda_extension,
             .explicit_lambda_endpoint = endpoint,
             .lambda_session_token = "tok",
             .env = .disabled,
-        };
-        var failures: std.atomic.Value(usize) = .init(0);
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        for (0..workers) |_| {
-            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 100, &failures });
-        }
-        try group.await(testing.io);
-        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+        }, "from-one-shot", workers, 100);
     }
 
     // 2. Auto mode with healthy Lambda Extension closing idle connections must never fall back to direct.
@@ -1675,31 +1427,20 @@ test "concurrent fetches survive stale pooled connections without spurious error
         try direct_server.start(.{ .json_200 = "{\"SecretString\":\"unwarranted-direct-fallback\"}" });
         defer direct_server.stop();
 
-        var port_buf: [16]u8 = undefined;
-        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        var env_map = try initAutoLambdaEnv(server.port(), "lambda-token");
         defer env_map.deinit();
-        try env_map.put("AWS_SESSION_TOKEN", "lambda-token");
-        try env_map.put("PARAMETERS_SECRETS_EXTENSION_HTTP_PORT", try std.mem.print(&port_buf, "{d}", .{server.port()}));
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
 
-        const req: HttpTransport.FetchRequest = .{
+        try runStalePoolWorkers(t, .{
             .secret_id = "prod/secret",
             .mode = .auto,
             .explicit_direct_endpoint = direct_server.endpoint(""),
             .explicit_region = "us-east-1",
             .explicit_credentials = test_creds_no_token,
             .env = .{ .map = &env_map },
-        };
-        var failures: std.atomic.Value(usize) = .init(0);
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        for (0..16) |_| {
-            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 50, &failures });
-        }
-        try group.await(testing.io);
-        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+        }, "from-one-shot", 16, 50);
         try testing.expectEqual(@as(usize, 0), direct_server.requestCount());
     }
 
@@ -1708,83 +1449,23 @@ test "concurrent fetches survive stale pooled connections without spurious error
         const t = try HttpTransport.init(testing.allocator, testing.io, null);
         defer t.deinit();
 
-        const req: HttpTransport.FetchRequest = .{
+        try runStalePoolWorkers(t, .{
             .secret_id = "prod/secret",
             .mode = .direct,
             .explicit_direct_endpoint = endpoint,
             .explicit_region = "us-east-1",
             .explicit_credentials = test_creds_no_token,
             .env = .disabled,
-        };
-        var failures: std.atomic.Value(usize) = .init(0);
-        var group: Io.Group = .init;
-        defer group.cancel(testing.io);
-        for (0..16) |_| {
-            try group.concurrent(testing.io, StalePoolWorker.run, .{ t, req, "from-one-shot", 50, &failures });
-        }
-        try group.await(testing.io);
-        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+        }, "from-one-shot", 16, 50);
     }
 }
 
 test "keep-alive pooling reuses one socket sequentially and fresh close_before_head does not retry" {
-    const CountingServer = struct {
-        listener: Io.net.Server,
-        close_before_head: bool,
-        accepts: std.atomic.Value(usize) = .init(0),
-        serving: ?Io.Future(void) = null,
-
-        fn start(s: *@This(), close_before_head: bool) anyerror!void {
-            const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-            s.* = .{
-                .listener = try address.listen(testing.io, .{ .reuse_address = true }),
-                .close_before_head = close_before_head,
-            };
-            errdefer s.listener.deinit(testing.io);
-            s.serving = try testing.io.concurrent(serve, .{s});
-        }
-
-        fn stop(s: *@This()) void {
-            if (s.serving) |*f| f.cancel(testing.io);
-            s.listener.deinit(testing.io);
-        }
-
-        fn serve(s: *@This()) void {
-            var group: Io.Group = .init;
-            defer group.cancel(testing.io);
-            while (true) {
-                const stream = s.listener.accept(testing.io) catch return;
-                _ = s.accepts.fetchAdd(1, .acq_rel);
-                group.concurrent(testing.io, serveConnection, .{ s, stream }) catch {
-                    stream.close(testing.io);
-                    return;
-                };
-            }
-        }
-
-        fn serveConnection(s: *@This(), stream: Io.net.Stream) Io.Cancelable!void {
-            defer stream.close(testing.io);
-            if (s.close_before_head) return;
-            var rb: [8192]u8 = undefined;
-            var wb: [512]u8 = undefined;
-            var r = stream.reader(testing.io, &rb);
-            var w = stream.writer(testing.io, &wb);
-            var server = http.Server.init(&r.interface, &w.interface);
-            while (server.reader.state == .ready) {
-                var request = server.receiveHead() catch return;
-                request.respond("{\"SecretString\":\"pooled-ok\"}", .{}) catch return;
-            }
-        }
-    };
-
     // 1. Sequential calls reuse a single pooled keep-alive connection.
     {
-        var server: CountingServer = undefined;
-        try server.start(false);
+        var server: MockServer = undefined;
+        try server.start(.{ .json_200 = "{\"SecretString\":\"pooled-ok\"}" });
         defer server.stop();
-
-        var ep_buf: [64]u8 = undefined;
-        const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
@@ -1795,7 +1476,7 @@ test "keep-alive pooling reuses one socket sequentially and fresh close_before_h
             const val = try t.fetchSecret(arena_state.allocator(), .{
                 .secret_id = "prod/pooled",
                 .mode = .lambda_extension,
-                .explicit_lambda_endpoint = endpoint,
+                .explicit_lambda_endpoint = server.endpoint(""),
                 .lambda_session_token = "tok",
                 .env = .disabled,
             });
@@ -1806,12 +1487,9 @@ test "keep-alive pooling reuses one socket sequentially and fresh close_before_h
 
     // 2. Fresh connection closed before head on an unused pool makes only 1 attempt (no retry).
     {
-        var server: CountingServer = undefined;
-        try server.start(true);
+        var server: MockServer = undefined;
+        try server.start(.close_before_head);
         defer server.stop();
-
-        var ep_buf: [64]u8 = undefined;
-        const endpoint = try std.mem.print(&ep_buf, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
 
         const t = try HttpTransport.init(testing.allocator, testing.io, .fromSeconds(10));
         defer t.deinit();
@@ -1821,7 +1499,7 @@ test "keep-alive pooling reuses one socket sequentially and fresh close_before_h
         try testing.expectError(error.TransportFailed, t.fetchSecret(arena_state.allocator(), .{
             .secret_id = "prod/fresh-close",
             .mode = .lambda_extension,
-            .explicit_lambda_endpoint = endpoint,
+            .explicit_lambda_endpoint = server.endpoint(""),
             .lambda_session_token = "tok",
             .env = .disabled,
         }));
