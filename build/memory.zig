@@ -120,11 +120,19 @@ pub const listed: []const Listed = &.{
     // Measured 2026-12-26 on aarch64-linux-gnu (`zig build test-gcp-cloudrun --summary all`):
     // MaxRSS ~2 GiB (Debug) and ~4 GiB (ReleaseSafe), rounded up with margin.
     .{ .name = "contrib-gcp-cloudrun-tests", .bound = .{ .debug = 3072, .safe = 5632 } },
+    // Measured 2026-12-27 on aarch64-linux-gnu (1-byte bound measurement):
+    // peaks of 849 MiB (Debug) and 1675 MiB (ReleaseSafe), * 1.25 rounded up to 256 MiB.
+    .{ .name = "contrib-aws-secrets-manager-tests", .bound = .{ .debug = 1280, .safe = 2304 } },
+    // Measured 2026-12-27 on aarch64-linux-gnu (max_rss = 256): peaks of 3123 MiB (Debug) and
+    // 5989 MiB (ReleaseSafe), times 1.25 rounded up to the next 256 MiB.
+    .{ .name = "samples-dispatch", .bound = .{ .debug = 4096, .safe = 7680 } },
 };
 
 /// The bound of a compile that reaches src/temporal.zig through its module imports and is not
-/// in `listed`: the largest measured peak among those, with the same margin.
-pub const sdk_default: Bound = .{ .debug = 768, .safe = 1280 };
+/// in `listed`: covers individual sample test and executable compiles (measured up to 2248 MiB
+/// Debug / 4251 MiB ReleaseSafe on aarch64-linux-gnu for opentelemetry-v2-workflow_test.zig,
+/// and up to 2.99 GB Debug across all samples) with the 1.25x margin rounded up to 256 MiB.
+pub const sdk_default: Bound = .{ .debug = 3584, .safe = 5888 };
 
 /// What the steps with no bound hold together at the build's peak (light compiles, running test
 /// binaries and their dev servers, cargo's check, page cache counted by a cgroup), in MiB.
@@ -314,4 +322,18 @@ test "the contrib-opentelemetry-tests compile's bound covers its measured peak w
     const bound = boundFor("contrib-opentelemetry-tests", true).?;
     try std.testing.expect(bound.debug >= 1024);
     try std.testing.expect(bound.safe >= 2048);
+}
+
+test "samples-dispatch and sample compile bounds cover measured peaks and fit a 16 GiB container" {
+    const dispatch = boundFor("samples-dispatch", true).?;
+    try std.testing.expect(dispatch.debug >= 4096);
+    try std.testing.expect(dispatch.safe >= 7680);
+
+    const sample_default = boundFor("helloworld-helloworld_test.zig", true).?;
+    try std.testing.expect(sample_default.debug >= 3072);
+    try std.testing.expect(sample_default.safe >= 5376);
+
+    const budget: Budget = .init(64 * gib, 16 * gib);
+    try std.testing.expect(mib(dispatch, .safe) * mib_bytes <= budget.usable);
+    try std.testing.expect(mib(sample_default, .safe) * mib_bytes <= budget.usable);
 }
