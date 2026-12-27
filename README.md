@@ -98,6 +98,7 @@ The Temporal Zig SDK is a framework for authoring workflows and activities in Zi
     - [Completion callbacks](#completion-callbacks)
   - [Contrib](#contrib)
     - [Workflow streams](#workflow-streams)
+    - [AWS Secrets Manager](#aws-secrets-manager)
 - [Coming from another Temporal SDK](#coming-from-another-temporal-sdk)
 - [Parity](#parity)
 - [Versioning](#versioning-1)
@@ -4398,6 +4399,92 @@ Notes:
 - To continue as new, return `stream.continueAsNew(Workflow, options, context, buildArgs)`: it rejects new polls with a `StreamDraining` failure (subscribers retry), lets waiting polls return, waits until every handler has finished, and passes `buildArgs` the stream's state to put in the next run's input, as `stream_state` above. Publishers not seen for 15 minutes are left out of the state; `getState` takes another time to live.
 - A subscriber sees only what it polled before the workflow closed: items published just before the run ends can be missed by a subscriber between polls. Before returning, call `detachPollers` and wait for `Context.allHandlersFinished`, as the example does, so waiting polls return; end the workflow once subscribers are done, or give them time to poll.
 - Everything a `WorkflowStream` holds lives in the run's memory (`ctx.allocator()`) until the run ends, and each publish and poll adds to it. `truncate` keeps the log, the polls and the continue-as-new state small, but frees no run memory: a long-running workflow should continue as new.
+
+#### AWS Secrets Manager
+
+Experimental: the names and behavior below may change. The module `temporal_aws_secrets_manager` (`contrib/aws_secrets_manager`) fetches Temporal client API keys and TLS certificates or keys from AWS Secrets Manager and populates `temporal.client.Options`. It has no external dependencies, so a package that depends on the SDK imports it directly as `b.dependency("temporal", ...).module("temporal_aws_secrets_manager")`.
+
+Configure secret IDs in a Temporal config profile under `[profile.<name>.ext.aws_secrets_manager]` (and `[profile.<name>.ext.aws_secrets_manager.tls]`):
+
+```toml
+[profile.prod]
+address = "my-namespace.a1b2c.tmprl.cloud:7233"
+namespace = "my-namespace.a1b2c"
+
+[profile.prod.ext.aws_secrets_manager]
+api_key_id = "temporal/prod/api-key"
+region = "us-east-1"
+
+[profile.prod.ext.aws_secrets_manager.tls]
+client_cert_id = "temporal/prod/mtls"
+client_cert_json_key = "client_cert"
+client_key_id = "temporal/prod/mtls"
+client_key_json_key = "client_key"
+server_ca_cert_id = "temporal/prod/mtls"
+server_ca_cert_json_key = "server_ca"
+```
+
+Create an `Extension` and pass `ext.configExtension()` to `temporal.client.loadOptions`:
+
+<!-- example: aws-secrets-manager-load -->
+```zig
+var ext = try aws_secrets_manager.Extension.init(gpa, io, .{});
+defer ext.deinit();
+
+// Strings populated by `configExtension()` live in `arena`, so `ext` can be released
+// once `loadOptions` returns.
+const options = try temporal.client.loadOptions(arena, .{
+    .profile = "prod",
+    .config_data = config_data,
+    .env = env,
+    .extensions = &.{ext.configExtension()},
+});
+var client = try temporal.client.Client.init(gpa, io, options);
+defer client.close();
+```
+
+To populate a client's options without a TOML profile, pass `ext.plugin()` in `temporal.client.Options.plugins` (using explicit `Extension.init` options, environment variables, or both):
+
+<!-- example: aws-secrets-manager-plugin -->
+```zig
+// Keep `ext` alive for the lifetime of every client and worker using `ext.plugin()`.
+var ext = try aws_secrets_manager.Extension.init(gpa, io, .{
+    .region = "us-east-1",
+    .api_key_id = "temporal/prod/api-key",
+    .tls_client_cert_id = "temporal/prod/mtls",
+    .tls_client_cert_json_key = "client_cert",
+    .tls_client_key_id = "temporal/prod/mtls",
+    .tls_client_key_json_key = "client_key",
+    .env = env,
+});
+defer ext.deinit();
+
+var client = try temporal.client.Client.init(gpa, io, .{
+    .host_port = "my-namespace.a1b2c.tmprl.cloud:7233",
+    .namespace = "my-namespace.a1b2c",
+    .plugins = &.{ext.plugin()},
+});
+defer client.close();
+```
+
+Notes:
+
+- TOML schema: `[profile.<name>.ext.aws_secrets_manager]` accepts string keys `api_key_id`, `api_key_json_key`, `region`, `endpoint_url`, and `lambda_extension_endpoint`, and a nested `[profile.<name>.ext.aws_secrets_manager.tls]` table accepting string keys `client_cert_id`, `client_cert_json_key`, `client_key_id`, `client_key_json_key`, `server_ca_cert_id`, and `server_ca_cert_json_key`. Non-string values (or a non-table `tls` entry) fail with `error.InvalidConfig`; unknown keys fail with `error.InvalidConfig` when `LoadOptions.strict` is true (the default) and are ignored when `strict` is false.
+- Environment variables mirror every TOML key: `TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_ID`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_JSON_KEY`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_CERT_ID`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_CERT_JSON_KEY`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_KEY_ID`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_CLIENT_KEY_JSON_KEY`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_SERVER_CA_CERT_ID`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_TLS_SERVER_CA_CERT_JSON_KEY`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_REGION`, `TEMPORAL_EXT_AWS_SECRETS_MANAGER_ENDPOINT_URL`, and `TEMPORAL_EXT_AWS_SECRETS_MANAGER_LAMBDA_EXTENSION_ENDPOINT`.
+- Precedence is explicit non-empty `Options` field > environment variable > TOML profile. Setting an environment variable to the empty string overrides and clears the corresponding TOML value (so an empty `*_ID` disables fetching that secret, and an empty `TEMPORAL_EXT_AWS_SECRETS_MANAGER_REGION` clears a TOML `region` so region resolution falls through to the secret ARN or AWS defaults).
+- Transport modes (`Options.transport`):
+  - `.auto` (default): if `lambda_extension_endpoint` is set in `Options`, env, or TOML, always uses the AWS Parameters and Secrets Lambda Extension and fails closed without falling back. Otherwise, auto-detects the Lambda Extension when a session token (`Options.lambda_session_token` or `AWS_SESSION_TOKEN`) is present and either `PARAMETERS_SECRETS_EXTENSION_HTTP_PORT` or `AWS_LAMBDA_FUNCTION_NAME` is non-empty, querying `http://localhost:<port>/secretsmanager/get?secretId=...` (default port `2773`, header `X-Aws-Parameters-Secrets-Token`). If an auto-detected Lambda Extension request fails before any response head arrives and direct AWS credentials and region can be resolved, the extension logs a warning and falls back to direct SigV4 `GetSecretValue`; any HTTP error response or post-head failure fails closed.
+  - `.lambda_extension`: always calls the Lambda Extension HTTP endpoint and fails closed.
+  - `.direct`: always calls AWS Secrets Manager `GetSecretValue` directly using AWS Signature Version 4.
+- Direct SigV4 resolution (makes no IMDSv2, ECS task metadata, or STS network calls):
+  - Credentials: explicit `Options.credentials` > `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (plus optional `AWS_SESSION_TOKEN`) > shared credentials file (`AWS_SHARED_CREDENTIALS_FILE`, else `$HOME/.aws/credentials` or `$USERPROFILE/.aws/credentials`) for `AWS_PROFILE` > `AWS_DEFAULT_PROFILE` > `"default"`. Partial credential pairs fail rather than mixing sources. Callers relying on IMDS, ECS task roles, or STS can obtain temporary credentials externally and pass them via `Options.credentials` (or use the Lambda Extension on Lambda).
+  - Region: `Options.region` > `TEMPORAL_EXT_AWS_SECRETS_MANAGER_REGION` > TOML `region` > secret ARN (`arn:<partition>:secretsmanager:<region>:<account>:secret:<name>`) > `AWS_REGION` > `AWS_DEFAULT_REGION` > shared AWS config file (`AWS_CONFIG_FILE`, else `$HOME/.aws/config` or `$USERPROFILE/.aws/config`) for the resolved profile.
+  - Direct endpoint URL: `Options.endpoint_url` > `TEMPORAL_EXT_AWS_SECRETS_MANAGER_ENDPOINT_URL` > TOML `endpoint_url` > `AWS_ENDPOINT_URL_SECRETSMANAGER` > `AWS_ENDPOINT_URL` > `https://secretsmanager.<region>.amazonaws.com`.
+  - `Options.timeout` defaults to 10 seconds (must be positive when non-null; `null` disables per-request timeouts), and response bodies are bounded at 1 MiB.
+- Secret decoding and deduplication: responses prefer non-null `SecretString` and otherwise standard base64-decode `SecretBinary`. When a `*_json_key` is set, the decoded secret is parsed as a JSON object and that string field is extracted. Empty resolved values are rejected, and `api_key` must be valid UTF-8. Within one `loadOptions` or `Client.init` / `connect` call, multiple fields naming the same secret ID (such as a combined mTLS bundle secret) fetch that secret only once.
+- TLS interaction: during `loadOptions`, if the profile disables TLS (`tls.disabled = true` or `TEMPORAL_TLS=false`), TLS secret IDs are skipped (not fetched) and `options.tls` remains `null`, while `api_key_id` is still fetched. Otherwise, fetching any secret enables `options.tls` if it was `null`. Populating `tls.client_cert`, `tls.client_private_key`, or `tls.server_root_ca_cert` clears the corresponding `*_path` field (`client_cert_path`, `client_private_key_path`, or `server_root_ca_cert_path`) so `Client.connect` does not reject a path-and-data conflict. If no secret IDs are configured, no HTTP request is made and `options` is left unchanged.
+- Lifetimes and `env` handling: `Extension.init` deep-copies all string fields and `Options.credentials` (only `Options.env` is borrowed), and one `Extension` is safe to share across concurrent calls. `configExtension()` allocates populated strings into `loadOptions`'s arena, so `Extension.deinit()` can run as soon as `loadOptions` returns; it uses `LoadOptions.env` and `LoadOptions.disable_env` (ignoring `Options.env` and `Options.disable_env`) and does not append `plugin()` to `options.plugins`. `plugin()` runs during `Client.init` / `connect` (reading `Options.env` or the process environment unless `Options.disable_env` is true, with no TOML table), allocates into the client's plugin arena, maps non-OOM fetch/config errors to `error.InvalidOptions`, and requires `Extension` to outlive every client and worker it is attached to.
+- Live rotation: secrets are fetched when loading options or initializing a client rather than polled in the background. To pick up rotated secrets on a running client, reload options with `loadOptions` and pass the updated API key to `Client.updateApiKey` or updated TLS credentials to `Client.reconnect`.
 
 ## Coming from another Temporal SDK
 

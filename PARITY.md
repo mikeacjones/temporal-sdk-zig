@@ -38,7 +38,7 @@ A status counts every public declaration in `src/`, documented or not. A feature
 | RPC timeout and gRPC metadata on a single call | Go, Java, Python, TypeScript, .NET, Ruby | GA | supported | [Connecting](README.md#connecting) |
 | Environment configuration: profiles from a TOML file and environment variables | Go, Python, TypeScript, .NET, Ruby, Java | GA | supported | [Connecting](README.md#connecting), [external-env-conf](samples/external-env-conf) |
 | Environment configuration extensions: extension settings in a profile's ext tables (experimental) | Go, Java, Python, TypeScript, .NET, Ruby | pre-release | supported | [Connecting](README.md#connecting) |
-| AWS Secrets Manager environment configuration extension (experimental) | Go, Java, Python, TypeScript, .NET | pre-release | missing | #792. |
+| AWS Secrets Manager environment configuration extension (experimental) | Go, Java, Python, TypeScript, .NET | pre-release | supported | [AWS Secrets Manager](README.md#aws-secrets-manager) |
 | HTTP CONNECT proxy for the client connection | Python, TypeScript, .NET, Ruby, Go | GA | supported | [Proxy, keep-alive, and worker heartbeats](README.md#proxy-keep-alive-and-worker-heartbeats) |
 | gRPC keep-alive settings | Python, TypeScript, .NET, Ruby | GA | supported | [Proxy, keep-alive, and worker heartbeats](README.md#proxy-keep-alive-and-worker-heartbeats) |
 | Lazy connection, and changing the API key or headers on a connected client | Go, Python, TypeScript, .NET, Ruby | GA | supported | [Connecting](README.md#connecting) |

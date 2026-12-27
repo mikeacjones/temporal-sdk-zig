@@ -14,5 +14,6 @@ test {
     _ = @import("observability.zig");
     _ = @import("tracing.zig");
     _ = @import("workflowstreams.zig");
+    _ = @import("aws_secrets_manager.zig");
     _ = @import("concepts.zig");
 }

@@ -210,7 +210,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "temporal", .module = temporal }},
     });
-    _ = aws_secrets_manager;
     // The module temporal_gcp_cloudrun has no lazy dependency, so it is published in every
     // configuration, its tests run directly in test, with no nested build, and every sample
     // may import it.
@@ -234,7 +233,7 @@ pub fn build(b: *std.Build) void {
         .core_lib = core.lib,
         .forwarded = forwarded,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, gcp_cloudrun, test_step, test_filters, hang_report);
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_secrets_manager, gcp_cloudrun, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -706,6 +705,7 @@ const readme_example_files = [_][]const u8{
     "examples/readme/nexus.zig",
     "examples/readme/tracing.zig",
     "examples/readme/workflowstreams.zig",
+    "examples/readme/aws_secrets_manager.zig",
 };
 
 /// The files under examples/readme whose regions docs/concepts.md copies. Not in
@@ -722,6 +722,7 @@ fn addReadmeSteps(
     optimize: std.builtin.OptimizeMode,
     temporal: *std.Build.Module,
     workflowstreams: *std.Build.Module,
+    aws_secrets_manager: *std.Build.Module,
     gcp_cloudrun: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
@@ -737,6 +738,7 @@ fn addReadmeSteps(
             .imports = &.{
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = workflowstreams },
+                .{ .name = "temporal_aws_secrets_manager", .module = aws_secrets_manager },
                 .{ .name = "temporal_gcp_cloudrun", .module = gcp_cloudrun },
             },
         }),
