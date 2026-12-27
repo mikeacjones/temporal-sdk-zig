@@ -655,3 +655,170 @@ test "In-flight local activity that finishes within graceful_shutdown_period com
     const out = try wf_run.get(arena.allocator());
     try testing.expectEqualStrings("finished-within-grace", out);
 }
+
+fn alwaysFailingLocalActivity(_: *temporal.activity.Context) error{DependencyDown}![]const u8 {
+    return error.DependencyDown;
+}
+const AlwaysFailingLocalActivity = temporal.activity.Def("LambdaAlwaysFailingLocalActivity", alwaysFailingLocalActivity);
+
+fn retryingLocalDefaultWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
+    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
+        .schedule_to_close_timeout = .fromSeconds(12),
+    }, .{});
+    return fut.get();
+}
+const RetryingLocalDefaultWorkflow = temporal.workflow.Def("LambdaRetryingLocalDefaultWorkflow", retryingLocalDefaultWorkflow);
+
+fn retryingLocalLongBackoffWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
+    // Only start_to_close_timeout with a 30s local backoff; without eviction/backoff abort,
+    // worker drain would block far past the Lambda invocation deadline.
+    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
+        .start_to_close_timeout = .fromSeconds(5),
+        .retry_policy = .{
+            .initial_interval = .fromSeconds(30),
+        },
+    }, .{});
+    return fut.get();
+}
+const RetryingLocalLongBackoffWorkflow = temporal.workflow.Def("LambdaRetryingLocalLongBackoffWorkflow", retryingLocalLongBackoffWorkflow);
+
+fn retryingLocalFastWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
+    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
+        .start_to_close_timeout = .fromSeconds(5),
+        .retry_policy = .{
+            .initial_interval = .fromMilliseconds(20),
+            .backoff_coefficient = 1.0,
+        },
+    }, .{});
+    return fut.get();
+}
+const RetryingLocalFastWorkflow = temporal.workflow.Def("LambdaRetryingLocalFastWorkflow", retryingLocalFastWorkflow);
+
+fn registerRetryingLocalActivities(_: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    try w.registerWorkflow(RetryingLocalDefaultWorkflow);
+    try w.registerWorkflow(RetryingLocalLongBackoffWorkflow);
+    try w.registerWorkflow(RetryingLocalFastWorkflow);
+    try w.registerActivity(AlwaysFailingLocalActivity);
+}
+
+const retrying_local_registrar: root.Registrar = .{
+    .register = registerRetryingLocalActivities,
+};
+
+test "Retrying local activity in local backoff drains before deadline with positive hook budget" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const HookProbe = struct {
+        ran: bool = false,
+        stop_reason: ?root.StopReason = null,
+        remaining: Io.Duration = .zero,
+
+        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ran = true;
+            self.stop_reason = ctx.stop_reason;
+            self.remaining = ctx.remaining;
+        }
+    };
+
+    // Case 1: Default retry policy (1s, 2s, 4s backoff, unlimited attempts).
+    {
+        const tq = "lambda-retrying-local-default-tq";
+        var wf_run = try client.executeWorkflow(RetryingLocalDefaultWorkflow, .{
+            .id = "lambda-wf-retrying-local-default",
+            .task_queue = tq,
+        }, .{});
+        defer wf_run.deinit();
+
+        var hook_probe: HookProbe = .{};
+        const invocation_remaining: Io.Duration = .fromSeconds(4);
+        const start_time = Io.Clock.awake.now(testing.io);
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = retrying_local_registrar,
+            .client = &client,
+            .graceful_shutdown_period = .fromMilliseconds(250),
+            .shutdown_deadline_buffer = .fromMilliseconds(1500),
+            .shutdown_hooks = &.{.{ .name = "budget-default", .ptr = &hook_probe, .run = HookProbe.run }},
+        }, .{
+            .remaining = invocation_remaining,
+        });
+        const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
+
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        try testing.expect(result.tasks_executed >= 2);
+        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
+        try testing.expect(hook_probe.ran);
+        try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
+        try testing.expect(hook_probe.remaining.nanoseconds > 0);
+    }
+
+    // Case 2: Attempt fails before stop() and sits in a 30s local retry backoff with only
+    // start_to_close_timeout (no schedule_to_close_timeout).
+    {
+        const tq = "lambda-retrying-local-long-backoff-tq";
+        var wf_run = try client.executeWorkflow(RetryingLocalLongBackoffWorkflow, .{
+            .id = "lambda-wf-retrying-local-long-backoff",
+            .task_queue = tq,
+        }, .{});
+        defer wf_run.deinit();
+
+        var hook_probe: HookProbe = .{};
+        const invocation_remaining: Io.Duration = .fromSeconds(3);
+        const start_time = Io.Clock.awake.now(testing.io);
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = retrying_local_registrar,
+            .client = &client,
+            .graceful_shutdown_period = .fromMilliseconds(200),
+            .shutdown_deadline_buffer = .fromMilliseconds(1000),
+            .shutdown_hooks = &.{.{ .name = "budget-long-backoff", .ptr = &hook_probe, .run = HookProbe.run }},
+        }, .{
+            .remaining = invocation_remaining,
+        });
+        const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
+
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        try testing.expect(result.tasks_executed >= 2);
+        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
+        try testing.expect(hook_probe.ran);
+        try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
+        try testing.expect(hook_probe.remaining.nanoseconds > 0);
+    }
+
+    // Case 3: Rapidly retrying local activity across zero graceful_shutdown_period.
+    {
+        const tq = "lambda-retrying-local-fast-zero-grace-tq";
+        var wf_run = try client.executeWorkflow(RetryingLocalFastWorkflow, .{
+            .id = "lambda-wf-retrying-local-fast-zero-grace",
+            .task_queue = tq,
+        }, .{});
+        defer wf_run.deinit();
+
+        var hook_probe: HookProbe = .{};
+        const invocation_remaining: Io.Duration = .fromSeconds(3);
+        const start_time = Io.Clock.awake.now(testing.io);
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = retrying_local_registrar,
+            .client = &client,
+            .graceful_shutdown_period = .zero,
+            .shutdown_deadline_buffer = .fromMilliseconds(1000),
+            .shutdown_hooks = &.{.{ .name = "budget-fast-zero-grace", .ptr = &hook_probe, .run = HookProbe.run }},
+        }, .{
+            .remaining = invocation_remaining,
+        });
+        const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
+
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        try testing.expect(result.tasks_executed >= 2);
+        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
+        try testing.expect(hook_probe.ran);
+        try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
+        try testing.expect(hook_probe.remaining.nanoseconds > 0);
+    }
+}

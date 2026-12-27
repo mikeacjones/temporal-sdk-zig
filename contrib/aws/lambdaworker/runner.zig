@@ -191,11 +191,24 @@ pub const Handler = struct {
     };
 
     const LocalActivityShutdownInterceptor = struct {
+        io: Io,
+        worker: *temporal.worker.Worker,
         graceful_shutdown_period: Io.Duration,
         mutex: std.atomic.Mutex = .unlocked,
         stop_started_at: ?Io.Timestamp = null,
+        grace_elapsed: std.atomic.Value(bool) = .init(false),
+        grace_event: Io.Event = .unset,
+        /// Intrusive list of currently executing local activity attempts; each node lives on its
+        /// `Attempt.execute` stack frame and unlinks via `defer` before returning.
+        active_head: ?*ActiveAttempt = null,
 
         const max_sleep_slice: Io.Duration = .fromSeconds(3600);
+
+        const ActiveAttempt = struct {
+            ctx: *temporal.activity.Context,
+            prev: ?*ActiveAttempt = null,
+            next: ?*ActiveAttempt = null,
+        };
 
         const WatchOutcome = enum {
             grace_elapsed,
@@ -229,6 +242,13 @@ pub const Handler = struct {
                 next: temporal.interceptor.ActivityInbound.Next,
             ) anyerror!temporal.converter.Payload {
                 const io = self.ctx.io();
+                var active_node: ActiveAttempt = .{ .ctx = self.ctx };
+                if (!self.parent.registerActive(&active_node)) {
+                    _ = self.ctx.setCancelReason(.worker_shutdown);
+                    return error.Canceled;
+                }
+                defer self.parent.unlinkActive(&active_node);
+
                 var child_state: ChildState = .{
                     .input = input,
                     .next = next,
@@ -237,7 +257,7 @@ pub const Handler = struct {
                 var select: Io.Select(SelectEvent) = .init(io, &select_buf);
 
                 select.concurrent(.child, ChildState.run, .{&child_state}) catch |err| switch (err) {
-                    error.ConcurrencyUnavailable => return next.execute(input),
+                    error.ConcurrencyUnavailable => return self.parent.finalizeResult(self.ctx, next.execute(input)),
                 };
 
                 select.concurrent(.watch, watchWorkerStop, .{ self.parent, self.ctx }) catch |err| switch (err) {
@@ -246,7 +266,7 @@ pub const Handler = struct {
                         const prev = io.swapCancelProtection(.blocked);
                         defer _ = io.swapCancelProtection(prev);
                         select.cancelDiscard();
-                        return child_state.result;
+                        return self.parent.finalizeResult(self.ctx, child_state.result);
                     },
                 };
 
@@ -258,8 +278,11 @@ pub const Handler = struct {
                     .child => {},
                     .watch => |outcome| switch (outcome) {
                         .grace_elapsed => {
-                            if (!child_state.done.load(.acquire)) {
-                                _ = self.ctx.setCancelReason(.worker_shutdown);
+                            const child_succeeded = child_state.done.load(.acquire) and if (child_state.result) |_| true else |_| false;
+                            if (!child_succeeded) {
+                                const prev = io.swapCancelProtection(.blocked);
+                                defer _ = io.swapCancelProtection(prev);
+                                self.parent.triggerGraceElapsed();
                             }
                         },
                         .already_canceled => {},
@@ -272,16 +295,78 @@ pub const Handler = struct {
                     select.cancelDiscard();
                 }
 
-                return child_state.result;
+                return self.parent.finalizeResult(self.ctx, child_state.result);
             }
         };
 
-        fn recordStopStarted(self: *LocalActivityShutdownInterceptor, now: Io.Timestamp) Io.Timestamp {
+        fn lock(self: *LocalActivityShutdownInterceptor) void {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn registerActive(self: *LocalActivityShutdownInterceptor, node: *ActiveAttempt) bool {
+            self.lock();
+            defer self.mutex.unlock();
+            if (self.grace_elapsed.load(.acquire)) return false;
+            node.prev = null;
+            node.next = self.active_head;
+            if (self.active_head) |head| head.prev = node;
+            self.active_head = node;
+            return true;
+        }
+
+        fn unlinkActive(self: *LocalActivityShutdownInterceptor, node: *ActiveAttempt) void {
+            self.lock();
+            defer self.mutex.unlock();
+            if (node.prev) |p| {
+                p.next = node.next;
+            } else if (self.active_head == node) {
+                self.active_head = node.next;
+            }
+            if (node.next) |n| n.prev = node.prev;
+            node.prev = null;
+            node.next = null;
+        }
+
+        fn recordStopStarted(self: *LocalActivityShutdownInterceptor, now: Io.Timestamp) Io.Timestamp {
+            self.lock();
             defer self.mutex.unlock();
             if (self.stop_started_at) |existing| return existing;
             self.stop_started_at = now;
             return now;
+        }
+
+        fn triggerGraceElapsed(self: *LocalActivityShutdownInterceptor) void {
+            // Stamp `.worker_shutdown` on every in-flight local activity before evicting runs:
+            // `Context.setCancelReason` is first-writer-wins, so attempts still observe
+            // `.worker_shutdown` even when eviction immediately queues a core-level cancel.
+            {
+                self.lock();
+                defer self.mutex.unlock();
+                self.grace_elapsed.store(true, .release);
+                var cur = self.active_head;
+                while (cur) |node| : (cur = node.next) {
+                    _ = node.ctx.setCancelReason(.worker_shutdown);
+                }
+            }
+            // Evict active workflow runs so sdk-core aborts local activities waiting in local
+            // retry backoff or queued for dispatch, and discards canceled in-flight resolutions
+            // rather than recording Canceled markers into workflow history.
+            _ = self.worker.purgeWorkflowCache();
+            if (!self.grace_event.isSet()) self.grace_event.set(self.io);
+        }
+
+        fn finalizeResult(
+            self: *LocalActivityShutdownInterceptor,
+            ctx: *temporal.activity.Context,
+            result: anyerror!temporal.converter.Payload,
+        ) anyerror!temporal.converter.Payload {
+            return result catch |err| {
+                if (err != error.Canceled and self.grace_elapsed.load(.acquire)) {
+                    _ = ctx.setCancelReason(.worker_shutdown);
+                    return error.Canceled;
+                }
+                return err;
+            };
         }
 
         pub fn interceptActivity(
@@ -299,10 +384,15 @@ pub const Handler = struct {
 
         fn watchWorkerStop(parent: *LocalActivityShutdownInterceptor, ctx: *temporal.activity.Context) WatchOutcome {
             const io = ctx.io();
-            ctx.waitForWorkerStop() catch return .already_canceled;
+            if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
+            ctx.waitForWorkerStop() catch {
+                if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
+                return .already_canceled;
+            };
             const stop_at = parent.recordStopStarted(Io.Clock.awake.now(io));
             const grace_deadline = addDurationSaturating(stop_at, parent.graceful_shutdown_period);
             while (true) {
+                if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
                 if (ctx.cancelReason() != null) return .already_canceled;
                 const rem = durationToSaturating(Io.Clock.awake.now(io), grace_deadline);
                 if (rem.nanoseconds <= 0) return .grace_elapsed;
@@ -310,7 +400,15 @@ pub const Handler = struct {
                     max_sleep_slice
                 else
                     rem;
-                io.sleep(slice, .awake) catch return .already_canceled;
+                parent.grace_event.waitTimeout(io, .{
+                    .duration = .{ .raw = slice, .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => {
+                        if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
+                        return .already_canceled;
+                    },
+                };
             }
         }
     };
@@ -369,6 +467,8 @@ pub const Handler = struct {
         else
             .zero;
         local_activity_interceptor = .{
+            .io = h.io,
+            .worker = &worker,
             .graceful_shutdown_period = grace_period,
         };
 
@@ -403,42 +503,64 @@ pub const Handler = struct {
         var worker_future = try h.io.concurrent(WorkerRunState.run, .{&run_state});
 
         var requested_stop: ?StopReason = null;
+        var stop_started_at: ?Io.Timestamp = null;
         while (!run_state.finished.load(.acquire)) {
             const gen = tracker.currentGeneration();
             if (run_state.finished.load(.acquire)) break;
 
             const now = Io.Clock.awake.now(h.io);
 
-            const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
-                const rem = durationToSaturating(now, dl);
-                if (rem.nanoseconds <= 0) {
-                    requested_stop = .deadline;
-                    _ = local_activity_interceptor.recordStopStarted(now);
-                    worker.stop();
-                    break;
-                }
-                break :blk rem;
-            } else null;
+            if (requested_stop == null) {
+                const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
+                    const rem = durationToSaturating(now, dl);
+                    if (rem.nanoseconds <= 0) {
+                        requested_stop = .deadline;
+                        stop_started_at = local_activity_interceptor.recordStopStarted(now);
+                        worker.stop();
+                        break :blk null;
+                    }
+                    break :blk rem;
+                } else null;
 
-            const idle_wait: ?Io.Duration = if (tracker.idleRemaining(now)) |rem| blk: {
-                if (rem.nanoseconds <= 0) {
-                    requested_stop = .idle;
-                    _ = local_activity_interceptor.recordStopStarted(now);
-                    worker.stop();
-                    break;
-                }
-                break :blk rem;
-            } else null;
+                if (requested_stop == null) {
+                    const idle_wait: ?Io.Duration = if (tracker.idleRemaining(now)) |rem| blk: {
+                        if (rem.nanoseconds <= 0) {
+                            requested_stop = .idle;
+                            stop_started_at = local_activity_interceptor.recordStopStarted(now);
+                            worker.stop();
+                            break :blk null;
+                        }
+                        break :blk rem;
+                    } else null;
 
-            const next_wait = minOptionalDuration(deadline_wait, idle_wait);
-            tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
-                error.Canceled => {
-                    requested_stop = .signal;
-                    _ = local_activity_interceptor.recordStopStarted(Io.Clock.awake.now(h.io));
-                    worker.stop();
-                    break;
-                },
-            };
+                    if (requested_stop == null) {
+                        const next_wait = minOptionalDuration(deadline_wait, idle_wait);
+                        tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
+                            error.Canceled => {
+                                requested_stop = .signal;
+                                stop_started_at = local_activity_interceptor.recordStopStarted(Io.Clock.awake.now(h.io));
+                                worker.stop();
+                            },
+                        };
+                        continue;
+                    }
+                }
+            }
+
+            // Worker stop has been requested; wait out `grace_period` while the worker drains,
+            // then cancel in-flight local activities and evict active workflow runs so local
+            // activities in retry backoff or queued for dispatch abort promptly.
+            const stop_at = stop_started_at orelse now;
+            const grace_deadline = addDurationSaturating(stop_at, grace_period);
+            const grace_rem = durationToSaturating(now, grace_deadline);
+            const prev = h.io.swapCancelProtection(.blocked);
+            defer _ = h.io.swapCancelProtection(prev);
+            if (grace_rem.nanoseconds <= 0) {
+                local_activity_interceptor.triggerGraceElapsed();
+                tracker.waitForChange(gen, .fromMilliseconds(50)) catch {};
+            } else {
+                tracker.waitForChange(gen, grace_rem) catch {};
+            }
         }
 
         // Always await worker completion with cancel protection blocked so `worker` and `tracker`
