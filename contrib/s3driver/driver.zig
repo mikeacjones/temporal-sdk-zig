@@ -285,15 +285,39 @@ const State = struct {
             const parsed_host = Io.net.HostName.fromUri(uri, &host_buf) catch |err| {
                 return reject("Options.endpoint \"{f}\" has an unsupported host ({t})", .{ redacted(endpoint), err });
             };
+            if (uri.port != null) {
+                const after_scheme = endpoint[uri.scheme.len + 3 ..];
+                const authority_end = std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len;
+                const authority = after_scheme[0..authority_end];
+                const colon = std.mem.findScalarLast(u8, authority, ':') orelse {
+                    return reject("Options.endpoint \"{f}\" has an invalid port", .{redacted(endpoint)});
+                };
+                const raw_port = authority[colon + 1 ..];
+                if (raw_port.len == 0) {
+                    return reject("Options.endpoint \"{f}\" has an empty port", .{redacted(endpoint)});
+                }
+                for (raw_port) |c| {
+                    if (!std.ascii.isDigit(c)) {
+                        return reject("Options.endpoint \"{f}\" has a non-numeric port", .{redacted(endpoint)});
+                    }
+                }
+            }
             if (uri.query != null or uri.fragment != null) {
                 return reject("Options.endpoint \"{f}\" must not contain a query or fragment", .{redacted(endpoint)});
             }
             const raw_path = switch (uri.path) {
                 .raw, .percent_encoded => |p| p,
             };
-            for (raw_path) |c| {
-                if (c < 0x21 or c > 0x7e) {
-                    return reject("Options.endpoint \"{f}\" contains a space, control character, or non-ASCII byte in its path", .{redacted(endpoint)});
+            var path_i: usize = 0;
+            while (path_i < raw_path.len) : (path_i += 1) {
+                const c = raw_path[path_i];
+                if (c == '%') {
+                    if (path_i + 2 >= raw_path.len or !std.ascii.isHex(raw_path[path_i + 1]) or !std.ascii.isHex(raw_path[path_i + 2])) {
+                        return reject("Options.endpoint \"{f}\" contains malformed percent-encoding in its path", .{redacted(endpoint)});
+                    }
+                    path_i += 2;
+                } else if (!isUriPathChar(c)) {
+                    return reject("Options.endpoint \"{f}\" contains an invalid byte in its path", .{redacted(endpoint)});
                 }
             }
             const trimmed_path = std.mem.trimEnd(u8, raw_path, "/");
@@ -1041,6 +1065,35 @@ fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ 
         return .{ .transport = e };
     }
     return .{ .transport = err };
+}
+
+fn isUriPathChar(c: u8) bool {
+    return switch (c) {
+        // RFC 3986 section 3.3: unreserved / sub-delims / ":" / "@" / "/"
+        'A'...'Z',
+        'a'...'z',
+        '0'...'9',
+        '-',
+        '.',
+        '_',
+        '~',
+        '!',
+        '$',
+        '&',
+        '\'',
+        '(',
+        ')',
+        '*',
+        '+',
+        ',',
+        ';',
+        '=',
+        ':',
+        '@',
+        '/',
+        => true,
+        else => false,
+    };
 }
 
 fn areValidCredentials(creds: root.Credentials) bool {

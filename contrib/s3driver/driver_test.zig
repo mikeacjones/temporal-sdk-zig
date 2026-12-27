@@ -435,7 +435,8 @@ test "Driver.init rejects invalid options without network calls" {
         .credentials = valid_creds,
     }));
 
-    // Invalid endpoints: bad URL, non-http(s), uppercase scheme, missing host, IPv6, query, fragment, userinfo, space in path
+    // Invalid endpoints: bad URL, non-http(s), uppercase scheme, missing host, IPv6, query,
+    // fragment, userinfo, non-digit port, invalid path bytes, and malformed percent-encoding.
     const bad_endpoints = [_][]const u8{
         "not a url",
         "ftp://127.0.0.1:9000",
@@ -445,7 +446,19 @@ test "Driver.init rejects invalid options without network calls" {
         "http://127.0.0.1:9000?foo=bar",
         "http://127.0.0.1:9000#frag",
         "http://user:pass@127.0.0.1:9000",
+        "http://127.0.0.1:+9000",
+        "http://127.0.0.1:-0",
+        "http://127.0.0.1:9_000",
         "http://127.0.0.1:9000/bad path",
+        "http://127.0.0.1:1/%zz",
+        "http://127.0.0.1:1/a%2",
+        "http://127.0.0.1:1/a%",
+        "http://127.0.0.1:1/%2g",
+        "http://127.0.0.1:1/%%20",
+        "http://127.0.0.1:1/a\"b",
+        "http://127.0.0.1:1/a\\b",
+        "http://127.0.0.1:1/a<b>c",
+        "http://127.0.0.1:1/a{b}",
     };
     for (bad_endpoints) |ep| {
         try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
@@ -454,6 +467,12 @@ test "Driver.init rejects invalid options without network calls" {
             .endpoint = ep,
             .credentials = valid_creds,
         }));
+    }
+
+    // Valid percent-encoded base paths are accepted without network calls.
+    for ([_][]const u8{ "http://127.0.0.1:1/a%20b", "http://127.0.0.1:1/v1%2fprefix/" }) |ep| {
+        var ok = try s3.Driver.init(testing.allocator, testing.io, defaultOptions(ep));
+        ok.deinit();
     }
 
     // Empty or invalid static bucket
