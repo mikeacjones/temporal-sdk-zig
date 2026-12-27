@@ -302,7 +302,7 @@ test "resolveWorkerOptions and Runner.init reject invalid options with error.Inv
         },
     }, meta));
 
-    // deployment_name without K_REVISION.
+    // deployment_name without K_REVISION or CLOUD_RUN_REVISION.
     try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
         .task_queue = "tq",
         .registrar = noop_registrar,
@@ -339,6 +339,113 @@ test "resolveWorkerOptions and Runner.init reject invalid options with error.Inv
     for (records) |rec| {
         try testing.expectEqual(temporal.log.Level.warn, rec.level);
         try testing.expect(std.mem.startsWith(u8, rec.message, "cloudrun options invalid:"));
+    }
+    try testing.expect(std.mem.find(u8, records[7].message, "K_REVISION or CLOUD_RUN_REVISION") != null);
+}
+
+test "resolveWorkerOptions resolves deployment_name build_id from CLOUD_RUN_REVISION and warns when overriding worker_options.graceful_shutdown_period" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // CLOUD_RUN_REVISION + CLOUD_RUN_WORKER_POOL (without K_REVISION) resolves build_id.
+    {
+        var env = try makeEnv(&.{
+            .{ "CLOUD_RUN_WORKER_POOL", "orders-pool" },
+            .{ "CLOUD_RUN_REVISION", "orders-pool-00011-rev" },
+        });
+        defer env.deinit();
+
+        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .query_metadata_server = false,
+        });
+        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .deployment_name = "orders-deployment",
+        }, meta);
+        const dep = resolved.deployment orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("orders-deployment", dep.deployment_name);
+        try testing.expectEqualStrings("orders-pool-00011-rev", dep.build_id);
+        try testing.expect(dep.use_worker_versioning);
+        try testing.expectEqual(temporal.workflow.VersioningBehavior.pinned, dep.default_versioning_behavior);
+    }
+
+    // Differing non-zero worker_options.graceful_shutdown_period is overridden with a .warn log.
+    {
+        var recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
+        defer recorder.deinit();
+
+        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .graceful_shutdown_period = .fromSeconds(6),
+            .worker_options = .{
+                .logger = recorder.sink(),
+                .graceful_shutdown_period = .fromSeconds(3),
+            },
+        }, .{});
+        try testing.expectEqual(Io.Duration.fromSeconds(6), resolved.graceful_shutdown_period);
+
+        const records = try recorder.records(arena.allocator());
+        try testing.expectEqual(@as(usize, 1), records.len);
+        try testing.expectEqual(temporal.log.Level.warn, records[0].level);
+        try testing.expect(std.mem.find(u8, records[0].message, "worker_options.graceful_shutdown_period") != null);
+        try testing.expect(std.mem.find(u8, records[0].message, "Options.graceful_shutdown_period") != null);
+        try testing.expect(std.mem.find(u8, records[0].message, "3s") != null);
+        try testing.expect(std.mem.find(u8, records[0].message, "6s") != null);
+    }
+
+    // Zero or equal worker_options.graceful_shutdown_period emits no warning.
+    {
+        var recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
+        defer recorder.deinit();
+
+        const resolved_zero = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .graceful_shutdown_period = .fromSeconds(6),
+            .worker_options = .{
+                .logger = recorder.sink(),
+                .graceful_shutdown_period = .zero,
+            },
+        }, .{});
+        try testing.expectEqual(Io.Duration.fromSeconds(6), resolved_zero.graceful_shutdown_period);
+
+        const resolved_equal = try cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .graceful_shutdown_period = .fromSeconds(6),
+            .worker_options = .{
+                .logger = recorder.sink(),
+                .graceful_shutdown_period = .fromSeconds(6),
+            },
+        }, .{});
+        try testing.expectEqual(Io.Duration.fromSeconds(6), resolved_equal.graceful_shutdown_period);
+
+        const records = try recorder.records(arena.allocator());
+        try testing.expectEqual(@as(usize, 0), records.len);
+    }
+
+    // InvalidOptions fails before emitting the graceful_shutdown_period override warning.
+    {
+        var recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
+        defer recorder.deinit();
+
+        try testing.expectError(error.InvalidOptions, cloudrun.resolveWorkerOptions(arena.allocator(), .{
+            .task_queue = "orders",
+            .registrar = noop_registrar,
+            .deployment_name = "orders-deployment",
+            .graceful_shutdown_period = .fromSeconds(6),
+            .worker_options = .{
+                .logger = recorder.sink(),
+                .graceful_shutdown_period = .fromSeconds(3),
+            },
+        }, .{}));
+
+        const records = try recorder.records(arena.allocator());
+        try testing.expectEqual(@as(usize, 1), records.len);
+        try testing.expect(std.mem.startsWith(u8, records[0].message, "cloudrun options invalid:"));
     }
 }
 
@@ -483,8 +590,8 @@ test "Runner graceful shutdown via StopHandle drains in-flight activity attempt 
     try testing.expectEqual(@as(usize, 1), recorder.order[0]);
     try testing.expectEqual(@as(usize, 2), recorder.order[1]);
     try testing.expect(recorder.remaining[0].nanoseconds > 0);
-    try testing.expect(recorder.remaining[0].nanoseconds < grace.nanoseconds);
-    try testing.expect(recorder.remaining[1].nanoseconds <= recorder.remaining[0].nanoseconds);
+    try testing.expect(recorder.remaining[0].nanoseconds <= grace.nanoseconds - fixture.delay.nanoseconds);
+    try testing.expect(recorder.remaining[1].nanoseconds <= @max(@as(i96, 0), recorder.remaining[0].nanoseconds - hook1.delay.nanoseconds));
 
     // Borrowed client remains usable after runner.deinit() (tested explicitly below).
 }
@@ -553,11 +660,104 @@ test "Runner handles SIGTERM, logs Started Worker, drains in-flight activity att
     try testing.expectEqual(@as(usize, 1), hook_recorder.count);
     try testing.expectEqual(@as(usize, 1), hook_recorder.order[0]);
     try testing.expect(hook_recorder.remaining[0].nanoseconds > 0);
-    try testing.expect(hook_recorder.remaining[0].nanoseconds < grace.nanoseconds);
+    try testing.expect(hook_recorder.remaining[0].nanoseconds <= grace.nanoseconds - fixture.delay.nanoseconds);
 
     var saw_started = false;
     var saw_signal = false;
     for (try log_recorder.records(arena.allocator())) |rec| {
+        if (std.mem.eql(u8, rec.message, "Started Worker")) saw_started = true;
+        if (std.mem.eql(u8, rec.message, "Worker received a stop signal, shutting down")) saw_signal = true;
+    }
+    try testing.expect(saw_started);
+    try testing.expect(saw_signal);
+}
+
+test "Runner preserves ShutdownObserver and forwards logs when a plugin replaces worker options.logger under SIGTERM" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    var plugin_log_recorder: temporal.testing.LogRecorder = .init(testing.allocator, testing.io);
+    defer plugin_log_recorder.deinit();
+
+    const LoggerPlugin = struct {
+        fn configureWorker(
+            ptr: ?*anyopaque,
+            _: Allocator,
+            _: []const u8,
+            options: *temporal.worker.Options,
+        ) temporal.Plugin.ConfigureError!void {
+            const rec: *temporal.testing.LogRecorder = @ptrCast(@alignCast(ptr.?));
+            options.logger = rec.sink();
+        }
+    };
+    const plugins = [_]temporal.Plugin{.{
+        .name = "test.cloudrun.logger_override",
+        .version = temporal.version,
+        .ptr = &plugin_log_recorder,
+        .configureWorker = LoggerPlugin.configureWorker,
+    }};
+
+    var env = try makeEnv(&.{.{ "CLOUD_RUN_REVISION", "sigterm-plugin-rev-1" }});
+    defer env.deinit();
+
+    var fixture: DrainFixture = .{ .delay = .fromMilliseconds(40), .label = "drained-with-plugin-logger" };
+    var activities: DrainFixture.Activities = .{ .fixture = &fixture };
+    var hook_recorder: HookRecorder = .{ .io = testing.io };
+    var hook_entry: HookRecorder.Entry = .{ .recorder = &hook_recorder, .id = 1 };
+    const hooks = [_]cloudrun.ShutdownHook{
+        .{ .name = "after-plugin-sigterm", .ptr = &hook_entry, .run = HookRecorder.runHook },
+    };
+
+    const grace: Io.Duration = .fromSeconds(5);
+    var runner = try cloudrun.Runner.init(testing.allocator, testing.io, .{
+        .task_queue = "cloudrun-sigterm-plugin-logger-tq",
+        .registrar = .{ .ptr = &activities, .register = DrainFixture.register },
+        .client = &client,
+        .worker_options = .{ .plugins = &plugins },
+        .graceful_shutdown_period = .fromSeconds(4),
+        .shutdown_grace_period = grace,
+        .identity_options = .{ .env = &env, .query_metadata_server = false },
+        .handle_signals = true,
+        .shutdown_hooks = &hooks,
+    });
+    defer runner.deinit();
+
+    var running = try testing.io.concurrent(runRunnerTask, .{&runner});
+    var signaled = false;
+    defer if (!signaled) {
+        std.posix.kill(std.c.getpid(), .TERM) catch {};
+        running.await(testing.io) catch {};
+    };
+
+    var wf = try client.executeWorkflow(DrainFixture.Workflow, .{
+        .id = "cloudrun-sigterm-plugin-logger-wf",
+        .task_queue = "cloudrun-sigterm-plugin-logger-tq",
+    }, .{});
+    defer wf.deinit();
+
+    try fixture.started.wait(testing.io);
+    signaled = true;
+    try std.posix.kill(std.c.getpid(), .TERM);
+
+    try running.await(testing.io);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(fixture.completed.load(.acquire));
+    const completed_result = try activityCompletedResult(arena.allocator(), &client, wf.id, wf.run_id);
+    try testing.expectEqualStrings("drained-with-plugin-logger", completed_result orelse return error.TestUnexpectedResult);
+
+    try testing.expectEqual(@as(usize, 1), hook_recorder.count);
+    try testing.expectEqual(@as(usize, 1), hook_recorder.order[0]);
+    try testing.expect(hook_recorder.remaining[0].nanoseconds > 0);
+    try testing.expect(hook_recorder.remaining[0].nanoseconds <= grace.nanoseconds - fixture.delay.nanoseconds);
+
+    var saw_started = false;
+    var saw_signal = false;
+    for (try plugin_log_recorder.records(arena.allocator())) |rec| {
         if (std.mem.eql(u8, rec.message, "Started Worker")) saw_started = true;
         if (std.mem.eql(u8, rec.message, "Worker received a stop signal, shutting down")) saw_signal = true;
     }

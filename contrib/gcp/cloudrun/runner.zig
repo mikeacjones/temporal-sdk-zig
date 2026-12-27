@@ -2,9 +2,9 @@
 //!
 //! Configures Cloud Run shutdown defaults (`graceful_shutdown_period = 8s` inside
 //! `shutdown_grace_period = 10s`), attaches `IdPlugin`, resolves optional Worker Deployment
-//! versioning from `K_REVISION`, handles `SIGTERM`/`SIGINT` (and programmatic `StopHandle`),
-//! drains in-flight activity attempts and workflows, and runs `shutdown_hooks` in registration
-//! order with the remaining shutdown grace budget.
+//! versioning from `K_REVISION` or `CLOUD_RUN_REVISION`, handles `SIGTERM`/`SIGINT` (and
+//! programmatic `StopHandle`), drains in-flight activity attempts and workflows, and runs
+//! `shutdown_hooks` in registration order with the remaining shutdown grace budget.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -126,20 +126,44 @@ pub const StopHandle = struct {
 /// Experimental: may change or be removed without notice.
 /// Configuration for `Runner.init`, `resolveWorkerOptions`, and `run`.
 pub const Options = struct {
+    /// Temporal task queue the worker polls. Must not be empty.
     task_queue: []const u8,
+    /// Callback registering workflows, activities, and Nexus services on the worker.
     registrar: Registrar,
+    /// Explicit Worker Deployment version. Mutually exclusive with `deployment_name` and
+    /// `worker_options.deployment`.
     deployment_version: ?temporal.deployment.Version = null,
+    /// Worker Deployment name whose `build_id` is resolved from `K_REVISION` or
+    /// `CLOUD_RUN_REVISION`. Mutually exclusive with `deployment_version` and
+    /// `worker_options.deployment`.
     deployment_name: []const u8 = "",
+    /// Default versioning behavior applied when `deployment_version` or `deployment_name` is set.
     default_versioning_behavior: temporal.workflow.VersioningBehavior = .pinned,
+    /// Borrowed client to reuse without closing on `deinit`. When null, `Runner.init` connects
+    /// and owns a client.
     client: ?*temporal.client.Client = null,
+    /// Explicit client options used when `client` is null instead of `load_options`.
     client_options: ?temporal.client.Options = null,
+    /// Environment-config loading options used when both `client` and `client_options` are null.
     load_options: temporal.client.LoadOptions = .{},
+    /// Base worker options forwarded to `temporal.worker.Worker.init`.
+    /// `Options.graceful_shutdown_period` always overrides
+    /// `worker_options.graceful_shutdown_period`.
     worker_options: temporal.worker.Options = .{},
+    /// Graceful drain period for in-flight activity attempts and Nexus operations. Always
+    /// overrides `worker_options.graceful_shutdown_period` (a differing non-zero value there
+    /// emits a warning). Must be non-negative and `<= shutdown_grace_period`.
     graceful_shutdown_period: Io.Duration = default_graceful_shutdown_period,
+    /// Total Cloud Run shutdown grace budget covering worker drain and `shutdown_hooks`.
+    /// Must be non-negative and `>= graceful_shutdown_period`.
     shutdown_grace_period: Io.Duration = default_shutdown_grace_period,
+    /// Cloud Run environment and GCE metadata server lookup options.
     identity_options: metadata_mod.IdentityOptions = .{},
+    /// When true (default), `SIGTERM`/`SIGINT` trigger graceful shutdown via `runUntilSignal`.
     handle_signals: bool = true,
+    /// Optional handle for triggering graceful shutdown programmatically.
     stop_handle: ?*StopHandle = null,
+    /// Teardown hooks executed in registration order after the worker drains.
     shutdown_hooks: []const ShutdownHook = &.{},
 };
 
@@ -272,17 +296,18 @@ pub const Runner = struct {
     /// `StopHandle.stop()`, logs any fatal worker error cleanly, and runs `shutdown_hooks` in
     /// registration order with the remaining shutdown grace budget.
     pub fn run(r: *Runner) RunError!void {
-        const inner_sink = r.worker_options.logger orelse r.client.logger;
+        // Declared before `w` so the observer outlives `defer w.deinit()`.
         var observer: ShutdownObserver = .{
             .io = r.io,
-            .inner = inner_sink,
+            .inner = .std_log,
         };
 
-        var worker_opts = r.worker_options;
-        worker_opts.logger = observer.sink();
-
-        var w = try temporal.worker.Worker.init(r.gpa, r.io, r.client, r.task_queue, worker_opts);
+        var w = try temporal.worker.Worker.init(r.gpa, r.io, r.client, r.task_queue, r.worker_options);
         defer w.deinit();
+
+        const inner_sink = w.options.logger orelse r.client.logger;
+        observer.inner = inner_sink;
+        w.options.logger = observer.sink();
 
         const inner_logger: temporal.log.Logger = .{ .sink = inner_sink };
 
@@ -336,9 +361,11 @@ pub const Runner = struct {
 
 /// Experimental: may change or be removed without notice.
 /// Validates Cloud Run options and produces the resolved `temporal.worker.Options`, applying
-/// `graceful_shutdown_period`, optional Worker Deployment versioning (`deployment_version` or
-/// `deployment_name` + `meta.revision`), and default worker identity from an explicit
-/// client identity (`options.client` or `options.client_options`) or `meta.identity` when unset.
+/// `Options.graceful_shutdown_period` (always overriding `worker_options.graceful_shutdown_period`
+/// with a warning if a differing non-zero value was supplied), optional Worker Deployment
+/// versioning (`deployment_version` or `deployment_name` + `meta.revision` from `K_REVISION`
+/// or `CLOUD_RUN_REVISION`), and default worker identity from an explicit client identity
+/// (`options.client` or `options.client_options`) or `meta.identity` when unset.
 pub fn resolveWorkerOptions(
     arena: Allocator,
     options: Options,
@@ -384,8 +411,28 @@ pub fn resolveWorkerOptions(
         logger.print(.warn, "cloudrun options invalid: Options.deployment_name and Options.worker_options.deployment cannot both be set", .{});
         return error.InvalidOptions;
     }
+    if (options.deployment_version) |dv| {
+        if (dv.deployment_name.len == 0 or dv.build_id.len == 0) {
+            logger.print(.warn, "cloudrun options invalid: Options.deployment_version requires non-empty deployment_name and build_id", .{});
+            return error.InvalidOptions;
+        }
+    } else if (has_name and meta.revision.len == 0) {
+        logger.print(.warn, "cloudrun options invalid: Options.deployment_name \"{f}\" requires K_REVISION or CLOUD_RUN_REVISION to resolve build_id (or set Options.deployment_version explicitly)", .{
+            temporal.log.escaped(options.deployment_name),
+        });
+        return error.InvalidOptions;
+    }
 
     var worker_opts = options.worker_options;
+    if (worker_opts.graceful_shutdown_period.nanoseconds != 0 and
+        worker_opts.graceful_shutdown_period.nanoseconds != options.graceful_shutdown_period.nanoseconds)
+    {
+        logger.print(
+            .warn,
+            "cloudrun options: worker_options.graceful_shutdown_period ({f}) is overridden by Options.graceful_shutdown_period ({f}); set Options.graceful_shutdown_period instead",
+            .{ worker_opts.graceful_shutdown_period, options.graceful_shutdown_period },
+        );
+    }
     worker_opts.graceful_shutdown_period = options.graceful_shutdown_period;
 
     if (worker_opts.identity.len == 0) {
@@ -403,10 +450,6 @@ pub fn resolveWorkerOptions(
     }
 
     if (options.deployment_version) |dv| {
-        if (dv.deployment_name.len == 0 or dv.build_id.len == 0) {
-            logger.print(.warn, "cloudrun options invalid: Options.deployment_version requires non-empty deployment_name and build_id", .{});
-            return error.InvalidOptions;
-        }
         worker_opts.deployment = .{
             .deployment_name = try arena.dupe(u8, dv.deployment_name),
             .build_id = try arena.dupe(u8, dv.build_id),
@@ -414,12 +457,6 @@ pub fn resolveWorkerOptions(
             .default_versioning_behavior = options.default_versioning_behavior,
         };
     } else if (has_name) {
-        if (meta.revision.len == 0) {
-            logger.print(.warn, "cloudrun options invalid: Options.deployment_name \"{f}\" requires K_REVISION to resolve build_id (or set Options.deployment_version explicitly)", .{
-                temporal.log.escaped(options.deployment_name),
-            });
-            return error.InvalidOptions;
-        }
         worker_opts.deployment = .{
             .deployment_name = try arena.dupe(u8, options.deployment_name),
             .build_id = try arena.dupe(u8, meta.revision),
@@ -469,6 +506,9 @@ pub fn logWorkerRunError(
 
 /// Delegating log sink that observes when `Worker.runUntilSignal` records a stop signal so
 /// the runner can measure drain time accurately against `shutdown_grace_period`.
+/// Coupled to `SignalWatcher.logStopSignal`'s `"Worker received a stop signal, shutting down"`
+/// message in `src/worker.zig` because `Worker` exposes no stop-time hook and `src/**` is out
+/// of scope here; the `SIGTERM` drain tests in `runner_test.zig` guard against message drift.
 const ShutdownObserver = struct {
     io: Io,
     inner: temporal.log.Sink,

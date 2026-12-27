@@ -18,6 +18,7 @@ const MockMetadataServer = struct {
     request_count: usize = 0,
     last_flavor: ?[]const u8 = null,
     last_target: ?[]const u8 = null,
+    last_accept_encoding: ?[]const u8 = null,
     received: Io.Event = .unset,
     release_silent: Io.Event = .unset,
     url_buf: [96]u8 = undefined,
@@ -25,6 +26,7 @@ const MockMetadataServer = struct {
     const Mode = enum {
         ok,
         status_500,
+        gzip_encoded,
         silent,
         control_chars,
         whitespace_only,
@@ -60,10 +62,20 @@ const MockMetadataServer = struct {
         }) catch unreachable;
     }
 
-    fn snapshot(s: *MockMetadataServer) struct { count: usize, flavor: ?[]const u8, target: ?[]const u8 } {
+    fn snapshot(s: *MockMetadataServer) struct {
+        count: usize,
+        flavor: ?[]const u8,
+        target: ?[]const u8,
+        accept_encoding: ?[]const u8,
+    } {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        return .{ .count = s.request_count, .flavor = s.last_flavor, .target = s.last_target };
+        return .{
+            .count = s.request_count,
+            .flavor = s.last_flavor,
+            .target = s.last_target,
+            .accept_encoding = s.last_accept_encoding,
+        };
     }
 
     fn serve(s: *MockMetadataServer) void {
@@ -97,6 +109,8 @@ const MockMetadataServer = struct {
             while (it.next()) |h| {
                 if (std.ascii.eqlIgnoreCase(h.name, "metadata-flavor")) {
                     s.last_flavor = a.dupe(u8, h.value) catch null;
+                } else if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) {
+                    s.last_accept_encoding = a.dupe(u8, h.value) catch null;
                 }
             }
         }
@@ -104,6 +118,11 @@ const MockMetadataServer = struct {
         switch (s.mode) {
             .ok => request.respond("00b962d7a4776f4024f0c41e1234567890abcdef\n", .{}) catch return,
             .status_500 => request.respond("unavailable", .{ .status = .internal_server_error }) catch return,
+            .gzip_encoded => request.respond("00b962d7a4776f4024f0c41e1234567890abcdef\n", .{
+                .extra_headers = &.{
+                    .{ .name = "Content-Encoding", .value = "gzip" },
+                },
+            }) catch return,
             .control_chars => request.respond("bad\x07id", .{}) catch return,
             .whitespace_only => request.respond("  \r\n\t ", .{}) catch return,
             .silent => {
@@ -239,6 +258,91 @@ test "resolveMetadata queries loopback metadata server with Metadata-Flavor: Goo
     try testing.expectEqual(@as(usize, 1), snap.count);
     try testing.expectEqualStrings("Google", snap.flavor.?);
     try testing.expectEqualStrings("/computeMetadata/v1/instance/id", snap.target.?);
+    try testing.expectEqual(@as(?[]const u8, null), snap.accept_encoding);
+}
+
+test "resolveMetadata falls back to CLOUD_RUN_REVISION when K_REVISION is unset or empty" {
+    var server: MockMetadataServer = undefined;
+    try server.start(.ok);
+    defer server.stop();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // Real Cloud Run worker pool environment: CLOUD_RUN_WORKER_POOL + CLOUD_RUN_REVISION (no K_REVISION).
+    {
+        var env = try makeEnv(&.{
+            .{ "CLOUD_RUN_WORKER_POOL", "orders-pool" },
+            .{ "CLOUD_RUN_REVISION", "orders-pool-00012-xyz" },
+        });
+        defer env.deinit();
+
+        const no_net = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .query_metadata_server = false,
+        });
+        try testing.expectEqualStrings("orders-pool-00012-xyz", no_net.revision);
+        try testing.expectEqualStrings("orders-pool@orders-pool-00012-xyz", no_net.identity);
+
+        // Auto mode queries metadata server and formats <instance_id>@<revision>.
+        const with_net = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .metadata_url = server.url(),
+        });
+        try testing.expectEqualStrings("orders-pool-00012-xyz", with_net.revision);
+        try testing.expectEqualStrings("00b962d7a4776f4024f0c41e1234567890abcdef", with_net.instance_id);
+        try testing.expectEqualStrings("00b962d7a4776f4024f0c41e1234567890abcdef@orders-pool-00012-xyz", with_net.identity);
+        try testing.expectEqual(@as(usize, 1), server.snapshot().count);
+        try testing.expectEqual(@as(?[]const u8, null), server.snapshot().accept_encoding);
+    }
+
+    // CLOUD_RUN_REVISION alone triggers auto metadata query.
+    {
+        var env = try makeEnv(&.{
+            .{ "CLOUD_RUN_REVISION", "solo-cr-rev-00002" },
+        });
+        defer env.deinit();
+
+        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .metadata_url = server.url(),
+        });
+        try testing.expectEqualStrings("solo-cr-rev-00002", meta.revision);
+        try testing.expectEqualStrings("00b962d7a4776f4024f0c41e1234567890abcdef@solo-cr-rev-00002", meta.identity);
+        try testing.expectEqual(@as(usize, 2), server.snapshot().count);
+    }
+
+    // K_REVISION takes precedence when both K_REVISION and CLOUD_RUN_REVISION are set.
+    {
+        var env = try makeEnv(&.{
+            .{ "K_REVISION", "k-rev-preferred" },
+            .{ "CLOUD_RUN_REVISION", "cr-rev-fallback" },
+        });
+        defer env.deinit();
+
+        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .query_metadata_server = false,
+        });
+        try testing.expectEqualStrings("k-rev-preferred", meta.revision);
+        try testing.expectEqualStrings("k-rev-preferred", meta.identity);
+    }
+
+    // Empty K_REVISION falls back to CLOUD_RUN_REVISION.
+    {
+        var env = try makeEnv(&.{
+            .{ "K_REVISION", "" },
+            .{ "CLOUD_RUN_REVISION", "cr-rev-when-k-empty" },
+        });
+        defer env.deinit();
+
+        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .query_metadata_server = false,
+        });
+        try testing.expectEqualStrings("cr-rev-when-k-empty", meta.revision);
+        try testing.expectEqualStrings("cr-rev-when-k-empty", meta.identity);
+    }
 }
 
 test "resolveMetadata skips network query when query_metadata_server is false or Cloud Run markers are absent" {
@@ -318,6 +422,23 @@ test "resolveMetadata falls back cleanly on non-200, timeout, bad body, invalid 
         });
         try testing.expectEqualStrings("", meta.instance_id);
         try testing.expectEqualStrings("pool-fallback@rev-fallback", meta.identity);
+    }
+
+    // Unsupported non-identity content-encoding.
+    {
+        var server: MockMetadataServer = undefined;
+        try server.start(.gzip_encoded);
+        defer server.stop();
+
+        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
+            .env = &env,
+            .query_metadata_server = true,
+            .metadata_url = server.url(),
+        });
+        try testing.expectEqualStrings("", meta.instance_id);
+        try testing.expectEqualStrings("pool-fallback@rev-fallback", meta.identity);
+        try testing.expectEqual(@as(usize, 1), server.snapshot().count);
+        try testing.expectEqual(@as(?[]const u8, null), server.snapshot().accept_encoding);
     }
 
     // Timeout on a silent server.

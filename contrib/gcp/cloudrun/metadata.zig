@@ -1,9 +1,10 @@
 //! Google Cloud Run environment metadata and worker identity plugin (`IdPlugin`).
 //!
-//! Reads Cloud Run environment variables (`K_SERVICE`, `K_REVISION`, `K_CONFIGURATION`,
-//! `CLOUD_RUN_WORKER_POOL`, `CLOUD_RUN_EXECUTION`, `CLOUD_RUN_TASK_INDEX`), optionally
-//! queries the GCE metadata server (`Metadata-Flavor: Google`) with a bounded timeout, and
-//! formats a default Temporal client/worker identity without overriding caller-supplied values.
+//! Reads Cloud Run environment variables (`K_SERVICE`, `K_REVISION`, `CLOUD_RUN_REVISION`,
+//! `K_CONFIGURATION`, `CLOUD_RUN_WORKER_POOL`, `CLOUD_RUN_EXECUTION`,
+//! `CLOUD_RUN_TASK_INDEX`), optionally queries the GCE metadata server
+//! (`Metadata-Flavor: Google`) with a bounded timeout, and formats a default Temporal
+//! client/worker identity without overriding caller-supplied values.
 
 const std = @import("std");
 const temporal = @import("temporal");
@@ -49,7 +50,8 @@ pub const IdentityOptions = struct {
     /// environment.
     env: ?*const std.process.Environ.Map = null,
     /// Whether to query the GCE metadata server for the instance ID. Null (default) queries
-    /// only when Cloud Run markers (`K_REVISION` or `CLOUD_RUN_WORKER_POOL`) are present.
+    /// only when Cloud Run markers (`K_REVISION`, `CLOUD_RUN_REVISION`, or
+    /// `CLOUD_RUN_WORKER_POOL`) are present.
     query_metadata_server: ?bool = null,
     /// Metadata server URL to query with `Metadata-Flavor: Google`. Injectable for testing.
     metadata_url: []const u8 = default_metadata_url,
@@ -142,7 +144,8 @@ fn resolveMetadataWithScratch(scratch: Allocator, arena: Allocator, io: Io, opti
     const env: temporal.client.ConfigEnv = .{ .map = options.env };
 
     const service = try dupeEnv(arena, env, "K_SERVICE");
-    const revision = try dupeEnv(arena, env, "K_REVISION");
+    const k_revision = try dupeEnv(arena, env, "K_REVISION");
+    const revision = if (k_revision.len > 0) k_revision else try dupeEnv(arena, env, "CLOUD_RUN_REVISION");
     const configuration = try dupeEnv(arena, env, "K_CONFIGURATION");
     const worker_pool = try dupeEnv(arena, env, "CLOUD_RUN_WORKER_POOL");
     const execution = try dupeEnv(arena, env, "CLOUD_RUN_EXECUTION");
@@ -290,6 +293,7 @@ const FetchJob = struct {
 
         var request = client.request(.GET, job.uri, .{
             .redirect_behavior = .unhandled,
+            .headers = .{ .accept_encoding = .omit },
             .extra_headers = &.{
                 .{ .name = "Metadata-Flavor", .value = "Google" },
             },
@@ -318,6 +322,10 @@ const FetchJob = struct {
         if (response.head.status != .ok) {
             if (request.connection) |c| c.closing = true;
             return .{ .failed = "non-200 status" };
+        }
+        if (response.head.content_encoding != .identity) {
+            if (request.connection) |c| c.closing = true;
+            return .{ .failed = "unsupported content-encoding" };
         }
 
         var transfer_buffer: [1024]u8 = undefined;
