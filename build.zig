@@ -2002,9 +2002,7 @@ const SampleInputs = struct {
     /// This build's core library, which a nested build waits for.
     core_lib: std.Build.LazyPath,
     forwarded: ForwardedOptions,
-    /// The memory budget computed for this build, applied to sample build steps in direct mode.
     budget: ?memory.Budget,
-    /// Explicit -Dmemory-limit from the command line, forwarded to nested sample builds.
     memory_limit: ?u64,
 };
 
@@ -2062,10 +2060,13 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
     const only = b.option([]const u8, "sample", "Only validate this sample in samples-test and samples-cross");
     const samples = findSamples(b);
     const unknown_sample: ?[]const u8 = if (only) |name| blk: {
-        for (samples) |sample| {
+        var names: std.ArrayList(u8) = .empty;
+        for (samples, 0..) |sample, i| {
             if (std.mem.eql(u8, sample.name, name)) break :blk null;
+            if (i > 0) names.appendSlice(b.allocator, ", ") catch @panic("OOM");
+            names.appendSlice(b.allocator, sample.name) catch @panic("OOM");
         }
-        break :blk unknownSampleMessage(b, name, samples);
+        break :blk b.fmt("-Dsample={s}: no sample has that name; the samples are: {s}", .{ name, names.items });
     } else null;
     // The samples that trace need opentelemetry-zig, which only a configuration with
     // -Dopentelemetry requests (Zig 0.17.1 configures one graph for all steps without telling
@@ -2259,23 +2260,8 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             samples_test_step.dependOn(&b.addRunArtifact(t).step);
         };
     }
-    if (direct) {
-        budgetCompileMemory(b, samples_step, in.budget);
-        budgetCompileMemory(b, samples_test_step, in.budget);
-    }
-    if (direct or run_cross != null) {
-        budgetCompileMemory(b, samples_cross_step, in.budget);
-    }
+    for ([_]*std.Build.Step{ samples_step, samples_test_step, samples_cross_step }) |step| budgetCompileMemory(b, step, in.budget);
     return collector_tests;
-}
-
-fn unknownSampleMessage(b: *std.Build, name: []const u8, samples: []const Sample) []const u8 {
-    var names: std.ArrayList(u8) = .empty;
-    for (samples, 0..) |sample, i| {
-        if (i > 0) names.appendSlice(b.allocator, ", ") catch @panic("OOM");
-        names.appendSlice(b.allocator, sample.name) catch @panic("OOM");
-    }
-    return b.fmt("-Dsample={s}: no sample has that name; the samples are: {s}", .{ name, names.items });
 }
 
 const ForwardedOptions = struct { core_lib: ?[]const u8, core_bundle: ?[]const u8, protoc: ?[]const u8 };

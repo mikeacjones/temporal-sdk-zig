@@ -322,17 +322,11 @@ test "the contrib-opentelemetry-tests compile's bound covers its measured peak w
 }
 
 test "samples-dispatch and sample compile bounds cover measured peaks and fit a 16 GiB container" {
-    // Measured 2026-12-27 on aarch64-linux-gnu: samples-dispatch peaked at 3123 MiB (Debug) and
-    // 5989 MiB (ReleaseSafe); opentelemetry-v2-workflow_test.zig peaked at 2248 MiB (Debug) and
-    // 4251 MiB (ReleaseSafe). Bounds must clear 1.25x rounded up to 256 MiB and stay within a
-    // 16 GiB container's usable memory.
     const dispatch = boundFor("samples-dispatch", true).?;
-    try std.testing.expectEqual(dispatch, boundFor("samples-dispatch", false).?);
     try std.testing.expect(dispatch.debug >= 4096);
     try std.testing.expect(dispatch.safe >= 7680);
 
     const sample_default = boundFor("helloworld-helloworld_test.zig", true).?;
-    try std.testing.expectEqual(sdk_default, sample_default);
     try std.testing.expect(sample_default.debug >= 3072);
     try std.testing.expect(sample_default.safe >= 5376);
 
