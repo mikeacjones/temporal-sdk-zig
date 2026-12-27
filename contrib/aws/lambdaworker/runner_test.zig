@@ -662,13 +662,18 @@ test "In-flight cooperative local activity is canceled after graceful_shutdown_p
 
     try testing.expect(probe.started.load(.acquire));
     try testing.expect(probe.saw_worker_stopping.load(.acquire));
-    try testing.expectEqual(@as(?temporal.activity.CancelReason, .worker_shutdown), probe.cancelReason());
+    try testing.expectEqual(@as(?temporal.activity.CancelReason, .canceled), probe.cancelReason());
     try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
     try testing.expect(result.tasks_executed >= 2);
     try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
     try testing.expect(hook_probe.ran);
     try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
     try testing.expect(hook_probe.remaining.nanoseconds > 0);
+
+    var desc_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer desc_arena.deinit();
+    const desc = try client.describeWorkflow(desc_arena.allocator(), "lambda-wf-slow-local", "");
+    try testing.expectEqual(.running, desc.status);
 }
 
 test "In-flight local activity that finishes within graceful_shutdown_period completes without being canceled" {
@@ -801,6 +806,11 @@ test "Retrying local activity in local backoff drains before deadline with posit
         try testing.expect(hook_probe.ran);
         try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
         try testing.expect(hook_probe.remaining.nanoseconds > 0);
+
+        var desc_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer desc_arena.deinit();
+        const desc = try client.describeWorkflow(desc_arena.allocator(), wf_id, "");
+        try testing.expectEqual(.running, desc.status);
     }
 }
 
@@ -1139,4 +1149,62 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
         try testing.expect(result.tasks_executed >= 5);
     }
+}
+
+fn shortLocalActivity(ctx: *temporal.activity.Context) error{Canceled}!void {
+    try ctx.io().sleep(.fromMilliseconds(10), .awake);
+}
+const ShortLocalActivity = temporal.activity.Def("LambdaShortLocalActivity", shortLocalActivity);
+
+fn shortLocalLoopWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError!void {
+    for (0..2000) |_| {
+        var fut = ctx.executeLocalActivity(ShortLocalActivity, .{ .start_to_close_timeout = .fromSeconds(5) }, .{});
+        try fut.get();
+    }
+}
+const ShortLocalLoopWorkflow = temporal.workflow.Def("LambdaShortLocalLoopWorkflow", shortLocalLoopWorkflow);
+
+fn registerShortLocalLoop(_: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    try w.registerWorkflow(ShortLocalLoopWorkflow);
+    try w.registerActivity(ShortLocalActivity);
+}
+
+test "Deadline stop must not fail a running workflow whose local activities are in progress" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Exercise both cached (`max_cached_workflows = 10`, which previously raced with asynchronous
+    // eviction) and uncached (`max_cached_workflows = 0`) configurations across varied deadlines
+    // and zero / positive grace periods.
+    const configs = .{
+        .{ @as(u32, 10), Io.Duration.fromMilliseconds(50), @as(usize, 20), "cached" },
+        .{ @as(u32, 0), Io.Duration.zero, @as(usize, 4), "uncached" },
+    };
+
+    var ended: usize = 0;
+    inline for (configs) |cfg| {
+        const cache_size, const grace, const iterations, const label = cfg;
+        for (0..iterations) |i| {
+            const id = try std.fmt.allocPrint(a, "lambda-stop-local-loop-{s}-{d}", .{ label, i });
+            var run = try client.executeWorkflow(ShortLocalLoopWorkflow, .{ .id = id, .task_queue = id }, .{});
+            defer run.deinit();
+            const result = try root.runInvocation(testing.allocator, testing.io, .{
+                .task_queue = id,
+                .registrar = .{ .register = registerShortLocalLoop },
+                .client = &client,
+                .graceful_shutdown_period = grace,
+                .shutdown_deadline_buffer = .fromMilliseconds(500),
+                .max_cached_workflows = cache_size,
+            }, .{ .remaining = .fromMilliseconds(800 + @as(i64, @intCast(i)) * 3) });
+            try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+            const status = (try client.describeWorkflow(a, id, "")).status;
+            if (status != .running) ended += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ended);
 }

@@ -193,158 +193,6 @@ pub const Handler = struct {
         }
     };
 
-    const LocalActivityShutdownInterceptor = struct {
-        io: Io,
-        worker: *temporal.worker.Worker,
-        mutex: std.atomic.Mutex = .unlocked,
-        grace_elapsed: std.atomic.Value(bool) = .init(false),
-        grace_event: Io.Event = .unset,
-        /// Intrusive list of currently executing local activity attempts; each node lives on its
-        /// `Attempt.execute` stack frame and unlinks via `defer` before returning.
-        active_head: ?*ActiveAttempt = null,
-
-        const ActiveAttempt = struct {
-            ctx: *temporal.activity.Context,
-            prev: ?*ActiveAttempt = null,
-            next: ?*ActiveAttempt = null,
-        };
-
-        const SelectEvent = union(enum) {
-            child: void,
-            watch: void,
-        };
-
-        const ChildState = struct {
-            input: temporal.interceptor.ExecuteActivityInput,
-            next: temporal.interceptor.ActivityInbound.Next,
-            result: anyerror!temporal.converter.Payload = error.Canceled,
-
-            fn run(s: *ChildState) void {
-                s.result = s.next.execute(s.input);
-            }
-        };
-
-        const Attempt = struct {
-            parent: *LocalActivityShutdownInterceptor,
-            ctx: *temporal.activity.Context,
-
-            pub fn execute(
-                self: *Attempt,
-                input: temporal.interceptor.ExecuteActivityInput,
-                next: temporal.interceptor.ActivityInbound.Next,
-            ) anyerror!temporal.converter.Payload {
-                const io = self.ctx.io();
-                var active_node: ActiveAttempt = .{ .ctx = self.ctx };
-                if (!self.parent.registerActive(&active_node)) {
-                    _ = self.ctx.setCancelReason(.worker_shutdown);
-                    return error.Canceled;
-                }
-                defer self.parent.unlinkActive(&active_node);
-
-                var child_state: ChildState = .{
-                    .input = input,
-                    .next = next,
-                };
-                var select_buf: [2]SelectEvent = undefined;
-                var select: Io.Select(SelectEvent) = .init(io, &select_buf);
-
-                select.concurrent(.child, ChildState.run, .{&child_state}) catch |err| switch (err) {
-                    error.ConcurrencyUnavailable => return self.parent.finalizeResult(self.ctx, next.execute(input)),
-                };
-                select.concurrent(.watch, waitGrace, .{ &self.parent.grace_event, io }) catch |err| switch (err) {
-                    error.ConcurrencyUnavailable => {},
-                };
-
-                _ = select.await() catch {};
-                {
-                    const prev = io.swapCancelProtection(.blocked);
-                    defer _ = io.swapCancelProtection(prev);
-                    select.cancelDiscard();
-                }
-                return self.parent.finalizeResult(self.ctx, child_state.result);
-            }
-        };
-
-        fn waitGrace(event: *Io.Event, io: Io) void {
-            event.wait(io) catch {};
-        }
-
-        fn lock(self: *LocalActivityShutdownInterceptor) void {
-            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-        }
-
-        fn registerActive(self: *LocalActivityShutdownInterceptor, node: *ActiveAttempt) bool {
-            self.lock();
-            defer self.mutex.unlock();
-            if (self.grace_elapsed.load(.acquire)) return false;
-            node.prev = null;
-            node.next = self.active_head;
-            if (self.active_head) |head| head.prev = node;
-            self.active_head = node;
-            return true;
-        }
-
-        fn unlinkActive(self: *LocalActivityShutdownInterceptor, node: *ActiveAttempt) void {
-            self.lock();
-            defer self.mutex.unlock();
-            if (node.prev) |p| {
-                p.next = node.next;
-            } else if (self.active_head == node) {
-                self.active_head = node.next;
-            }
-            if (node.next) |n| n.prev = node.prev;
-            node.prev = null;
-            node.next = null;
-        }
-
-        fn triggerGraceElapsed(self: *LocalActivityShutdownInterceptor) void {
-            // Stamp `.worker_shutdown` on every in-flight local activity before evicting runs:
-            // `Context.setCancelReason` is first-writer-wins, so attempts still observe
-            // `.worker_shutdown` even when eviction immediately queues a core-level cancel.
-            {
-                self.lock();
-                defer self.mutex.unlock();
-                self.grace_elapsed.store(true, .release);
-                var cur = self.active_head;
-                while (cur) |node| : (cur = node.next) {
-                    _ = node.ctx.setCancelReason(.worker_shutdown);
-                }
-            }
-            // Evict active workflow runs so sdk-core aborts local activities waiting in local
-            // retry backoff or queued for dispatch, and discards canceled in-flight resolutions
-            // rather than recording Canceled markers into workflow history.
-            _ = self.worker.purgeWorkflowCache();
-            if (!self.grace_event.isSet()) self.grace_event.set(self.io);
-        }
-
-        fn finalizeResult(
-            self: *LocalActivityShutdownInterceptor,
-            ctx: *temporal.activity.Context,
-            result: anyerror!temporal.converter.Payload,
-        ) anyerror!temporal.converter.Payload {
-            return result catch |err| {
-                if (err != error.Canceled and self.grace_elapsed.load(.acquire)) {
-                    _ = ctx.setCancelReason(.worker_shutdown);
-                    return error.Canceled;
-                }
-                return err;
-            };
-        }
-
-        pub fn interceptActivity(
-            self: *LocalActivityShutdownInterceptor,
-            ctx: *temporal.activity.Context,
-        ) error{OutOfMemory}!temporal.interceptor.Activity {
-            if (!ctx.info().is_local) return .{};
-            const attempt = try ctx.allocator().create(Attempt);
-            attempt.* = .{
-                .parent = self,
-                .ctx = ctx,
-            };
-            return .{ .inbound = temporal.interceptor.ActivityInbound.from(Attempt, attempt) };
-        }
-    };
-
     const SessionActivityInterceptor = struct {
         tracker: *IdleTracker,
         main_task_queue: []const u8,
@@ -381,7 +229,6 @@ pub const Handler = struct {
         var tracker_opt: ?*IdleTracker = null;
         defer if (tracker_opt) |t| t.deinit();
 
-        var local_activity_interceptor: LocalActivityShutdownInterceptor = undefined;
         var session_interceptor: SessionActivityInterceptor = undefined;
         var interceptors_buf: ?[]temporal.interceptor.Worker = null;
         defer if (interceptors_buf) |buf| h.gpa.free(buf);
@@ -399,17 +246,10 @@ pub const Handler = struct {
         tracker_opt = tracker;
         worker.options = tracker.applyToWorkerOptions(worker.options);
 
-        // sdk-core does not send WORKER_SHUTDOWN cancels to in-flight local activities after
-        // `graceful_shutdown_period`, so install an outermost activity interceptor that cancels
-        // local activity attempts once the worker has been stopping for that grace period.
         const grace_period: Io.Duration = if (worker.options.graceful_shutdown_period.nanoseconds > 0)
             worker.options.graceful_shutdown_period
         else
             .zero;
-        local_activity_interceptor = .{
-            .io = h.io,
-            .worker = &worker,
-        };
 
         // Session host cores use internal slot suppliers that bypass `tuner.activity`, and when
         // sessions run (only permitted with `idle_timeout == null`) a fixed activity supplier is
@@ -417,22 +257,19 @@ pub const Handler = struct {
         // Count session attempts (and unwrapped fixed main-queue attempts) via an outermost
         // remote-activity interceptor so `tasks_executed` stays accurate without double-counting
         // wrapped caller `.custom` suppliers.
-        const has_sessions = worker.options.sessions != null;
-        const orig = worker.options.interceptors;
-        const extra: usize = 1 + @as(usize, @intFromBool(has_sessions));
-        const buf = try h.gpa.alloc(temporal.interceptor.Worker, orig.len + extra);
-        interceptors_buf = buf;
-        buf[0] = temporal.interceptor.Worker.from(LocalActivityShutdownInterceptor, &local_activity_interceptor);
-        if (has_sessions) {
+        if (worker.options.sessions != null) {
+            const orig = worker.options.interceptors;
+            const buf = try h.gpa.alloc(temporal.interceptor.Worker, orig.len + 1);
+            interceptors_buf = buf;
             session_interceptor = .{
                 .tracker = tracker,
                 .main_task_queue = h.task_queue,
                 .count_main_queue = worker.options.tuner.?.activity == .fixed,
             };
-            buf[1] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
+            buf[0] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
+            @memcpy(buf[1..], orig);
+            worker.options.interceptors = buf;
         }
-        @memcpy(buf[extra..], orig);
-        worker.options.interceptors = buf;
 
         try h.registrar.register(h.registrar.ptr, &worker);
 
@@ -500,15 +337,17 @@ pub const Handler = struct {
             }
 
             // Worker stop has been requested; wait out `grace_period` while the worker drains,
-            // then cancel in-flight local activities and evict active workflow runs so local
-            // activities in retry backoff or queued for dispatch abort promptly.
+            // then evict active workflow runs via `purgeWorkflowCache`. sdk-core cancels in-flight
+            // local activities and aborts queued / backing-off local activities at its eviction
+            // boundary, discarding their resolutions so healthy workflows stay running and replay
+            // cleanly on the next invocation rather than recording Canceled markers in history.
             const stop_at = stop_started_at orelse now;
             const grace_deadline = addDurationSaturating(stop_at, grace_period);
             const grace_rem = durationToSaturating(now, grace_deadline);
             const prev = h.io.swapCancelProtection(.blocked);
             defer _ = h.io.swapCancelProtection(prev);
             if (grace_rem.nanoseconds <= 0) {
-                local_activity_interceptor.triggerGraceElapsed();
+                _ = worker.purgeWorkflowCache();
                 tracker.waitForChange(gen, .fromMilliseconds(50)) catch {};
             } else {
                 tracker.waitForChange(gen, grace_rem) catch {};
