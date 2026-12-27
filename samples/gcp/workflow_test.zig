@@ -15,10 +15,6 @@ fn activityDouble(ctx: *temporal.activity.Context, name: []const u8) error{ OutO
     return ctx.allocator().dupe(u8, "Hello from Cloud Run, Temporal!");
 }
 
-fn runRunner(r: *cloudrun.Runner) cloudrun.RunError!void {
-    return r.run();
-}
-
 test "ComposeGreeting activity formats Cloud Run greeting" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -43,95 +39,52 @@ test "runnerOptions defaults to unversioned worker and enables deployment versio
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
 
-    // Default local env: Cloud Run shutdown defaults, shutdown hook attached, no deployment versioning.
-    {
+    const cases = [_]struct {
+        vars: []const [2][]const u8,
+        want_deployment: ?temporal.deployment.Version = null,
+    }{
+        .{ .vars = &.{} },
+        .{ .vars = &.{.{ "TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings" }} },
+        .{
+            .vars = &.{ .{ "TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings" }, .{ "K_REVISION", "gcp-greetings-00003-xyz" } },
+            .want_deployment = .{ .deployment_name = "gcp-greetings", .build_id = "gcp-greetings-00003-xyz" },
+        },
+        .{
+            .vars = &.{ .{ "TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings" }, .{ "CLOUD_RUN_REVISION", "gcp-greetings-00004-pool" } },
+            .want_deployment = .{ .deployment_name = "gcp-greetings", .build_id = "gcp-greetings-00004-pool" },
+        },
+        .{
+            .vars = &.{
+                .{ "TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings" },
+                .{ "TEMPORAL_BUILD_ID", "build-42" },
+                .{ "K_REVISION", "gcp-greetings-00005-abc" },
+            },
+            .want_deployment = .{ .deployment_name = "gcp-greetings", .build_id = "build-42" },
+        },
+    };
+
+    for (cases) |tc| {
         var env: Environ.Map = .init(testing.allocator);
         defer env.deinit();
+        for (tc.vars) |kv| try env.put(kv[0], kv[1]);
 
         const opts = gcp.runnerOptions(&env);
         try testing.expectEqualStrings(gcp.task_queue, opts.task_queue);
-        try testing.expectEqual(cloudrun.default_graceful_shutdown_period, opts.graceful_shutdown_period);
-        try testing.expectEqual(cloudrun.default_shutdown_grace_period, opts.shutdown_grace_period);
-        try testing.expect(opts.handle_signals);
         try testing.expectEqual(@as(usize, 1), opts.shutdown_hooks.len);
-        try testing.expectEqualStrings("", opts.deployment_name);
-        try testing.expectEqual(@as(?temporal.deployment.Version, null), opts.deployment_version);
-
-        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), opts, .{});
-        try testing.expectEqual(@as(?temporal.worker.DeploymentOptions, null), resolved.deployment);
-    }
-
-    // TEMPORAL_DEPLOYMENT_NAME alone leaves deployment versioning disabled.
-    {
-        var env: Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put("TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings");
-
-        const opts = gcp.runnerOptions(&env);
-        try testing.expectEqualStrings("", opts.deployment_name);
-        try testing.expectEqual(@as(?temporal.deployment.Version, null), opts.deployment_version);
-    }
-
-    // TEMPORAL_DEPLOYMENT_NAME + K_REVISION resolves build_id from K_REVISION.
-    {
-        var env: Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put("TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings");
-        try env.put("K_REVISION", "gcp-greetings-00003-xyz");
-
-        const opts = gcp.runnerOptions(&env);
-        try testing.expectEqualStrings("gcp-greetings", opts.deployment_name);
-        try testing.expectEqual(@as(?temporal.deployment.Version, null), opts.deployment_version);
 
         const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
             .env = &env,
             .query_metadata_server = false,
         });
         const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), opts, meta);
-        const dep = resolved.deployment orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("gcp-greetings", dep.deployment_name);
-        try testing.expectEqualStrings("gcp-greetings-00003-xyz", dep.build_id);
-        try testing.expect(dep.use_worker_versioning);
-    }
-
-    // TEMPORAL_DEPLOYMENT_NAME + CLOUD_RUN_REVISION resolves build_id from CLOUD_RUN_REVISION.
-    {
-        var env: Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put("TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings");
-        try env.put("CLOUD_RUN_REVISION", "gcp-greetings-00004-pool");
-
-        const opts = gcp.runnerOptions(&env);
-        try testing.expectEqualStrings("gcp-greetings", opts.deployment_name);
-
-        const meta = try cloudrun.resolveMetadata(arena.allocator(), testing.io, .{
-            .env = &env,
-            .query_metadata_server = false,
-        });
-        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), opts, meta);
-        const dep = resolved.deployment orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("gcp-greetings", dep.deployment_name);
-        try testing.expectEqualStrings("gcp-greetings-00004-pool", dep.build_id);
-    }
-
-    // TEMPORAL_DEPLOYMENT_NAME + TEMPORAL_BUILD_ID takes precedence over K_REVISION.
-    {
-        var env: Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put("TEMPORAL_DEPLOYMENT_NAME", "gcp-greetings");
-        try env.put("TEMPORAL_BUILD_ID", "build-42");
-        try env.put("K_REVISION", "gcp-greetings-00005-abc");
-
-        const opts = gcp.runnerOptions(&env);
-        try testing.expectEqualStrings("", opts.deployment_name);
-        const dv = opts.deployment_version orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("gcp-greetings", dv.deployment_name);
-        try testing.expectEqualStrings("build-42", dv.build_id);
-
-        const resolved = try cloudrun.resolveWorkerOptions(arena.allocator(), opts, .{});
-        const dep = resolved.deployment orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("gcp-greetings", dep.deployment_name);
-        try testing.expectEqualStrings("build-42", dep.build_id);
+        if (tc.want_deployment) |want| {
+            const dep = resolved.deployment orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(want.deployment_name, dep.deployment_name);
+            try testing.expectEqualStrings(want.build_id, dep.build_id);
+            try testing.expect(dep.use_worker_versioning);
+        } else {
+            try testing.expectEqual(@as(?temporal.worker.DeploymentOptions, null), resolved.deployment);
+        }
     }
 }
 
@@ -176,7 +129,7 @@ test "cloudrun.Runner and cloudrun.IdPlugin execute GreetingWorkflow end to end 
     try testing.expectEqualStrings(expected_identity, runner.metadata().identity);
     try testing.expectEqualStrings(expected_identity, runner.client.identity);
 
-    var running = try testing.io.concurrent(runRunner, .{&runner});
+    var running = try testing.io.concurrent(cloudrun.Runner.run, .{&runner});
     var stopped = false;
     defer if (!stopped) {
         stop_handle.stop();

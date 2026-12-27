@@ -9,10 +9,7 @@ const cloudrun = @import("temporal_gcp_cloudrun");
 const gcp = @import("gcp.zig");
 
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
-    const io = init.io;
-
-    cloudrun.run(gpa, io, gcp.runnerOptions(init.environ_map)) catch |err| {
+    cloudrun.run(init.gpa, init.io, gcp.runnerOptions(init.environ_map)) catch |err| {
         std.log.err("Cloud Run worker failed on task queue {s}: {t}", .{ gcp.task_queue, err });
         std.process.exit(1);
     };

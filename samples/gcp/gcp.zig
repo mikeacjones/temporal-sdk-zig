@@ -1,8 +1,8 @@
 //! Google Cloud Run worker pool sample demonstrating `temporal_gcp_cloudrun`.
 //!
 //! Shares the workflow (`GreetingWorkflow`), activity (`ComposeGreeting`), task queue
-//! (`"gcp-cloud-run"`), `cloudrun.Registrar`, shutdown hook, and `runnerOptions` helper across
-//! `worker.zig`, `starter.zig`, and `workflow_test.zig`.
+//! (`"gcp-cloud-run"`), and `runnerOptions` helper across `worker.zig`, `starter.zig`, and
+//! `workflow_test.zig`.
 //!
 //! `runnerOptions` configures envconfig client loading (`TEMPORAL_*` / `TEMPORAL_CONFIG_FILE`),
 //! Cloud Run worker identity (`cloudrun.IdPlugin`), Cloud Run's 8s/10s graceful shutdown
@@ -17,7 +17,6 @@ const workflow = temporal.workflow;
 const activity = temporal.activity;
 
 pub const task_queue = "gcp-cloud-run";
-pub const default_workflow_id = "gcp-cloud-run-greeting";
 
 fn greetingWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const logger = ctx.logger();
@@ -44,20 +43,14 @@ fn composeGreeting(ctx: *activity.Context, name: []const u8) error{OutOfMemory}!
 
 pub const ComposeGreeting = activity.Def("ComposeGreeting", composeGreeting);
 
-pub fn register(_: ?*anyopaque, w: *temporal.worker.Worker) cloudrun.RegisterError!void {
+fn register(_: ?*anyopaque, w: *temporal.worker.Worker) cloudrun.RegisterError!void {
     try w.registerWorkflow(GreetingWorkflow);
     try w.registerActivity(ComposeGreeting);
 }
 
-pub const registrar: cloudrun.Registrar = .{ .register = register };
-
 fn logShutdownDrain(_: ?*anyopaque, ctx: cloudrun.ShutdownContext) cloudrun.ShutdownHookError!void {
     std.log.info("Cloud Run worker drained cleanly (remaining grace: {f})", .{ctx.remaining});
 }
-
-pub const shutdown_hooks = [_]cloudrun.ShutdownHook{
-    .{ .name = "log-drain", .run = logShutdownDrain },
-};
 
 /// Builds `cloudrun.Options` from `env` using Cloud Run defaults and Temporal envconfig.
 ///
@@ -68,10 +61,10 @@ pub const shutdown_hooks = [_]cloudrun.ShutdownHook{
 pub fn runnerOptions(env: *const std.process.Environ.Map) cloudrun.Options {
     var opts: cloudrun.Options = .{
         .task_queue = task_queue,
-        .registrar = registrar,
+        .registrar = .{ .register = register },
         .load_options = .{ .env = env },
         .identity_options = .{ .env = env },
-        .shutdown_hooks = &shutdown_hooks,
+        .shutdown_hooks = &.{.{ .name = "log-drain", .run = logShutdownDrain }},
     };
     if (nonEmpty(env, "TEMPORAL_DEPLOYMENT_NAME")) |deployment_name| {
         if (nonEmpty(env, "TEMPORAL_BUILD_ID")) |build_id| {
@@ -88,6 +81,5 @@ pub fn runnerOptions(env: *const std.process.Environ.Map) cloudrun.Options {
 
 fn nonEmpty(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
     const value = env.get(key) orelse return null;
-    if (value.len == 0) return null;
-    return value;
+    return if (value.len > 0) value else null;
 }

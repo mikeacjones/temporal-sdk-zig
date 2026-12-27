@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     defer client.close();
 
     var run = client.executeWorkflow(gcp.GreetingWorkflow, .{
-        .id = gcp.default_workflow_id,
+        .id = "gcp-cloud-run-greeting",
         .task_queue = gcp.task_queue,
     }, .{"Temporal"}) catch |err| {
         std.log.err("Unable to execute workflow: {t}", .{err});
