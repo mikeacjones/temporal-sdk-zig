@@ -51,11 +51,7 @@ const MockRuntimeApi = struct {
     posts: std.ArrayList(RecordedPost) = .empty,
     api_buf: [64]u8 = undefined,
 
-    fn start(s: *MockRuntimeApi, script: []const ScriptedInvocation) error{ OutOfMemory, ConcurrencyUnavailable, AddressInUse, AccessDenied, AddressNotAvailable, ProcessFdQuotaExceeded, SystemFdQuotaExceeded, SystemResources, ProtocolNotSupported, SocketTypeNotSupported, AddressFamilyUnsupported, NetworkDown, SymLinkLoop, NameTooLong, Unexpected, InvalidCharacter, Overflow, NonCanonical }!void {
-        return s.startWithKeepAlive(script, null);
-    }
-
-    fn startWithKeepAlive(s: *MockRuntimeApi, script: []const ScriptedInvocation, keep_alive_ms: ?i32) error{ OutOfMemory, ConcurrencyUnavailable, AddressInUse, AccessDenied, AddressNotAvailable, ProcessFdQuotaExceeded, SystemFdQuotaExceeded, SystemResources, ProtocolNotSupported, SocketTypeNotSupported, AddressFamilyUnsupported, NetworkDown, SymLinkLoop, NameTooLong, Unexpected, InvalidCharacter, Overflow, NonCanonical }!void {
+    fn start(s: *MockRuntimeApi, script: []const ScriptedInvocation, keep_alive_ms: ?i32) error{ ConcurrencyUnavailable, Unexpected }!void {
         const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
         const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
         s.* = .{
@@ -256,7 +252,7 @@ test "runRuntime polls /next, parses headers, posts /response on success and /er
     };
 
     var mock: MockRuntimeApi = undefined;
-    try mock.start(&script);
+    try mock.start(&script, null);
     defer mock.stop();
 
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -296,7 +292,7 @@ test "runRuntime polls /next, parses headers, posts /response on success and /er
 
 test "top-level runRuntime reports Handler.init failure to /init/error and propagates error" {
     var mock: MockRuntimeApi = undefined;
-    try mock.start(&.{});
+    try mock.start(&.{}, null);
     defer mock.stop();
 
     try testing.expectError(error.InvalidOptions, root.runRuntime(testing.allocator, testing.io, .{
@@ -338,7 +334,7 @@ test "runRuntime posts /response even when the server closes idle keep-alive con
 
     // Server closes idle keep-alive connections after 50ms, well before the 250ms idle_timeout.
     var mock: MockRuntimeApi = undefined;
-    try mock.startWithKeepAlive(&script, 50);
+    try mock.start(&script, 50);
     defer mock.stop();
 
     try root.runRuntime(testing.allocator, testing.io, .{
@@ -417,22 +413,10 @@ test "canceling runRuntime mid-invocation stops after the active invocation with
             .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
             .payload = "{}",
         },
-        .{
-            .request_id = "req-cancel-3",
-            .deadline_offset_ms = 3_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
-        .{
-            .request_id = "req-cancel-4",
-            .deadline_offset_ms = 3_000,
-            .invoked_function_arn = "arn:aws:lambda:us-east-1:123456789012:function:temporal-worker",
-            .payload = "{}",
-        },
     };
 
     var mock: MockRuntimeApi = undefined;
-    try mock.start(&script);
+    try mock.start(&script, null);
     defer mock.stop();
 
     const HookProbe = struct {

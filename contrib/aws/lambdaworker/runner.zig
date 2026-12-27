@@ -75,8 +75,11 @@ pub const Handler = struct {
 
             const owned_client = try gpa.create(temporal.client.Client);
             errdefer gpa.destroy(owned_client);
-            owned_client.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| {
-                return mapConnectError(err);
+            owned_client.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidOptions => error.InvalidOptions,
+                error.RuntimeInitFailed => error.RuntimeInitFailed,
+                error.ConnectFailed, error.Canceled => error.ConnectFailed,
             };
             break :blk .{ .ptr = owned_client, .owned = true };
         };
@@ -193,16 +196,12 @@ pub const Handler = struct {
     const LocalActivityShutdownInterceptor = struct {
         io: Io,
         worker: *temporal.worker.Worker,
-        graceful_shutdown_period: Io.Duration,
         mutex: std.atomic.Mutex = .unlocked,
-        stop_started_at: ?Io.Timestamp = null,
         grace_elapsed: std.atomic.Value(bool) = .init(false),
         grace_event: Io.Event = .unset,
         /// Intrusive list of currently executing local activity attempts; each node lives on its
         /// `Attempt.execute` stack frame and unlinks via `defer` before returning.
         active_head: ?*ActiveAttempt = null,
-
-        const max_sleep_slice: Io.Duration = .fromSeconds(3600);
 
         const ActiveAttempt = struct {
             ctx: *temporal.activity.Context,
@@ -210,25 +209,18 @@ pub const Handler = struct {
             next: ?*ActiveAttempt = null,
         };
 
-        const WatchOutcome = enum {
-            grace_elapsed,
-            already_canceled,
-        };
-
         const SelectEvent = union(enum) {
             child: void,
-            watch: WatchOutcome,
+            watch: void,
         };
 
         const ChildState = struct {
             input: temporal.interceptor.ExecuteActivityInput,
             next: temporal.interceptor.ActivityInbound.Next,
             result: anyerror!temporal.converter.Payload = error.Canceled,
-            done: std.atomic.Value(bool) = .init(false),
 
             fn run(s: *ChildState) void {
                 s.result = s.next.execute(s.input);
-                s.done.store(true, .release);
             }
         };
 
@@ -259,45 +251,23 @@ pub const Handler = struct {
                 select.concurrent(.child, ChildState.run, .{&child_state}) catch |err| switch (err) {
                     error.ConcurrencyUnavailable => return self.parent.finalizeResult(self.ctx, next.execute(input)),
                 };
-
-                select.concurrent(.watch, watchWorkerStop, .{ self.parent, self.ctx }) catch |err| switch (err) {
-                    error.ConcurrencyUnavailable => {
-                        _ = select.await() catch {};
-                        const prev = io.swapCancelProtection(.blocked);
-                        defer _ = io.swapCancelProtection(prev);
-                        select.cancelDiscard();
-                        return self.parent.finalizeResult(self.ctx, child_state.result);
-                    },
+                select.concurrent(.watch, waitGrace, .{ &self.parent.grace_event, io }) catch |err| switch (err) {
+                    error.ConcurrencyUnavailable => {},
                 };
 
-                const winner: ?SelectEvent = select.await() catch |err| switch (err) {
-                    error.Canceled => null,
-                };
-
-                if (winner) |event| switch (event) {
-                    .child => {},
-                    .watch => |outcome| switch (outcome) {
-                        .grace_elapsed => {
-                            const child_succeeded = child_state.done.load(.acquire) and if (child_state.result) |_| true else |_| false;
-                            if (!child_succeeded) {
-                                const prev = io.swapCancelProtection(.blocked);
-                                defer _ = io.swapCancelProtection(prev);
-                                self.parent.triggerGraceElapsed();
-                            }
-                        },
-                        .already_canceled => {},
-                    },
-                };
-
+                _ = select.await() catch {};
                 {
                     const prev = io.swapCancelProtection(.blocked);
                     defer _ = io.swapCancelProtection(prev);
                     select.cancelDiscard();
                 }
-
                 return self.parent.finalizeResult(self.ctx, child_state.result);
             }
         };
+
+        fn waitGrace(event: *Io.Event, io: Io) void {
+            event.wait(io) catch {};
+        }
 
         fn lock(self: *LocalActivityShutdownInterceptor) void {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -325,14 +295,6 @@ pub const Handler = struct {
             if (node.next) |n| n.prev = node.prev;
             node.prev = null;
             node.next = null;
-        }
-
-        fn recordStopStarted(self: *LocalActivityShutdownInterceptor, now: Io.Timestamp) Io.Timestamp {
-            self.lock();
-            defer self.mutex.unlock();
-            if (self.stop_started_at) |existing| return existing;
-            self.stop_started_at = now;
-            return now;
         }
 
         fn triggerGraceElapsed(self: *LocalActivityShutdownInterceptor) void {
@@ -380,36 +342,6 @@ pub const Handler = struct {
                 .ctx = ctx,
             };
             return .{ .inbound = temporal.interceptor.ActivityInbound.from(Attempt, attempt) };
-        }
-
-        fn watchWorkerStop(parent: *LocalActivityShutdownInterceptor, ctx: *temporal.activity.Context) WatchOutcome {
-            const io = ctx.io();
-            if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
-            ctx.waitForWorkerStop() catch {
-                if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
-                return .already_canceled;
-            };
-            const stop_at = parent.recordStopStarted(Io.Clock.awake.now(io));
-            const grace_deadline = addDurationSaturating(stop_at, parent.graceful_shutdown_period);
-            while (true) {
-                if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
-                if (ctx.cancelReason() != null) return .already_canceled;
-                const rem = durationToSaturating(Io.Clock.awake.now(io), grace_deadline);
-                if (rem.nanoseconds <= 0) return .grace_elapsed;
-                const slice: Io.Duration = if (rem.nanoseconds > max_sleep_slice.nanoseconds)
-                    max_sleep_slice
-                else
-                    rem;
-                parent.grace_event.waitTimeout(io, .{
-                    .duration = .{ .raw = slice, .clock = .awake },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => {
-                        if (parent.grace_elapsed.load(.acquire)) return .grace_elapsed;
-                        return .already_canceled;
-                    },
-                };
-            }
         }
     };
 
@@ -477,7 +409,6 @@ pub const Handler = struct {
         local_activity_interceptor = .{
             .io = h.io,
             .worker = &worker,
-            .graceful_shutdown_period = grace_period,
         };
 
         // Session host cores use internal slot suppliers that bypass `tuner.activity`, and when
@@ -499,10 +430,8 @@ pub const Handler = struct {
                 .count_main_queue = worker.options.tuner.?.activity == .fixed,
             };
             buf[1] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
-            @memcpy(buf[2 .. 2 + orig.len], orig);
-        } else {
-            @memcpy(buf[1 .. 1 + orig.len], orig);
         }
+        @memcpy(buf[extra..], orig);
         worker.options.interceptors = buf;
 
         try h.registrar.register(h.registrar.ptr, &worker);
@@ -529,45 +458,39 @@ pub const Handler = struct {
 
             const now = Io.Clock.awake.now(h.io);
 
-            if (requested_stop == null and worker.stopping.load(.acquire)) {
-                requested_stop = if (spec.use_signals) .signal else .worker_stopped;
-                stop_started_at = local_activity_interceptor.recordStopStarted(now);
-            }
-
             if (requested_stop == null) {
-                const deadline_wait: ?Io.Duration = if (spec.stop_deadline) |dl| blk: {
-                    const rem = durationToSaturating(now, dl);
-                    if (rem.nanoseconds <= 0) {
-                        requested_stop = .deadline;
-                        stop_started_at = local_activity_interceptor.recordStopStarted(now);
-                        worker.stop();
-                        break :blk null;
+                if (worker.stopping.load(.acquire)) {
+                    requested_stop = if (spec.use_signals) .signal else .worker_stopped;
+                    stop_started_at = now;
+                } else {
+                    // Cap waits so an external stop (SIGINT/SIGTERM in `runUntilSignal` or a
+                    // fatal poll failure) is noticed promptly and still enforces the local
+                    // activity grace period and workflow cache eviction.
+                    var next_wait: Io.Duration = .fromMilliseconds(50);
+                    if (spec.stop_deadline) |dl| {
+                        const rem = durationToSaturating(now, dl);
+                        if (rem.nanoseconds <= 0) {
+                            requested_stop = .deadline;
+                        } else if (rem.nanoseconds < next_wait.nanoseconds) {
+                            next_wait = rem;
+                        }
                     }
-                    break :blk rem;
-                } else null;
-
-                if (requested_stop == null) {
-                    const idle_wait: ?Io.Duration = if (tracker.idleRemaining(now)) |rem| blk: {
+                    if (requested_stop == null) if (tracker.idleRemaining(now)) |rem| {
                         if (rem.nanoseconds <= 0) {
                             requested_stop = .idle;
-                            stop_started_at = local_activity_interceptor.recordStopStarted(now);
-                            worker.stop();
-                            break :blk null;
+                        } else if (rem.nanoseconds < next_wait.nanoseconds) {
+                            next_wait = rem;
                         }
-                        break :blk rem;
-                    } else null;
-
-                    if (requested_stop == null) {
-                        // Cap waits so an external stop (SIGINT/SIGTERM in `runUntilSignal` or a
-                        // fatal poll failure) is noticed promptly and still enforces the local
-                        // activity grace period and workflow cache eviction.
-                        const external_stop_poll: Io.Duration = .fromMilliseconds(50);
-                        const next_wait = minOptionalDuration(minOptionalDuration(deadline_wait, idle_wait), external_stop_poll);
+                    };
+                    if (requested_stop != null) {
+                        stop_started_at = now;
+                        worker.stop();
+                    } else {
                         tracker.waitForChange(gen, next_wait) catch |err| switch (err) {
                             error.Canceled => {
                                 canceled = true;
                                 requested_stop = .signal;
-                                stop_started_at = local_activity_interceptor.recordStopStarted(Io.Clock.awake.now(h.io));
+                                stop_started_at = Io.Clock.awake.now(h.io);
                                 worker.stop();
                             },
                         };
@@ -675,29 +598,10 @@ pub fn runRuntime(
     return runtime_mod.runLoopWithBaseUrl(&handler, base_url, runtime_options.max_invocations);
 }
 
-fn mapConnectError(err: temporal.client.ConnectError) InitError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.InvalidOptions => error.InvalidOptions,
-        error.RuntimeInitFailed => error.RuntimeInitFailed,
-        error.ConnectFailed, error.Canceled => error.ConnectFailed,
-    };
-}
-
 fn addDurationSaturating(ts: Io.Timestamp, d: Io.Duration) Io.Timestamp {
     return .fromNanoseconds(ts.nanoseconds +| d.nanoseconds);
 }
 
 fn durationToSaturating(from: Io.Timestamp, to: Io.Timestamp) Io.Duration {
     return .fromNanoseconds(to.nanoseconds -| from.nanoseconds);
-}
-
-fn minOptionalDuration(a: ?Io.Duration, b: ?Io.Duration) ?Io.Duration {
-    if (a) |da| {
-        if (b) |db| {
-            return if (da.nanoseconds <= db.nanoseconds) da else db;
-        }
-        return da;
-    }
-    return b;
 }

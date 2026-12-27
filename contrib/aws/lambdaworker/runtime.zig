@@ -34,7 +34,7 @@ pub const RuntimeOptions = struct {
 /// Resolves and validates the Lambda Runtime API base URL (`http://<host[:port]>`).
 pub fn resolveBaseUrl(arena: Allocator, runtime_options: RuntimeOptions) error{ OutOfMemory, MissingRuntimeApi, InvalidRuntimeApi }![]const u8 {
     const raw = runtime_options.runtime_api orelse
-        options_mod.lookupEnv(runtime_options.env, null, false, options_mod.runtime_api_env_var) orelse {
+        options_mod.lookupEnv(runtime_options.env, false, options_mod.runtime_api_env_var) orelse {
         log.warn("aws.lambdaworker: {s} is not set and RuntimeOptions.runtime_api is null", .{options_mod.runtime_api_env_var});
         return error.MissingRuntimeApi;
     };
@@ -42,31 +42,25 @@ pub fn resolveBaseUrl(arena: Allocator, runtime_options: RuntimeOptions) error{ 
         log.warn("aws.lambdaworker: {s} is empty", .{options_mod.runtime_api_env_var});
         return error.MissingRuntimeApi;
     }
-    if (std.mem.findAny(u8, raw, " \t\r\n?#") != null) {
+    if (std.mem.findAny(u8, raw, " \t\r\n") != null) {
         log.warn("aws.lambdaworker: invalid Lambda Runtime API endpoint \"{f}\"", .{std.zig.fmtString(raw)});
         return error.InvalidRuntimeApi;
     }
 
-    const candidate: []const u8 = if (std.mem.find(u8, raw, "://") != null) blk: {
-        if (!std.mem.startsWith(u8, raw, "http://")) {
-            log.warn("aws.lambdaworker: Lambda Runtime API endpoint \"{f}\" must use http:// or host:port", .{std.zig.fmtString(raw)});
-            return error.InvalidRuntimeApi;
-        }
-        break :blk try arena.dupe(u8, raw);
-    } else blk: {
-        if (std.mem.findScalar(u8, raw, '/') != null) {
-            log.warn("aws.lambdaworker: Lambda Runtime API host:port \"{f}\" must not contain a path", .{std.zig.fmtString(raw)});
-            return error.InvalidRuntimeApi;
-        }
-        break :blk try std.fmt.allocPrint(arena, "http://{s}", .{raw});
-    };
+    const candidate: []const u8 = if (std.mem.find(u8, raw, "://") != null)
+        try arena.dupe(u8, raw)
+    else
+        try std.fmt.allocPrint(arena, "http://{s}", .{raw});
 
     const trimmed = if (std.mem.endsWith(u8, candidate, "/")) candidate[0 .. candidate.len - 1] else candidate;
     const uri = std.Uri.parse(trimmed) catch {
         log.warn("aws.lambdaworker: Lambda Runtime API endpoint \"{f}\" is not a valid URL", .{std.zig.fmtString(raw)});
         return error.InvalidRuntimeApi;
     };
-    if (!std.mem.eql(u8, uri.scheme, "http")) return error.InvalidRuntimeApi;
+    if (!std.mem.eql(u8, uri.scheme, "http")) {
+        log.warn("aws.lambdaworker: Lambda Runtime API endpoint \"{f}\" must use http:// or host:port", .{std.zig.fmtString(raw)});
+        return error.InvalidRuntimeApi;
+    }
     if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) {
         log.warn("aws.lambdaworker: Lambda Runtime API endpoint \"{f}\" must not contain credentials, query, or fragment", .{std.zig.fmtString(raw)});
         return error.InvalidRuntimeApi;
@@ -74,7 +68,7 @@ pub fn resolveBaseUrl(arena: Allocator, runtime_options: RuntimeOptions) error{ 
     const path = switch (uri.path) {
         .raw, .percent_encoded => |p| p,
     };
-    if (path.len != 0 and !std.mem.eql(u8, path, "/")) {
+    if (path.len != 0) {
         log.warn("aws.lambdaworker: Lambda Runtime API endpoint \"{f}\" must not contain a path", .{std.zig.fmtString(raw)});
         return error.InvalidRuntimeApi;
     }
@@ -105,9 +99,8 @@ pub fn runLoopWithBaseUrl(h: *Handler, base_url: []const u8, max_invocations: ?u
     var client: http.Client = .{ .allocator = h.gpa, .io = h.io };
     defer client.deinit();
 
-    var url_arena: std.heap.ArenaAllocator = .init(h.gpa);
-    defer url_arena.deinit();
-    const next_url = try std.fmt.allocPrint(url_arena.allocator(), "{s}/2018-06-01/runtime/invocation/next", .{base_url});
+    const next_url = try std.fmt.allocPrint(h.gpa, "{s}/2018-06-01/runtime/invocation/next", .{base_url});
+    defer h.gpa.free(next_url);
     const next_uri = std.Uri.parse(next_url) catch return error.InvalidRuntimeApi;
 
     var completed: usize = 0;
@@ -120,7 +113,9 @@ pub fn runLoopWithBaseUrl(h: *Handler, base_url: []const u8, max_invocations: ?u
         if (h.invoke(invocation)) |result| {
             try postInvocationResponse(&client, a, base_url, invocation.request_id, result);
         } else |invoke_err| {
-            try postInvocationError(&client, a, base_url, invocation.request_id, invoke_err);
+            const url = try std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/invocation/{s}/error", .{ base_url, invocation.request_id });
+            const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
+            try postError(&client, a, uri, invoke_err);
         }
     }
 }
@@ -137,9 +132,7 @@ pub fn postInitErrorBestEffort(gpa: Allocator, io: Io, base_url: []const u8, ini
 
     const url = std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/init/error", .{base_url}) catch return;
     const uri = std.Uri.parse(url) catch return;
-    const err_type = std.fmt.allocPrint(a, "TemporalWorker.{s}", .{@errorName(init_err)}) catch return;
-    const body = formatErrorJson(a, err_type, @errorName(init_err)) catch return;
-    postJson(&client, uri, body, &.{.{ .name = "Lambda-Runtime-Function-Error-Type", .value = err_type }}) catch |post_err| {
+    postError(&client, a, uri, init_err) catch |post_err| {
         log.warn("aws.lambdaworker: failed to post /init/error ({t})", .{post_err});
     };
 }
@@ -159,21 +152,19 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeRequestFailed;
     };
     defer request.deinit();
+    if (request.connection) |c| c.closing = true;
 
     request.sendBodiless() catch |err| {
-        if (request.connection) |c| c.closing = true;
         log.warn("aws.lambdaworker: sending GET /runtime/invocation/next failed: {t}", .{err});
         return error.RuntimeRequestFailed;
     };
 
     var response = request.receiveHead(&.{}) catch |err| {
-        if (request.connection) |c| c.closing = true;
         log.warn("aws.lambdaworker: receiving /runtime/invocation/next response head failed: {t}", .{err});
         return error.RuntimeRequestFailed;
     };
 
     if (response.head.status != .ok) {
-        if (request.connection) |c| c.closing = true;
         log.warn("aws.lambdaworker: /runtime/invocation/next returned HTTP {d}", .{@backingInt(response.head.status)});
         return error.RuntimeRequestFailed;
     }
@@ -190,7 +181,6 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
         } else if (std.ascii.eqlIgnoreCase(h.name, "Lambda-Runtime-Deadline-Ms")) {
             const trimmed = std.mem.trim(u8, h.value, " \t");
             deadline_ms = std.fmt.parseInt(i64, trimmed, 10) catch {
-                if (request.connection) |c| c.closing = true;
                 log.warn("aws.lambdaworker: invalid Lambda-Runtime-Deadline-Ms header \"{f}\"", .{std.zig.fmtString(h.value)});
                 return error.RuntimeResponseFailed;
             };
@@ -199,8 +189,7 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
         }
     }
 
-    if (request_id.len == 0 or !isValidRequestId(request_id)) {
-        if (request.connection) |c| c.closing = true;
+    if (!isValidRequestId(request_id)) {
         log.warn("aws.lambdaworker: missing or invalid Lambda-Runtime-Aws-Request-Id header", .{});
         return error.RuntimeResponseFailed;
     }
@@ -208,7 +197,6 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
     var transfer_buf: [4096]u8 = undefined;
     const reader = response.reader(&transfer_buf);
     const payload = reader.allocRemaining(arena, .limited(max_invocation_payload_bytes)) catch |err| {
-        if (request.connection) |c| c.closing = true;
         log.warn("aws.lambdaworker: reading /runtime/invocation/next payload failed: {t}", .{err});
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeRequestFailed;
     };
@@ -242,36 +230,27 @@ fn postInvocationResponse(
     try postJson(client, uri, out.written(), &.{});
 }
 
-fn postInvocationError(
+fn postError(
     client: *http.Client,
     arena: Allocator,
-    base_url: []const u8,
-    request_id: []const u8,
-    invoke_err: anyerror,
-) RuntimeError!void {
-    const url = try std.fmt.allocPrint(arena, "{s}/2018-06-01/runtime/invocation/{s}/error", .{ base_url, request_id });
-    const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
-
-    const err_type = try std.fmt.allocPrint(arena, "TemporalWorker.{s}", .{@errorName(invoke_err)});
-    const body = try formatErrorJson(arena, err_type, @errorName(invoke_err));
-
-    try postJson(client, uri, body, &.{.{ .name = "Lambda-Runtime-Function-Error-Type", .value = err_type }});
-}
-
-fn formatErrorJson(arena: Allocator, err_type: []const u8, message: []const u8) error{OutOfMemory}![]const u8 {
+    uri: std.Uri,
+    err: anyerror,
+) error{ OutOfMemory, RuntimeResponseFailed }!void {
+    const err_type = try std.fmt.allocPrint(arena, "TemporalWorker.{s}", .{@errorName(err)});
     var out: Io.Writer.Allocating = .init(arena);
     var json: std.json.Stringify = .{ .writer = &out.writer };
     json.write(.{
-        .errorMessage = message,
+        .errorMessage = @errorName(err),
         .errorType = err_type,
     }) catch return error.OutOfMemory;
-    return out.written();
+
+    try postJson(client, uri, out.written(), &.{.{ .name = "Lambda-Runtime-Function-Error-Type", .value = err_type }});
 }
 
 fn postJson(
     client: *http.Client,
     uri: std.Uri,
-    body: []const u8,
+    body: []u8,
     extra_headers: []const http.Header,
 ) error{ OutOfMemory, RuntimeResponseFailed }!void {
     // Use a fresh non-pooled connection so neither this POST nor the next `/next` poll can hit
@@ -289,43 +268,21 @@ fn postJson(
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RuntimeResponseFailed;
     };
     defer request.deinit();
+    if (request.connection) |c| c.closing = true;
 
-    request.transfer_encoding = .{ .content_length = body.len };
-    var body_writer = request.sendBodyUnflushed(&.{}) catch |err| {
-        if (request.connection) |c| c.closing = true;
-        log.warn("aws.lambdaworker: sending POST head failed: {t}", .{err});
+    request.sendBodyComplete(body) catch |err| {
+        log.warn("aws.lambdaworker: sending POST body failed: {t}", .{err});
         return error.RuntimeResponseFailed;
     };
-    body_writer.writer.writeAll(body) catch |err| {
-        if (request.connection) |c| c.closing = true;
-        log.warn("aws.lambdaworker: writing POST body failed: {t}", .{err});
-        return error.RuntimeResponseFailed;
-    };
-    body_writer.end() catch |err| {
-        if (request.connection) |c| c.closing = true;
-        log.warn("aws.lambdaworker: finishing POST body failed: {t}", .{err});
-        return error.RuntimeResponseFailed;
-    };
-    if (request.connection) |c| {
-        c.flush() catch |err| {
-            c.closing = true;
-            log.warn("aws.lambdaworker: flushing POST body failed: {t}", .{err});
-            return error.RuntimeResponseFailed;
-        };
-    }
 
     var response = request.receiveHead(&.{}) catch |err| {
-        if (request.connection) |c| c.closing = true;
         log.warn("aws.lambdaworker: receiving POST response head failed: {t}", .{err});
         return error.RuntimeResponseFailed;
     };
 
     const status_code = @backingInt(response.head.status);
     var transfer_buf: [1024]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    _ = reader.discardRemaining() catch {
-        if (request.connection) |c| c.closing = true;
-    };
+    _ = response.reader(&transfer_buf).discardRemaining() catch {};
 
     if (status_code < 200 or status_code >= 300) {
         log.warn("aws.lambdaworker: Lambda Runtime API POST returned HTTP {d}", .{status_code});

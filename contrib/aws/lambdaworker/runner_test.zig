@@ -519,6 +519,23 @@ test "Sessions reject idle_timeout (direct, env, and plugin) and count session a
     try testing.expectEqualStrings("session:ok", out);
 }
 
+const BudgetHookProbe = struct {
+    ran: bool = false,
+    stop_reason: ?root.StopReason = null,
+    remaining: Io.Duration = .zero,
+
+    fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+        const self: *@This() = @ptrCast(@alignCast(ptr.?));
+        self.ran = true;
+        self.stop_reason = ctx.stop_reason;
+        self.remaining = ctx.remaining;
+    }
+
+    fn hook(self: *BudgetHookProbe, name: []const u8) root.ShutdownHook {
+        return .{ .name = name, .ptr = self, .run = run };
+    }
+};
+
 test "Handler.invoke saturates extreme remaining = Duration.max without overflow and stops on idle" {
     var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
     defer server.stop(testing.io);
@@ -526,29 +543,20 @@ test "Handler.invoke saturates extreme remaining = Duration.max without overflow
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    const HookProbe = struct {
-        saw_positive_remaining: bool = false,
-
-        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
-            const self: *@This() = @ptrCast(@alignCast(ptr.?));
-            self.saw_positive_remaining = ctx.remaining.nanoseconds > 0;
-        }
-    };
-    var probe: HookProbe = .{};
-
     // Default buffer (7s) with remaining = .max.
+    var probe: BudgetHookProbe = .{};
     const res1 = try root.runInvocation(testing.allocator, testing.io, .{
         .task_queue = "lambda-max-remaining-tq",
         .registrar = greet_registrar,
         .client = &client,
         .idle_timeout = .fromMilliseconds(200),
-        .shutdown_hooks = &.{.{ .name = "probe", .ptr = &probe, .run = HookProbe.run }},
+        .shutdown_hooks = &.{probe.hook("probe")},
     }, .{ .remaining = .max });
     try testing.expectEqual(root.StopReason.idle, res1.stop_reason);
-    try testing.expect(probe.saw_positive_remaining);
+    try testing.expect(probe.remaining.nanoseconds > 0);
 
     // Zero buffer with remaining = .max (both overall_deadline and stop_deadline saturate).
-    probe.saw_positive_remaining = false;
+    probe = .{};
     const res2 = try root.runInvocation(testing.allocator, testing.io, .{
         .task_queue = "lambda-max-remaining-zero-buf-tq",
         .registrar = greet_registrar,
@@ -556,10 +564,10 @@ test "Handler.invoke saturates extreme remaining = Duration.max without overflow
         .graceful_shutdown_period = .zero,
         .shutdown_deadline_buffer = .zero,
         .idle_timeout = .fromMilliseconds(200),
-        .shutdown_hooks = &.{.{ .name = "probe", .ptr = &probe, .run = HookProbe.run }},
+        .shutdown_hooks = &.{probe.hook("probe")},
     }, .{ .remaining = .max });
     try testing.expectEqual(root.StopReason.idle, res2.stop_reason);
-    try testing.expect(probe.saw_positive_remaining);
+    try testing.expect(probe.remaining.nanoseconds > 0);
 }
 
 const LocalActivityProbe = struct {
@@ -635,20 +643,8 @@ test "In-flight cooperative local activity is canceled after graceful_shutdown_p
     }, .{});
     defer wf_run.deinit();
 
-    const HookProbe = struct {
-        ran: bool = false,
-        stop_reason: ?root.StopReason = null,
-        remaining: Io.Duration = .zero,
-
-        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
-            const self: *@This() = @ptrCast(@alignCast(ptr.?));
-            self.ran = true;
-            self.stop_reason = ctx.stop_reason;
-            self.remaining = ctx.remaining;
-        }
-    };
     var probe: LocalActivityProbe = .{};
-    var hook_probe: HookProbe = .{};
+    var hook_probe: BudgetHookProbe = .{};
 
     const invocation_remaining: Io.Duration = .fromSeconds(4);
     const start_time = Io.Clock.awake.now(testing.io);
@@ -658,7 +654,7 @@ test "In-flight cooperative local activity is canceled after graceful_shutdown_p
         .client = &client,
         .graceful_shutdown_period = .fromMilliseconds(250),
         .shutdown_deadline_buffer = .fromMilliseconds(1500),
-        .shutdown_hooks = &.{.{ .name = "budget-probe", .ptr = &hook_probe, .run = HookProbe.run }},
+        .shutdown_hooks = &.{hook_probe.hook("budget-probe")},
     }, .{
         .remaining = invocation_remaining,
     });
@@ -768,103 +764,32 @@ test "Retrying local activity in local backoff drains before deadline with posit
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    const HookProbe = struct {
-        ran: bool = false,
-        stop_reason: ?root.StopReason = null,
-        remaining: Io.Duration = .zero,
-
-        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
-            const self: *@This() = @ptrCast(@alignCast(ptr.?));
-            self.ran = true;
-            self.stop_reason = ctx.stop_reason;
-            self.remaining = ctx.remaining;
-        }
+    const cases = .{
+        // Default retry policy (1s, 2s, 4s backoff, unlimited attempts).
+        .{ RetryingLocalDefaultWorkflow, "lambda-retrying-local-default-tq", "lambda-wf-retrying-local-default", Io.Duration.fromSeconds(4), Io.Duration.fromMilliseconds(250), Io.Duration.fromMilliseconds(1500) },
+        // Attempt fails before stop() and sits in a 30s local retry backoff with only start_to_close_timeout.
+        .{ RetryingLocalLongBackoffWorkflow, "lambda-retrying-local-long-backoff-tq", "lambda-wf-retrying-local-long-backoff", Io.Duration.fromSeconds(3), Io.Duration.fromMilliseconds(200), Io.Duration.fromMilliseconds(1000) },
+        // Rapidly retrying local activity across zero graceful_shutdown_period.
+        .{ RetryingLocalFastWorkflow, "lambda-retrying-local-fast-zero-grace-tq", "lambda-wf-retrying-local-fast-zero-grace", Io.Duration.fromSeconds(3), Io.Duration.zero, Io.Duration.fromMilliseconds(1000) },
     };
 
-    // Case 1: Default retry policy (1s, 2s, 4s backoff, unlimited attempts).
-    {
-        const tq = "lambda-retrying-local-default-tq";
-        var wf_run = try client.executeWorkflow(RetryingLocalDefaultWorkflow, .{
-            .id = "lambda-wf-retrying-local-default",
+    inline for (cases) |c| {
+        const Wf, const tq, const wf_id, const invocation_remaining, const grace, const buffer = c;
+        var wf_run = try client.executeWorkflow(Wf, .{
+            .id = wf_id,
             .task_queue = tq,
         }, .{});
         defer wf_run.deinit();
 
-        var hook_probe: HookProbe = .{};
-        const invocation_remaining: Io.Duration = .fromSeconds(4);
+        var hook_probe: BudgetHookProbe = .{};
         const start_time = Io.Clock.awake.now(testing.io);
         const result = try root.runInvocation(testing.allocator, testing.io, .{
             .task_queue = tq,
             .registrar = retrying_local_registrar,
             .client = &client,
-            .graceful_shutdown_period = .fromMilliseconds(250),
-            .shutdown_deadline_buffer = .fromMilliseconds(1500),
-            .shutdown_hooks = &.{.{ .name = "budget-default", .ptr = &hook_probe, .run = HookProbe.run }},
-        }, .{
-            .remaining = invocation_remaining,
-        });
-        const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
-
-        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
-        try testing.expect(result.tasks_executed >= 2);
-        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
-        try testing.expect(hook_probe.ran);
-        try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
-        try testing.expect(hook_probe.remaining.nanoseconds > 0);
-    }
-
-    // Case 2: Attempt fails before stop() and sits in a 30s local retry backoff with only
-    // start_to_close_timeout (no schedule_to_close_timeout).
-    {
-        const tq = "lambda-retrying-local-long-backoff-tq";
-        var wf_run = try client.executeWorkflow(RetryingLocalLongBackoffWorkflow, .{
-            .id = "lambda-wf-retrying-local-long-backoff",
-            .task_queue = tq,
-        }, .{});
-        defer wf_run.deinit();
-
-        var hook_probe: HookProbe = .{};
-        const invocation_remaining: Io.Duration = .fromSeconds(3);
-        const start_time = Io.Clock.awake.now(testing.io);
-        const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
-            .registrar = retrying_local_registrar,
-            .client = &client,
-            .graceful_shutdown_period = .fromMilliseconds(200),
-            .shutdown_deadline_buffer = .fromMilliseconds(1000),
-            .shutdown_hooks = &.{.{ .name = "budget-long-backoff", .ptr = &hook_probe, .run = HookProbe.run }},
-        }, .{
-            .remaining = invocation_remaining,
-        });
-        const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
-
-        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
-        try testing.expect(result.tasks_executed >= 2);
-        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
-        try testing.expect(hook_probe.ran);
-        try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
-        try testing.expect(hook_probe.remaining.nanoseconds > 0);
-    }
-
-    // Case 3: Rapidly retrying local activity across zero graceful_shutdown_period.
-    {
-        const tq = "lambda-retrying-local-fast-zero-grace-tq";
-        var wf_run = try client.executeWorkflow(RetryingLocalFastWorkflow, .{
-            .id = "lambda-wf-retrying-local-fast-zero-grace",
-            .task_queue = tq,
-        }, .{});
-        defer wf_run.deinit();
-
-        var hook_probe: HookProbe = .{};
-        const invocation_remaining: Io.Duration = .fromSeconds(3);
-        const start_time = Io.Clock.awake.now(testing.io);
-        const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
-            .registrar = retrying_local_registrar,
-            .client = &client,
-            .graceful_shutdown_period = .zero,
-            .shutdown_deadline_buffer = .fromMilliseconds(1000),
-            .shutdown_hooks = &.{.{ .name = "budget-fast-zero-grace", .ptr = &hook_probe, .run = HookProbe.run }},
+            .graceful_shutdown_period = grace,
+            .shutdown_deadline_buffer = buffer,
+            .shutdown_hooks = &.{hook_probe.hook(wf_id)},
         }, .{
             .remaining = invocation_remaining,
         });
@@ -1067,10 +992,7 @@ const mixed_session_and_main_registrar: root.Registrar = .{
 };
 
 const CountingCustomSlotSupplier = struct {
-    max_slots: usize,
-    mutex: std.atomic.Mutex = .unlocked,
-    in_use: usize = 0,
-    next_permit: usize = 1,
+    next_permit: std.atomic.Value(usize) = .init(1),
     used: std.atomic.Value(u64) = .init(0),
 
     const vtable: temporal.worker.CustomSlotSupplier.VTable = .{
@@ -1079,7 +1001,7 @@ const CountingCustomSlotSupplier = struct {
         .tryReserve = onTry,
         .markUsed = onUsed,
         .release = onRelease,
-        .availableSlots = onAvail,
+        .availableSlots = null,
     };
 
     fn supplier(self: *CountingCustomSlotSupplier) temporal.worker.CustomSlotSupplier {
@@ -1090,53 +1012,21 @@ const CountingCustomSlotSupplier = struct {
         return @ptrCast(@alignCast(ptr.?));
     }
 
-    fn lock(self: *CountingCustomSlotSupplier) void {
-        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
-    }
-
     fn onReserve(ptr: ?*anyopaque, _: temporal.worker.SlotReserveContext, reservation: temporal.worker.SlotReservation) void {
-        const self = of(ptr);
-        self.lock();
-        defer self.mutex.unlock();
-        if (self.in_use < self.max_slots) {
-            const p: temporal.worker.SlotPermit = @fromBackingInt(@intCast(self.next_permit));
-            if (reservation.complete(p)) {
-                self.next_permit += 1;
-                self.in_use += 1;
-            }
-        }
+        _ = reservation.complete(@fromBackingInt(@intCast(of(ptr).next_permit.fetchAdd(1, .monotonic))));
     }
 
     fn onCancel(_: ?*anyopaque, _: temporal.worker.SlotReservation) void {}
 
     fn onTry(ptr: ?*anyopaque, _: temporal.worker.SlotReserveContext) ?temporal.worker.SlotPermit {
-        const self = of(ptr);
-        self.lock();
-        defer self.mutex.unlock();
-        if (self.in_use >= self.max_slots) return null;
-        const p: temporal.worker.SlotPermit = @fromBackingInt(@intCast(self.next_permit));
-        self.next_permit += 1;
-        self.in_use += 1;
-        return p;
+        return @fromBackingInt(@intCast(of(ptr).next_permit.fetchAdd(1, .monotonic)));
     }
 
     fn onUsed(ptr: ?*anyopaque, _: temporal.worker.SlotPermit, _: temporal.worker.SlotInfo) void {
         _ = of(ptr).used.fetchAdd(1, .acq_rel);
     }
 
-    fn onRelease(ptr: ?*anyopaque, _: temporal.worker.SlotPermit, _: ?temporal.worker.SlotInfo) void {
-        const self = of(ptr);
-        self.lock();
-        defer self.mutex.unlock();
-        if (self.in_use > 0) self.in_use -= 1;
-    }
-
-    fn onAvail(ptr: ?*anyopaque) ?usize {
-        const self = of(ptr);
-        self.lock();
-        defer self.mutex.unlock();
-        return self.max_slots -| self.in_use;
-    }
+    fn onRelease(_: ?*anyopaque, _: temporal.worker.SlotPermit, _: ?temporal.worker.SlotInfo) void {}
 };
 
 test "Sessions preserve fixed activity limits and count main-queue and session activities without double-counting custom suppliers" {
@@ -1156,7 +1046,7 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         }, .{"fixed"});
         defer wf_run.deinit();
 
-        var wf_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
+        var wf_slots: CountingCustomSlotSupplier = .{};
         const result = try root.runInvocation(testing.allocator, testing.io, .{
             .task_queue = tq,
             .registrar = mixed_session_and_main_registrar,
@@ -1192,8 +1082,8 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         }, .{"custom"});
         defer wf_run.deinit();
 
-        var wf_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
-        var act_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
+        var wf_slots: CountingCustomSlotSupplier = .{};
+        var act_slots: CountingCustomSlotSupplier = .{};
         const result = try root.runInvocation(testing.allocator, testing.io, .{
             .task_queue = tq,
             .registrar = mixed_session_and_main_registrar,

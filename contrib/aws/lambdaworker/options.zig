@@ -135,10 +135,8 @@ pub fn parseDuration(text: []const u8) DurationParseError!Io.Duration {
     var pos: usize = 0;
     var total_ns: u128 = 0;
     const max_ns: u128 = @intCast(std.math.maxInt(i64));
-    var segments: usize = 0;
 
     while (pos < trimmed.len) {
-        const num_start = pos;
         var int_part: u128 = 0;
         var int_digits: usize = 0;
         while (pos < trimmed.len and std.ascii.isDigit(trimmed[pos])) : (pos += 1) {
@@ -156,17 +154,15 @@ pub fn parseDuration(text: []const u8) DurationParseError!Io.Duration {
             pos += 1;
             while (pos < trimmed.len and std.ascii.isDigit(trimmed[pos])) : (pos += 1) {
                 const digit: u128 = trimmed[pos] - '0';
-                // Keep up to 9 fractional digits (nanosecond precision for seconds, exact enough
-                // for all units up to hours without overflowing u128).
+                // Keep up to 12 fractional digits (nanosecond precision up to hours without overflowing u128).
                 if (frac_digits < 12) {
                     frac_part = frac_part * 10 + digit;
                     frac_scale *= 10;
                 }
                 frac_digits += 1;
             }
-            if (int_digits == 0 and frac_digits == 0) return error.InvalidDuration;
         }
-        if (pos == num_start or (int_digits == 0 and frac_digits == 0)) return error.InvalidDuration;
+        if (int_digits == 0 and frac_digits == 0) return error.InvalidDuration;
 
         const unit_start = pos;
         while (pos < trimmed.len and !std.ascii.isDigit(trimmed[pos]) and trimmed[pos] != '.') : (pos += 1) {}
@@ -174,20 +170,14 @@ pub fn parseDuration(text: []const u8) DurationParseError!Io.Duration {
         if (unit.len == 0) return error.InvalidDuration;
 
         const unit_ns: u128 = unitNanoseconds(unit) orelse return error.InvalidDuration;
-
         const whole_ns = std.math.mul(u128, int_part, unit_ns) catch return error.InvalidDuration;
-        if (whole_ns > max_ns) return error.InvalidDuration;
-
-        const frac_num = std.math.mul(u128, frac_part, unit_ns) catch return error.InvalidDuration;
-        const frac_ns = frac_num / frac_scale;
+        const frac_ns = (std.math.mul(u128, frac_part, unit_ns) catch return error.InvalidDuration) / frac_scale;
 
         total_ns = std.math.add(u128, total_ns, whole_ns) catch return error.InvalidDuration;
         total_ns = std.math.add(u128, total_ns, frac_ns) catch return error.InvalidDuration;
         if (total_ns > max_ns) return error.InvalidDuration;
-        segments += 1;
     }
 
-    if (segments == 0) return error.InvalidDuration;
     return .fromNanoseconds(@intCast(total_ns));
 }
 
@@ -202,16 +192,14 @@ fn unitNanoseconds(unit: []const u8) ?u128 {
 }
 
 /// Experimental: may change or be removed without notice.
-/// Looks up an environment variable from `override_env`, then `fallback_env`, then the process
-/// environment unless `disable_process_env` is true.
+/// Looks up an environment variable from `env`, falling back to the process environment unless
+/// `disable_process_env` is true.
 pub fn lookupEnv(
-    override_env: ?*const std.process.Environ.Map,
-    fallback_env: ?*const std.process.Environ.Map,
+    env: ?*const std.process.Environ.Map,
     disable_process_env: bool,
     name: []const u8,
 ) ?[]const u8 {
-    if (override_env) |m| return m.get(name);
-    if (fallback_env) |m| return m.get(name);
+    if (env) |m| return m.get(name);
     if (disable_process_env) return null;
     const process_env: temporal.client.ConfigEnv = .{ .map = null };
     return process_env.get(name);
@@ -232,7 +220,7 @@ pub fn resolveIdleTimeout(
         return if (d.nanoseconds == 0) null else d;
     }
 
-    const raw = lookupEnv(env, options.load_options.env, options.load_options.disable_env, idle_timeout_env_var) orelse return null;
+    const raw = lookupEnv(env orelse options.load_options.env, options.load_options.disable_env, idle_timeout_env_var) orelse return null;
     const parsed = parseDuration(raw) catch {
         log.warn("aws.lambdaworker: {s} value \"{f}\" is not a valid non-negative duration (expected e.g. \"500ms\", \"2s\", \"1m\", or \"0\")", .{ idle_timeout_env_var, std.zig.fmtString(raw) });
         return error.InvalidDuration;
@@ -249,35 +237,18 @@ pub fn resolveLambdaIdentity(
     env: ?*const std.process.Environ.Map,
     disable_process_env: bool,
 ) error{OutOfMemory}![]const u8 {
-    const fn_name = lookupEnv(env, null, disable_process_env, "AWS_LAMBDA_FUNCTION_NAME") orelse "";
-    const fn_version = lookupEnv(env, null, disable_process_env, "AWS_LAMBDA_FUNCTION_VERSION") orelse "";
-    const log_stream = lookupEnv(env, null, disable_process_env, "AWS_LAMBDA_LOG_STREAM_NAME") orelse "";
+    const fn_name = lookupEnv(env, disable_process_env, "AWS_LAMBDA_FUNCTION_NAME") orelse "";
+    const fn_version = lookupEnv(env, disable_process_env, "AWS_LAMBDA_FUNCTION_VERSION") orelse "";
+    const log_stream = lookupEnv(env, disable_process_env, "AWS_LAMBDA_LOG_STREAM_NAME") orelse "";
 
-    if (fn_name.len == 0) {
-        if (log_stream.len == 0) return "";
-        return arena.dupe(u8, log_stream);
-    }
-
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(arena, fn_name);
-    if (fn_version.len > 0) {
-        try buf.append(arena, ':');
-        try buf.appendSlice(arena, fn_version);
-    }
-    if (log_stream.len > 0) {
-        try buf.append(arena, '@');
-        try buf.appendSlice(arena, log_stream);
-    }
-    return buf.items;
-}
-
-/// Experimental: may change or be removed without notice.
-/// Returns true if any slot supplier in `tuner` is `.resource_based`.
-pub fn hasResourceBasedSlots(tuner: temporal.worker.Tuner) bool {
-    return tuner.workflow == .resource_based or
-        tuner.activity == .resource_based or
-        tuner.local_activity == .resource_based or
-        tuner.nexus == .resource_based;
+    if (fn_name.len == 0) return if (log_stream.len == 0) "" else arena.dupe(u8, log_stream);
+    return std.fmt.allocPrint(arena, "{s}{s}{s}{s}{s}", .{
+        fn_name,
+        if (fn_version.len > 0) ":" else "",
+        fn_version,
+        if (log_stream.len > 0) "@" else "",
+        log_stream,
+    });
 }
 
 /// Experimental: may change or be removed without notice.
@@ -305,10 +276,6 @@ pub fn validateWorkerOptionsForTracking(
                 return error.InvalidOptions;
             }
         }
-        if (idle_timeout != null and hasResourceBasedSlots(tuner)) {
-            log.warn("aws.lambdaworker: idle_timeout cannot be combined with a resource_based slot supplier; use fixed or custom slots", .{});
-            return error.InvalidOptions;
-        }
         inline for (.{ "workflow", "activity", "local_activity", "nexus" }) |slot_field| {
             switch (@field(tuner, slot_field)) {
                 .fixed => |n| {
@@ -323,7 +290,11 @@ pub fn validateWorkerOptionsForTracking(
                         }
                     }
                 },
-                .resource_based, .custom => {},
+                .resource_based => if (idle_timeout != null) {
+                    log.warn("aws.lambdaworker: idle_timeout cannot be combined with a resource_based slot supplier; use fixed or custom slots", .{});
+                    return error.InvalidOptions;
+                },
+                .custom => {},
             }
         }
     } else {

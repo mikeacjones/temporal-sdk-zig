@@ -121,49 +121,53 @@ test "IdleTracker enforces fixed slot capacity via tryReserve and release" {
     act_sup.vtable.release(act_sup.ptr, p2, null);
 }
 
-test "IdleTracker wraps a caller-provided CustomSlotSupplier and delegates all callbacks" {
-    const FakeInner = struct {
-        next_permit: usize = 10,
-        used_calls: usize = 0,
-        release_calls: usize = 0,
-        available: ?usize = 7,
+const FakeCustomSupplier = struct {
+    next_permit: usize = 10,
+    used_calls: usize = 0,
+    release_calls: usize = 0,
+    available: ?usize = 7,
 
-        const vtable: CustomSlotSupplier.VTable = .{
-            .reserve = onReserve,
-            .cancelReserve = onCancel,
-            .tryReserve = onTry,
-            .markUsed = onUsed,
-            .release = onRelease,
-            .availableSlots = onAvail,
-        };
-
-        fn of(ptr: ?*anyopaque) *@This() {
-            return @ptrCast(@alignCast(ptr.?));
-        }
-
-        fn onReserve(_: ?*anyopaque, _: SlotReserveContext, _: SlotReservation) void {}
-        fn onCancel(_: ?*anyopaque, _: SlotReservation) void {}
-        fn onTry(ptr: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
-            const self = of(ptr);
-            const p: SlotPermit = @fromBackingInt(@intCast(self.next_permit));
-            self.next_permit += 1;
-            return p;
-        }
-        fn onUsed(ptr: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {
-            of(ptr).used_calls += 1;
-        }
-        fn onRelease(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
-            of(ptr).release_calls += 1;
-        }
-        fn onAvail(ptr: ?*anyopaque) ?usize {
-            return of(ptr).available;
-        }
+    const vtable: CustomSlotSupplier.VTable = .{
+        .reserve = onReserve,
+        .cancelReserve = onCancel,
+        .tryReserve = onTry,
+        .markUsed = onUsed,
+        .release = onRelease,
+        .availableSlots = onAvail,
     };
 
-    var inner: FakeInner = .{};
+    fn supplier(self: *FakeCustomSupplier) CustomSlotSupplier {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn of(ptr: ?*anyopaque) *FakeCustomSupplier {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn onReserve(_: ?*anyopaque, _: SlotReserveContext, _: SlotReservation) void {}
+    fn onCancel(_: ?*anyopaque, _: SlotReservation) void {}
+    fn onTry(ptr: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
+        const self = of(ptr);
+        const p: SlotPermit = @fromBackingInt(@intCast(self.next_permit));
+        self.next_permit += 1;
+        return p;
+    }
+    fn onUsed(ptr: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {
+        of(ptr).used_calls += 1;
+    }
+    fn onRelease(ptr: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {
+        of(ptr).release_calls += 1;
+    }
+    fn onAvail(ptr: ?*anyopaque) ?usize {
+        return of(ptr).available;
+    }
+};
+
+test "IdleTracker wraps a caller-provided CustomSlotSupplier and delegates all callbacks" {
+    var inner: FakeCustomSupplier = .{};
     const base_opts: temporal.worker.Options = .{
         .tuner = .{
-            .activity = .{ .custom = .{ .ptr = &inner, .vtable = &FakeInner.vtable } },
+            .activity = .{ .custom = inner.supplier() },
         },
     };
 
@@ -299,31 +303,10 @@ test "IdleTracker.applyToWorkerOptions preserves fixed activity limit when sessi
 
     // Case 3: caller-provided `.custom` activity supplier with sessions stays wrapped.
     {
-        const DummyCustom = struct {
-            used: usize = 0,
-            const vtable: CustomSlotSupplier.VTable = .{
-                .reserve = onReserve,
-                .cancelReserve = onCancel,
-                .tryReserve = onTry,
-                .markUsed = onUsed,
-                .release = onRelease,
-                .availableSlots = null,
-            };
-            fn onReserve(_: ?*anyopaque, _: SlotReserveContext, _: SlotReservation) void {}
-            fn onCancel(_: ?*anyopaque, _: SlotReservation) void {}
-            fn onTry(_: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
-                return @fromBackingInt(1);
-            }
-            fn onUsed(ptr: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {
-                const self: *@This() = @ptrCast(@alignCast(ptr.?));
-                self.used += 1;
-            }
-            fn onRelease(_: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {}
-        };
-        var inner: DummyCustom = .{};
+        var inner: FakeCustomSupplier = .{};
         const base: temporal.worker.Options = .{
             .tuner = .{
-                .activity = .{ .custom = .{ .ptr = &inner, .vtable = &DummyCustom.vtable } },
+                .activity = .{ .custom = inner.supplier() },
             },
             .sessions = .{ .max_concurrent_sessions = 2 },
         };
@@ -337,7 +320,7 @@ test "IdleTracker.applyToWorkerOptions preserves fixed activity limit when sessi
         const permit = act.custom.vtable.tryReserve(act.custom.ptr, reserveCtx(.activity)).?;
         const info: SlotInfo = .{ .activity = .{ .activity_type = "CustomSessionAct" } };
         act.custom.vtable.markUsed(act.custom.ptr, permit, info);
-        try testing.expectEqual(@as(usize, 1), inner.used);
+        try testing.expectEqual(@as(usize, 1), inner.used_calls);
         try testing.expectEqual(@as(u64, 1), tracker.tasksExecuted());
         act.custom.vtable.release(act.custom.ptr, permit, info);
     }

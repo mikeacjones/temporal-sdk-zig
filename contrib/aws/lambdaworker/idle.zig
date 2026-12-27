@@ -185,20 +185,8 @@ pub const IdleTracker = struct {
     }
 
     /// Experimental: may change or be removed without notice.
-    /// Records the start of a task tracked outside the four main slot suppliers (such as a
-    /// session host-queue activity attempt, or an unwrapped fixed main-queue activity attempt
-    /// when `sessions` is enabled and `idle_timeout` is disabled).
+    /// Records the start of a task across wrapped slot suppliers or external interceptors.
     pub fn recordTaskStart(t: *IdleTracker) void {
-        t.onTaskStart();
-    }
-
-    /// Experimental: may change or be removed without notice.
-    /// Records the completion of a task started with `recordTaskStart`.
-    pub fn recordTaskFinish(t: *IdleTracker) void {
-        t.onTaskFinish();
-    }
-
-    fn onTaskStart(t: *IdleTracker) void {
         {
             t.lockState();
             defer t.state_mutex.unlock();
@@ -208,7 +196,9 @@ pub const IdleTracker = struct {
         t.notifyChange();
     }
 
-    fn onTaskFinish(t: *IdleTracker) void {
+    /// Experimental: may change or be removed without notice.
+    /// Records the completion of a task started with `recordTaskStart`.
+    pub fn recordTaskFinish(t: *IdleTracker) void {
         {
             t.lockState();
             defer t.state_mutex.unlock();
@@ -224,22 +214,9 @@ pub const IdleTracker = struct {
         while (!t.state_mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
-    fn shouldWrapSlotSupplier(base: temporal.worker.Options, slot_type: SlotType) bool {
-        const orig = slotSupplierFor(base, slot_type);
-        return switch (orig) {
-            .resource_based => false,
-            // Leave fixed activity slots unwrapped when sessions are enabled (idle_timeout is
-            // necessarily null) so Worker.activitySlotBase preserves the caller's fixed limit
-            // instead of falling back to the hard-coded 100 base for custom suppliers.
-            .fixed => !(slot_type == .activity and base.sessions != null),
-            .custom => true,
-        };
-    }
-
     fn wrappedSlotSupplier(t: *IdleTracker, base: temporal.worker.Options, slot_type: SlotType) temporal.worker.SlotSupplier {
-        const orig = slotSupplierFor(base, slot_type);
-        if (!shouldWrapSlotSupplier(base, slot_type)) return orig;
-        return .{ .custom = t.wrappers[@backingInt(slot_type)].customSupplier() };
+        const w = &t.wrappers[@backingInt(slot_type)];
+        return if (w.kind == .passthrough) slotSupplierFor(base, slot_type) else .{ .custom = w.customSupplier() };
     }
 
     fn slotSupplierFor(base: temporal.worker.Options, slot_type: SlotType) temporal.worker.SlotSupplier {
@@ -262,31 +239,30 @@ pub const IdleTracker = struct {
     /// Cap on preallocated pending reservation capacity per fixed slot wrapper.
     const max_preallocated_pending: usize = 1024;
 
-    fn preallocatedPendingCapacity(max_slots: usize) usize {
-        return @min(@max(max_slots, 16), max_preallocated_pending);
-    }
-
     fn initWrapper(
         gpa: Allocator,
         tracker: *IdleTracker,
         base: temporal.worker.Options,
         slot_type: SlotType,
     ) error{OutOfMemory}!SlotWrapper {
-        const orig = slotSupplierFor(base, slot_type);
-        const kind: SlotWrapper.Kind = if (!shouldWrapSlotSupplier(base, slot_type))
-            .passthrough
-        else switch (orig) {
-            .fixed => |n| .{
-                .fixed = .{
-                    .max_slots = n,
-                    .pending = try std.ArrayListUnmanaged(SlotReservation).initCapacity(
-                        gpa,
-                        preallocatedPendingCapacity(n),
-                    ),
+        const kind: SlotWrapper.Kind = switch (slotSupplierFor(base, slot_type)) {
+            .resource_based => .passthrough,
+            // Leave fixed activity slots unwrapped when sessions are enabled (idle_timeout is
+            // necessarily null) so Worker.activitySlotBase preserves the caller's fixed limit
+            // instead of falling back to the hard-coded 100 base for custom suppliers.
+            .fixed => |n| if (slot_type == .activity and base.sessions != null)
+                .passthrough
+            else
+                .{
+                    .fixed = .{
+                        .max_slots = n,
+                        .pending = try std.ArrayListUnmanaged(SlotReservation).initCapacity(
+                            gpa,
+                            @min(@max(n, 16), max_preallocated_pending),
+                        ),
+                    },
                 },
-            },
             .custom => |inner| .{ .custom = inner },
-            .resource_based => unreachable,
         };
         return .{
             .gpa = gpa,
@@ -318,13 +294,18 @@ const SlotWrapper = struct {
         next_permit: usize = 1,
         pending: std.ArrayListUnmanaged(SlotReservation) = .empty,
 
-        fn peekPermit(f: *const FixedPool) SlotPermit {
-            return @fromBackingInt(@intCast(f.next_permit));
-        }
-
-        fn advancePermit(f: *FixedPool) void {
+        fn acquirePermit(f: *FixedPool) SlotPermit {
+            const permit: SlotPermit = @fromBackingInt(@intCast(f.next_permit));
             f.next_permit +%= 1;
             if (f.next_permit == 0) f.next_permit = 1;
+            f.in_use += 1;
+            return permit;
+        }
+
+        fn grant(f: *FixedPool, reservation: SlotReservation) void {
+            if (reservation.complete(@fromBackingInt(@intCast(f.next_permit)))) {
+                _ = f.acquirePermit();
+            }
         }
     };
 
@@ -364,24 +345,14 @@ const SlotWrapper = struct {
                 w.lock();
                 defer w.mutex.unlock();
                 if (f.in_use < f.max_slots) {
-                    const permit = f.peekPermit();
-                    if (reservation.complete(permit)) {
-                        f.advancePermit();
-                        f.in_use += 1;
-                    }
+                    f.grant(reservation);
                     return;
                 }
                 f.pending.append(w.gpa, reservation) catch {
                     // Local-activity reservations are never canceled by sdk-core until they
                     // complete; if the preallocated pending queue overflows under OOM, grant
                     // immediately (temporarily oversubscribing by 1 slot) rather than dropping.
-                    if (ctx.slot_type == .local_activity) {
-                        const permit = f.peekPermit();
-                        if (reservation.complete(permit)) {
-                            f.advancePermit();
-                            f.in_use += 1;
-                        }
-                    }
+                    if (ctx.slot_type == .local_activity) f.grant(reservation);
                 };
             },
             .custom => |inner| inner.vtable.reserve(inner.ptr, ctx, reservation),
@@ -414,10 +385,7 @@ const SlotWrapper = struct {
                 w.lock();
                 defer w.mutex.unlock();
                 if (f.in_use >= f.max_slots) return null;
-                const permit = f.peekPermit();
-                f.advancePermit();
-                f.in_use += 1;
-                return permit;
+                return f.acquirePermit();
             },
             .custom => |inner| return inner.vtable.tryReserve(inner.ptr, ctx),
             .passthrough => unreachable,
@@ -438,7 +406,7 @@ const SlotWrapper = struct {
             gop.value_ptr.* = {};
             break :blk true;
         };
-        if (newly_used) w.tracker.onTaskStart();
+        if (newly_used) w.tracker.recordTaskStart();
         switch (w.kind) {
             .fixed => {},
             .custom => |inner| inner.vtable.markUsed(inner.ptr, permit, info),
@@ -461,12 +429,7 @@ const SlotWrapper = struct {
                 .fixed => |*f| {
                     if (f.in_use > 0) f.in_use -= 1;
                     while (f.in_use < f.max_slots and f.pending.items.len > 0) {
-                        const next = f.pending.orderedRemove(0);
-                        const next_permit = f.peekPermit();
-                        if (next.complete(next_permit)) {
-                            f.advancePermit();
-                            f.in_use += 1;
-                        }
+                        f.grant(f.pending.orderedRemove(0));
                     }
                 },
                 .custom => {},
@@ -479,7 +442,7 @@ const SlotWrapper = struct {
             .custom => |inner| inner.vtable.release(inner.ptr, permit, info),
             .passthrough => unreachable,
         }
-        if (was_used) w.tracker.onTaskFinish();
+        if (was_used) w.tracker.recordTaskFinish();
     }
 
     fn availableSlots(ptr: ?*anyopaque) ?usize {
