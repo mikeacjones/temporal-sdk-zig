@@ -254,3 +254,122 @@ test "IdleTracker.init preallocates FixedPool pending capacity and handles OOM w
         break;
     }
 }
+
+test "IdleTracker.applyToWorkerOptions preserves fixed activity limit when sessions are enabled" {
+    const defaults: temporal.worker.Options = .{};
+
+    // Case 1: max_concurrent_activity_executions with sessions preserves `.fixed = n` in tuner.
+    {
+        const base: temporal.worker.Options = .{
+            .max_concurrent_activity_executions = 1,
+            .sessions = .{ .max_concurrent_sessions = 1 },
+        };
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
+        defer tracker.deinit();
+
+        const applied = tracker.applyToWorkerOptions(base);
+        const tuner = applied.tuner.?;
+        try testing.expectEqual(defaults.max_concurrent_activity_executions, applied.max_concurrent_activity_executions);
+        try testing.expectEqual(temporal.worker.SlotSupplier{ .fixed = 1 }, tuner.activity);
+        try testing.expect(tuner.workflow == .custom);
+        try testing.expect(tuner.local_activity == .custom);
+        try testing.expect(tuner.nexus == .custom);
+        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .passthrough);
+    }
+
+    // Case 2: tuner.activity.fixed with sessions preserves `.fixed = n` (including > 100).
+    {
+        const base: temporal.worker.Options = .{
+            .tuner = .{
+                .activity = .{ .fixed = 500 },
+            },
+            .sessions = .{ .max_concurrent_sessions = 4 },
+        };
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
+        defer tracker.deinit();
+
+        const applied = tracker.applyToWorkerOptions(base);
+        const tuner = applied.tuner.?;
+        try testing.expectEqual(temporal.worker.SlotSupplier{ .fixed = 500 }, tuner.activity);
+        try testing.expect(tuner.workflow == .custom);
+        try testing.expect(tuner.local_activity == .custom);
+        try testing.expect(tuner.nexus == .custom);
+        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .passthrough);
+    }
+
+    // Case 3: caller-provided `.custom` activity supplier with sessions stays wrapped.
+    {
+        const DummyCustom = struct {
+            used: usize = 0,
+            const vtable: CustomSlotSupplier.VTable = .{
+                .reserve = onReserve,
+                .cancelReserve = onCancel,
+                .tryReserve = onTry,
+                .markUsed = onUsed,
+                .release = onRelease,
+                .availableSlots = null,
+            };
+            fn onReserve(_: ?*anyopaque, _: SlotReserveContext, _: SlotReservation) void {}
+            fn onCancel(_: ?*anyopaque, _: SlotReservation) void {}
+            fn onTry(_: ?*anyopaque, _: SlotReserveContext) ?SlotPermit {
+                return @fromBackingInt(1);
+            }
+            fn onUsed(ptr: ?*anyopaque, _: SlotPermit, _: SlotInfo) void {
+                const self: *@This() = @ptrCast(@alignCast(ptr.?));
+                self.used += 1;
+            }
+            fn onRelease(_: ?*anyopaque, _: SlotPermit, _: ?SlotInfo) void {}
+        };
+        var inner: DummyCustom = .{};
+        const base: temporal.worker.Options = .{
+            .tuner = .{
+                .activity = .{ .custom = .{ .ptr = &inner, .vtable = &DummyCustom.vtable } },
+            },
+            .sessions = .{ .max_concurrent_sessions = 2 },
+        };
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
+        defer tracker.deinit();
+
+        const applied = tracker.applyToWorkerOptions(base);
+        const act = applied.tuner.?.activity;
+        try testing.expect(act == .custom);
+        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .custom);
+        const permit = act.custom.vtable.tryReserve(act.custom.ptr, reserveCtx(.activity)).?;
+        const info: SlotInfo = .{ .activity = .{ .activity_type = "CustomSessionAct" } };
+        act.custom.vtable.markUsed(act.custom.ptr, permit, info);
+        try testing.expectEqual(@as(usize, 1), inner.used);
+        try testing.expectEqual(@as(u64, 1), tracker.tasksExecuted());
+        act.custom.vtable.release(act.custom.ptr, permit, info);
+    }
+
+    // Case 4: `.resource_based` activity supplier with sessions passes through unchanged.
+    {
+        const base: temporal.worker.Options = .{
+            .tuner = .{
+                .activity = .{ .resource_based = .{ .maximum_slots = 12 } },
+                .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.8 },
+            },
+            .sessions = .{ .max_concurrent_sessions = 2 },
+        };
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
+        defer tracker.deinit();
+
+        const applied = tracker.applyToWorkerOptions(base);
+        try testing.expect(applied.tuner.?.activity == .resource_based);
+        try testing.expectEqual(@as(usize, 12), applied.tuner.?.activity.resource_based.maximum_slots);
+        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .passthrough);
+    }
+
+    // Case 5: without sessions, fixed activity slots are wrapped as `.custom` for idle tracking.
+    {
+        const base: temporal.worker.Options = .{
+            .max_concurrent_activity_executions = 1,
+        };
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, .fromMilliseconds(100), base);
+        defer tracker.deinit();
+
+        const applied = tracker.applyToWorkerOptions(base);
+        try testing.expect(applied.tuner.?.activity == .custom);
+        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .fixed);
+    }
+}

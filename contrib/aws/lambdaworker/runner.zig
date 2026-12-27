@@ -416,13 +416,19 @@ pub const Handler = struct {
     const SessionActivityInterceptor = struct {
         tracker: *IdleTracker,
         main_task_queue: []const u8,
+        /// True when the main queue's fixed activity supplier was left unwrapped to preserve
+        /// `Worker.activitySlotBase` for sessions, so main-queue remote activity attempts must
+        /// also be counted here. False for wrapped `.custom` (avoid double-counting) and
+        /// unwrapped `.resource_based` suppliers.
+        count_main_queue: bool,
 
         pub fn interceptActivity(
             self: *SessionActivityInterceptor,
             ctx: *temporal.activity.Context,
         ) error{OutOfMemory}!temporal.interceptor.Activity {
             const info = ctx.info();
-            if (info.is_local or std.mem.eql(u8, info.task_queue, self.main_task_queue)) return .{};
+            if (info.is_local) return .{};
+            if (!self.count_main_queue and std.mem.eql(u8, info.task_queue, self.main_task_queue)) return .{};
             return .{ .inbound = temporal.interceptor.ActivityInbound.from(SessionActivityInterceptor, self) };
         }
 
@@ -474,22 +480,28 @@ pub const Handler = struct {
             .graceful_shutdown_period = grace_period,
         };
 
-        // Session host cores use internal slot suppliers that bypass `tuner.activity`; when
-        // sessions run (only permitted with `idle_timeout == null`), count session activity
-        // attempts via an inbound activity interceptor so `tasks_executed` includes them.
+        // Session host cores use internal slot suppliers that bypass `tuner.activity`, and when
+        // sessions run (only permitted with `idle_timeout == null`) a fixed activity supplier is
+        // left unwrapped so `Worker` preserves its limit when sizing the session host queue.
+        // Count session attempts (and unwrapped fixed main-queue attempts) via an outermost
+        // remote-activity interceptor so `tasks_executed` stays accurate without double-counting
+        // wrapped caller `.custom` suppliers.
         const has_sessions = worker.options.sessions != null;
         const orig = worker.options.interceptors;
         const extra: usize = 1 + @as(usize, @intFromBool(has_sessions));
         const buf = try h.gpa.alloc(temporal.interceptor.Worker, orig.len + extra);
         interceptors_buf = buf;
         buf[0] = temporal.interceptor.Worker.from(LocalActivityShutdownInterceptor, &local_activity_interceptor);
-        @memcpy(buf[1 .. 1 + orig.len], orig);
         if (has_sessions) {
             session_interceptor = .{
                 .tracker = tracker,
                 .main_task_queue = h.task_queue,
+                .count_main_queue = worker.options.tuner.?.activity == .fixed,
             };
-            buf[1 + orig.len] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
+            buf[1] = temporal.interceptor.Worker.from(SessionActivityInterceptor, &session_interceptor);
+            @memcpy(buf[2 .. 2 + orig.len], orig);
+        } else {
+            @memcpy(buf[1 .. 1 + orig.len], orig);
         }
         worker.options.interceptors = buf;
 

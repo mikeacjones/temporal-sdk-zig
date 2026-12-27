@@ -1036,3 +1036,217 @@ test "Handler.runUntilSignal aborts retrying local activity backoff after gracef
     try testing.expect(res.tasks_executed >= 2);
     try testing.expect(elapsed.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
 }
+
+fn mixedSessionAndMainWorkflow(ctx: *temporal.workflow.Context, name: []const u8) anyerror![]const u8 {
+    var main_fut = ctx.executeActivity(GreetActivity, .{
+        .start_to_close_timeout = .fromSeconds(10),
+    }, .{name});
+    const greeted = try main_fut.get();
+
+    const session = try ctx.createSession(.{
+        .creation_timeout = .fromSeconds(10),
+        .execution_timeout = .fromSeconds(30),
+    });
+    defer ctx.completeSession(session) catch {};
+    var sess_fut = ctx.executeActivity(SessionEchoActivity, .{
+        .start_to_close_timeout = .fromSeconds(10),
+        .session = session,
+    }, .{greeted});
+    return sess_fut.get();
+}
+const MixedSessionAndMainWorkflow = temporal.workflow.Def("LambdaMixedSessionAndMainWorkflow", mixedSessionAndMainWorkflow);
+
+fn registerMixedSessionAndMain(_: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
+    try w.registerWorkflow(MixedSessionAndMainWorkflow);
+    try w.registerActivity(GreetActivity);
+    try w.registerActivity(SessionEchoActivity);
+}
+
+const mixed_session_and_main_registrar: root.Registrar = .{
+    .register = registerMixedSessionAndMain,
+};
+
+const CountingCustomSlotSupplier = struct {
+    max_slots: usize,
+    mutex: std.atomic.Mutex = .unlocked,
+    in_use: usize = 0,
+    next_permit: usize = 1,
+    used: std.atomic.Value(u64) = .init(0),
+
+    const vtable: temporal.worker.CustomSlotSupplier.VTable = .{
+        .reserve = onReserve,
+        .cancelReserve = onCancel,
+        .tryReserve = onTry,
+        .markUsed = onUsed,
+        .release = onRelease,
+        .availableSlots = onAvail,
+    };
+
+    fn supplier(self: *CountingCustomSlotSupplier) temporal.worker.CustomSlotSupplier {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn of(ptr: ?*anyopaque) *CountingCustomSlotSupplier {
+        return @ptrCast(@alignCast(ptr.?));
+    }
+
+    fn lock(self: *CountingCustomSlotSupplier) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn onReserve(ptr: ?*anyopaque, _: temporal.worker.SlotReserveContext, reservation: temporal.worker.SlotReservation) void {
+        const self = of(ptr);
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.in_use < self.max_slots) {
+            const p: temporal.worker.SlotPermit = @fromBackingInt(@intCast(self.next_permit));
+            if (reservation.complete(p)) {
+                self.next_permit += 1;
+                self.in_use += 1;
+            }
+        }
+    }
+
+    fn onCancel(_: ?*anyopaque, _: temporal.worker.SlotReservation) void {}
+
+    fn onTry(ptr: ?*anyopaque, _: temporal.worker.SlotReserveContext) ?temporal.worker.SlotPermit {
+        const self = of(ptr);
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.in_use >= self.max_slots) return null;
+        const p: temporal.worker.SlotPermit = @fromBackingInt(@intCast(self.next_permit));
+        self.next_permit += 1;
+        self.in_use += 1;
+        return p;
+    }
+
+    fn onUsed(ptr: ?*anyopaque, _: temporal.worker.SlotPermit, _: temporal.worker.SlotInfo) void {
+        _ = of(ptr).used.fetchAdd(1, .acq_rel);
+    }
+
+    fn onRelease(ptr: ?*anyopaque, _: temporal.worker.SlotPermit, _: ?temporal.worker.SlotInfo) void {
+        const self = of(ptr);
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.in_use > 0) self.in_use -= 1;
+    }
+
+    fn onAvail(ptr: ?*anyopaque) ?usize {
+        const self = of(ptr);
+        self.lock();
+        defer self.mutex.unlock();
+        return self.max_slots -| self.in_use;
+    }
+};
+
+test "Sessions preserve fixed activity limits and count main-queue and session activities without double-counting custom suppliers" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    // Case 1: Fixed activity supplier (`tuner.activity = .{ .fixed = 1 }`) + sessions counts
+    // both the unwrapped fixed main-queue activity and the session activity exactly once.
+    {
+        const tq = "lambda-session-fixed-mixed-tq";
+        var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
+            .id = "lambda-wf-session-fixed-mixed",
+            .task_queue = tq,
+        }, .{"fixed"});
+        defer wf_run.deinit();
+
+        var wf_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = mixed_session_and_main_registrar,
+            .client = &client,
+            .worker_options = .{
+                .tuner = .{
+                    .workflow = .{ .custom = wf_slots.supplier() },
+                    .activity = .{ .fixed = 1 },
+                },
+                .sessions = .{ .max_concurrent_sessions = 1 },
+            },
+            .graceful_shutdown_period = .fromMilliseconds(200),
+            .shutdown_deadline_buffer = .fromMilliseconds(300),
+            .idle_timeout = null,
+        }, .{ .remaining = .fromMilliseconds(1500) });
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const out = try wf_run.get(arena.allocator());
+        try testing.expectEqualStrings("session:hello fixed", out);
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        // Workflow activations + 1 main-queue activity + 1 session activity.
+        try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed);
+    }
+
+    // Case 2: Caller-provided `.custom` activity supplier + sessions keeps the wrapper and does
+    // not double-count main-queue activity attempts.
+    {
+        const tq = "lambda-session-custom-mixed-tq";
+        var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
+            .id = "lambda-wf-session-custom-mixed",
+            .task_queue = tq,
+        }, .{"custom"});
+        defer wf_run.deinit();
+
+        var wf_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
+        var act_slots: CountingCustomSlotSupplier = .{ .max_slots = 100 };
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = mixed_session_and_main_registrar,
+            .client = &client,
+            .worker_options = .{
+                .tuner = .{
+                    .workflow = .{ .custom = wf_slots.supplier() },
+                    .activity = .{ .custom = act_slots.supplier() },
+                },
+                .sessions = .{ .max_concurrent_sessions = 1 },
+            },
+            .graceful_shutdown_period = .fromMilliseconds(200),
+            .shutdown_deadline_buffer = .fromMilliseconds(300),
+            .idle_timeout = null,
+        }, .{ .remaining = .fromMilliseconds(1500) });
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const out = try wf_run.get(arena.allocator());
+        try testing.expectEqualStrings("session:hello custom", out);
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        try testing.expectEqual(@as(u64, 1), act_slots.used.load(.acquire));
+        // Workflow activations + 1 main-queue activity (from wrapper only) + 1 session activity.
+        try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed);
+    }
+
+    // Case 3: `max_concurrent_activity_executions = 1` (without tuner) + sessions runs cleanly.
+    {
+        const tq = "lambda-session-legacy-fixed-mixed-tq";
+        var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
+            .id = "lambda-wf-session-legacy-fixed-mixed",
+            .task_queue = tq,
+        }, .{"legacy"});
+        defer wf_run.deinit();
+
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = tq,
+            .registrar = mixed_session_and_main_registrar,
+            .client = &client,
+            .worker_options = .{
+                .max_concurrent_activity_executions = 1,
+                .sessions = .{ .max_concurrent_sessions = 1 },
+            },
+            .graceful_shutdown_period = .fromMilliseconds(200),
+            .shutdown_deadline_buffer = .fromMilliseconds(300),
+            .idle_timeout = null,
+        }, .{ .remaining = .fromMilliseconds(1500) });
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const out = try wf_run.get(arena.allocator());
+        try testing.expectEqualStrings("session:hello legacy", out);
+        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
+        try testing.expect(result.tasks_executed >= 5);
+    }
+}

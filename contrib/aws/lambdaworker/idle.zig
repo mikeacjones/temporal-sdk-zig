@@ -58,7 +58,7 @@ pub const IdleTracker = struct {
 
         inline for (slot_types, 0..) |slot_type, i| {
             comptime std.debug.assert(@backingInt(slot_type) == i);
-            tracker.wrappers[i] = try initWrapper(gpa, tracker, slotSupplierFor(worker_options, slot_type));
+            tracker.wrappers[i] = try initWrapper(gpa, tracker, worker_options, slot_type);
             initialized = i + 1;
         }
         return tracker;
@@ -74,8 +74,10 @@ pub const IdleTracker = struct {
 
     /// Experimental: may change or be removed without notice.
     /// Returns a copy of `base` with wrapped custom slot suppliers installed so in-flight tasks
-    /// and idle windows are tracked. Non-resource-based slots are wrapped; resource-based slots
-    /// (allowed only when `idle_timeout` is null) pass through unchanged.
+    /// and idle windows are tracked. Resource-based slots (allowed only when `idle_timeout` is
+    /// null) pass through unchanged. When `base.sessions` is set (also allowed only when
+    /// `idle_timeout` is null), a `.fixed` activity supplier also passes through unchanged so
+    /// `Worker` preserves the caller's activity limit when sizing the session host queue.
     pub fn applyToWorkerOptions(t: *IdleTracker, base: temporal.worker.Options) temporal.worker.Options {
         var out = base;
         const defaults: temporal.worker.Options = .{};
@@ -184,7 +186,8 @@ pub const IdleTracker = struct {
 
     /// Experimental: may change or be removed without notice.
     /// Records the start of a task tracked outside the four main slot suppliers (such as a
-    /// session host-queue activity attempt when `idle_timeout` is disabled).
+    /// session host-queue activity attempt, or an unwrapped fixed main-queue activity attempt
+    /// when `sessions` is enabled and `idle_timeout` is disabled).
     pub fn recordTaskStart(t: *IdleTracker) void {
         t.onTaskStart();
     }
@@ -221,12 +224,22 @@ pub const IdleTracker = struct {
         while (!t.state_mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
-    fn wrappedSlotSupplier(t: *IdleTracker, base: temporal.worker.Options, slot_type: SlotType) temporal.worker.SlotSupplier {
+    fn shouldWrapSlotSupplier(base: temporal.worker.Options, slot_type: SlotType) bool {
         const orig = slotSupplierFor(base, slot_type);
         return switch (orig) {
-            .resource_based => orig,
-            .fixed, .custom => .{ .custom = t.wrappers[@backingInt(slot_type)].customSupplier() },
+            .resource_based => false,
+            // Leave fixed activity slots unwrapped when sessions are enabled (idle_timeout is
+            // necessarily null) so Worker.activitySlotBase preserves the caller's fixed limit
+            // instead of falling back to the hard-coded 100 base for custom suppliers.
+            .fixed => !(slot_type == .activity and base.sessions != null),
+            .custom => true,
         };
+    }
+
+    fn wrappedSlotSupplier(t: *IdleTracker, base: temporal.worker.Options, slot_type: SlotType) temporal.worker.SlotSupplier {
+        const orig = slotSupplierFor(base, slot_type);
+        if (!shouldWrapSlotSupplier(base, slot_type)) return orig;
+        return .{ .custom = t.wrappers[@backingInt(slot_type)].customSupplier() };
     }
 
     fn slotSupplierFor(base: temporal.worker.Options, slot_type: SlotType) temporal.worker.SlotSupplier {
@@ -256,9 +269,13 @@ pub const IdleTracker = struct {
     fn initWrapper(
         gpa: Allocator,
         tracker: *IdleTracker,
-        orig: temporal.worker.SlotSupplier,
+        base: temporal.worker.Options,
+        slot_type: SlotType,
     ) error{OutOfMemory}!SlotWrapper {
-        const kind: SlotWrapper.Kind = switch (orig) {
+        const orig = slotSupplierFor(base, slot_type);
+        const kind: SlotWrapper.Kind = if (!shouldWrapSlotSupplier(base, slot_type))
+            .passthrough
+        else switch (orig) {
             .fixed => |n| .{
                 .fixed = .{
                     .max_slots = n,
@@ -269,7 +286,7 @@ pub const IdleTracker = struct {
                 },
             },
             .custom => |inner| .{ .custom = inner },
-            .resource_based => .passthrough,
+            .resource_based => unreachable,
         };
         return .{
             .gpa = gpa,

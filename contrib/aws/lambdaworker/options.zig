@@ -97,9 +97,10 @@ pub const Invocation = struct {
 pub const InvocationResult = struct {
     stop_reason: StopReason,
     /// Number of tasks started (`markUsed`) on wrapped fixed and custom slot suppliers during this
-    /// invocation, plus session activity attempts when `worker_options.sessions` is enabled.
-    /// Tasks executed on unwrapped `.resource_based` slot suppliers (permitted only when
-    /// `idle_timeout` is disabled) are omitted from this count.
+    /// invocation, plus activity attempts counted via the session interceptor when
+    /// `worker_options.sessions` is enabled (session host-queue attempts and unwrapped fixed
+    /// main-queue attempts). Tasks executed on unwrapped `.resource_based` slot suppliers
+    /// (permitted only when `idle_timeout` is disabled) are omitted from this count.
     tasks_executed: u64,
 };
 
