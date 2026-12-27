@@ -30,8 +30,10 @@ pub const Extension = struct {
     state: *State,
 
     /// Validates `options` and allocates an `Extension` without making any network calls.
-    /// All option strings are deep-copied into the extension's internal arena; `options.env`,
-    /// if provided, is borrowed for the lifetime of the extension.
+    /// `gpa` must be thread-safe, and both `gpa` and `io` must outlive the `Extension`.
+    /// All option strings (including `options.credentials`) are deep-copied into the
+    /// extension's internal arena; `options.env`, if provided, is borrowed for the lifetime
+    /// of the extension. Release the returned `Extension` with `deinit()`.
     pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Extension {
         try validateOptions(options);
 
@@ -447,7 +449,7 @@ fn fetchAndExtract(
     json_key: []const u8,
 ) ApplyError![]const u8 {
     const raw = try fetchCached(state, scratch, cache, cache_len, req_template, secret_id);
-    return payload.extractSecretField(scratch, raw, json_key) catch |err| switch (err) {
+    const value = payload.extractSecretField(scratch, raw, json_key) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             log.warn(
@@ -457,6 +459,14 @@ fn fetchAndExtract(
             return err;
         },
     };
+    if (value.len == 0) {
+        log.warn(
+            "aws_secrets_manager: resolved empty value for {s} from secret \"{f}\" (json_key \"{f}\")",
+            .{ field_name, std.zig.fmtString(secret_id), std.zig.fmtString(json_key) },
+        );
+        return error.MissingSecretValue;
+    }
+    return value;
 }
 
 fn fetchCached(

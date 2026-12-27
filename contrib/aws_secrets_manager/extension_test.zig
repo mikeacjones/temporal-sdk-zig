@@ -1027,6 +1027,156 @@ test "non-UTF-8 api_key from SecretBinary and missing JSON keys fail loadOptions
     }));
 }
 
+test "empty resolved secret values fail configExtension with InvalidConfig and plugin with InvalidOptions without mutating options" {
+    const entries = [_]SecretEntry{
+        .{ .id = "valid/api-key", .response_json = "{\"SecretString\":\"valid-api-key\"}" },
+        .{ .id = "empty/string", .response_json = "{\"SecretString\":\"\"}" },
+        .{ .id = "empty/binary", .response_json = "{\"SecretBinary\":\"\"}" },
+        .{ .id = "empty/json-ca", .response_json = "{\"SecretString\":\"{\\\"ca\\\":\\\"\\\"}\"}" },
+        .{ .id = "empty/json-cert", .response_json = "{\"SecretString\":\"{\\\"cert\\\":\\\"\\\"}\"}" },
+        .{ .id = "empty/json-key", .response_json = "{\"SecretString\":\"{\\\"key\\\":\\\"\\\"}\"}" },
+    };
+    var server: SecretMockServer = undefined;
+    try server.start(.{ .entries = &entries });
+    defer server.stop();
+
+    // 1) configExtension(): empty resolved values fail loadOptions with error.InvalidConfig.
+    {
+        var ext = try Extension.init(testing.allocator, testing.io, .{
+            .transport = .direct,
+            .region = "us-east-1",
+            .endpoint_url = server.endpoint(),
+            .credentials = test_creds,
+        });
+        defer ext.deinit();
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+
+        const cases = [_][]const u8{
+            "[profile.default.ext.aws_secrets_manager]\napi_key_id = \"empty/string\"\n",
+            "[profile.default.ext.aws_secrets_manager]\napi_key_id = \"empty/binary\"\n",
+            "[profile.default.ext.aws_secrets_manager.tls]\nserver_ca_cert_id = \"empty/json-ca\"\nserver_ca_cert_json_key = \"ca\"\n",
+            "[profile.default.ext.aws_secrets_manager.tls]\nclient_cert_id = \"empty/string\"\n",
+            "[profile.default.ext.aws_secrets_manager.tls]\nclient_cert_id = \"empty/json-cert\"\nclient_cert_json_key = \"cert\"\n",
+            "[profile.default.ext.aws_secrets_manager.tls]\nclient_key_id = \"empty/binary\"\n",
+            "[profile.default.ext.aws_secrets_manager.tls]\nclient_key_id = \"empty/json-key\"\nclient_key_json_key = \"key\"\n",
+        };
+        for (cases) |toml| {
+            try testing.expectError(error.InvalidConfig, temporal.client.loadOptions(arena.allocator(), .{
+                .disable_env = true,
+                .config_data = toml,
+                .extensions = &.{ext.configExtension()},
+            }));
+        }
+
+        // Verify options are not mutated when an earlier field succeeds and a later field resolves empty.
+        var opts: temporal.client.Options = .{
+            .api_key = "existing-api-key",
+            .tls = .{
+                .server_name = "keep.example",
+                .server_root_ca_cert_path = "/keep/ca.pem",
+            },
+        };
+        var toml_tbl: std.json.ObjectMap = .empty;
+        defer toml_tbl.deinit(testing.allocator);
+        var tls_tbl: std.json.ObjectMap = .empty;
+        defer tls_tbl.deinit(testing.allocator);
+        try tls_tbl.put(testing.allocator, "server_ca_cert_id", .{ .string = "empty/json-ca" });
+        try tls_tbl.put(testing.allocator, "server_ca_cert_json_key", .{ .string = "ca" });
+        try toml_tbl.put(testing.allocator, "api_key_id", .{ .string = "valid/api-key" });
+        try toml_tbl.put(testing.allocator, "tls", .{ .object = tls_tbl });
+
+        const cfg_ext = ext.configExtension();
+        try testing.expectError(error.MissingSecretValue, cfg_ext.apply(cfg_ext.ptr, .{
+            .arena = arena.allocator(),
+            .profile = "default",
+            .table = toml_tbl,
+            .env = null,
+            .strict = true,
+            .tls_disabled = false,
+        }, &opts));
+        try testing.expectEqualStrings("existing-api-key", opts.api_key);
+        try testing.expectEqualStrings("keep.example", opts.tls.?.server_name);
+        try testing.expectEqualStrings("/keep/ca.pem", opts.tls.?.server_root_ca_cert_path);
+        try testing.expectEqualStrings("", opts.tls.?.server_root_ca_cert);
+    }
+
+    // 2) plugin(): empty resolved values fail Client.init with error.InvalidOptions and leave options unchanged.
+    {
+        const ErrorCounter = struct {
+            count: usize = 0,
+
+            fn sink(self: *@This()) temporal.log.Sink {
+                return .{ .ptr = self, .vtable = &.{ .log = onLog } };
+            }
+
+            fn onLog(ptr: ?*anyopaque, level: temporal.log.Level, _: []const u8, _: []const temporal.log.Field) void {
+                const self: *@This() = @ptrCast(@alignCast(ptr.?));
+                if (level == .err) self.count += 1;
+            }
+        };
+        var err_counter: ErrorCounter = .{};
+
+        const plugin_cases = [_]Options{
+            .{ .api_key_id = "empty/string" },
+            .{ .api_key_id = "empty/binary" },
+            .{ .tls_server_ca_cert_id = "empty/json-ca", .tls_server_ca_cert_json_key = "ca" },
+            .{ .tls_client_cert_id = "empty/string" },
+            .{ .tls_client_cert_id = "empty/json-cert", .tls_client_cert_json_key = "cert" },
+            .{ .tls_client_key_id = "empty/binary" },
+            .{ .tls_client_key_id = "empty/json-key", .tls_client_key_json_key = "key" },
+        };
+        for (plugin_cases) |base| {
+            var ext_opts = base;
+            ext_opts.transport = .direct;
+            ext_opts.region = "us-east-1";
+            ext_opts.endpoint_url = server.endpoint();
+            ext_opts.credentials = test_creds;
+            ext_opts.disable_env = true;
+
+            var ext = try Extension.init(testing.allocator, testing.io, ext_opts);
+            defer ext.deinit();
+
+            try testing.expectError(error.InvalidOptions, temporal.client.Client.init(testing.allocator, testing.io, .{
+                .host_port = "127.0.0.1:1",
+                .core_log_level = null,
+                .logger = err_counter.sink(),
+                .plugins = &.{ext.plugin()},
+            }));
+        }
+        try testing.expectEqual(plugin_cases.len, err_counter.count);
+
+        var ext = try Extension.init(testing.allocator, testing.io, .{
+            .transport = .direct,
+            .region = "us-east-1",
+            .endpoint_url = server.endpoint(),
+            .credentials = test_creds,
+            .api_key_id = "valid/api-key",
+            .tls_server_ca_cert_id = "empty/json-ca",
+            .tls_server_ca_cert_json_key = "ca",
+            .disable_env = true,
+        });
+        defer ext.deinit();
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var opts: temporal.client.Options = .{
+            .api_key = "existing-api-key",
+            .tls = .{
+                .server_name = "keep.example",
+                .server_root_ca_cert_path = "/keep/ca.pem",
+            },
+        };
+        const p = ext.plugin();
+        try testing.expectError(error.InvalidOptions, p.configureClient.?(p.ptr, arena.allocator(), &opts));
+        try testing.expectEqualStrings("existing-api-key", opts.api_key);
+        try testing.expectEqualStrings("keep.example", opts.tls.?.server_name);
+        try testing.expectEqualStrings("/keep/ca.pem", opts.tls.?.server_root_ca_cert_path);
+        try testing.expectEqualStrings("", opts.tls.?.server_root_ca_cert);
+    }
+}
+
 test "Extension.plugin exposes plugin_name and version, populates Client.init options, respects env/disable_env, and maps failures" {
     const bundle =
         \\{"SecretString":"{\"api\":\"plugin-api-key\",\"cert\":\"PLUGIN-CERT\",\"key\":\"PLUGIN-KEY\",\"ca\":\"PLUGIN-CA\"}"}
