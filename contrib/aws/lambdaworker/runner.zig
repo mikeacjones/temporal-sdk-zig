@@ -75,11 +75,19 @@ pub const Handler = struct {
 
             const owned_client = try gpa.create(temporal.client.Client);
             errdefer gpa.destroy(owned_client);
-            owned_client.* = temporal.client.Client.connect(gpa, io, client_opts) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.InvalidOptions => error.InvalidOptions,
-                error.RuntimeInitFailed => error.RuntimeInitFailed,
-                error.ConnectFailed, error.Canceled => error.ConnectFailed,
+            // Use `Client.init` + `ensureConnected` rather than `Client.connect` so task
+            // cancellation wakes the connect wait immediately instead of blocking for the full
+            // `rpc_timeout`.
+            owned_client.* = try temporal.client.Client.init(gpa, io, client_opts);
+            errdefer owned_client.close();
+            owned_client.ensureConnected() catch |err| switch (err) {
+                error.Canceled => {
+                    // `init` cannot return Canceled: keep the request for the caller's next
+                    // cancelation point.
+                    io.recancel();
+                    return error.ConnectFailed;
+                },
+                error.OutOfMemory, error.InvalidOptions, error.RuntimeInitFailed, error.ConnectFailed => |e| return e,
             };
             break :blk .{ .ptr = owned_client, .owned = true };
         };

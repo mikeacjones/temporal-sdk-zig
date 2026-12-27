@@ -465,3 +465,90 @@ test "canceling runRuntime mid-invocation stops after the active invocation with
     try testing.expectEqual(@as(?root.StopReason, .signal), hook_probe.stop_reason);
     try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(2).nanoseconds);
 }
+
+test "canceling runRuntime during Handler.init skips /init/error and preserves task cancellation" {
+    const SilentTcpListener = struct {
+        io: Io,
+        listener: Io.net.Server,
+        accepted: Io.Event = .unset,
+        accept_future: Io.Future(void),
+        addr_buf: [64]u8 = undefined,
+
+        fn start(s: *@This()) error{ ConcurrencyUnavailable, Unexpected }!void {
+            const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
+            const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
+            s.* = .{
+                .io = testing.io,
+                .listener = listener,
+                .accept_future = undefined,
+            };
+            errdefer s.listener.deinit(s.io);
+            s.accept_future = try s.io.concurrent(acceptOne, .{s});
+        }
+
+        fn stop(s: *@This()) void {
+            s.accept_future.cancel(s.io);
+            s.listener.deinit(s.io);
+        }
+
+        fn hostPort(s: *@This()) []const u8 {
+            return std.fmt.bufPrint(&s.addr_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
+        }
+
+        fn acceptOne(s: *@This()) void {
+            const stream = s.listener.accept(s.io) catch return;
+            defer stream.close(s.io);
+            s.accepted.set(s.io);
+            var never: Io.Event = .unset;
+            never.wait(s.io) catch {};
+        }
+    };
+
+    var mock: MockRuntimeApi = undefined;
+    try mock.start(&.{}, null);
+    defer mock.stop();
+
+    var silent: SilentTcpListener = undefined;
+    try silent.start();
+    defer silent.stop();
+
+    const Outcome = struct {
+        run_err: ?root.RuntimeError = null,
+        cancel_preserved: bool = false,
+    };
+
+    const Task = struct {
+        fn run(io: Io, host_port: []const u8, runtime_api: []const u8) Outcome {
+            var outcome: Outcome = .{};
+            root.runRuntime(testing.allocator, io, .{
+                .task_queue = "lambda-runtime-cancel-init-tq",
+                .registrar = noop_registrar,
+                .client_options = .{
+                    .host_port = host_port,
+                    .core_log_level = null,
+                    .rpc_timeout = .fromSeconds(30),
+                },
+            }, .{
+                .runtime_api = runtime_api,
+                .max_invocations = 1,
+            }) catch |err| {
+                outcome.run_err = err;
+            };
+            outcome.cancel_preserved = if (io.checkCancel()) |_| false else |err| err == error.Canceled;
+            return outcome;
+        }
+    };
+
+    var future = try testing.io.concurrent(Task.run, .{ testing.io, silent.hostPort(), mock.hostPort() });
+    errdefer _ = future.cancel(testing.io);
+    try silent.accepted.wait(testing.io);
+
+    const cancel_start = Io.Clock.awake.now(testing.io);
+    const outcome = future.cancel(testing.io);
+    const cancel_elapsed = cancel_start.durationTo(Io.Clock.awake.now(testing.io));
+
+    try testing.expectEqual(@as(?root.RuntimeError, error.ConnectFailed), outcome.run_err);
+    try testing.expect(outcome.cancel_preserved);
+    try testing.expectEqual(@as(usize, 0), mock.posts.items.len);
+    try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
+}

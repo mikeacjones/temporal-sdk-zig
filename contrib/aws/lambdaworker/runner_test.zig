@@ -1214,3 +1214,85 @@ test "Deadline stop must not fail a running workflow whose local activities are 
     }
     try testing.expectEqual(@as(usize, 0), ended);
 }
+
+const SilentTcpListener = struct {
+    io: Io,
+    listener: Io.net.Server,
+    accepted: Io.Event = .unset,
+    accept_future: Io.Future(void),
+    addr_buf: [64]u8 = undefined,
+
+    fn start(s: *SilentTcpListener) error{ ConcurrencyUnavailable, Unexpected }!void {
+        const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
+        const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
+        s.* = .{
+            .io = testing.io,
+            .listener = listener,
+            .accept_future = undefined,
+        };
+        errdefer s.listener.deinit(s.io);
+        s.accept_future = try s.io.concurrent(acceptOne, .{s});
+    }
+
+    fn stop(s: *SilentTcpListener) void {
+        s.accept_future.cancel(s.io);
+        s.listener.deinit(s.io);
+    }
+
+    fn hostPort(s: *SilentTcpListener) []const u8 {
+        return std.fmt.bufPrint(&s.addr_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
+    }
+
+    fn acceptOne(s: *SilentTcpListener) void {
+        const stream = s.listener.accept(s.io) catch return;
+        defer stream.close(s.io);
+        s.accepted.set(s.io);
+        var never: Io.Event = .unset;
+        never.wait(s.io) catch {};
+    }
+};
+
+test "Handler.init preserves task cancellation when canceled during client connect" {
+    var silent: SilentTcpListener = undefined;
+    try silent.start();
+    defer silent.stop();
+
+    const Outcome = struct {
+        init_err: ?root.InitError = null,
+        cancel_preserved: bool = false,
+    };
+
+    const Task = struct {
+        fn run(io: Io, host_port: []const u8) Outcome {
+            var outcome: Outcome = .{};
+            if (root.Handler.init(testing.allocator, io, .{
+                .task_queue = "lambda-cancel-init-tq",
+                .registrar = greet_registrar,
+                .client_options = .{
+                    .host_port = host_port,
+                    .core_log_level = null,
+                    .rpc_timeout = .fromSeconds(30),
+                },
+            })) |handler_val| {
+                var h = handler_val;
+                h.deinit();
+            } else |err| {
+                outcome.init_err = err;
+            }
+            outcome.cancel_preserved = if (io.checkCancel()) |_| false else |err| err == error.Canceled;
+            return outcome;
+        }
+    };
+
+    var future = try testing.io.concurrent(Task.run, .{ testing.io, silent.hostPort() });
+    errdefer _ = future.cancel(testing.io);
+    try silent.accepted.wait(testing.io);
+
+    const cancel_start = Io.Clock.awake.now(testing.io);
+    const outcome = future.cancel(testing.io);
+    const cancel_elapsed = cancel_start.durationTo(Io.Clock.awake.now(testing.io));
+
+    try testing.expectEqual(@as(?root.InitError, error.ConnectFailed), outcome.init_err);
+    try testing.expect(outcome.cancel_preserved);
+    try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
+}

@@ -123,6 +123,13 @@ pub fn runLoopWithBaseUrl(h: *Handler, base_url: []const u8, max_invocations: ?u
 /// Experimental: may change or be removed without notice.
 /// Best-effort report of a handler initialization failure to `/2018-06-01/runtime/init/error`.
 pub fn postInitErrorBestEffort(gpa: Allocator, io: Io, base_url: []const u8, init_err: anyerror) void {
+    io.checkCancel() catch {
+        // Skip reporting `/init/error` on cancellation and keep the cancelation request armed
+        // for callers of `runRuntime` rather than letting `postJson` consume it.
+        io.recancel();
+        return;
+    };
+
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
