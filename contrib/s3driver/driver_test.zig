@@ -774,11 +774,92 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
     mock.override_get_status = null;
 
     // 4. Invalid protobuf bytes with matching SHA-256 -> error.StorageFailed.
-    const bad_proto = "\x0a\x20truncated"; // wire field 1, length 32, only 9 bytes present
-    const bad_proto_hash = key_mod.sha256Hex(bad_proto);
-    try mock.seedObject("test-bucket", "bad-proto-key", bad_proto);
-    const bad_proto_claim = try key_mod.buildClaim(a, "test-bucket", "bad-proto-key", &bad_proto_hash);
-    try testing.expectError(error.StorageFailed, iface.retrieve(a, testing.io, &.{bad_proto_claim}));
+    const malformed_protos = [_][]const u8{
+        "\x0a\x20truncated", // wire field 1, length 32, only 9 bytes present
+        "\x80", // single-byte unterminated field tag varint
+        "\xff\xff", // multi-byte unterminated field tag varint
+        "\x80\x80\x80\x80", // 4-byte unterminated field tag varint
+        "\x12\x03abc\x80", // valid `data` field followed by unterminated tag varint
+        "\x12\x03abc\xff\xff", // valid `data` field followed by 2-byte unterminated tag varint
+        "\x0a\x01\x80", // metadata submessage with unterminated tag varint at EOF
+        "\x0a\x02\xff\xff\x12\x03abc", // metadata submessage with unterminated tag overflowing into outer message
+        "\x80\x80\x80\x80\x10", // 5-byte tag exceeding u32 range
+        "\x00", // field number 0
+        "\x0e", // invalid wire type 6
+        "\x0f", // invalid wire type 7
+        "\x20\x80", // unknown varint field with truncated value
+        "\x21\x01\x02\x03", // unknown fixed64 field with truncated value
+        "\x25\x01\x02", // unknown fixed32 field with truncated value
+        "\x23\x20\x01", // unclosed sgroup
+        "\x24", // unmatched top-level egroup
+        "\x23\x2c", // mismatched egroup field number
+        "\x0a\x03\x0a\x01\xff", // metadata entry with invalid UTF-8 key
+    };
+    for (malformed_protos, 0..) |bad_proto, idx| {
+        const bad_key = try a.print("bad-proto-key-{d}", .{idx});
+        const bad_proto_hash = key_mod.sha256Hex(bad_proto);
+        try mock.seedObject("test-bucket", bad_key, bad_proto);
+        const bad_proto_claim = try key_mod.buildClaim(a, "test-bucket", bad_key, &bad_proto_hash);
+        try testing.expectError(error.StorageFailed, iface.retrieve(a, testing.io, &.{bad_proto_claim}));
+    }
+
+    // 5. Valid empty Payload and Payload with unknown fields still decode cleanly.
+    const empty_proto: []const u8 = "";
+    const empty_hash = key_mod.sha256Hex(empty_proto);
+    try mock.seedObject("test-bucket", "empty-proto", empty_proto);
+    const empty_claim = try key_mod.buildClaim(a, "test-bucket", "empty-proto", &empty_hash);
+    const empty_got = try iface.retrieve(a, testing.io, &.{empty_claim});
+    try testing.expectEqualStrings("", empty_got[0].data);
+
+    // Valid `data="abc"` + unknown field 4 varint=1 + unknown group 5 (field 1 varint=7) + end group 5.
+    const fwd_compat_proto = "\x12\x03abc\x20\x01\x2b\x08\x07\x2c";
+    const fwd_hash = key_mod.sha256Hex(fwd_compat_proto);
+    try mock.seedObject("test-bucket", "fwd-proto", fwd_compat_proto);
+    const fwd_claim = try key_mod.buildClaim(a, "test-bucket", "fwd-proto", &fwd_hash);
+    const fwd_got = try iface.retrieve(a, testing.io, &.{fwd_claim});
+    try testing.expectEqualStrings("abc", fwd_got[0].data);
+}
+
+test "Driver copies bucket returned by Bucket.selector reusing an internal scratch buffer" {
+    var mock: MockS3Server = undefined;
+    try mock.start(testing.allocator, testing.io);
+    defer mock.stop();
+
+    const ReusingSelector = struct {
+        buf: [32]u8 = @splat(0),
+        counter: usize = 0,
+
+        fn select(ptr: *anyopaque, _: Allocator, _: *const Context, _: Payload) s3.BucketSelectError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.counter += 1;
+            return std.mem.print(&self.buf, "bucket-{d}", .{self.counter}) catch unreachable;
+        }
+    };
+
+    var sel: ReusingSelector = .{};
+    var opts = defaultOptions(mock.endpoint(""));
+    opts.bucket = .{ .selector = .{ .ptr = &sel, .select = ReusingSelector.select } };
+
+    var drv = try s3.Driver.init(testing.allocator, testing.io, opts);
+    defer drv.deinit();
+    const iface = drv.driver();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p1 = try temporal.converter.toPayload(a, @as([]const u8, "first-bucket-payload"));
+    const p2 = try temporal.converter.toPayload(a, @as([]const u8, "second-bucket-payload"));
+    const claims = try iface.store(a, testing.io, &.{}, &.{ p1, p2 });
+
+    try testing.expectEqualStrings("bucket-1", claims[0].get("bucket").?);
+    try testing.expectEqualStrings("bucket-2", claims[1].get("bucket").?);
+    try testing.expect(try mock.hasObject("bucket-1", claims[0].get("key").?));
+    try testing.expect(try mock.hasObject("bucket-2", claims[1].get("key").?));
+
+    const got = try iface.retrieve(a, testing.io, claims);
+    try testing.expectEqualStrings("first-bucket-payload", try temporal.converter.fromPayload([]const u8, a, got[0]));
+    try testing.expectEqualStrings("second-bucket-payload", try temporal.converter.fromPayload([]const u8, a, got[1]));
 }
 
 test "Driver rejects oversized payloads, empty selector bucket, HEAD/PUT errors, and credentials failure on store" {

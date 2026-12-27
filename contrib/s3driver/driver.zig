@@ -435,12 +435,13 @@ const State = struct {
             const hash_hex = key_mod.sha256Hex(data);
             const object_key = try key_mod.buildObjectKey(arena, context, &hash_hex);
             claims[i] = try key_mod.buildClaim(arena, bucket, object_key, &hash_hex);
+            const claim_bucket = claims[i].get(key_mod.claim_bucket).?;
 
-            const dedup_key = try arena.print("{s}\x00{s}", .{ bucket, object_key });
+            const dedup_key = try arena.print("{s}\x00{s}", .{ claim_bucket, object_key });
             const gop = try seen.getOrPut(arena, dedup_key);
             if (!gop.found_existing) {
                 try unique_uploads.append(arena, .{
-                    .bucket = bucket,
+                    .bucket = claim_bucket,
                     .object_key = object_key,
                     .hash_hex = hash_hex,
                     .data = data,
@@ -532,6 +533,14 @@ const State = struct {
                 return error.StorageFailed;
             }
 
+            validateProtobufWire(resp.body) catch {
+                log.warn(
+                    "s3driver \"{s}\": invalid protobuf wire framing for bucket \"{s}\" key \"{s}\"",
+                    .{ s.driver_name, item.bucket, item.key },
+                );
+                return error.StorageFailed;
+            };
+
             var reader: Io.Reader = .fixed(resp.body);
             out[i] = Payload.decode(&reader, arena) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -543,6 +552,13 @@ const State = struct {
                     return error.StorageFailed;
                 },
             };
+            if (reader.bufferedLen() != 0) {
+                log.warn(
+                    "s3driver \"{s}\": protobuf decode left {d} trailing bytes for bucket \"{s}\" key \"{s}\"",
+                    .{ s.driver_name, reader.bufferedLen(), item.bucket, item.key },
+                );
+                return error.StorageFailed;
+            }
         }
 
         return out;
@@ -1056,4 +1072,84 @@ fn isValidBucketName(name: []const u8, force_path_style: bool, base_host: []cons
         _ = Io.net.HostName.fromUri(uri, &check_buf) catch return false;
     }
     return true;
+}
+
+const max_protobuf_recursion_depth: u32 = 100;
+
+/// Validates top-level protobuf wire framing strictly before calling `Payload.decode`.
+/// `zig-protobuf`'s top-level decode loop treats any `EndOfStream` from `Tag.decode` as a
+/// clean end of message, which otherwise silently accepts truncated field tag varints.
+fn validateProtobufWire(bytes: []const u8) error{InvalidProtobuf}!void {
+    var pos: usize = 0;
+    try validateProtobufMessage(bytes, &pos, null, 0);
+}
+
+fn validateProtobufMessage(
+    bytes: []const u8,
+    pos: *usize,
+    expected_group: ?u29,
+    depth: u32,
+) error{InvalidProtobuf}!void {
+    if (depth > max_protobuf_recursion_depth) return error.InvalidProtobuf;
+
+    while (pos.* < bytes.len) {
+        const raw_tag = try readProtobufTag(bytes, pos);
+        const wire_type: u3 = @truncate(raw_tag);
+        const field_number: u29 = @intCast(raw_tag >> 3);
+        if (field_number == 0) return error.InvalidProtobuf;
+
+        switch (wire_type) {
+            0 => _ = try readProtobufVarint(bytes, pos),
+            1 => {
+                if (bytes.len - pos.* < 8) return error.InvalidProtobuf;
+                pos.* += 8;
+            },
+            2 => {
+                const len_u64 = try readProtobufVarint(bytes, pos);
+                if (len_u64 > std.math.maxInt(i32)) return error.InvalidProtobuf;
+                const len: usize = @intCast(len_u64);
+                if (bytes.len - pos.* < len) return error.InvalidProtobuf;
+                pos.* += len;
+            },
+            3 => try validateProtobufMessage(bytes, pos, field_number, depth + 1),
+            4 => {
+                if (expected_group) |eg| {
+                    if (eg == field_number) return;
+                }
+                return error.InvalidProtobuf;
+            },
+            5 => {
+                if (bytes.len - pos.* < 4) return error.InvalidProtobuf;
+                pos.* += 4;
+            },
+            else => return error.InvalidProtobuf,
+        }
+    }
+
+    if (expected_group != null) return error.InvalidProtobuf;
+}
+
+fn readProtobufTag(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u32 {
+    var result: u32 = 0;
+    for (0..5) |i| {
+        if (pos.* >= bytes.len) return error.InvalidProtobuf;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        if (i == 4 and b > 0x0f) return error.InvalidProtobuf;
+        result |= @as(u32, b & 0x7f) << @intCast(7 * i);
+        if (b & 0x80 == 0) return result;
+    }
+    return error.InvalidProtobuf;
+}
+
+fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64 {
+    var result: u64 = 0;
+    for (0..10) |i| {
+        if (pos.* >= bytes.len) return error.InvalidProtobuf;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        result |= @as(u64, b & 0x7f) << @intCast(7 * i);
+        if (b & 0x80 == 0) return result;
+    }
+    return error.InvalidProtobuf;
 }
