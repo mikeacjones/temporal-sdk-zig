@@ -219,12 +219,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "temporal", .module = temporal }},
     });
+    // The module temporal_s3driver has no lazy dependency, so it is published in every
+    // configuration, its tests run directly in test, with no nested build, and every sample
+    // may import it.
+    const s3driver = b.addModule("temporal_s3driver", .{
+        .root_source_file = b.path("contrib/s3driver/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
     const collector_tests: ?*std.Build.Step.Run = if (have_samples) addSampleSteps(b, .{
         .target = target,
         .optimize = optimize,
         .temporal = temporal,
         .workflowstreams = workflowstreams,
         .gcp_cloudrun = gcp_cloudrun,
+        .s3driver = s3driver,
         .test_step = test_step,
         .test_filters = test_filters,
         .have_conformance = have_conformance,
@@ -235,7 +245,7 @@ pub fn build(b: *std.Build) void {
         .budget = budget,
         .memory_limit = memory_limit_opt,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_secrets_manager, gcp_cloudrun, test_step, test_filters, hang_report);
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_secrets_manager, gcp_cloudrun, s3driver, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -320,6 +330,24 @@ pub fn build(b: *std.Build) void {
         });
         const run = runTests(b, tests, hang_report);
         const step = b.step("test-gcp-cloudrun", "Run contrib/gcp/cloudrun's tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/s3driver")) {
+        const tests = b.addTest(.{
+            .name = "contrib-s3driver-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/s3driver/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-s3driver", "Run contrib/s3driver's tests");
         step.dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
@@ -726,6 +754,7 @@ fn addReadmeSteps(
     workflowstreams: *std.Build.Module,
     aws_secrets_manager: *std.Build.Module,
     gcp_cloudrun: *std.Build.Module,
+    s3driver: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     hang_report: u32,
@@ -742,6 +771,7 @@ fn addReadmeSteps(
                 .{ .name = "temporal_workflowstreams", .module = workflowstreams },
                 .{ .name = "temporal_aws_secrets_manager", .module = aws_secrets_manager },
                 .{ .name = "temporal_gcp_cloudrun", .module = gcp_cloudrun },
+                .{ .name = "temporal_s3driver", .module = s3driver },
             },
         }),
         .filters = test_filters,
@@ -1992,6 +2022,8 @@ const SampleInputs = struct {
     workflowstreams: *std.Build.Module,
     /// temporal_gcp_cloudrun, which every sample may import.
     gcp_cloudrun: *std.Build.Module,
+    /// temporal_s3driver, which every sample may import.
+    s3driver: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
     have_conformance: bool,
@@ -2194,20 +2226,22 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
                 .{ .name = "temporal_gcp_cloudrun", .module = in.gcp_cloudrun },
+                .{ .name = "temporal_s3driver", .module = in.s3driver },
             },
         }),
     }) else null;
 
     for (samples) |sample| {
         const selected = if (only) |name| std.mem.eql(u8, sample.name, name) else true;
-        // The temporal, temporal_workflowstreams, and temporal_gcp_cloudrun modules, the
-        // OpenTelemetry modules for a sample that traces, plus other samples' modules this
-        // sample shares code with, which get the same modules.
+        // The temporal, temporal_workflowstreams, temporal_gcp_cloudrun, and temporal_s3driver
+        // modules, the OpenTelemetry modules for a sample that traces, plus other samples'
+        // modules this sample shares code with, which get the same modules.
         var base: std.ArrayList(std.Build.Module.Import) = .empty;
         base.appendSlice(b.allocator, &.{
             .{ .name = "temporal", .module = temporal },
             .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
             .{ .name = "temporal_gcp_cloudrun", .module = in.gcp_cloudrun },
+            .{ .name = "temporal_s3driver", .module = in.s3driver },
         }) catch @panic("OOM");
         if (sample.opentelemetry) {
             const modules = otel orelse continue;
