@@ -336,58 +336,69 @@ pub const HttpTransport = struct {
     }
 
     fn fetchDirect(t: *HttpTransport, arena: Allocator, req: FetchRequest) FetchError![]const u8 {
-        const region = (aws_config.resolveRegion(
-            arena,
-            t.io,
-            req.explicit_region,
-            req.env_ext_region,
-            req.toml_region,
-            req.secret_id,
-            req.env,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidRegion, error.ConfigFileReadFailed => {
+        const resolved: ResolvedDirect = blk: {
+            // `aws_config.readAwsIniFile` maps `error.Canceled` to `error.ReadFailed`; block
+            // cancels across these short local INI reads so any pending caller cancel stays
+            // armed for the HTTP exchange or the caller's next cancellation point (matching
+            // `loadCertificateBundle`).
+            const prev = t.io.swapCancelProtection(.blocked);
+            defer _ = t.io.swapCancelProtection(prev);
+
+            const region = (aws_config.resolveRegion(
+                arena,
+                t.io,
+                req.explicit_region,
+                req.env_ext_region,
+                req.toml_region,
+                req.secret_id,
+                req.env,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidRegion, error.ConfigFileReadFailed => {
+                    log.warn(
+                        "aws_secrets_manager: direct Secrets Manager region resolution failed for secret \"{f}\": {t}",
+                        .{ std.zig.fmtString(req.secret_id), err },
+                    );
+                    return error.InvalidConfig;
+                },
+            }) orelse {
                 log.warn(
-                    "aws_secrets_manager: direct Secrets Manager region resolution failed for secret \"{f}\": {t}",
-                    .{ std.zig.fmtString(req.secret_id), err },
+                    "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS region could not be resolved",
+                    .{std.zig.fmtString(req.secret_id)},
                 );
-                return error.InvalidConfig;
-            },
-        }) orelse {
-            log.warn(
-                "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS region could not be resolved",
-                .{std.zig.fmtString(req.secret_id)},
-            );
-            return error.MissingRegion;
+                return error.MissingRegion;
+            };
+
+            const credentials = (aws_config.resolveCredentials(
+                arena,
+                t.io,
+                req.explicit_credentials,
+                req.env,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidCredentials,
+                error.IncompleteEnvCredentials,
+                error.CredentialsFileReadFailed,
+                error.IncompleteFileCredentials,
+                => {
+                    log.warn(
+                        "aws_secrets_manager: direct Secrets Manager credentials resolution failed for secret \"{f}\": {t}",
+                        .{ std.zig.fmtString(req.secret_id), err },
+                    );
+                    return error.InvalidConfig;
+                },
+            }) orelse {
+                log.warn(
+                    "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS credentials could not be resolved",
+                    .{std.zig.fmtString(req.secret_id)},
+                );
+                return error.MissingCredentials;
+            };
+
+            break :blk .{ .region = region, .credentials = credentials };
         };
 
-        const credentials = (aws_config.resolveCredentials(
-            arena,
-            t.io,
-            req.explicit_credentials,
-            req.env,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidCredentials,
-            error.IncompleteEnvCredentials,
-            error.CredentialsFileReadFailed,
-            error.IncompleteFileCredentials,
-            => {
-                log.warn(
-                    "aws_secrets_manager: direct Secrets Manager credentials resolution failed for secret \"{f}\": {t}",
-                    .{ std.zig.fmtString(req.secret_id), err },
-                );
-                return error.InvalidConfig;
-            },
-        }) orelse {
-            log.warn(
-                "aws_secrets_manager: direct Secrets Manager fetch failed for secret \"{f}\": AWS credentials could not be resolved",
-                .{std.zig.fmtString(req.secret_id)},
-            );
-            return error.MissingCredentials;
-        };
-
-        return t.fetchDirectWithResolved(arena, req, region, credentials);
+        return t.fetchDirectWithResolved(arena, req, resolved.region, resolved.credentials);
     }
 
     fn fetchDirectWithResolved(
@@ -1008,6 +1019,12 @@ fn resolveDirectRegionAndCredentialsForFallback(
     io: Io,
     req: HttpTransport.FetchRequest,
 ) error{OutOfMemory}!?ResolvedDirect {
+    // `aws_config.readAwsIniFile` maps `error.Canceled` to `error.ReadFailed`; block cancels
+    // across these short local INI reads so any pending caller cancel stays armed for the
+    // fallback HTTP exchange or the caller's next cancellation point.
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+
     const region = (aws_config.resolveRegion(
         arena,
         io,

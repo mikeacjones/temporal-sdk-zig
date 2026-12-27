@@ -1828,3 +1828,155 @@ test "keep-alive pooling reuses one socket sequentially and fresh close_before_h
         try testing.expectEqual(@as(usize, 1), server.accepts.load(.acquire));
     }
 }
+
+const PendingCancelDirectIniTask = struct {
+    transport: *HttpTransport,
+    direct_endpoint: []const u8,
+    env: aws_config.EnvLookup,
+    ready: Io.Event = .unset,
+    gate: Io.Event = .unset,
+    result: HttpTransport.FetchError!void = {},
+    after_fetch_cancel: Io.Cancelable!void = {},
+
+    fn run(task: *PendingCancelDirectIniTask) void {
+        task.ready.set(testing.io);
+        task.gate.wait(testing.io) catch |err| switch (err) {
+            error.Canceled => testing.io.recancel(),
+        };
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        _ = task.transport.fetchSecret(arena_state.allocator(), .{
+            .secret_id = "prod/pending-cancel-ini",
+            .mode = .direct,
+            .explicit_direct_endpoint = task.direct_endpoint,
+            .env = task.env,
+        }) catch |err| {
+            task.result = err;
+            task.after_fetch_cancel = testing.io.checkCancel();
+            return;
+        };
+        task.after_fetch_cancel = testing.io.checkCancel();
+    }
+};
+
+fn runDirectFetchWithPendingCancel(
+    timeout: ?Io.Duration,
+    direct_endpoint: []const u8,
+    env: aws_config.EnvLookup,
+    expected_err: HttpTransport.FetchError,
+) anyerror!void {
+    const t = try HttpTransport.init(testing.allocator, testing.io, timeout);
+    defer t.deinit();
+
+    var task: PendingCancelDirectIniTask = .{
+        .transport = t,
+        .direct_endpoint = direct_endpoint,
+        .env = env,
+    };
+    var future = try testing.io.concurrent(PendingCancelDirectIniTask.run, .{&task});
+    errdefer future.cancel(testing.io);
+    try task.ready.wait(testing.io);
+    future.cancel(testing.io);
+
+    try testing.expectError(expected_err, task.result);
+    try testing.expectError(error.Canceled, task.after_fetch_cancel);
+}
+
+test "pending caller cancel survives AWS INI config and credentials resolution in direct mode" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "config_valid",
+        .data =
+        \\[default]
+        \\region = us-east-1
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "config_no_region",
+        .data =
+        \\[default]
+        \\output = json
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "creds_valid",
+        .data =
+        \\[default]
+        \\aws_access_key_id = TESTKEYPENDING00001
+        \\aws_secret_access_key = test-secret-pending-0000000000000001
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "creds_empty",
+        .data =
+        \\[default]
+        \\
+        ,
+    });
+
+    var path_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+
+    const valid_config = try std.Io.Dir.path.join(path_arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "config_valid" });
+    const no_region_config = try std.Io.Dir.path.join(path_arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "config_no_region" });
+    const valid_creds = try std.Io.Dir.path.join(path_arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "creds_valid" });
+    const empty_creds = try std.Io.Dir.path.join(path_arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "creds_empty" });
+
+    var server: MockServer = undefined;
+    try server.start(.silent_head);
+    defer server.stop();
+
+    // 1. Valid config and credentials files: cancel survives INI reads and cancels the HTTP exchange.
+    {
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("AWS_CONFIG_FILE", valid_config);
+        try env_map.put("AWS_SHARED_CREDENTIALS_FILE", valid_creds);
+
+        for ([_]?Io.Duration{ null, .fromSeconds(10) }) |timeout| {
+            try runDirectFetchWithPendingCancel(
+                timeout,
+                server.endpoint(""),
+                .{ .map = &env_map },
+                error.TransportFailed,
+            );
+        }
+    }
+
+    // 2. Config file lacking a region: returns MissingRegion (not InvalidConfig) with cancel still pending.
+    {
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("AWS_CONFIG_FILE", no_region_config);
+        try env_map.put("AWS_SHARED_CREDENTIALS_FILE", valid_creds);
+
+        try runDirectFetchWithPendingCancel(
+            .fromSeconds(10),
+            server.endpoint(""),
+            .{ .map = &env_map },
+            error.MissingRegion,
+        );
+    }
+
+    // 3. Credentials file lacking credentials: returns MissingCredentials (not InvalidConfig) with cancel still pending.
+    {
+        var env_map: std.process.Environ.Map = .init(testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("AWS_CONFIG_FILE", valid_config);
+        try env_map.put("AWS_SHARED_CREDENTIALS_FILE", empty_creds);
+
+        try runDirectFetchWithPendingCancel(
+            .fromSeconds(10),
+            server.endpoint(""),
+            .{ .map = &env_map },
+            error.MissingCredentials,
+        );
+    }
+}
