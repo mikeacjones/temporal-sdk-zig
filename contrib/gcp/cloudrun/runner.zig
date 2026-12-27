@@ -55,7 +55,7 @@ pub const ShutdownContext = struct {
 };
 
 /// Experimental: may change or be removed without notice.
-/// Teardown hook executed in registration order after the worker drains.
+/// Teardown hook executed in registration order after `Worker.run`/`runUntilSignal` returns.
 pub const ShutdownHook = struct {
     name: []const u8 = "",
     ptr: ?*anyopaque = null,
@@ -125,30 +125,52 @@ pub const StopHandle = struct {
 
 /// Experimental: may change or be removed without notice.
 /// Configuration for `Runner.init`, `resolveWorkerOptions`, and `run`.
+///
+/// Ownership and lifetime:
+/// - Copied or consumed during `Runner.init`: `task_queue`, `deployment_name`,
+///   `deployment_version` strings (`deployment_name` and `build_id`), the `shutdown_hooks`
+///   slice, and each hook's `name` are copied into `Runner`'s internal arena;
+///   `identity_options` and `load_options` are read only during `Runner.init`.
+/// - Borrowed: `client` (when non-null) and borrowed fields of `client_options` (when
+///   `client` is null, per `temporal.client.Options`) must outlive `Runner` (remain valid
+///   through `Runner.deinit()`). `stop_handle`, `registrar.ptr`, each `ShutdownHook.ptr`,
+///   and all slices, strings, and pointers inside `worker_options` (`identity`, `build_id`,
+///   `deployment` strings, `plugins` slice and plugin `ptr`s, `interceptors`,
+///   `workflow_task_failure_errors`, `logger`, and custom `tuner` suppliers) are borrowed
+///   and must remain valid through `Runner.run()` because `Worker.init` is deferred until
+///   `Runner.run()`.
 pub const Options = struct {
-    /// Temporal task queue the worker polls. Must not be empty.
+    /// Temporal task queue the worker polls. Must not be empty. Copied by `Runner.init`.
     task_queue: []const u8,
     /// Callback registering workflows, activities, and Nexus services on the worker.
+    /// `registrar.ptr` is borrowed and must remain valid through `Runner.run()`.
     registrar: Registrar,
     /// Explicit Worker Deployment version. Mutually exclusive with `deployment_name` and
-    /// `worker_options.deployment`.
+    /// `worker_options.deployment`. Strings are copied by `Runner.init`.
     deployment_version: ?temporal.deployment.Version = null,
     /// Worker Deployment name whose `build_id` is resolved from `K_REVISION` or
     /// `CLOUD_RUN_REVISION`. Mutually exclusive with `deployment_version` and
-    /// `worker_options.deployment`.
+    /// `worker_options.deployment`. Copied by `Runner.init`.
     deployment_name: []const u8 = "",
     /// Default versioning behavior applied when `deployment_version` or `deployment_name` is set.
     default_versioning_behavior: temporal.workflow.VersioningBehavior = .pinned,
-    /// Borrowed client to reuse without closing on `deinit`. When null, `Runner.init` connects
-    /// and owns a client.
+    /// Borrowed client to reuse without closing on `deinit`. Must outlive `Runner` (remain
+    /// valid through `Runner.deinit()`). When null, `Runner.init` connects and owns a client.
     client: ?*temporal.client.Client = null,
     /// Explicit client options used when `client` is null instead of `load_options`.
+    /// Borrowed fields (per `temporal.client.Options`) must outlive `Runner` (remain valid
+    /// through `Runner.deinit()`).
     client_options: ?temporal.client.Options = null,
     /// Environment-config loading options used when both `client` and `client_options` are null.
+    /// Read only during `Runner.init`.
     load_options: temporal.client.LoadOptions = .{},
-    /// Base worker options forwarded to `temporal.worker.Worker.init`.
+    /// Base worker options forwarded to `temporal.worker.Worker.init` during `Runner.run()`.
     /// `Options.graceful_shutdown_period` always overrides
-    /// `worker_options.graceful_shutdown_period`.
+    /// `worker_options.graceful_shutdown_period`. Because `Worker.init` is deferred until
+    /// `Runner.run()`, all slices, strings, and pointers inside `worker_options` (`identity`,
+    /// `build_id`, `deployment` strings, `plugins` slice and plugin `ptr`s, `interceptors`,
+    /// `workflow_task_failure_errors`, `logger`, and custom `tuner` suppliers) are borrowed
+    /// and must remain valid through `Runner.run()`.
     worker_options: temporal.worker.Options = .{},
     /// Graceful drain period for in-flight activity attempts and Nexus operations. Always
     /// overrides `worker_options.graceful_shutdown_period` (a differing non-zero value there
@@ -157,13 +179,19 @@ pub const Options = struct {
     /// Total Cloud Run shutdown grace budget covering worker drain and `shutdown_hooks`.
     /// Must be non-negative and `>= graceful_shutdown_period`.
     shutdown_grace_period: Io.Duration = default_shutdown_grace_period,
-    /// Cloud Run environment and GCE metadata server lookup options.
+    /// Cloud Run environment and GCE metadata server lookup options. Read only during
+    /// `Runner.init`.
     identity_options: metadata_mod.IdentityOptions = .{},
     /// When true (default), `SIGTERM`/`SIGINT` trigger graceful shutdown via `runUntilSignal`.
     handle_signals: bool = true,
-    /// Optional handle for triggering graceful shutdown programmatically.
+    /// Optional handle for triggering graceful shutdown programmatically. Borrowed: must
+    /// remain valid through `Runner.run()`.
     stop_handle: ?*StopHandle = null,
-    /// Teardown hooks executed in registration order after the worker drains.
+    /// Teardown hooks executed in registration order after `Worker.run`/`runUntilSignal`
+    /// returns—whether after normal drain or a `Worker.RunError` (without masking that
+    /// error). Hooks do not run if `Runner.init`, `Worker.init`, or `registrar` fails.
+    /// The slice and each hook's `name` are copied by `Runner.init`; each hook's `ptr` is
+    /// borrowed and must remain valid through `Runner.run()`.
     shutdown_hooks: []const ShutdownHook = &.{},
 };
 
@@ -187,7 +215,8 @@ pub const Runner = struct {
 
     /// Experimental: may change or be removed without notice.
     /// Resolves Cloud Run metadata, validates options, and connects a client (when
-    /// `options.client` is null) with `IdPlugin` attached. Release with `deinit`.
+    /// `options.client` is null) with `IdPlugin` attached. See `Options` for which fields are
+    /// copied and which are borrowed. Release with `deinit`.
     pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Runner {
         var id_plugin = try metadata_mod.IdPlugin.init(gpa, io, options.identity_options);
         errdefer id_plugin.deinit();
@@ -294,7 +323,10 @@ pub const Runner = struct {
     /// Experimental: may change or be removed without notice.
     /// Creates the Temporal worker, invokes `registrar`, runs the worker until signal or
     /// `StopHandle.stop()`, logs any fatal worker error cleanly, and runs `shutdown_hooks` in
-    /// registration order with the remaining shutdown grace budget.
+    /// registration order with the remaining shutdown grace budget after
+    /// `Worker.run`/`runUntilSignal` returns—whether after normal drain or a
+    /// `Worker.RunError` (without masking that error). `shutdown_hooks` do not run if
+    /// `Runner.init`, `Worker.init`, or `registrar` fails.
     pub fn run(r: *Runner) RunError!void {
         // Declared before `w` so the observer outlives `defer w.deinit()`.
         var observer: ShutdownObserver = .{

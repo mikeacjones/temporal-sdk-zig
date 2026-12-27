@@ -56,6 +56,12 @@ pub const IdentityOptions = struct {
     /// Metadata server URL to query with `Metadata-Flavor: Google`. Injectable for testing.
     metadata_url: []const u8 = default_metadata_url,
     /// Timeout bounding the metadata server HTTP request. Non-positive skips the query.
+    ///
+    /// On glibc targets, DNS resolution for a hostname `metadata_url` (including
+    /// `default_metadata_url`'s `metadata.google.internal`) uses blocking `getaddrinfo` in
+    /// Zig's `std.Io.Threaded` and may exceed `metadata_timeout` until the resolver returns.
+    /// Supply an IP-literal `metadata_url` (such as
+    /// `http://169.254.169.254/computeMetadata/v1/instance/id`) to avoid DNS lookup.
     metadata_timeout: Io.Duration = .fromSeconds(2),
 };
 
