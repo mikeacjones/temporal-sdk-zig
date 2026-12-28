@@ -120,6 +120,9 @@ pub const listed: []const Listed = &.{
     // Measured 2026-12-27 on aarch64-linux-gnu (1-byte bound measurement):
     // peaks of 849 MiB (Debug) and 1675 MiB (ReleaseSafe), * 1.25 rounded up to 256 MiB.
     .{ .name = "contrib-aws-secrets-manager-tests", .bound = .{ .debug = 1280, .safe = 2304 } },
+    // Measured 2026-12-28 on aarch64-linux-gnu: peaks of ~2177 MiB (Debug) and
+    // ~4333 MiB (ReleaseSafe), * 1.25 rounded up to 256 MiB.
+    .{ .name = "contrib-s3driver-tests", .bound = .{ .debug = 2816, .safe = 5632 } },
     // Measured 2026-12-27 on aarch64-linux-gnu (max_rss = 256): peaks of 3123 MiB (Debug) and
     // 5989 MiB (ReleaseSafe), times 1.25 rounded up to the next 256 MiB.
     .{ .name = "samples-dispatch", .bound = .{ .debug = 4096, .safe = 7680 } },
