@@ -44,6 +44,9 @@ const MockS3Server = struct {
     /// When true, responds with keep-alive (omitting `Connection: close`) and then silently
     /// closes the socket after each handled request, leaving a stale pooled connection on the client.
     close_after_one: bool = false,
+    /// When true, extracts the bucket from the first label of `Host` before `.` and treats the
+    /// entire path after `base_prefix` as the object key.
+    virtual_hosted_mode: bool = false,
     silent_mode: bool = false,
     never: Io.Event = .unset,
     endpoint_buf: [128]u8 = @splat(0),
@@ -216,6 +219,7 @@ const MockS3Server = struct {
         const region = s.expected_region;
         const base_prefix = s.base_prefix;
         const close_after_one = s.close_after_one;
+        const virtual_hosted_mode = s.virtual_hosted_mode;
         s.mutex.unlock(s.io);
 
         const sig_ok = verifySigV4(
@@ -247,7 +251,8 @@ const MockS3Server = struct {
             return false;
         }
 
-        // Parse path-style: {base_prefix}/{bucket}/{encoded_key}
+        // Parse virtual-hosted (`{bucket}.{host}` + `{base_prefix}/{encoded_key}`) or
+        // path-style (`{base_prefix}/{bucket}/{encoded_key}`).
         const trimmed_target = if (base_prefix.len > 0 and std.mem.startsWith(u8, target, base_prefix))
             target[base_prefix.len..]
         else
@@ -257,12 +262,30 @@ const MockS3Server = struct {
             return true;
         }
         const rest = trimmed_target[1..];
-        const slash = std.mem.findScalar(u8, rest, '/') orelse {
-            try req.respond("", .{ .status = .bad_request });
-            return true;
+        const bucket, const object_key = if (virtual_hosted_mode) blk: {
+            const host_val = host_hdr orelse {
+                try req.respond("", .{ .status = .bad_request });
+                return true;
+            };
+            const dot = std.mem.findScalar(u8, host_val, '.') orelse {
+                try req.respond("", .{ .status = .bad_request });
+                return true;
+            };
+            if (dot == 0) {
+                try req.respond("", .{ .status = .bad_request });
+                return true;
+            }
+            break :blk .{ host_val[0..dot], try percentDecode(arena, rest) };
+        } else blk: {
+            const slash = std.mem.findScalar(u8, rest, '/') orelse {
+                try req.respond("", .{ .status = .bad_request });
+                return true;
+            };
+            break :blk .{
+                try percentDecode(arena, rest[0..slash]),
+                try percentDecode(arena, rest[slash + 1 ..]),
+            };
         };
-        const bucket = try percentDecode(arena, rest[0..slash]);
-        const object_key = try percentDecode(arena, rest[slash + 1 ..]);
 
         const keep_going = !close_after_one;
 
@@ -611,6 +634,57 @@ test "Driver round-trips payloads across all context key layouts with SigV4 veri
     const stats = mock.counts();
     try testing.expectEqual(@as(usize, 0), stats.failed);
     try testing.expectEqual(@as(usize, 12), stats.verified); // 4 HEAD + 4 PUT + 4 GET
+    try testing.expect(mock.put_content_type_ok);
+}
+
+test "Driver round-trips payloads in virtual-hosted style over loopback with SigV4 verification" {
+    var mock: MockS3Server = undefined;
+    try mock.start(testing.allocator, testing.io);
+    defer mock.stop();
+    mock.virtual_hosted_mode = true;
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Virtual-hosted style prepends `{bucket}.` to the endpoint host, so bucket "127" +
+    // endpoint "http://0.0.1:<port>" resolves to loopback "127.0.0.1:<port>" with zero DNS.
+    const vh_endpoint = try a.print("http://0.0.1:{d}", .{mock.listener.socket.address.getPort()});
+    var drv = try s3.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "127" },
+        .region = test_region,
+        .endpoint = vh_endpoint,
+        .force_path_style = false,
+        .credentials = .{ .static = .{
+            .access_key_id = test_access_key,
+            .secret_access_key = test_secret_key,
+        } },
+    });
+    defer drv.deinit();
+    const iface = drv.driver();
+
+    const p = try temporal.converter.toPayload(a, @as([]const u8, "virtual-hosted-payload"));
+    const ctx: Context = .{ .namespace = "vh ns", .workflow_type = "VhWf", .workflow_id = "wf:1" };
+
+    const claims = try iface.store(a, testing.io, &ctx, &.{p});
+    try testing.expectEqual(@as(usize, 1), claims.len);
+    try testing.expectEqualStrings("127", claims[0].get("bucket").?);
+    try testing.expect(try mock.hasObject("127", claims[0].get("key").?));
+
+    // Replay store must hit skip-if-exists HEAD 200 and avoid a second PUT.
+    const replay_claims = try iface.store(a, testing.io, &ctx, &.{p});
+    try testing.expectEqualStrings(claims[0].get("key").?, replay_claims[0].get("key").?);
+
+    const got = try iface.retrieve(a, testing.io, claims);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("virtual-hosted-payload", try temporal.converter.fromPayload([]const u8, a, got[0]));
+
+    const stats = mock.counts();
+    try testing.expectEqual(@as(usize, 0), stats.failed);
+    try testing.expectEqual(@as(usize, 2), stats.head);
+    try testing.expectEqual(@as(usize, 1), stats.put);
+    try testing.expectEqual(@as(usize, 1), stats.get);
+    try testing.expectEqual(@as(usize, 4), stats.verified);
     try testing.expect(mock.put_content_type_ok);
 }
 

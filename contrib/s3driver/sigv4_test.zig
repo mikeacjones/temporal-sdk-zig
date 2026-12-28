@@ -212,15 +212,17 @@ test "signRequest includes session token, custom port, and single-encoded percen
     });
     defer signed.deinit(alloc);
 
+    // Independently computed with Python's hmac/hashlib against the AWS SigV4 specification.
+    const expected_sig = "2e113ae22249a35f9af543a59a49bdfcce9a693e831d02274170b247270d975f";
     try testing.expectEqualStrings(
         "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
         signed.signed_headers,
     );
-    try testing.expect(std.mem.startsWith(
-        u8,
+    try testing.expectEqualStrings(expected_sig, &signed.signature_hex);
+    try testing.expectEqualStrings(
+        "AWS4-HMAC-SHA256 Credential=TESTKEY0000000000001/20260415/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=" ++ expected_sig,
         signed.authorization,
-        "AWS4-HMAC-SHA256 Credential=TESTKEY0000000000001/20260415/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=",
-    ));
+    );
 
     // Re-verifying with a different session token must produce a different signature.
     const signed_other = try sigv4.signRequest(alloc, .{

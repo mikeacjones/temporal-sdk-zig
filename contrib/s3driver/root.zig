@@ -148,6 +148,7 @@ pub const Options = struct {
 pub const Driver = driver_mod.Driver;
 
 test {
+    _ = driver_mod;
     _ = @import("sigv4_test.zig");
     _ = @import("key_test.zig");
     _ = @import("driver_test.zig");

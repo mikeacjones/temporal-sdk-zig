@@ -352,7 +352,7 @@ const State = struct {
 
         switch (options.bucket) {
             .name => |name| {
-                if (!isValidBucketName(name, s.force_path_style, s.host)) {
+                if (!isValidBucketName(name, s.usePathStyle(name), s.host)) {
                     return reject("Options.bucket.name must be a non-empty valid bucket name", .{});
                 }
                 s.bucket_name = try arena.dupe(u8, name);
@@ -469,7 +469,7 @@ const State = struct {
                 };
             };
 
-            if (!isValidBucketName(bucket, s.force_path_style, s.host)) {
+            if (!isValidBucketName(bucket, s.usePathStyle(bucket), s.host)) {
                 log.warn("s3driver \"{s}\": bucket name for payload {d} is empty or invalid", .{ s.driver_name, i });
                 return error.StorageFailed;
             }
@@ -543,7 +543,7 @@ const State = struct {
                 }
                 return error.StorageFailed;
             };
-            if (!isValidBucketName(parsed[i].bucket, s.force_path_style, s.host)) {
+            if (!isValidBucketName(parsed[i].bucket, s.usePathStyle(parsed[i].bucket), s.host)) {
                 log.warn("s3driver \"{s}\": claim {d} contains an invalid bucket name", .{ s.driver_name, i });
                 return error.StorageFailed;
             }
@@ -670,19 +670,26 @@ const State = struct {
         }
     }
 
+    /// Dotted bucket names over HTTPS cannot use virtual-hosted style because S3's wildcard TLS
+    /// certificate (`*.s3.<region>.amazonaws.com`) only matches a single DNS label.
+    fn usePathStyle(s: *const State, bucket: []const u8) bool {
+        return s.force_path_style or (s.tls and std.mem.findScalar(u8, bucket, '.') != null);
+    }
+
     fn buildObjectTarget(
         s: *const State,
         arena: Allocator,
         bucket: []const u8,
         object_key: []const u8,
     ) StorageError!ObjectTarget {
+        const path_style = s.usePathStyle(bucket);
         const encoded_key = try sigv4.uriEncode(arena, object_key, false);
-        const request_host = if (s.force_path_style)
+        const request_host = if (path_style)
             s.host
         else
             try arena.print("{s}.{s}", .{ bucket, s.host });
 
-        const request_path = if (s.force_path_style) blk: {
+        const request_path = if (path_style) blk: {
             const encoded_bucket = try sigv4.uriEncode(arena, bucket, true);
             break :blk try arena.print("{s}/{s}/{s}", .{ s.base_path, encoded_bucket, encoded_key });
         } else try arena.print("{s}/{s}", .{ s.base_path, encoded_key });
@@ -1162,14 +1169,14 @@ fn areValidCredentials(creds: root.Credentials) bool {
     return true;
 }
 
-fn isValidBucketName(name: []const u8, force_path_style: bool, base_host: []const u8) bool {
+fn isValidBucketName(name: []const u8, path_style: bool, base_host: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |c| {
         if (c < 0x21 or c > 0x7e or c == '/' or c == '?' or c == '#' or c == '@' or c == ':') {
             return false;
         }
     }
-    if (!force_path_style) {
+    if (!path_style) {
         if (name.len + 1 + base_host.len > Io.net.HostName.max_len) return false;
         var combined: [Io.net.HostName.max_len]u8 = undefined;
         @memcpy(combined[0..name.len], name);
@@ -1313,4 +1320,59 @@ fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64
         if (b & 0x80 == 0) return result;
     }
     return error.InvalidProtobuf;
+}
+
+test "buildObjectTarget uses path-style for dotted buckets over HTTPS and virtual-hosted otherwise" {
+    const testing = std.testing;
+    const creds: root.CredentialsProvider = .{ .static = .{
+        .access_key_id = "TESTACCESSKEY0000001",
+        .secret_access_key = "test-secret-access-key-00000000000000001",
+    } };
+    const object_key = "v0/ns/my%20ns/d/sha256/abcdef";
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Dotted bucket over HTTPS with force_path_style = false falls back to path-style.
+    {
+        var drv = try Driver.init(testing.allocator, testing.io, .{
+            .bucket = .{ .name = "my.dotted.bucket" },
+            .region = "us-west-2",
+            .force_path_style = false,
+            .credentials = creds,
+        });
+        defer drv.deinit();
+
+        const target = try drv.state.buildObjectTarget(a, "my.dotted.bucket", object_key);
+        try testing.expectEqualStrings("s3.us-west-2.amazonaws.com", target.uri.host.?.raw);
+        try testing.expectEqualStrings("s3.us-west-2.amazonaws.com", target.host_header);
+        try testing.expectEqualStrings("/my.dotted.bucket/v0/ns/my%2520ns/d/sha256/abcdef", target.uri.path.percent_encoded);
+        try testing.expectEqualStrings("/my.dotted.bucket/v0/ns/my%2520ns/d/sha256/abcdef", target.canonical_uri);
+
+        // Non-dotted bucket on the same HTTPS driver keeps virtual-hosted style.
+        const vh_target = try drv.state.buildObjectTarget(a, "plain-bucket", object_key);
+        try testing.expectEqualStrings("plain-bucket.s3.us-west-2.amazonaws.com", vh_target.uri.host.?.raw);
+        try testing.expectEqualStrings("plain-bucket.s3.us-west-2.amazonaws.com", vh_target.host_header);
+        try testing.expectEqualStrings("/v0/ns/my%2520ns/d/sha256/abcdef", vh_target.uri.path.percent_encoded);
+        try testing.expectEqualStrings("/v0/ns/my%2520ns/d/sha256/abcdef", vh_target.canonical_uri);
+    }
+
+    // 2. Dotted bucket over plain HTTP with force_path_style = false keeps virtual-hosted style.
+    {
+        var drv = try Driver.init(testing.allocator, testing.io, .{
+            .bucket = .{ .name = "my.dotted.bucket" },
+            .region = "us-west-2",
+            .endpoint = "http://s3.local:9000",
+            .force_path_style = false,
+            .credentials = creds,
+        });
+        defer drv.deinit();
+
+        const target = try drv.state.buildObjectTarget(a, "my.dotted.bucket", object_key);
+        try testing.expectEqualStrings("my.dotted.bucket.s3.local", target.uri.host.?.raw);
+        try testing.expectEqualStrings("my.dotted.bucket.s3.local:9000", target.host_header);
+        try testing.expectEqualStrings("/v0/ns/my%2520ns/d/sha256/abcdef", target.uri.path.percent_encoded);
+        try testing.expectEqualStrings("/v0/ns/my%2520ns/d/sha256/abcdef", target.canonical_uri);
+    }
 }
