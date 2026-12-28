@@ -1185,17 +1185,27 @@ fn isValidBucketName(name: []const u8, force_path_style: bool, base_host: []cons
 
 const max_protobuf_recursion_depth: u32 = 100;
 
-/// Validates top-level protobuf wire framing strictly before calling `Payload.decode`.
-/// `zig-protobuf`'s top-level decode loop treats any `EndOfStream` from `Tag.decode` as a
-/// clean end of message, which otherwise silently accepts truncated field tag varints.
+const ProtobufMessageKind = enum {
+    payload,
+    metadata_entry,
+    external_payload_details,
+    unknown_group,
+};
+
+/// Validates protobuf wire framing for `Payload` (including nested `MetadataEntry` and
+/// `ExternalPayloadDetails` submessages) strictly before calling `Payload.decode`.
+/// `zig-protobuf` treats `EndOfStream` from top-level `Tag.decode` as clean EOF (accepting
+/// truncated tag varints) and shifts off overflowing bits in 10-byte varints (10th byte > 0x01)
+/// instead of rejecting them as `protoc` and `prost` do.
 fn validateProtobufWire(bytes: []const u8) error{InvalidProtobuf}!void {
     var pos: usize = 0;
-    try validateProtobufMessage(bytes, &pos, null, 0);
+    try validateProtobufMessage(bytes, &pos, .payload, null, 0);
 }
 
 fn validateProtobufMessage(
     bytes: []const u8,
     pos: *usize,
+    kind: ProtobufMessageKind,
     expected_group: ?u29,
     depth: u32,
 ) error{InvalidProtobuf}!void {
@@ -1206,6 +1216,32 @@ fn validateProtobufMessage(
         const wire_type: u3 = @truncate(raw_tag);
         const field_number: u29 = @intCast(raw_tag >> 3);
         if (field_number == 0) return error.InvalidProtobuf;
+
+        if (wire_type == 4) {
+            if (expected_group) |eg| {
+                if (eg == field_number) return;
+            }
+            return error.InvalidProtobuf;
+        }
+
+        const expected_wire: ?u3 = switch (kind) {
+            .payload => switch (field_number) {
+                1, 2, 3 => 2,
+                else => null,
+            },
+            .metadata_entry => switch (field_number) {
+                1, 2 => 2,
+                else => null,
+            },
+            .external_payload_details => switch (field_number) {
+                1 => 0,
+                else => null,
+            },
+            .unknown_group => null,
+        };
+        if (expected_wire) |ew| {
+            if (wire_type != ew) return error.InvalidProtobuf;
+        }
 
         switch (wire_type) {
             0 => _ = try readProtobufVarint(bytes, pos),
@@ -1218,15 +1254,30 @@ fn validateProtobufMessage(
                 if (len_u64 > std.math.maxInt(i32)) return error.InvalidProtobuf;
                 const len: usize = @intCast(len_u64);
                 if (bytes.len - pos.* < len) return error.InvalidProtobuf;
+                const slice = bytes[pos.* .. pos.* + len];
                 pos.* += len;
-            },
-            3 => try validateProtobufMessage(bytes, pos, field_number, depth + 1),
-            4 => {
-                if (expected_group) |eg| {
-                    if (eg == field_number) return;
+
+                switch (kind) {
+                    .payload => switch (field_number) {
+                        1 => {
+                            var sub_pos: usize = 0;
+                            try validateProtobufMessage(slice, &sub_pos, .metadata_entry, null, depth + 1);
+                        },
+                        3 => {
+                            var sub_pos: usize = 0;
+                            try validateProtobufMessage(slice, &sub_pos, .external_payload_details, null, depth + 1);
+                        },
+                        else => {},
+                    },
+                    .metadata_entry => {
+                        if (field_number == 1 and !std.unicode.utf8ValidateSlice(slice)) {
+                            return error.InvalidProtobuf;
+                        }
+                    },
+                    .external_payload_details, .unknown_group => {},
                 }
-                return error.InvalidProtobuf;
             },
+            3 => try validateProtobufMessage(bytes, pos, .unknown_group, field_number, depth + 1),
             5 => {
                 if (bytes.len - pos.* < 4) return error.InvalidProtobuf;
                 pos.* += 4;
@@ -1257,6 +1308,7 @@ fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64
         if (pos.* >= bytes.len) return error.InvalidProtobuf;
         const b = bytes[pos.*];
         pos.* += 1;
+        if (i == 9 and b > 0x01) return error.InvalidProtobuf;
         result |= @as(u64, b & 0x7f) << @intCast(7 * i);
         if (b & 0x80 == 0) return result;
     }

@@ -819,6 +819,14 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
         "\x24", // unmatched top-level egroup
         "\x23\x2c", // mismatched egroup field number
         "\x0a\x03\x0a\x01\xff", // metadata entry with invalid UTF-8 key
+        "\x12\x83\x80\x80\x80\x80\x80\x80\x80\x80\x02abc", // data field with 64-bit-overflowing length varint (10th byte = 0x02)
+        "\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", // top-level unknown varint with 10th byte > 0x01
+        "\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f", // top-level unknown varint with 10th byte = 0x7f
+        "\x0a\x0b\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f", // overflowing varint nested inside metadata entry
+        "\x0a\x0e\x0a\x83\x80\x80\x80\x80\x80\x80\x80\x80\x02abc", // overflowing length varint nested inside metadata entry
+        "\x1a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f", // overflowing size_bytes varint inside external_payloads entry
+        "\x1a\x0b\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", // overflowing unknown varint inside external_payloads entry
+        "\x2b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x2c", // overflowing varint inside unknown group
     };
     for (malformed_protos, 0..) |bad_proto, idx| {
         const bad_key = try a.print("bad-proto-key-{d}", .{idx});
@@ -828,7 +836,7 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
         try testing.expectError(error.StorageFailed, iface.retrieve(a, testing.io, &.{bad_proto_claim}));
     }
 
-    // 5. Valid empty Payload and Payload with unknown fields still decode cleanly.
+    // 5. Valid empty Payload, valid 10-byte varints (10th byte <= 0x01), and Payload with unknown fields still decode cleanly.
     const empty_proto: []const u8 = "";
     const empty_hash = key_mod.sha256Hex(empty_proto);
     try mock.seedObject("test-bucket", "empty-proto", empty_proto);
@@ -836,13 +844,16 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
     const empty_got = try iface.retrieve(a, testing.io, &.{empty_claim});
     try testing.expectEqualStrings("", empty_got[0].data);
 
-    // Valid `data="abc"` + unknown field 4 varint=1 + unknown group 5 (field 1 varint=7) + end group 5.
-    const fwd_compat_proto = "\x12\x03abc\x20\x01\x2b\x08\x07\x2c";
+    // Valid `data="abc"` + unknown field 4 varint=maxInt(u64) (10th byte 0x01) +
+    // external_payloads[0].size_bytes=-1 (10th byte 0x01) + unknown group 5 (field 1 varint=7) + end group 5.
+    const fwd_compat_proto = "\x12\x03abc\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x1a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x2b\x08\x07\x2c";
     const fwd_hash = key_mod.sha256Hex(fwd_compat_proto);
     try mock.seedObject("test-bucket", "fwd-proto", fwd_compat_proto);
     const fwd_claim = try key_mod.buildClaim(a, "test-bucket", "fwd-proto", &fwd_hash);
     const fwd_got = try iface.retrieve(a, testing.io, &.{fwd_claim});
     try testing.expectEqualStrings("abc", fwd_got[0].data);
+    try testing.expectEqual(@as(usize, 1), fwd_got[0].external_payloads.items.len);
+    try testing.expectEqual(@as(i64, -1), fwd_got[0].external_payloads.items[0].size_bytes);
 }
 
 test "Driver copies bucket returned by Bucket.selector reusing an internal scratch buffer" {
