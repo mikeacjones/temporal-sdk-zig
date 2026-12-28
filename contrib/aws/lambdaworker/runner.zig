@@ -371,7 +371,12 @@ pub const Handler = struct {
             break :blk .worker_failed;
         };
 
-        const hook_err = h.runShutdownHooks(final_reason, spec.overall_deadline);
+        // Keep a cancel that arrived during drain or shutdown hooks pending until the hooks finish.
+        const hook_err = blk: {
+            const prev = h.io.swapCancelProtection(.blocked);
+            defer _ = h.io.swapCancelProtection(prev);
+            break :blk h.runShutdownHooks(final_reason, spec.overall_deadline);
+        };
 
         if (worker_err) |err| return err;
         if (hook_err) |err| return err;

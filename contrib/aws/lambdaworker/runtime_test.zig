@@ -373,10 +373,16 @@ test "runRuntime posts /response even when the server closes idle keep-alive con
 const CancelGate = struct {
     io: Io,
     started: Io.Event = .unset,
+    stopping: Io.Event = .unset,
+    drain_duration: Io.Duration = .zero,
 
     fn run(gate: *CancelGate, ctx: *temporal.activity.Context) error{Canceled}!void {
         gate.started.set(gate.io);
         try ctx.waitForWorkerStop();
+        gate.stopping.set(gate.io);
+        if (gate.drain_duration.nanoseconds > 0) {
+            gate.io.sleep(gate.drain_duration, .awake) catch {};
+        }
     }
 };
 const CancelGateActivity = temporal.activity.Def("LambdaRuntimeCancelGate", CancelGate.run);
@@ -521,6 +527,90 @@ test "canceling runRuntime mid-invocation posts /response or /error without poll
         try testing.expectEqual(@as(?root.StopReason, .signal), hook_probe.stop_reason);
         try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(2).nanoseconds);
     }
+}
+
+test "canceling runRuntime during drain finishes shutdown hooks, posts /response, and stops polling" {
+    var server = try temporal.testing.DevServer.start(testing.allocator, testing.io, .{});
+    defer server.stop(testing.io);
+
+    var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
+    defer client.close();
+
+    const DrainHookProbe = struct {
+        ran: bool = false,
+        interrupted: bool = false,
+        stop_reason: ?root.StopReason = null,
+        saw_positive_remaining: bool = false,
+
+        fn run(ptr: ?*anyopaque, ctx: root.ShutdownContext) root.ShutdownHookError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.ran = true;
+            self.stop_reason = ctx.stop_reason;
+            self.saw_positive_remaining = ctx.remaining.nanoseconds > 0;
+            ctx.io.sleep(.fromMilliseconds(1), .awake) catch {
+                self.interrupted = true;
+                return error.ShutdownHookFailed;
+            };
+        }
+    };
+
+    const tq = "lambda-runtime-drain-cancel-tq";
+    var wf_run = try client.executeWorkflow(CancelGateWorkflow, .{
+        .id = "lambda-wf-runtime-drain-cancel",
+        .task_queue = tq,
+    }, .{});
+    defer wf_run.deinit();
+
+    const script = [_]ScriptedInvocation{
+        // Stop deadline fires at ~1s (2800ms - 1800ms buffer), leaving ample time for the
+        // 500ms activity drain and shutdown hook before the overall deadline.
+        .{ .request_id = "req-drain-cancel-1", .deadline_offset_ms = 2_800 },
+        .{ .request_id = "req-drain-cancel-2", .deadline_offset_ms = 500 },
+    };
+
+    var mock: MockRuntimeApi = undefined;
+    try mock.start(&script, .{});
+    defer mock.stop();
+
+    var gate: CancelGate = .{
+        .io = testing.io,
+        .drain_duration = .fromMilliseconds(500),
+    };
+    var hook_probe: DrainHookProbe = .{};
+
+    var handler = try root.Handler.init(testing.allocator, testing.io, .{
+        .task_queue = tq,
+        .registrar = .{ .ptr = &gate, .register = registerCancelGate },
+        .client = &client,
+        .graceful_shutdown_period = .fromMilliseconds(1_500),
+        .shutdown_deadline_buffer = .fromMilliseconds(1_800),
+        .idle_timeout = null,
+        .shutdown_hooks = &.{
+            .{ .name = "drain-probe", .ptr = &hook_probe, .run = DrainHookProbe.run },
+        },
+    });
+    defer handler.deinit();
+
+    var fut = try testing.io.concurrent(runRuntimeForeverCheckingCancel, .{ testing.io, &handler, mock.hostPort() });
+    errdefer _ = fut.cancel(testing.io);
+
+    try gate.stopping.wait(testing.io);
+
+    const cancel_start = Io.Clock.awake.now(testing.io);
+    const outcome = fut.cancel(testing.io);
+    const cancel_elapsed = cancel_start.durationTo(Io.Clock.awake.now(testing.io));
+
+    try testing.expectEqual(@as(?root.RuntimeError, null), outcome.run_err);
+    try testing.expect(outcome.cancel_preserved);
+    try testing.expectEqual(@as(usize, 1), mock.servedCount());
+    try testing.expectEqual(@as(usize, 1), mock.posts.items.len);
+    try testing.expectEqualStrings("/2018-06-01/runtime/invocation/req-drain-cancel-1/response", mock.posts.items[0].target);
+    try testing.expect(std.mem.find(u8, mock.posts.items[0].body, "\"stop_reason\":\"deadline\"") != null);
+    try testing.expect(hook_probe.ran);
+    try testing.expect(!hook_probe.interrupted);
+    try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
+    try testing.expect(hook_probe.saw_positive_remaining);
+    try testing.expect(cancel_elapsed.nanoseconds < Io.Duration.fromSeconds(3).nanoseconds);
 }
 
 test "runRuntime with a pre-canceled task fails /next immediately and preserves task cancellation" {
