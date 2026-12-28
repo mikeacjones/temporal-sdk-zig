@@ -1,0 +1,1 @@
+**Experimental**: The external payload storage sample demonstrates offloading large payloads through `temporal_s3driver` against an embedded SigV4-verifying S3 mock while keeping small payloads inline and verifying `ExternalStorageReference` history entries, as [samples/external-storage](https://github.com/mikeacjones/temporal-sdk-zig/tree/main/samples/external-storage) shows.

@@ -1,0 +1,17 @@
+// How samples-test validates this sample: start the worker (which starts the embedded SigV4
+// mock S3 server on 127.0.0.1:19467), run the starter, verify the starter's output confirms
+// large payload round-trip integrity, aws.s3driver history references, and inline small
+// payload passthrough, and require the worker to exit cleanly on SIGTERM.
+.{
+    .expect = .{
+        "Started workflow WorkflowID=external-storage-workflow",
+        "Workflow completed with verified large payload",
+        "History large input offloaded: driver=aws.s3driver bucket=temporal-payloads hash_algorithm=sha256",
+        "History small input remained inline: encoding=json/plain value=inline-metadata",
+        "History large result offloaded: driver=aws.s3driver bucket=temporal-payloads hash_algorithm=sha256",
+    },
+    .worker_args = .{"127.0.0.1:19467"},
+    .starter_args = .{"127.0.0.1:19467"},
+    .timeout_seconds = 60,
+    .tests = .{"workflow_test.zig"},
+}
