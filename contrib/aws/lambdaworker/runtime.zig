@@ -110,13 +110,25 @@ pub fn runLoopWithBaseUrl(h: *Handler, base_url: []const u8, max_invocations: ?u
         const a = inv_arena.allocator();
 
         const invocation = try fetchNextInvocation(&client, a, next_uri);
-        if (h.invoke(invocation)) |result| {
+        const invoke_outcome = h.invoke(invocation);
+
+        // If cancellation arrived during `h.invoke`, acknowledge it across the active
+        // invocation's final `/response` or `/error` POST so the Runtime API receives the
+        // outcome cleanly without hitting `HostName.connect` while `.canceling` (which on
+        // musl with inline `io.async` swallows `error.Canceled` in `Group.async` and fails
+        // with `error.UnknownHostName`), then re-arm cancellation and exit without polling `/next`.
+        const canceled_during_invoke = if (h.io.checkCancel()) |_| false else |_| true;
+        defer if (canceled_during_invoke) h.io.recancel();
+
+        if (invoke_outcome) |result| {
             try postInvocationResponse(&client, a, base_url, invocation.request_id, result);
         } else |invoke_err| {
             const url = try std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/invocation/{s}/error", .{ base_url, invocation.request_id });
             const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
             try postError(&client, a, uri, invoke_err);
         }
+
+        if (canceled_during_invoke) return;
     }
 }
 
@@ -145,6 +157,14 @@ pub fn postInitErrorBestEffort(gpa: Allocator, io: Io, base_url: []const u8, ini
 }
 
 fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri) RuntimeError!Invocation {
+    // Check cancellation before `client.request`: on musl when `io.async` runs inline,
+    // `HostName.connect` parses IP literals without a syscall and swallows `error.Canceled`
+    // inside `Group.async`, surfacing `error.UnknownHostName` with cancellation lost.
+    client.io.checkCancel() catch {
+        client.io.recancel();
+        return error.RuntimeRequestFailed;
+    };
+
     // Do not pool the `/next` connection across the invocation: a Lambda invocation can run
     // longer than the Runtime API server's keep-alive idle timeout, leaving a half-closed
     // socket in the pool that would fail the subsequent `/response` or `/error` POST.
@@ -264,6 +284,13 @@ fn postJson(
     body: []u8,
     extra_headers: []const http.Header,
 ) error{ OutOfMemory, RuntimeResponseFailed }!void {
+    // Same pre-connect cancellation check as `fetchNextInvocation` (no-op when
+    // `runLoopWithBaseUrl` has already acknowledged mid-invocation cancellation).
+    client.io.checkCancel() catch {
+        client.io.recancel();
+        return error.RuntimeResponseFailed;
+    };
+
     // Use a fresh non-pooled connection so neither this POST nor the next `/next` poll can hit
     // a stale keep-alive socket closed by the server while idle.
     var request = client.request(.POST, uri, .{
