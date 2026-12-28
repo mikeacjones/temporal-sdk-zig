@@ -210,6 +210,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "temporal", .module = temporal }},
     });
+    // The module temporal_aws_lambdaworker has no lazy dependency, so it is published in every
+    // configuration, its tests run directly in test, with no nested build, and every sample
+    // may import it.
+    const aws_lambdaworker = b.addModule("temporal_aws_lambdaworker", .{
+        .root_source_file = b.path("contrib/aws/lambdaworker/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "temporal", .module = temporal }},
+    });
     // The module temporal_gcp_cloudrun has no lazy dependency, so it is published in every
     // configuration, its tests run directly in test, with no nested build, and every sample
     // may import it.
@@ -224,6 +233,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .temporal = temporal,
         .workflowstreams = workflowstreams,
+        .aws_lambdaworker = aws_lambdaworker,
         .gcp_cloudrun = gcp_cloudrun,
         .test_step = test_step,
         .test_filters = test_filters,
@@ -235,7 +245,7 @@ pub fn build(b: *std.Build) void {
         .budget = budget,
         .memory_limit = memory_limit_opt,
     }) else null;
-    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_secrets_manager, gcp_cloudrun, test_step, test_filters, hang_report);
+    if (pathExists(b, "examples/readme")) addReadmeSteps(b, target, optimize, temporal, workflowstreams, aws_secrets_manager, aws_lambdaworker, gcp_cloudrun, test_step, test_filters, hang_report);
     const contrib_run: ?*std.Build.Step.Run = if (otel) |modules| addOpenTelemetry(b, target, optimize, temporal, modules, .{
         .tests = contrib_tests,
         .test_filters = test_filters,
@@ -302,6 +312,24 @@ pub fn build(b: *std.Build) void {
         });
         const run = runTests(b, tests, hang_report);
         const step = b.step("test-aws-secrets-manager", "Run contrib/aws_secrets_manager's tests");
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+    if (b.isRoot() and pathExists(b, "contrib/aws/lambdaworker")) {
+        const tests = b.addTest(.{
+            .name = "contrib-aws-lambdaworker-tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("contrib/aws/lambdaworker/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .error_tracing = testErrorTracing(optimize),
+                .imports = &.{.{ .name = "temporal", .module = temporal }},
+            }),
+            .filters = test_filters,
+            .test_runner = testRunner(b),
+        });
+        const run = runTests(b, tests, hang_report);
+        const step = b.step("test-aws-lambdaworker", "Run contrib/aws/lambdaworker's tests");
         step.dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
@@ -725,6 +753,7 @@ fn addReadmeSteps(
     temporal: *std.Build.Module,
     workflowstreams: *std.Build.Module,
     aws_secrets_manager: *std.Build.Module,
+    aws_lambdaworker: *std.Build.Module,
     gcp_cloudrun: *std.Build.Module,
     test_step: *std.Build.Step,
     test_filters: []const []const u8,
@@ -741,6 +770,7 @@ fn addReadmeSteps(
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = workflowstreams },
                 .{ .name = "temporal_aws_secrets_manager", .module = aws_secrets_manager },
+                .{ .name = "temporal_aws_lambdaworker", .module = aws_lambdaworker },
                 .{ .name = "temporal_gcp_cloudrun", .module = gcp_cloudrun },
             },
         }),
@@ -1990,6 +2020,8 @@ const SampleInputs = struct {
     temporal: *std.Build.Module,
     /// temporal_workflowstreams, which every sample may import.
     workflowstreams: *std.Build.Module,
+    /// temporal_aws_lambdaworker, which every sample may import.
+    aws_lambdaworker: *std.Build.Module,
     /// temporal_gcp_cloudrun, which every sample may import.
     gcp_cloudrun: *std.Build.Module,
     test_step: *std.Build.Step,
@@ -2193,6 +2225,7 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
             .imports = &.{
                 .{ .name = "temporal", .module = temporal },
                 .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+                .{ .name = "temporal_aws_lambdaworker", .module = in.aws_lambdaworker },
                 .{ .name = "temporal_gcp_cloudrun", .module = in.gcp_cloudrun },
             },
         }),
@@ -2200,13 +2233,14 @@ fn addSampleSteps(b: *std.Build, in: SampleInputs) ?*std.Build.Step.Run {
 
     for (samples) |sample| {
         const selected = if (only) |name| std.mem.eql(u8, sample.name, name) else true;
-        // The temporal, temporal_workflowstreams, and temporal_gcp_cloudrun modules, the
-        // OpenTelemetry modules for a sample that traces, plus other samples' modules this
-        // sample shares code with, which get the same modules.
+        // The temporal, temporal_workflowstreams, temporal_aws_lambdaworker, and
+        // temporal_gcp_cloudrun modules, the OpenTelemetry modules for a sample that traces, plus
+        // other samples' modules this sample shares code with, which get the same modules.
         var base: std.ArrayList(std.Build.Module.Import) = .empty;
         base.appendSlice(b.allocator, &.{
             .{ .name = "temporal", .module = temporal },
             .{ .name = "temporal_workflowstreams", .module = in.workflowstreams },
+            .{ .name = "temporal_aws_lambdaworker", .module = in.aws_lambdaworker },
             .{ .name = "temporal_gcp_cloudrun", .module = in.gcp_cloudrun },
         }) catch @panic("OOM");
         if (sample.opentelemetry) {

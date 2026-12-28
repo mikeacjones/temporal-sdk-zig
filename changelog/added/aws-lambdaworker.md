@@ -1,0 +1,1 @@
+**Experimental**: Add the `temporal_aws_lambdaworker` module (`contrib/aws/lambdaworker`) for running Temporal workers inside AWS Lambda invocations with deadline-aware graceful shutdown, idle-timeout slot tracking, warm client reuse, ordered shutdown hooks, and a pure-Zig AWS Lambda Custom Runtime API client.
