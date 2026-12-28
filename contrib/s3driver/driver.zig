@@ -114,27 +114,12 @@ pub const Driver = struct {
             .gpa = gpa,
             .io = io,
             .allocator = .{ .io = io, .backing = gpa },
-            .client = .{ .allocator = gpa, .io = io },
+            .client = undefined,
             .arena = .init(gpa),
-            .static_access_key_id = null,
-            .static_secret_access_key = null,
-            .static_session_token = null,
-            .custom_credentials = null,
-            .bucket_name = null,
-            .bucket_selector = null,
-            .region = "",
-            .driver_name = "",
-            .scheme = "https",
-            .host = "",
-            .port = null,
-            .base_path = "",
-            .force_path_style = false,
-            .tls = true,
             .max_payload_size = options.max_payload_size,
             .timeout = options.timeout,
-            .handshake_lock = .init,
         };
-        errdefer state.freeOwnedSecrets();
+        errdefer if (state.static_credentials) |*c| c.deinit(gpa);
         errdefer state.arena.deinit();
 
         try state.configure(options);
@@ -151,7 +136,7 @@ pub const Driver = struct {
         const state = d.state;
         const gpa = state.gpa;
         state.client.deinit();
-        state.freeOwnedSecrets();
+        if (state.static_credentials) |*c| c.deinit(gpa);
         state.arena.deinit();
         gpa.destroy(state);
     }
@@ -205,43 +190,23 @@ const State = struct {
     /// Holds copied non-secret options (region, driver_name, URL parts, static bucket).
     arena: std.heap.ArenaAllocator,
     /// Owned on `gpa` so static credentials are explicitly zeroed on `deinit`.
-    static_access_key_id: ?[]u8,
-    static_secret_access_key: ?[]u8,
-    static_session_token: ?[]u8,
-    custom_credentials: ?root.CredentialsProvider.Custom,
-    bucket_name: ?[]const u8,
-    bucket_selector: ?root.Bucket.Selector,
-    region: []const u8,
-    driver_name: []const u8,
-    scheme: []const u8,
-    host: []const u8,
-    port: ?u16,
-    base_path: []const u8,
-    force_path_style: bool,
-    tls: bool,
-    max_payload_size: usize,
-    timeout: ?Io.Duration,
+    static_credentials: ?OwnedCredentials = null,
+    custom_credentials: ?root.CredentialsProvider.Custom = null,
+    bucket_name: ?[]const u8 = null,
+    bucket_selector: ?root.Bucket.Selector = null,
+    region: []const u8 = "",
+    driver_name: []const u8 = "",
+    scheme: []const u8 = "https",
+    host: []const u8 = "",
+    port: ?u16 = null,
+    base_path: []const u8 = "",
+    force_path_style: bool = false,
+    tls: bool = true,
+    max_payload_size: usize = 0,
+    timeout: ?Io.Duration = null,
     /// Held shared across HTTPS `client.request` calls where `std.crypto.tls.Client` reads
     /// `client.now` without a lock, and exclusively via `tryLock` in `refreshCertificateClock`.
-    handshake_lock: Io.RwLock,
-
-    fn freeOwnedSecrets(s: *State) void {
-        if (s.static_access_key_id) |buf| {
-            std.crypto.secureZero(u8, buf);
-            s.gpa.free(buf);
-            s.static_access_key_id = null;
-        }
-        if (s.static_secret_access_key) |buf| {
-            std.crypto.secureZero(u8, buf);
-            s.gpa.free(buf);
-            s.static_secret_access_key = null;
-        }
-        if (s.static_session_token) |buf| {
-            std.crypto.secureZero(u8, buf);
-            s.gpa.free(buf);
-            s.static_session_token = null;
-        }
-    }
+    handshake_lock: Io.RwLock = .init,
 
     fn configure(s: *State, options: root.Options) root.InitError!void {
         const arena = s.arena.allocator();
@@ -283,29 +248,19 @@ const State = struct {
             if (uri.user != null or uri.password != null) {
                 return reject("Options.endpoint \"{f}\" must not include userinfo; pass credentials via Options.credentials", .{redacted(endpoint)});
             }
-            const has_host = if (uri.host) |h| !h.isEmpty() else false;
-            if (!has_host) {
-                return reject("Options.endpoint \"{f}\" has no host", .{redacted(endpoint)});
-            }
             var host_buf: [Io.net.HostName.max_len]u8 = undefined;
             const parsed_host = Io.net.HostName.fromUri(uri, &host_buf) catch |err| {
                 return reject("Options.endpoint \"{f}\" has an unsupported host ({t})", .{ redacted(endpoint), err });
             };
             if (uri.port != null) {
                 const after_scheme = endpoint[uri.scheme.len + 3 ..];
-                const authority_end = std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len;
-                const authority = after_scheme[0..authority_end];
+                const authority = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
                 const colon = std.mem.findScalarLast(u8, authority, ':') orelse {
                     return reject("Options.endpoint \"{f}\" has an invalid port", .{redacted(endpoint)});
                 };
                 const raw_port = authority[colon + 1 ..];
-                if (raw_port.len == 0) {
-                    return reject("Options.endpoint \"{f}\" has an empty port", .{redacted(endpoint)});
-                }
-                for (raw_port) |c| {
-                    if (!std.ascii.isDigit(c)) {
-                        return reject("Options.endpoint \"{f}\" has a non-numeric port", .{redacted(endpoint)});
-                    }
+                if (raw_port.len == 0 or std.mem.findNone(u8, raw_port, "0123456789") != null) {
+                    return reject("Options.endpoint \"{f}\" has a non-numeric port", .{redacted(endpoint)});
                 }
             }
             if (uri.query != null or uri.fragment != null) {
@@ -331,18 +286,13 @@ const State = struct {
             s.tls = std.mem.eql(u8, uri.scheme, "https");
             s.host = try arena.dupe(u8, parsed_host.bytes);
             s.port = uri.port;
-            s.base_path = if (trimmed_path.len == 0) "" else if (trimmed_path[0] == '/')
-                try arena.dupe(u8, trimmed_path)
-            else
-                try arena.print("/{s}", .{trimmed_path});
+            s.base_path = if (trimmed_path.len == 0) "" else try arena.dupe(u8, trimmed_path);
             s.force_path_style = options.force_path_style orelse true;
         } else {
             s.scheme = "https";
             s.tls = true;
             s.host = try arena.print("s3.{s}.amazonaws.com", .{options.region});
-            var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-            const default_uri: std.Uri = .{ .scheme = "https", .host = .{ .raw = s.host } };
-            _ = Io.net.HostName.fromUri(default_uri, &host_buf) catch |err| {
+            Io.net.HostName.validate(s.host) catch |err| {
                 return reject("Options.region \"{f}\" does not form a valid AWS S3 host ({t})", .{ std.zig.fmtString(options.region), err });
             };
             s.port = null;
@@ -367,13 +317,7 @@ const State = struct {
                 if (!areValidCredentials(creds)) {
                     return reject("Options.credentials.static must have non-empty access_key_id and secret_access_key without CR or LF", .{});
                 }
-                s.static_access_key_id = try s.gpa.dupe(u8, creds.access_key_id);
-                s.static_secret_access_key = try s.gpa.dupe(u8, creds.secret_access_key);
-                if (creds.session_token) |tok| {
-                    if (tok.len > 0) {
-                        s.static_session_token = try s.gpa.dupe(u8, tok);
-                    }
-                }
+                s.static_credentials = try OwnedCredentials.clone(s.gpa, creds);
             },
             .custom => |custom| {
                 s.custom_credentials = custom;
@@ -401,35 +345,12 @@ const State = struct {
             }
             // Copy custom credentials for the duration of the batch and zero them on exit so
             // credentials remain stable across all HEAD/PUT/GET requests in this call.
-            const alloc = s.allocator.allocator();
-            var resolved: ResolvedCredentials = .{ .creds = .{
-                .access_key_id = "",
-                .secret_access_key = "",
-            } };
-            errdefer resolved.deinit(alloc);
-            const ak = try alloc.dupe(u8, creds.access_key_id);
-            resolved.owned_access_key_id = ak;
-            const sk = try alloc.dupe(u8, creds.secret_access_key);
-            resolved.owned_secret_access_key = sk;
-            const st: ?[]const u8 = if (creds.session_token) |tok| blk: {
-                if (tok.len == 0) break :blk null;
-                const dup = try alloc.dupe(u8, tok);
-                resolved.owned_session_token = dup;
-                break :blk dup;
-            } else null;
-            resolved.creds = .{
-                .access_key_id = ak,
-                .secret_access_key = sk,
-                .session_token = st,
-            };
-            return resolved;
+            const owned = try OwnedCredentials.clone(s.allocator.allocator(), creds);
+            return .{ .creds = owned.asCredentials(), .owned = owned };
         }
 
-        return .{ .creds = .{
-            .access_key_id = s.static_access_key_id orelse return error.StorageFailed,
-            .secret_access_key = s.static_secret_access_key orelse return error.StorageFailed,
-            .session_token = s.static_session_token,
-        } };
+        const static = s.static_credentials orelse return error.StorageFailed;
+        return .{ .creds = static.asCredentials() };
     }
 
     fn store(
@@ -485,7 +406,7 @@ const State = struct {
                 return error.StorageFailed;
             }
 
-            const hash_hex = key_mod.sha256Hex(data);
+            const hash_hex = sigv4.sha256Hex(data);
             const object_key = try key_mod.buildObjectKey(arena, context, &hash_hex);
             claims[i] = try key_mod.buildClaim(arena, bucket, object_key, &hash_hex);
             const claim_bucket = claims[i].get(key_mod.claim_bucket).?;
@@ -564,13 +485,6 @@ const State = struct {
                 sigv4.empty_payload_sha256_hex,
                 null,
             );
-            if (resp.body_error) |err| {
-                log.warn(
-                    "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{f}\": HTTP {d} body could not be decoded ({t})",
-                    .{ s.driver_name, item.bucket, std.zig.fmtString(item.key), @backingInt(resp.status), err },
-                );
-                return error.StorageFailed;
-            }
             if (resp.status != .ok) {
                 log.warn(
                     "s3driver \"{s}\": GET failed for bucket \"{s}\" key \"{f}\": HTTP {d}",
@@ -579,7 +493,7 @@ const State = struct {
                 return error.StorageFailed;
             }
 
-            const actual_hash = key_mod.sha256Hex(resp.body);
+            const actual_hash = sigv4.sha256Hex(resp.body);
             if (!std.mem.eql(u8, &actual_hash, item.hash_value)) {
                 log.warn(
                     "s3driver \"{s}\": integrity check failed for bucket \"{s}\" key \"{f}\": expected sha256:{f}, got sha256:{s}",
@@ -588,7 +502,8 @@ const State = struct {
                 return error.StorageFailed;
             }
 
-            validateProtobufWire(resp.body) catch {
+            var proto_pos: usize = 0;
+            validateProtobufMessage(resp.body, &proto_pos, .payload, null, 0) catch {
                 log.warn(
                     "s3driver \"{s}\": invalid protobuf wire framing for bucket \"{s}\" key \"{f}\"",
                     .{ s.driver_name, item.bucket, std.zig.fmtString(item.key) },
@@ -743,13 +658,12 @@ const State = struct {
         });
 
         const has_token = if (creds.session_token) |tok| tok.len > 0 else false;
-        const extra_count: usize = if (has_token) 3 else 2;
-        const extra_headers = try arena.alloc(http.Header, extra_count);
-        extra_headers[0] = .{ .name = "x-amz-date", .value = try arena.dupe(u8, &signed.x_amz_date) };
-        extra_headers[1] = .{ .name = "x-amz-content-sha256", .value = try arena.dupe(u8, &signed.x_amz_content_sha256) };
-        if (has_token) {
-            extra_headers[2] = .{ .name = "x-amz-security-token", .value = creds.session_token.? };
-        }
+        const extra_buf = [3]http.Header{
+            .{ .name = "x-amz-date", .value = &signed.x_amz_date },
+            .{ .name = "x-amz-content-sha256", .value = &signed.x_amz_content_sha256 },
+            .{ .name = "x-amz-security-token", .value = creds.session_token orelse "" },
+        };
+        const extra_headers: []const http.Header = extra_buf[0..if (has_token) 3 else 2];
 
         const spec: RequestSpec = .{
             .method = method,
@@ -788,26 +702,20 @@ const State = struct {
 
     fn ensureTlsReady(s: *State) StorageError!void {
         if (!s.tls) return;
-        s.loadCertificateBundle() catch |err| switch (err) {
+        const prev = s.io.swapCancelProtection(.blocked);
+        defer _ = s.io.swapCancelProtection(prev);
+        const ca_lock = &s.client.ca_bundle_lock;
+        ca_lock.lockUncancelable(s.io);
+        defer ca_lock.unlock(s.io);
+        if (s.client.now != null) return;
+        const now = Io.Clock.real.now(s.io);
+        s.client.ca_bundle.rescan(s.client.allocator, s.io, now) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => {
                 log.warn("s3driver \"{s}\": failed to load system CA bundle for HTTPS: {t}", .{ s.driver_name, err });
                 return error.StorageFailed;
             },
         };
-    }
-
-    fn loadCertificateBundle(s: *State) std.crypto.Certificate.Bundle.RescanError!void {
-        if (!s.tls) return;
-        const io = s.io;
-        const prev = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(prev);
-        const ca_lock = &s.client.ca_bundle_lock;
-        ca_lock.lockUncancelable(io);
-        defer ca_lock.unlock(io);
-        if (s.client.now != null) return;
-        const now = Io.Clock.real.now(io);
-        try s.client.ca_bundle.rescan(s.client.allocator, io, now);
         s.client.now = now;
     }
 
@@ -914,43 +822,61 @@ const State = struct {
         }
 
         var response_body: Io.Writer.Allocating = .init(arena);
-        const answer = send(&request, arena, spec.method, spec.body, &response_body.writer) catch |err| {
+        const status = send(&request, arena, spec.method, spec.body, &response_body.writer) catch |err| {
             if (request.connection) |c| c.closing = true;
             return transportFailure(err, request.connection);
         };
-        if (answer.body_error != null) {
-            if (request.connection) |c| c.closing = true;
-        }
         return .{ .response = .{
-            .status = answer.status,
+            .status = status,
             .body = response_body.written(),
-            .body_error = answer.body_error,
         } };
+    }
+};
+
+const OwnedCredentials = struct {
+    access_key_id: []u8,
+    secret_access_key: []u8,
+    session_token: ?[]u8 = null,
+
+    fn clone(allocator: Allocator, creds: root.Credentials) error{OutOfMemory}!OwnedCredentials {
+        const ak = try allocator.dupe(u8, creds.access_key_id);
+        errdefer zeroAndFree(allocator, ak);
+        const sk = try allocator.dupe(u8, creds.secret_access_key);
+        errdefer zeroAndFree(allocator, sk);
+        const st: ?[]u8 = if (creds.session_token) |tok|
+            if (tok.len > 0) try allocator.dupe(u8, tok) else null
+        else
+            null;
+        return .{ .access_key_id = ak, .secret_access_key = sk, .session_token = st };
+    }
+
+    fn asCredentials(self: OwnedCredentials) root.Credentials {
+        return .{
+            .access_key_id = self.access_key_id,
+            .secret_access_key = self.secret_access_key,
+            .session_token = self.session_token,
+        };
+    }
+
+    fn deinit(self: *OwnedCredentials, allocator: Allocator) void {
+        zeroAndFree(allocator, self.access_key_id);
+        zeroAndFree(allocator, self.secret_access_key);
+        if (self.session_token) |buf| zeroAndFree(allocator, buf);
+        self.* = undefined;
+    }
+
+    fn zeroAndFree(allocator: Allocator, buf: []u8) void {
+        std.crypto.secureZero(u8, buf);
+        allocator.free(buf);
     }
 };
 
 const ResolvedCredentials = struct {
     creds: root.Credentials,
-    owned_access_key_id: ?[]u8 = null,
-    owned_secret_access_key: ?[]u8 = null,
-    owned_session_token: ?[]u8 = null,
+    owned: ?OwnedCredentials = null,
 
     fn deinit(r: *ResolvedCredentials, allocator: Allocator) void {
-        if (r.owned_access_key_id) |buf| {
-            std.crypto.secureZero(u8, buf);
-            allocator.free(buf);
-            r.owned_access_key_id = null;
-        }
-        if (r.owned_secret_access_key) |buf| {
-            std.crypto.secureZero(u8, buf);
-            allocator.free(buf);
-            r.owned_secret_access_key = null;
-        }
-        if (r.owned_session_token) |buf| {
-            std.crypto.secureZero(u8, buf);
-            allocator.free(buf);
-            r.owned_session_token = null;
-        }
+        if (r.owned) |*owned| owned.deinit(allocator);
     }
 };
 
@@ -973,7 +899,6 @@ const RequestSpec = struct {
 const ResponseData = struct {
     status: http.Status,
     body: []const u8,
-    body_error: ?anyerror = null,
 };
 
 const Exchange = union(enum) {
@@ -1002,18 +927,13 @@ const Job = struct {
     }
 };
 
-const Answer = struct {
-    status: http.Status,
-    body_error: ?anyerror = null,
-};
-
 fn send(
     request: *http.Client.Request,
     arena: Allocator,
     method: http.Method,
     body: ?[]const u8,
     out: *Io.Writer,
-) anyerror!Answer {
+) anyerror!http.Status {
     if (body) |bytes| {
         request.transfer_encoding = .{ .content_length = bytes.len };
         var body_writer = try request.sendBodyUnflushed(&.{});
@@ -1024,30 +944,25 @@ fn send(
         try request.sendBodiless();
     }
 
-    if (try unknownEncodingStatus(&request.reader)) |status| {
-        return .{ .status = status, .body_error = error.HttpContentEncodingUnsupported };
-    }
     request.accept_encoding = @splat(true);
     var response = try request.receiveHead(&.{});
     const status = response.head.status;
 
-    if (method == .HEAD) {
-        return .{ .status = status };
-    }
+    if (method == .HEAD) return status;
 
     if (method == .PUT) {
         const empty_body = status == .no_content or
-            (response.head.transfer_encoding == .none and response.head.content_length != null and response.head.content_length.? == 0);
+            (response.head.transfer_encoding == .none and response.head.content_length == 0);
         if (!empty_body) {
             if (request.connection) |c| c.closing = true;
         }
-        return .{ .status = status };
+        return status;
     }
 
     // GET: only read the body on 200 OK.
     if (status != .ok) {
         if (request.connection) |c| c.closing = true;
-        return .{ .status = status };
+        return status;
     }
 
     const encoding = response.head.content_encoding;
@@ -1055,7 +970,7 @@ fn send(
         .identity => &.{},
         .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
         .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return .{ .status = status, .body_error = error.UnsupportedCompressionMethod },
+        .compress => return error.UnsupportedCompressionMethod,
     };
     var transfer_buffer: [64]u8 = undefined;
     var decompress: http.Decompress = .{ .none = request.reader.in };
@@ -1069,14 +984,14 @@ fn send(
             };
             if (decompress_err) |e| if (e != error.ReadFailed) {
                 if (e == error.EndOfStream and bodyCutShort(&request.reader)) return error.ResponseBodyTruncated;
-                return .{ .status = status, .body_error = e };
+                return e;
             };
             return response.bodyErr() orelse error.ReadFailed;
         },
         error.WriteFailed => return error.OutOfMemory,
     };
     if (encoding == .identity and bodyCutShort(&request.reader)) return error.ResponseBodyTruncated;
-    return .{ .status = status };
+    return status;
 }
 
 fn bodyCutShort(reader: *const http.Reader) bool {
@@ -1084,32 +999,6 @@ fn bodyCutShort(reader: *const http.Reader) bool {
         .body_remaining_content_length, .body_remaining_chunk_len => true,
         else => false,
     };
-}
-
-fn unknownEncodingStatus(reader: *http.Reader) anyerror!?http.Status {
-    const in = reader.in;
-    var hp: http.HeadParser = .{};
-    var head_len: usize = 0;
-    while (hp.state != .finished) {
-        if (head_len >= reader.max_head_len) return error.HttpHeadersOversize;
-        const remaining = in.buffered()[head_len..];
-        if (remaining.len == 0) {
-            in.fillMore() catch |err| switch (err) {
-                error.EndOfStream => return if (head_len == 0) error.HttpConnectionClosing else error.HttpRequestTruncated,
-                error.ReadFailed => return error.ReadFailed,
-            };
-            continue;
-        }
-        head_len += hp.feed(remaining);
-    }
-    _ = http.Client.Response.Head.parse(in.buffered()[0..head_len]) catch |err| switch (err) {
-        error.HttpContentEncodingUnsupported => {
-            const code = std.fmt.parseInt(u10, in.buffered()[9..12], 10) catch return null;
-            return @fromBackingInt(code);
-        },
-        else => {},
-    };
-    return null;
 }
 
 fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ OutOfMemory, Canceled }!Exchange {
@@ -1131,30 +1020,9 @@ fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ 
 }
 
 fn isUriPathChar(c: u8) bool {
+    // RFC 3986 section 3.3: unreserved / sub-delims / ":" / "@" / "/"
     return switch (c) {
-        // RFC 3986 section 3.3: unreserved / sub-delims / ":" / "@" / "/"
-        'A'...'Z',
-        'a'...'z',
-        '0'...'9',
-        '-',
-        '.',
-        '_',
-        '~',
-        '!',
-        '$',
-        '&',
-        '\'',
-        '(',
-        ')',
-        '*',
-        '+',
-        ',',
-        ';',
-        '=',
-        ':',
-        '@',
-        '/',
-        => true,
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/' => true,
         else => false,
     };
 }
@@ -1177,15 +1045,9 @@ fn isValidBucketName(name: []const u8, path_style: bool, base_host: []const u8) 
         }
     }
     if (!path_style) {
-        if (name.len + 1 + base_host.len > Io.net.HostName.max_len) return false;
         var combined: [Io.net.HostName.max_len]u8 = undefined;
-        @memcpy(combined[0..name.len], name);
-        combined[name.len] = '.';
-        @memcpy(combined[name.len + 1 .. name.len + 1 + base_host.len], base_host);
-        const candidate = combined[0 .. name.len + 1 + base_host.len];
-        var check_buf: [Io.net.HostName.max_len]u8 = undefined;
-        const uri: std.Uri = .{ .scheme = "https", .host = .{ .raw = candidate } };
-        _ = Io.net.HostName.fromUri(uri, &check_buf) catch return false;
+        const candidate = std.mem.print(&combined, "{s}.{s}", .{ name, base_host }) catch return false;
+        Io.net.HostName.validate(candidate) catch return false;
     }
     return true;
 }
@@ -1204,11 +1066,6 @@ const ProtobufMessageKind = enum {
 /// `zig-protobuf` treats `EndOfStream` from top-level `Tag.decode` as clean EOF (accepting
 /// truncated tag varints) and shifts off overflowing bits in 10-byte varints (10th byte > 0x01)
 /// instead of rejecting them as `protoc` and `prost` do.
-fn validateProtobufWire(bytes: []const u8) error{InvalidProtobuf}!void {
-    var pos: usize = 0;
-    try validateProtobufMessage(bytes, &pos, .payload, null, 0);
-}
-
 fn validateProtobufMessage(
     bytes: []const u8,
     pos: *usize,
@@ -1219,7 +1076,7 @@ fn validateProtobufMessage(
     if (depth > max_protobuf_recursion_depth) return error.InvalidProtobuf;
 
     while (pos.* < bytes.len) {
-        const raw_tag = try readProtobufTag(bytes, pos);
+        const raw_tag = try readProtobufVarint(u32, bytes, pos);
         const wire_type: u3 = @truncate(raw_tag);
         const field_number: u29 = @intCast(raw_tag >> 3);
         if (field_number == 0) return error.InvalidProtobuf;
@@ -1251,13 +1108,13 @@ fn validateProtobufMessage(
         }
 
         switch (wire_type) {
-            0 => _ = try readProtobufVarint(bytes, pos),
+            0 => _ = try readProtobufVarint(u64, bytes, pos),
             1 => {
                 if (bytes.len - pos.* < 8) return error.InvalidProtobuf;
                 pos.* += 8;
             },
             2 => {
-                const len_u64 = try readProtobufVarint(bytes, pos);
+                const len_u64 = try readProtobufVarint(u64, bytes, pos);
                 if (len_u64 > std.math.maxInt(i32)) return error.InvalidProtobuf;
                 const len: usize = @intCast(len_u64);
                 if (bytes.len - pos.* < len) return error.InvalidProtobuf;
@@ -1296,27 +1153,16 @@ fn validateProtobufMessage(
     if (expected_group != null) return error.InvalidProtobuf;
 }
 
-fn readProtobufTag(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u32 {
-    var result: u32 = 0;
-    for (0..5) |i| {
+fn readProtobufVarint(comptime T: type, bytes: []const u8, pos: *usize) error{InvalidProtobuf}!T {
+    const max_bytes = (@bitSizeOf(T) + 6) / 7;
+    const last_max: u8 = (@as(u8, 1) << (@bitSizeOf(T) - 7 * (max_bytes - 1))) - 1;
+    var result: T = 0;
+    for (0..max_bytes) |i| {
         if (pos.* >= bytes.len) return error.InvalidProtobuf;
         const b = bytes[pos.*];
         pos.* += 1;
-        if (i == 4 and b > 0x0f) return error.InvalidProtobuf;
-        result |= @as(u32, b & 0x7f) << @intCast(7 * i);
-        if (b & 0x80 == 0) return result;
-    }
-    return error.InvalidProtobuf;
-}
-
-fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64 {
-    var result: u64 = 0;
-    for (0..10) |i| {
-        if (pos.* >= bytes.len) return error.InvalidProtobuf;
-        const b = bytes[pos.*];
-        pos.* += 1;
-        if (i == 9 and b > 0x01) return error.InvalidProtobuf;
-        result |= @as(u64, b & 0x7f) << @intCast(7 * i);
+        if (i == max_bytes - 1 and b > last_max) return error.InvalidProtobuf;
+        result |= @as(T, b & 0x7f) << @intCast(7 * i);
         if (b & 0x80 == 0) return result;
     }
     return error.InvalidProtobuf;

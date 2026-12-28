@@ -6,19 +6,12 @@ const temporal = @import("temporal");
 const Allocator = std.mem.Allocator;
 const Context = temporal.converter.Context;
 const StorageClaim = temporal.converter.StorageClaim;
-const sigv4 = @import("sigv4.zig");
 
 pub const claim_bucket = "bucket";
 pub const claim_key = "key";
 pub const claim_hash_algorithm = "hash_algorithm";
 pub const claim_hash_value = "hash_value";
 pub const hash_algorithm_sha256 = "sha256";
-pub const null_segment = "null";
-
-/// Computes the 64-character lowercase hex SHA-256 digest of `data`.
-pub fn sha256Hex(data: []const u8) [64]u8 {
-    return sigv4.sha256Hex(data);
-}
 
 /// Returns whether `c` is in S3's safe key character set: `[A-Za-z0-9!-_.*'()]`.
 fn isS3SafeChar(c: u8) bool {
@@ -55,7 +48,7 @@ pub fn encodeSegment(allocator: Allocator, value: []const u8) error{OutOfMemory}
 
 /// Encodes `value` with `encodeSegment`, or returns `"null"` when `value` is empty.
 pub fn encodeSegmentOrNull(allocator: Allocator, value: []const u8) error{OutOfMemory}![]u8 {
-    if (value.len == 0) return allocator.dupe(u8, null_segment);
+    if (value.len == 0) return allocator.dupe(u8, "null");
     return encodeSegment(allocator, value);
 }
 
@@ -73,29 +66,23 @@ pub fn buildObjectKey(
     context: *const Context,
     hex_digest: *const [64]u8,
 ) error{OutOfMemory}![]u8 {
-    if (context.activity_type.len > 0 or context.activity_id.len > 0) {
+    const target: ?struct { []const u8, []const u8, []const u8, []const u8 } =
+        if (context.activity_type.len > 0 or context.activity_id.len > 0)
+            .{ "at", context.activity_type, "ai", context.activity_id }
+        else if (context.workflow_type.len > 0 or context.workflow_id.len > 0)
+            .{ "wt", context.workflow_type, "wi", context.workflow_id }
+        else
+            null;
+    if (target) |t| {
         const ns = try encodeSegmentOrNull(allocator, context.namespace);
         defer allocator.free(ns);
-        const at = try encodeSegmentOrNull(allocator, context.activity_type);
-        defer allocator.free(at);
-        const ai = try encodeSegmentOrNull(allocator, context.activity_id);
-        defer allocator.free(ai);
+        const seg1 = try encodeSegmentOrNull(allocator, t[1]);
+        defer allocator.free(seg1);
+        const seg2 = try encodeSegmentOrNull(allocator, t[3]);
+        defer allocator.free(seg2);
         return allocator.print(
-            "v0/ns/{s}/at/{s}/ai/{s}/ri/{s}/d/sha256/{s}",
-            .{ ns, at, ai, null_segment, hex_digest.* },
-        );
-    }
-
-    if (context.workflow_type.len > 0 or context.workflow_id.len > 0) {
-        const ns = try encodeSegmentOrNull(allocator, context.namespace);
-        defer allocator.free(ns);
-        const wt = try encodeSegmentOrNull(allocator, context.workflow_type);
-        defer allocator.free(wt);
-        const wi = try encodeSegmentOrNull(allocator, context.workflow_id);
-        defer allocator.free(wi);
-        return allocator.print(
-            "v0/ns/{s}/wt/{s}/wi/{s}/ri/{s}/d/sha256/{s}",
-            .{ ns, wt, wi, null_segment, hex_digest.* },
+            "v0/ns/{s}/{s}/{s}/{s}/{s}/ri/null/d/sha256/{s}",
+            .{ ns, t[0], seg1, t[2], seg2, hex_digest.* },
         );
     }
 

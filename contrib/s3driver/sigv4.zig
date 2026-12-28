@@ -167,37 +167,26 @@ pub fn buildCanonicalRequest(
     const rw = &req_out.writer;
     const sw = &signed_out.writer;
 
-    rw.writeAll(method) catch return error.OutOfMemory;
-    rw.writeByte('\n') catch return error.OutOfMemory;
-    rw.writeAll(if (canonical_uri.len == 0) "/" else canonical_uri) catch return error.OutOfMemory;
-    rw.writeByte('\n') catch return error.OutOfMemory;
-    rw.writeAll(canonical_query) catch return error.OutOfMemory;
-    rw.writeByte('\n') catch return error.OutOfMemory;
+    rw.print("{s}\n{s}\n{s}\n", .{
+        method,
+        if (canonical_uri.len == 0) "/" else canonical_uri,
+        canonical_query,
+    }) catch return error.OutOfMemory;
 
     var i: usize = 0;
-    var first_signed = true;
     while (i < normalized.len) {
         const name = normalized[i].name;
-        if (!first_signed) sw.writeByte(';') catch return error.OutOfMemory;
-        first_signed = false;
-        sw.writeAll(name) catch return error.OutOfMemory;
-
-        rw.writeAll(name) catch return error.OutOfMemory;
-        rw.writeByte(':') catch return error.OutOfMemory;
-        rw.writeAll(normalized[i].value) catch return error.OutOfMemory;
+        sw.print("{s}{s}", .{ if (i == 0) "" else ";", name }) catch return error.OutOfMemory;
+        rw.print("{s}:{s}", .{ name, normalized[i].value }) catch return error.OutOfMemory;
         var j = i + 1;
         while (j < normalized.len and std.mem.eql(u8, normalized[j].name, name)) : (j += 1) {
-            rw.writeByte(',') catch return error.OutOfMemory;
-            rw.writeAll(normalized[j].value) catch return error.OutOfMemory;
+            rw.print(",{s}", .{normalized[j].value}) catch return error.OutOfMemory;
         }
         rw.writeByte('\n') catch return error.OutOfMemory;
         i = j;
     }
 
-    rw.writeByte('\n') catch return error.OutOfMemory;
-    rw.writeAll(signed_out.written()) catch return error.OutOfMemory;
-    rw.writeByte('\n') catch return error.OutOfMemory;
-    rw.writeAll(payload_sha256_hex) catch return error.OutOfMemory;
+    rw.print("\n{s}\n{s}", .{ signed_out.written(), payload_sha256_hex }) catch return error.OutOfMemory;
 
     const text = try req_out.toOwnedSlice();
     errdefer allocator.free(text);
@@ -252,32 +241,27 @@ pub fn deriveSigningKey(
     service: []const u8,
 ) [HmacSha256.mac_length]u8 {
     var key: [HmacSha256.mac_length]u8 = undefined;
-    deriveKDate(&key, secret_access_key, date);
-    for ([_][]const u8{ region, service, "aws4_request" }) |step| {
-        HmacSha256.create(&key, step, &key);
-    }
-    return key;
-}
-
-/// Computes `HMAC-SHA256("AWS4" + secret_access_key, date)` without heap allocation.
-/// Keys longer than SHA-256's 64-byte block size are pre-hashed with SHA-256 per RFC 2104.
-fn deriveKDate(out: *[HmacSha256.mac_length]u8, secret_access_key: []const u8, date: []const u8) void {
     const prefix = "AWS4";
     if (prefix.len + secret_access_key.len <= Sha256.block_length) {
         var key_buf: [Sha256.block_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &key_buf);
         @memcpy(key_buf[0..prefix.len], prefix);
         @memcpy(key_buf[prefix.len .. prefix.len + secret_access_key.len], secret_access_key);
-        HmacSha256.create(out, date, key_buf[0 .. prefix.len + secret_access_key.len]);
+        HmacSha256.create(&key, date, key_buf[0 .. prefix.len + secret_access_key.len]);
     } else {
+        // Keys longer than SHA-256's 64-byte block size are pre-hashed per RFC 2104.
         var key_hasher = Sha256.init(.{});
         key_hasher.update(prefix);
         key_hasher.update(secret_access_key);
         var hashed_key: [Sha256.digest_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &hashed_key);
         key_hasher.final(&hashed_key);
-        HmacSha256.create(out, date, &hashed_key);
+        HmacSha256.create(&key, date, &hashed_key);
     }
+    for ([_][]const u8{ region, service, "aws4_request" }) |step| {
+        HmacSha256.create(&key, step, &key);
+    }
+    return key;
 }
 
 /// Inputs for signing a general AWS SigV4 request (used for S3 and golden vector tests).

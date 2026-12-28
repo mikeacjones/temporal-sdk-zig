@@ -275,15 +275,15 @@ const MockS3Server = struct {
                 try req.respond("", .{ .status = .bad_request });
                 return true;
             }
-            break :blk .{ host_val[0..dot], try percentDecode(arena, rest) };
+            break :blk .{ host_val[0..dot], std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest)) };
         } else blk: {
             const slash = std.mem.findScalar(u8, rest, '/') orelse {
                 try req.respond("", .{ .status = .bad_request });
                 return true;
             };
             break :blk .{
-                try percentDecode(arena, rest[0..slash]),
-                try percentDecode(arena, rest[slash + 1 ..]),
+                std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest[0..slash])),
+                std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest[slash + 1 ..])),
             };
         };
 
@@ -399,23 +399,6 @@ fn verifySigV4(
     return std.mem.eql(u8, auth, expected.authorization);
 }
 
-fn percentDecode(allocator: Allocator, input: []const u8) error{OutOfMemory}![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == '%' and i + 2 < input.len) {
-            if (std.fmt.parseInt(u8, input[i + 1 .. i + 3], 16)) |byte| {
-                try out.append(allocator, byte);
-                i += 3;
-                continue;
-            } else |_| {}
-        }
-        try out.append(allocator, input[i]);
-        i += 1;
-    }
-    return out.toOwnedSlice(allocator);
-}
-
 fn defaultOptions(endpoint: []const u8) s3.Options {
     return .{
         .bucket = .{ .name = "test-bucket" },
@@ -435,34 +418,24 @@ test "Driver.init rejects invalid options without network calls" {
         .secret_access_key = test_secret_key,
     } };
 
-    // Empty region
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = "",
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-    }));
-    // Invalid region characters
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = "us-east-1/bad",
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = "us_east_1",
-        .credentials = valid_creds,
-    }));
-
-    // Empty driver_name
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .driver_name = "",
-        .credentials = valid_creds,
-    }));
+    const invalid_cases = [_]s3.Options{
+        .{ .bucket = .{ .name = "b" }, .region = "", .endpoint = valid_ep, .credentials = valid_creds },
+        .{ .bucket = .{ .name = "b" }, .region = "us-east-1/bad", .endpoint = valid_ep, .credentials = valid_creds },
+        .{ .bucket = .{ .name = "b" }, .region = "us_east_1", .credentials = valid_creds },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .driver_name = "", .credentials = valid_creds },
+        .{ .bucket = .{ .name = "" }, .region = test_region, .endpoint = valid_ep, .credentials = valid_creds },
+        .{ .bucket = .{ .name = "bad/bucket" }, .region = test_region, .endpoint = valid_ep, .credentials = valid_creds },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = .{ .static = .{ .access_key_id = "", .secret_access_key = test_secret_key } } },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = "" } } },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = "bad\r\nkey" } } },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = test_secret_key, .session_token = "bad\ntok" } } },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = valid_creds, .max_payload_size = 0 },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = valid_creds, .timeout = .zero },
+        .{ .bucket = .{ .name = "b" }, .region = test_region, .endpoint = valid_ep, .credentials = valid_creds, .timeout = .fromNanoseconds(-1) },
+    };
+    for (invalid_cases) |opts| {
+        try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, opts));
+    }
 
     // Invalid endpoints: bad URL, non-http(s), uppercase scheme, missing host, IPv6, query,
     // fragment, userinfo, non-digit port, invalid path bytes, and malformed percent-encoding.
@@ -490,12 +463,7 @@ test "Driver.init rejects invalid options without network calls" {
         "http://127.0.0.1:1/a{b}",
     };
     for (bad_endpoints) |ep| {
-        try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-            .bucket = .{ .name = "b" },
-            .region = test_region,
-            .endpoint = ep,
-            .credentials = valid_creds,
-        }));
+        try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, defaultOptions(ep)));
     }
 
     // Valid percent-encoded base paths are accepted without network calls.
@@ -503,71 +471,6 @@ test "Driver.init rejects invalid options without network calls" {
         var ok = try s3.Driver.init(testing.allocator, testing.io, defaultOptions(ep));
         ok.deinit();
     }
-
-    // Empty or invalid static bucket
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "bad/bucket" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-    }));
-
-    // Empty or CR/LF static credentials
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = .{ .static = .{ .access_key_id = "", .secret_access_key = test_secret_key } },
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = "" } },
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = "bad\r\nkey" } },
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = .{ .static = .{ .access_key_id = test_access_key, .secret_access_key = test_secret_key, .session_token = "bad\ntok" } },
-    }));
-
-    // Zero max_payload_size
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-        .max_payload_size = 0,
-    }));
-
-    // Zero and negative timeout
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-        .timeout = .zero,
-    }));
-    try testing.expectError(error.InvalidOptions, s3.Driver.init(testing.allocator, testing.io, .{
-        .bucket = .{ .name = "b" },
-        .region = test_region,
-        .endpoint = valid_ep,
-        .credentials = valid_creds,
-        .timeout = .fromNanoseconds(-1),
-    }));
 
     // Valid default AWS endpoint (null endpoint -> virtual-hosted-style, no network call in init)
     var default_aws = try s3.Driver.init(testing.allocator, testing.io, .{
@@ -814,7 +717,7 @@ test "Driver retrieves pre-existing objects under arbitrary cross-SDK keys" {
     var encoded: Io.Writer.Allocating = .init(a);
     try orig.encode(&encoded.writer, a);
     const raw_bytes = encoded.written();
-    const digest = key_mod.sha256Hex(raw_bytes);
+    const digest = sigv4.sha256Hex(raw_bytes);
 
     // Cross-SDK key with real run_id, plus an arbitrary legacy key in a different bucket.
     const cross_sdk_key = try a.print("v0/ns/prod/wt/OrderWorkflow/wi/wf-99/ri/9b2e-run-id/d/sha256/{s}", .{digest});
@@ -904,7 +807,7 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
     };
     for (malformed_protos, 0..) |bad_proto, idx| {
         const bad_key = try a.print("bad-proto-key-{d}", .{idx});
-        const bad_proto_hash = key_mod.sha256Hex(bad_proto);
+        const bad_proto_hash = sigv4.sha256Hex(bad_proto);
         try mock.seedObject("test-bucket", bad_key, bad_proto);
         const bad_proto_claim = try key_mod.buildClaim(a, "test-bucket", bad_key, &bad_proto_hash);
         try testing.expectError(error.StorageFailed, iface.retrieve(a, testing.io, &.{bad_proto_claim}));
@@ -912,7 +815,7 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
 
     // 5. Valid empty Payload, valid 10-byte varints (10th byte <= 0x01), and Payload with unknown fields still decode cleanly.
     const empty_proto: []const u8 = "";
-    const empty_hash = key_mod.sha256Hex(empty_proto);
+    const empty_hash = sigv4.sha256Hex(empty_proto);
     try mock.seedObject("test-bucket", "empty-proto", empty_proto);
     const empty_claim = try key_mod.buildClaim(a, "test-bucket", "empty-proto", &empty_hash);
     const empty_got = try iface.retrieve(a, testing.io, &.{empty_claim});
@@ -921,7 +824,7 @@ test "Driver rejects invalid claims, corrupted bodies, non-200 HTTP, and invalid
     // Valid `data="abc"` + unknown field 4 varint=maxInt(u64) (10th byte 0x01) +
     // external_payloads[0].size_bytes=-1 (10th byte 0x01) + unknown group 5 (field 1 varint=7) + end group 5.
     const fwd_compat_proto = "\x12\x03abc\x20\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x1a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x2b\x08\x07\x2c";
-    const fwd_hash = key_mod.sha256Hex(fwd_compat_proto);
+    const fwd_hash = sigv4.sha256Hex(fwd_compat_proto);
     try mock.seedObject("test-bucket", "fwd-proto", fwd_compat_proto);
     const fwd_claim = try key_mod.buildClaim(a, "test-bucket", "fwd-proto", &fwd_hash);
     const fwd_got = try iface.retrieve(a, testing.io, &.{fwd_claim});
@@ -1110,40 +1013,7 @@ test "Driver retries once after stale pooled connection and honors timeout" {
     try testing.expectError(error.StorageFailed, iface.retrieve(a, testing.io, claims));
 }
 
-test "Driver is thread-safe for concurrent store and retrieve calls" {
-    var mock: MockS3Server = undefined;
-    try mock.start(testing.allocator, testing.io);
-    defer mock.stop();
-
-    var drv = try s3.Driver.init(testing.allocator, testing.io, defaultOptions(mock.endpoint("")));
-    defer drv.deinit();
-    const iface = drv.driver();
-
-    const Worker = struct {
-        fn run(driver: temporal.converter.StorageDriver, id: usize) anyerror!void {
-            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const msg = try a.print("concurrent-payload-{d}", .{id});
-            const p = try temporal.converter.toPayload(a, msg);
-            const ctx: Context = .{ .namespace = "conc", .workflow_id = try a.print("wf-{d}", .{id}) };
-            const claims = try driver.store(a, testing.io, &ctx, &.{p});
-            const got = try driver.retrieve(a, testing.io, claims);
-            try testing.expectEqualStrings(msg, try temporal.converter.fromPayload([]const u8, a, got[0]));
-        }
-    };
-
-    var futures: [4]Io.Future(anyerror!void) = undefined;
-    for (0..4) |i| {
-        futures[i] = try testing.io.concurrent(Worker.run, .{ iface, i });
-    }
-    for (&futures) |*f| {
-        try f.await(testing.io);
-    }
-    try testing.expectEqual(@as(usize, 0), mock.counts().failed);
-}
-
-test "Driver supports concurrent store and retrieve with thread-safe custom callbacks" {
+test "Driver is thread-safe for concurrent store and retrieve calls with custom callbacks" {
     var mock: MockS3Server = undefined;
     try mock.start(testing.allocator, testing.io);
     defer mock.stop();
