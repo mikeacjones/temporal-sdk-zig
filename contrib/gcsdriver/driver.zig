@@ -665,6 +665,7 @@ const State = struct {
         if (spec.kind == .download) {
             const unknown_status = unknownEncodingStatus(&request.reader) catch |err| {
                 if (gave_up.load(.acquire)) return error.Canceled;
+                if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
                 return transportFailure(send_err orelse err, request.connection);
             };
             if (unknown_status) |status| {
@@ -681,6 +682,7 @@ const State = struct {
 
         var response = request.receiveHead(&.{}) catch |err| {
             if (gave_up.load(.acquire)) return error.Canceled;
+            if (effectiveTransportError(err, request.connection) == error.Canceled) return error.Canceled;
             return transportFailure(send_err orelse err, request.connection);
         };
 
@@ -702,8 +704,10 @@ const State = struct {
                             const r = response.reader(&drain_buf);
                             if (r.discardRemaining()) |_| {
                                 if (!bodyCutShort(&request.reader)) keep_connection = true;
-                            } else |_| {
-                                keep_connection = false;
+                            } else |err| {
+                                if (!gave_up.load(.acquire) and effectiveTransportError(err, request.connection) == error.Canceled) {
+                                    return error.Canceled;
+                                }
                             }
                         }
                     }

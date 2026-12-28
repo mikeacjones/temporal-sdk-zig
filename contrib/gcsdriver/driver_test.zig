@@ -1243,3 +1243,158 @@ test "Driver offloads and retrieves payloads when workflow or activity IDs hit o
         try testing.expectEqualStrings("long-activity-id", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
     }
 }
+
+const StallingDrainServer = struct {
+    listener: Io.net.Server,
+    serving: Io.Future(void) = undefined,
+    first_head: []const u8,
+    request_count: std.atomic.Value(usize) = .init(0),
+    first_head_sent: Io.Event = .unset,
+    release_first_body: Io.Event = .unset,
+    url_buf: [64]u8 = undefined,
+
+    fn start(s: *StallingDrainServer, first_head: []const u8) (Io.net.IpAddress.ListenError || Io.ConcurrentError)!void {
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        s.* = .{
+            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+            .first_head = first_head,
+        };
+        errdefer s.listener.deinit(testing.io);
+        s.serving = try testing.io.concurrent(serve, .{s});
+    }
+
+    fn stop(s: *StallingDrainServer) void {
+        s.release_first_body.set(testing.io);
+        s.serving.cancel(testing.io);
+        s.listener.deinit(testing.io);
+    }
+
+    fn endpoint(s: *StallingDrainServer) []const u8 {
+        return std.mem.print(&s.url_buf, "http://127.0.0.1:{d}", .{
+            s.listener.socket.address.getPort(),
+        }) catch unreachable;
+    }
+
+    fn serve(s: *StallingDrainServer) void {
+        var group: Io.Group = .init;
+        defer group.cancel(testing.io);
+        while (true) {
+            const stream = s.listener.accept(testing.io) catch return;
+            group.concurrent(testing.io, serveConn, .{ s, stream }) catch {
+                stream.close(testing.io);
+                return;
+            };
+        }
+    }
+
+    fn serveConn(s: *StallingDrainServer, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(testing.io);
+        var recv_buf: [8192]u8 = undefined;
+        var send_buf: [1024]u8 = undefined;
+        var reader = stream.reader(testing.io, &recv_buf);
+        var writer = stream.writer(testing.io, &send_buf);
+        var server = http.Server.init(&reader.interface, &writer.interface);
+
+        while (true) {
+            var request = server.receiveHead() catch return;
+            var body_buf: [1024]u8 = undefined;
+            _ = request.readerExpectNone(&body_buf).discardRemaining() catch return;
+
+            const idx = s.request_count.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                writer.interface.writeAll(s.first_head) catch return;
+                writer.interface.flush() catch return;
+                s.first_head_sent.set(testing.io);
+                try s.release_first_body.wait(testing.io);
+                return;
+            }
+            request.respond("{}", .{
+                .status = .ok,
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+            }) catch return;
+        }
+    }
+};
+
+fn storeBatchTask(
+    sd: temporal.converter.StorageDriver,
+    arena: Allocator,
+    payloads: []const Payload,
+) temporal.converter.StorageError![]StorageClaim {
+    return sd.store(arena, testing.io, &.{}, payloads);
+}
+
+test "Driver.store propagates error.Canceled when canceled during upload response drain" {
+    var payload_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer payload_arena.deinit();
+    const pa = payload_arena.allocator();
+    const p1 = try makePayload(pa, "cancel-drain-one");
+    const p2 = try makePayload(pa, "cancel-drain-two");
+
+    const heads = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\n\r\n",
+    };
+
+    for ([_]?Io.Duration{ null, .fromSeconds(20) }) |timeout| {
+        for (heads) |head| {
+            var server: StallingDrainServer = undefined;
+            try server.start(head);
+            defer server.stop();
+
+            var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+                .bucket = .{ .name = "cancel-drain-bucket" },
+                .endpoint = server.endpoint(),
+                .token_provider = .none,
+                .timeout = timeout,
+            });
+            defer d.deinit();
+
+            var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer call_arena.deinit();
+
+            var future = try testing.io.concurrent(storeBatchTask, .{ d.driver(), call_arena.allocator(), &.{ p1, p2 } });
+            server.first_head_sent.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| {
+                _ = future.cancel(testing.io) catch {};
+                return err;
+            };
+            // Give the client a moment to consume the response head and enter body draining.
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+            try testing.expectError(error.Canceled, future.cancel(testing.io));
+            try testing.expectEqual(@as(usize, 1), server.request_count.load(.acquire));
+        }
+    }
+}
+
+test "Driver.store still accepts received 200 or 412 when its own timeout expires during upload drain" {
+    var payload_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer payload_arena.deinit();
+    const pa = payload_arena.allocator();
+    const p1 = try makePayload(pa, "timeout-drain-payload");
+
+    const heads = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 2\r\n\r\n",
+    };
+
+    for (heads) |head| {
+        var server: StallingDrainServer = undefined;
+        try server.start(head);
+        defer server.stop();
+
+        var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+            .bucket = .{ .name = "timeout-drain-bucket" },
+            .endpoint = server.endpoint(),
+            .token_provider = .none,
+            .timeout = .fromMilliseconds(100),
+        });
+        defer d.deinit();
+
+        var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer call_arena.deinit();
+
+        const claims = try d.driver().store(call_arena.allocator(), testing.io, &.{}, &.{p1});
+        try testing.expectEqual(@as(usize, 1), claims.len);
+        try testing.expectEqual(@as(usize, 1), server.request_count.load(.acquire));
+    }
+}
