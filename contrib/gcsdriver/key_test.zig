@@ -104,22 +104,98 @@ test "buildObjectKey matches cross-SDK layout across empty, namespace, workflow,
     }
 }
 
-test "buildObjectKey percent-encodes unsafe characters in key segments" {
+test "buildObjectKey encodes GCS object key segments per cross-SDK rules" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const ctx: Context = .{
-        .namespace = "ns/1",
-        .workflow_type = "Wf Type?v=1&x=2",
-        .workflow_id = "id%20with+plus#hash~ok_.-",
-    };
-    const got = try key.buildObjectKey(a, &ctx, hash);
+
+    // Cross-SDK key case with raw space, escaped slash, and raw plus sign.
+    {
+        const ctx: Context = .{
+            .namespace = "my namespace",
+            .workflow_type = "my/workflow",
+            .workflow_id = "wf id+1",
+        };
+        const got = try key.buildObjectKey(a, &ctx, hash);
+        try testing.expectEqualStrings(
+            "v0/ns/my namespace/wt/my%2Fworkflow/wi/wf id+1/ri/null/d/sha256/" ++ hash,
+            got,
+        );
+    }
+
+    // Spaces, +, =, &, and valid non-ASCII UTF-8 stay raw; only GCS-unsafe chars are escaped.
+    {
+        const ctx: Context = .{
+            .namespace = "ns/1",
+            .workflow_type = "Wf Type?v=1&x=2",
+            .workflow_id = "id%20with+plus#hash~ok_.-日本語",
+        };
+        const got = try key.buildObjectKey(a, &ctx, hash);
+        try testing.expectEqualStrings(
+            "v0/ns/ns%2F1/wt/Wf Type%3Fv=1&x=2/wi/id%2520with+plus%23hash~ok_.-日本語/ri/null/d/sha256/" ++ hash,
+            got,
+        );
+    }
+
+    // Exact unsafe ASCII set: # [ ] * ? : " < > | / %
     try testing.expectEqualStrings(
-        "v0/ns/ns%2F1/wt/Wf%20Type%3Fv%3D1%26x%3D2/wi/id%2520with%2Bplus%23hash~ok_.-/ri/null/d/sha256/" ++ hash,
-        got,
+        "%23%5B%5D%2A%3F%3A%22%3C%3E%7C%2F%25",
+        try key.encodeKeySegment(a, "#[]*?:\"<>|/%"),
     );
+
+    // Safe ASCII symbols remain raw (including space, +, =, &, !, $, ', (, ), ,, ;, @, \, ^, _, `, {, }, ~, -, .)
+    const raw_ascii = " !$&'()+,-.;=@\\^_`{}~";
+    try testing.expectEqualStrings(raw_ascii, try key.encodeKeySegment(a, raw_ascii));
+
+    // Whole segments "." and ".." encode as %2E and %2E%2E; dots inside other segments remain raw.
+    try testing.expectEqualStrings("%2E", try key.encodeKeySegment(a, "."));
+    try testing.expectEqualStrings("%2E%2E", try key.encodeKeySegment(a, ".."));
+    try testing.expectEqualStrings("...", try key.encodeKeySegment(a, "..."));
+    try testing.expectEqualStrings(".hidden", try key.encodeKeySegment(a, ".hidden"));
+    try testing.expectEqualStrings("a..b", try key.encodeKeySegment(a, "a..b"));
+
+    // C0 control characters (0x00..=0x1F) and DEL (0x7F) are percent-encoded.
+    try testing.expectEqualStrings(
+        "%00%01%09%0A%0D%1F%7F",
+        try key.encodeKeySegment(a, "\x00\x01\x09\x0a\x0d\x1f\x7f"),
+    );
+
+    // C1 control characters (U+0080..=U+009F) have their UTF-8 bytes percent-encoded,
+    // while U+00A0 and higher valid UTF-8 code points stay raw.
+    try testing.expectEqualStrings(
+        "%C2%80%C2%85%C2%9F\xc2\xa0café%2F日本語🚀",
+        try key.encodeKeySegment(a, "\xc2\x80\xc2\x85\xc2\x9f\xc2\xa0café/日本語🚀"),
+    );
+
+    // Invalid UTF-8 bytes are percent-encoded so the object key remains valid UTF-8.
+    const encoded_invalid = try key.encodeKeySegment(a, "a\xff\x80\xc2b");
+    try testing.expectEqualStrings("a%FF%80%C2b", encoded_invalid);
+    try testing.expect(std.unicode.utf8ValidateSlice(encoded_invalid));
+
+    // Exhaustive check across all ASCII bytes (0x00..=0x7F) inside a multi-byte segment.
+    for (0..128) |byte_usize| {
+        const b: u8 = @intCast(byte_usize);
+        const input = [3]u8{ 'x', b, 'y' };
+        const encoded = try key.encodeKeySegment(a, &input);
+        const should_escape = b <= 0x1f or b == 0x7f or
+            std.mem.findScalar(u8, "#[]*?:\"<>|/%", b) != null;
+        if (should_escape) {
+            const expected = try a.print("x%{X:0>2}y", .{b});
+            try testing.expectEqualStrings(expected, encoded);
+        } else {
+            try testing.expectEqualStrings(&input, encoded);
+        }
+    }
+
+    // Exhaustive check across all C1 control code points (U+0080..=U+009F).
+    for (0x80..0xa0) |second_usize| {
+        const b2: u8 = @intCast(second_usize);
+        const input = [2]u8{ 0xc2, b2 };
+        const expected = try a.print("%C2%{X:0>2}", .{b2});
+        try testing.expectEqualStrings(expected, try key.encodeKeySegment(a, &input));
+    }
 }
 
 test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace scope at 1025 bytes" {
@@ -191,20 +267,20 @@ test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace sco
         try testing.expectEqualStrings(expected_ns_fallback, got_1025);
     }
 
-    // Multi-byte UTF-8 characters expand 3x under percent-encoding (3 UTF-8 bytes -> 9 encoded bytes).
+    // Multi-byte UTF-8 characters remain raw (3 bytes per CJK rune) and still respect the 1024-byte UTF-8 limit.
     {
         const cjk = "中";
-        const cjk_100 = comptime repeatBytes(cjk, 100);
-        const wi_utf8_1024 = cjk_100 ++ "aaaaaaaa".*; // 116 + 900 + 8 = 1024
+        const cjk_302 = comptime repeatBytes(cjk, 302);
+        const wi_utf8_1024 = cjk_302 ++ "aa".*; // 116 + 906 + 2 = 1024
         const got_utf8_1024 = try key.buildObjectKey(a, &.{
             .namespace = "default",
             .workflow_type = "OrderWorkflow",
             .workflow_id = &wi_utf8_1024,
         }, hash);
         try testing.expectEqual(key.max_object_name_bytes, got_utf8_1024.len);
-        try testing.expect(std.mem.startsWith(u8, got_utf8_1024, "v0/ns/default/wt/OrderWorkflow/wi/"));
+        try testing.expect(std.mem.startsWith(u8, got_utf8_1024, "v0/ns/default/wt/OrderWorkflow/wi/中"));
 
-        const wi_utf8_1025 = comptime repeatBytes(cjk, 101); // 116 + 909 = 1025
+        const wi_utf8_1025 = comptime repeatBytes(cjk, 303); // 116 + 909 = 1025
         const got_utf8_1025 = try key.buildObjectKey(a, &.{
             .namespace = "default",
             .workflow_type = "OrderWorkflow",
@@ -212,13 +288,34 @@ test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace sco
         }, hash);
         try testing.expectEqualStrings(expected_ns_fallback, got_utf8_1025);
 
-        const ai_utf8_over = comptime repeatBytes(cjk, 102); // 113 + 918 = 1031
+        const ai_utf8_over = comptime repeatBytes(cjk, 304); // 113 + 912 = 1025
         const got_act_utf8 = try key.buildObjectKey(a, &.{
             .namespace = "default",
             .activity_type = "ChargeCard",
             .activity_id = &ai_utf8_over,
         }, hash);
         try testing.expectEqualStrings(expected_ns_fallback, got_act_utf8);
+    }
+
+    // Escaped unsafe characters expand 3x ('/' -> "%2F") and trigger fallback at 1025 encoded bytes.
+    {
+        const slashes_302: [302]u8 = @splat('/');
+        const wi_slash_1024 = slashes_302 ++ "aa".*; // 116 + 302*3 + 2 = 1024
+        const got_slash_1024 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = &wi_slash_1024,
+        }, hash);
+        try testing.expectEqual(key.max_object_name_bytes, got_slash_1024.len);
+        try testing.expect(std.mem.startsWith(u8, got_slash_1024, "v0/ns/default/wt/OrderWorkflow/wi/%2F"));
+
+        const wi_slash_1025: [303]u8 = @splat('/'); // 116 + 303*3 = 1025
+        const got_slash_1025 = try key.buildObjectKey(a, &.{
+            .namespace = "default",
+            .workflow_type = "OrderWorkflow",
+            .workflow_id = &wi_slash_1025,
+        }, hash);
+        try testing.expectEqualStrings(expected_ns_fallback, got_slash_1025);
     }
 
     // Empty namespace or overlong namespace falls back to bare content-addressed key.
@@ -245,18 +342,21 @@ test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace sco
     }
 }
 
-test "encodePathSegment and encodeQueryValue encode slashes, percents, and delimiters" {
+test "encodePathSegment and encodeQueryValue encode slashes, percents, delimiters, and UTF-8" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const obj_key = "v0/ns/a%2Fb/d/sha256/deadbeef";
+    const obj_key = "v0/ns/my namespace/wt/my%2Fworkflow/wi/wf id+1&a=b中/ri/null/d/sha256/deadbeef";
     const path_seg = try key.encodePathSegment(a, obj_key);
-    try testing.expectEqualStrings("v0%2Fns%2Fa%252Fb%2Fd%2Fsha256%2Fdeadbeef", path_seg);
+    try testing.expectEqualStrings(
+        "v0%2Fns%2Fmy%20namespace%2Fwt%2Fmy%252Fworkflow%2Fwi%2Fwf%20id%2B1%26a%3Db%E4%B8%AD%2Fri%2Fnull%2Fd%2Fsha256%2Fdeadbeef",
+        path_seg,
+    );
     try testing.expect(std.mem.findScalar(u8, path_seg, '/') == null);
 
-    const query_val = try key.encodeQueryValue(a, "dir/file name&a=b+c?d#e%2F");
-    try testing.expectEqualStrings("dir%2Ffile%20name%26a%3Db%2Bc%3Fd%23e%252F", query_val);
+    const query_val = try key.encodeQueryValue(a, "dir/file name&a=b+c?d#e%2F中");
+    try testing.expectEqualStrings("dir%2Ffile%20name%26a%3Db%2Bc%3Fd%23e%252F%E4%B8%AD", query_val);
 }
 
 test "isValidBucketName accepts valid GCS names and rejects invalid or unsafe ones" {

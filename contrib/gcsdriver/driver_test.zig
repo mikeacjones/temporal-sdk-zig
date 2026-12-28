@@ -1083,6 +1083,90 @@ test "Driver.store returns StorageFailed when metadata server returns out-of-ran
     try testing.expectError(error.StorageFailed, d.driver().store(arena.allocator(), testing.io, &.{}, &.{p}));
 }
 
+test "Driver round-trips cross-SDK keys with spaces, +, =, &, non-ASCII UTF-8, and dot segments" {
+    var server: MockGcsServer = undefined;
+    try server.start();
+    defer server.stop();
+
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "cross-sdk-bucket" },
+        .endpoint = server.endpoint(),
+        .token_provider = .none,
+    });
+    defer d.deinit();
+    const sd = d.driver();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Cross-SDK key case with raw space, escaped slash, and raw plus sign.
+    {
+        const p = try makePayload(a, "cross-sdk-key-payload");
+        const ctx: Context = .{
+            .namespace = "my namespace",
+            .workflow_type = "my/workflow",
+            .workflow_id = "wf id+1",
+        };
+        const claims = try sd.store(a, testing.io, &ctx, &.{p});
+        const hash_val = claims[0].get("hash_value").?;
+        const expected_key = try a.print(
+            "v0/ns/my namespace/wt/my%2Fworkflow/wi/wf id+1/ri/null/d/sha256/{s}",
+            .{hash_val},
+        );
+        try testing.expectEqualStrings(expected_key, claims[0].get("key").?);
+
+        const expected_encoded = try a.print(
+            "v0%2Fns%2Fmy%20namespace%2Fwt%2Fmy%252Fworkflow%2Fwi%2Fwf%20id%2B1%2Fri%2Fnull%2Fd%2Fsha256%2F{s}",
+            .{hash_val},
+        );
+        const st_up = server.stats();
+        const expected_upload = try a.print(
+            "/upload/storage/v1/b/cross-sdk-bucket/o?uploadType=media&name={s}&ifGenerationMatch=0",
+            .{expected_encoded},
+        );
+        try testing.expectEqualStrings(expected_upload, st_up.last_upload_target.?);
+
+        const retrieved = try sd.retrieve(a, testing.io, claims);
+        try testing.expectEqualStrings(
+            "cross-sdk-key-payload",
+            try temporal.converter.fromPayload([]const u8, a, retrieved[0]),
+        );
+
+        const st_dl = server.stats();
+        try testing.expect(!st_dl.saw_unencoded_slash);
+        const expected_download = try a.print(
+            "/storage/v1/b/cross-sdk-bucket/o/{s}?alt=media",
+            .{expected_encoded},
+        );
+        try testing.expectEqualStrings(expected_download, st_dl.last_download_target.?);
+    }
+
+    // Keys with =, &, valid non-ASCII UTF-8, dot segments, and control characters round-trip cleanly.
+    {
+        const p = try makePayload(a, "utf8-and-delims-payload");
+        const ctx: Context = .{
+            .namespace = "..",
+            .workflow_type = "a=1&b=2+café",
+            .workflow_id = "日本語\xc2\x80.",
+        };
+        const claims = try sd.store(a, testing.io, &ctx, &.{p});
+        const hash_val = claims[0].get("hash_value").?;
+        const expected_key = try a.print(
+            "v0/ns/%2E%2E/wt/a=1&b=2+café/wi/日本語%C2%80./ri/null/d/sha256/{s}",
+            .{hash_val},
+        );
+        try testing.expectEqualStrings(expected_key, claims[0].get("key").?);
+
+        const retrieved = try sd.retrieve(a, testing.io, claims);
+        try testing.expectEqualStrings(
+            "utf8-and-delims-payload",
+            try temporal.converter.fromPayload([]const u8, a, retrieved[0]),
+        );
+        try testing.expect(!server.stats().saw_unencoded_slash);
+    }
+}
+
 test "Driver offloads and retrieves payloads when workflow or activity IDs hit or exceed GCS 1024-byte limit" {
     var server: MockGcsServer = undefined;
     try server.start();
@@ -1100,12 +1184,12 @@ test "Driver offloads and retrieves payloads when workflow or activity IDs hit o
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Exact 1024-byte workflow key (including percent-encoded multi-byte UTF-8) stays target-scoped and round-trips.
+    // Exact 1024-byte workflow key (including raw multi-byte UTF-8) stays target-scoped and round-trips.
     {
         const p = try makePayload(a, "exact-1024-utf8");
-        var wf_id: [308]u8 = undefined;
-        for (0..100) |i| @memcpy(wf_id[i * 3 ..][0..3], "中");
-        @memset(wf_id[300..], 'a');
+        var wf_id: [908]u8 = undefined;
+        for (0..302) |i| @memcpy(wf_id[i * 3 ..][0..3], "中");
+        @memset(wf_id[906..], 'a');
         const ctx: Context = .{
             .namespace = "default",
             .workflow_type = "OrderWorkflow",
@@ -1114,7 +1198,7 @@ test "Driver offloads and retrieves payloads when workflow or activity IDs hit o
         const claims = try sd.store(a, testing.io, &ctx, &.{p});
         const obj_key = claims[0].get("key").?;
         try testing.expectEqual(key.max_object_name_bytes, obj_key.len);
-        try testing.expect(std.mem.startsWith(u8, obj_key, "v0/ns/default/wt/OrderWorkflow/wi/"));
+        try testing.expect(std.mem.startsWith(u8, obj_key, "v0/ns/default/wt/OrderWorkflow/wi/中"));
 
         const retrieved = try sd.retrieve(a, testing.io, claims);
         try testing.expectEqualStrings("exact-1024-utf8", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
@@ -1138,11 +1222,11 @@ test "Driver offloads and retrieves payloads when workflow or activity IDs hit o
         try testing.expectEqualStrings("long-workflow-id", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
     }
 
-    // Long non-ASCII activity ID falls back to namespace-scoped key (not workflow-scoped) and round-trips.
+    // Long non-ASCII activity ID (1025 UTF-8 bytes) falls back to namespace-scoped key (not workflow-scoped) and round-trips.
     {
         const p = try makePayload(a, "long-activity-id");
-        var act_id: [315]u8 = undefined;
-        for (0..105) |i| @memcpy(act_id[i * 3 ..][0..3], "中");
+        var act_id: [912]u8 = undefined;
+        for (0..304) |i| @memcpy(act_id[i * 3 ..][0..3], "中");
         const ctx: Context = .{
             .namespace = "default",
             .workflow_type = "OrderWorkflow",

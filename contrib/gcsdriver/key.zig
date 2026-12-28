@@ -70,8 +70,8 @@ pub fn isUnreserved(c: u8) bool {
 }
 
 /// Percent-encodes every byte outside RFC 3986 unreserved characters (`[A-Za-z0-9._~-]`) as
-/// uppercase `%XX`. Used for key segments, GCS single-path-segment object names (`/` -> `%2F`),
-/// and query parameter values (`name=...`).
+/// uppercase `%XX`. Used for GCS JSON API single-path-segment object names (`/` -> `%2F`) and
+/// query parameter values (`name=...`).
 pub fn percentEncode(arena: Allocator, input: []const u8) error{OutOfMemory}![]const u8 {
     var extra: usize = 0;
     for (input) |c| {
@@ -96,11 +96,78 @@ pub fn percentEncode(arena: Allocator, input: []const u8) error{OutOfMemory}![]c
     return out;
 }
 
-/// Encodes one cross-SDK object key segment. Empty values encode as `"null"` to match `ri/null`
-/// and avoid empty path components; non-empty values are percent-encoded for safe characters.
+fn isUnsafeKeySegmentByte(c: u8) bool {
+    return c <= 0x1f or c == 0x7f or switch (c) {
+        '#', '[', ']', '*', '?', ':', '"', '<', '>', '|', '/', '%' => true,
+        else => false,
+    };
+}
+
+const KeySegmentRun = struct {
+    len: usize,
+    escape: bool,
+};
+
+fn nextKeySegmentRun(value: []const u8, i: usize) KeySegmentRun {
+    const b = value[i];
+    if (b < 0x80) {
+        return .{ .len = 1, .escape = isUnsafeKeySegmentByte(b) };
+    }
+    if (std.unicode.utf8ByteSequenceLength(b)) |len| {
+        if (i + len <= value.len) {
+            if (std.unicode.utf8Decode(value[i .. i + len])) |cp| {
+                // Escape C1 control characters (U+0080..=U+009F); leave all other valid UTF-8 raw.
+                return .{ .len = len, .escape = cp >= 0x80 and cp <= 0x9f };
+            } else |_| {}
+        }
+    } else |_| {}
+    // Escape invalid UTF-8 bytes so the resulting GCS object name remains valid UTF-8.
+    return .{ .len = 1, .escape = true };
+}
+
+/// Encodes one cross-SDK GCS object key segment:
+/// - Empty values encode as `"null"` to match `ri/null` and avoid empty path components.
+/// - Whole segments `"."` and `".."` encode as `"%2E"` and `"%2E%2E"`.
+/// - C0 control bytes (`0x00..=0x1F`), DEL (`0x7F`), C1 control code points
+///   (`U+0080..=U+009F`), invalid UTF-8 bytes, and `# [ ] * ? : " < > | / %` are
+///   percent-encoded as uppercase `%XX`.
+/// - Spaces, `+`, `=`, `&`, and valid non-ASCII UTF-8 outside C1 controls are left raw.
 pub fn encodeKeySegment(arena: Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
     if (value.len == 0) return "null";
-    return percentEncode(arena, value);
+    if (std.mem.eql(u8, value, ".")) return "%2E";
+    if (std.mem.eql(u8, value, "..")) return "%2E%2E";
+
+    var extra: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) {
+        const run = nextKeySegmentRun(value, i);
+        if (run.escape) extra += run.len * 2;
+        i += run.len;
+    }
+    if (extra == 0) return arena.dupe(u8, value);
+
+    const out = try arena.alloc(u8, value.len + extra);
+    const hex_digits = "0123456789ABCDEF";
+    var idx: usize = 0;
+    i = 0;
+    while (i < value.len) {
+        const run = nextKeySegmentRun(value, i);
+        const slice = value[i .. i + run.len];
+        if (run.escape) {
+            for (slice) |c| {
+                out[idx] = '%';
+                out[idx + 1] = hex_digits[c >> 4];
+                out[idx + 2] = hex_digits[c & 0x0f];
+                idx += 3;
+            }
+        } else {
+            @memcpy(out[idx .. idx + run.len], slice);
+            idx += run.len;
+        }
+        i += run.len;
+    }
+    std.debug.assert(idx == out.len);
+    return out;
 }
 
 /// Encodes a GCS JSON API path segment (bucket name after `/b/` or object name after `/o/`),
