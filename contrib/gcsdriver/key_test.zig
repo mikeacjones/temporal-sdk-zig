@@ -342,20 +342,20 @@ test "buildObjectKey keeps keys up to 1024 bytes and falls back to namespace sco
     }
 }
 
-test "encodePathSegment and encodeQueryValue encode slashes, percents, delimiters, and UTF-8" {
+test "percentEncode encodes slashes, percents, delimiters, and UTF-8" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const obj_key = "v0/ns/my namespace/wt/my%2Fworkflow/wi/wf id+1&a=b中/ri/null/d/sha256/deadbeef";
-    const path_seg = try key.encodePathSegment(a, obj_key);
+    const path_seg = try key.percentEncode(a, obj_key);
     try testing.expectEqualStrings(
         "v0%2Fns%2Fmy%20namespace%2Fwt%2Fmy%252Fworkflow%2Fwi%2Fwf%20id%2B1%26a%3Db%E4%B8%AD%2Fri%2Fnull%2Fd%2Fsha256%2Fdeadbeef",
         path_seg,
     );
     try testing.expect(std.mem.findScalar(u8, path_seg, '/') == null);
 
-    const query_val = try key.encodeQueryValue(a, "dir/file name&a=b+c?d#e%2F中");
+    const query_val = try key.percentEncode(a, "dir/file name&a=b+c?d#e%2F中");
     try testing.expectEqualStrings("dir%2Ffile%20name%26a%3Db%2Bc%3Fd%23e%252F%E4%B8%AD", query_val);
 }
 
@@ -417,7 +417,6 @@ test "buildClaim and parseClaim validate all required fields" {
     const parsed = try key.parseClaim(claim);
     try testing.expectEqualStrings("my-bucket", parsed.bucket);
     try testing.expectEqualStrings(expected_key, parsed.key);
-    try testing.expectEqualStrings("sha256", parsed.hash_algorithm);
     try testing.expectEqualStrings(hash, parsed.hash_value);
 
     // Go gcsdriver v0.3.0 object_name-only claim (no "key" entry)
@@ -460,75 +459,22 @@ test "buildClaim and parseClaim validate all required fields" {
     } });
     try testing.expectEqualStrings("fallback/after-empty", parsed_empty_object_name.key);
 
-    // Missing bucket
-    try testing.expectError(error.MissingBucket, key.parseClaim(.{ .data = &.{
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    // Invalid bucket
-    try testing.expectError(error.InvalidBucket, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "bad/bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    // Missing object_name and key (absent or empty)
-    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "object_name", .value = "" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "object_name", .value = "" },
-        .{ .key = "key", .value = "" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    // Missing hash_algorithm
-    try testing.expectError(error.MissingHashAlgorithm, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    // Unsupported hash_algorithm
-    try testing.expectError(error.UnsupportedHashAlgorithm, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "md5" },
-        .{ .key = "hash_value", .value = hash },
-    } }));
-    // Missing hash_value
-    try testing.expectError(error.MissingHashValue, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-    } }));
-    // Invalid hash_value (wrong length or non-hex)
-    try testing.expectError(error.InvalidHashValue, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = "abcd" },
-    } }));
+    const Entry = temporal.converter.StorageClaim.Entry;
     const non_hex_hash: []const u8 = &@as([64]u8, @splat('z'));
-    try testing.expectError(error.InvalidHashValue, key.parseClaim(.{ .data = &.{
-        .{ .key = "bucket", .value = "my-bucket" },
-        .{ .key = "key", .value = "k" },
-        .{ .key = "hash_algorithm", .value = "sha256" },
-        .{ .key = "hash_value", .value = non_hex_hash },
-    } }));
+    const invalid_cases = [_]struct { err: key.ClaimError, data: []const Entry }{
+        .{ .err = error.MissingBucket, .data = &.{ .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.InvalidBucket, .data = &.{ .{ .key = "bucket", .value = "bad/bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingKey, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingKey, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "object_name", .value = "" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingKey, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingKey, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "object_name", .value = "" }, .{ .key = "key", .value = "" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingHashAlgorithm, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.UnsupportedHashAlgorithm, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "md5" }, .{ .key = "hash_value", .value = hash } } },
+        .{ .err = error.MissingHashValue, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "sha256" } } },
+        .{ .err = error.InvalidHashValue, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = "abcd" } } },
+        .{ .err = error.InvalidHashValue, .data = &.{ .{ .key = "bucket", .value = "my-bucket" }, .{ .key = "key", .value = "k" }, .{ .key = "hash_algorithm", .value = "sha256" }, .{ .key = "hash_value", .value = non_hex_hash } } },
+    };
+    for (invalid_cases) |tc| {
+        try testing.expectError(tc.err, key.parseClaim(.{ .data = tc.data }));
+    }
 }

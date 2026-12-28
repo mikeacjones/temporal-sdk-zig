@@ -25,12 +25,13 @@ const key = @import("key.zig");
 const token_mod = @import("token.zig");
 
 const CancelBlockingAllocator = token_mod.CancelBlockingAllocator;
+const HttpExchange = token_mod.HttpExchange;
+const bodyCutShort = token_mod.bodyCutShort;
+const effectiveTransportError = token_mod.effectiveTransportError;
 const redactedUrl = token_mod.redactedUrl;
+const transportFailure = token_mod.transportFailure;
 
 const log = std.log.scoped(.temporal);
-
-/// Upper bound on timeout duration to avoid clock addition overflow.
-const max_timeout: Io.Duration = .fromSeconds(std.math.maxInt(i64));
 
 /// Maximum upload response body drained to preserve keep-alive pooling.
 const max_upload_response_drain_bytes: usize = 256 * 1024;
@@ -169,39 +170,10 @@ const RequestSpec = struct {
     max_response_bytes: usize,
 };
 
-const Exchange = union(enum) {
-    response: struct {
-        status: http.Status,
-        body: []const u8,
-        body_too_large: bool = false,
-        body_error: ?anyerror = null,
-    },
-    transport: anyerror,
-};
-
-const Job = struct {
+const AttemptCtx = struct {
     state: *State,
-    io: Io,
     arena: Allocator,
     spec: RequestSpec,
-    result: error{ OutOfMemory, Canceled }!Exchange = error.Canceled,
-    done: Io.Event = .unset,
-    gave_up: std.atomic.Value(bool) = .init(false),
-
-    fn run(job: *Job) void {
-        defer job.done.set(job.io);
-        job.result = job.exchange();
-    }
-
-    fn exchange(job: *Job) error{ OutOfMemory, Canceled }!Exchange {
-        const first = try job.state.attempt(job.arena, job.spec, &job.gave_up);
-        if (first == .response or job.gave_up.load(.acquire)) return first;
-        // Close idle pooled connections before retrying once on a fresh connection.
-        // Both GCS upload (`ifGenerationMatch=0`, 412 treated as success) and download (GET)
-        // are idempotent, so a single transport retry is safe.
-        token_mod.closeIdleConnections(&job.state.client, job.state.io);
-        return job.state.attempt(job.arena, job.spec, &job.gave_up);
-    }
 };
 
 const State = struct {
@@ -229,44 +201,13 @@ const State = struct {
             return reject("Options.driver_name must be valid UTF-8", .{});
         }
 
-        const endpoint = options.endpoint;
-        const uri = std.Uri.parse(endpoint) catch |err|
-            return reject("Options.endpoint \"{f}\" is not a valid URL ({t})", .{ redactedUrl(endpoint), err });
-        if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
-            return reject("Options.endpoint \"{f}\" has scheme \"{f}\"; use lowercase http:// or https://", .{ redactedUrl(endpoint), std.zig.fmtString(uri.scheme) });
-        }
-        const has_host = if (uri.host) |h| !h.isEmpty() else false;
-        if (!has_host) {
-            return reject("Options.endpoint \"{f}\" has no host", .{redactedUrl(endpoint)});
-        }
-        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-        _ = Io.net.HostName.fromUri(uri, &host_buf) catch |err|
-            return reject("Options.endpoint \"{f}\" has an unsupported host ({t})", .{ redactedUrl(endpoint), err });
-        if (uri.user != null or uri.password != null) {
-            return reject("Options.endpoint \"{f}\" must not contain credentials", .{redactedUrl(endpoint)});
-        }
-        if (uri.query != null or uri.fragment != null) {
-            return reject("Options.endpoint \"{f}\" must not have a query or fragment", .{redactedUrl(endpoint)});
-        }
-        const path = switch (uri.path) {
-            .raw, .percent_encoded => |p| p,
-        };
-        for (path) |c| {
-            if (c < 0x21 or c > 0x7e) {
-                return reject("Options.endpoint \"{f}\" has invalid characters in its path", .{redactedUrl(endpoint)});
-            }
-        }
+        const uri = try token_mod.validateHttpUrl(options.endpoint, "Options.endpoint", false);
 
         if (options.max_payload_size == 0) {
             return reject("Options.max_payload_size must be greater than zero", .{});
         }
 
-        if (options.timeout) |t| {
-            if (t.nanoseconds <= 0) {
-                return reject("Options.timeout must be positive, not {f}; set it to null for no limit", .{t});
-            }
-            s.timeout = .fromNanoseconds(@min(t.nanoseconds, max_timeout.nanoseconds));
-        }
+        s.timeout = try token_mod.validateTimeout(options.timeout, "Options.timeout");
 
         const configured_bucket: root.Bucket = switch (options.bucket) {
             .name => |name| blk: {
@@ -284,7 +225,7 @@ const State = struct {
             tc.deinit();
         }
 
-        const trimmed_endpoint = std.mem.trimEnd(u8, endpoint, "/");
+        const trimmed_endpoint = std.mem.trimEnd(u8, options.endpoint, "/");
         s.driver_name = try arena.dupe(u8, options.driver_name);
         s.endpoint = try arena.dupe(u8, trimmed_endpoint);
         s.tls = std.mem.eql(u8, uri.scheme, "https");
@@ -365,11 +306,10 @@ const State = struct {
             }
 
             const authorization = try s.resolveAuthorization(arena, io, "store");
-            const encoded_bucket = try key.encodePathSegment(arena, item.bucket);
-            const encoded_name = try key.encodeQueryValue(arena, item.object_key);
+            const encoded_name = try key.percentEncode(arena, item.object_key);
             const upload_url = try arena.print(
                 "{s}/upload/storage/v1/b/{s}/o?uploadType=media&name={s}&ifGenerationMatch=0",
-                .{ s.endpoint, encoded_bucket, encoded_name },
+                .{ s.endpoint, item.bucket, encoded_name },
             );
             const uri = std.Uri.parse(upload_url) catch {
                 log.warn(
@@ -438,11 +378,10 @@ const State = struct {
 
         for (parsed_claims, out) |parsed, *payload_out| {
             const authorization = try s.resolveAuthorization(arena, io, "retrieve");
-            const encoded_bucket = try key.encodePathSegment(arena, parsed.bucket);
-            const encoded_key = try key.encodePathSegment(arena, parsed.key);
+            const encoded_key = try key.percentEncode(arena, parsed.key);
             const download_url = try arena.print(
                 "{s}/storage/v1/b/{s}/o/{s}?alt=media",
-                .{ s.endpoint, encoded_bucket, encoded_key },
+                .{ s.endpoint, parsed.bucket, encoded_key },
             );
             const uri = std.Uri.parse(download_url) catch {
                 log.warn(
@@ -551,65 +490,26 @@ const State = struct {
         io: Io,
         spec: RequestSpec,
         op_name: []const u8,
-    ) StorageError!Exchange {
-        if (s.tls) {
-            token_mod.loadCertificateBundle(&s.client, s.io) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    log.warn(
-                        "gcsdriver: {s} request to \"{f}\" failed: could not load system CA bundle ({t})",
-                        .{ op_name, redactedUrl(s.endpoint), err },
-                    );
-                    return error.StorageFailed;
-                },
-            };
-        }
-
-        var job: Job = .{
-            .state = s,
-            .io = io,
-            .arena = arena,
-            .spec = spec,
+    ) StorageError!HttpExchange {
+        return token_mod.executeHttpExchange(
+            &s.client,
+            s.io,
+            io,
+            s.tls,
+            s.timeout,
+            s.endpoint,
+            op_name,
+            AttemptCtx{ .state = s, .arena = arena, .spec = spec },
+            attemptCtx,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.ExchangeFailed => return error.StorageFailed,
         };
+    }
 
-        if (s.timeout) |timeout| {
-            const prev = io.swapCancelProtection(.blocked);
-            const started = io.concurrent(Job.run, .{&job});
-            _ = io.swapCancelProtection(prev);
-
-            var future = started catch |err| switch (err) {
-                error.ConcurrencyUnavailable => {
-                    log.warn(
-                        "gcsdriver: {s} request to \"{f}\" failed: Options.timeout requires concurrent task support ({t})",
-                        .{ op_name, redactedUrl(s.endpoint), err },
-                    );
-                    return error.StorageFailed;
-                },
-            };
-
-            job.done.waitTimeout(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err| {
-                job.gave_up.store(true, .release);
-                future.cancel(io);
-                switch (err) {
-                    error.Canceled => return error.Canceled,
-                    error.Timeout => {
-                        if (job.result catch null) |ex| {
-                            if (ex == .response) return ex;
-                        }
-                        log.warn(
-                            "gcsdriver: {s} request to \"{f}\" timed out after {f}",
-                            .{ op_name, redactedUrl(s.endpoint), timeout },
-                        );
-                        return error.StorageFailed;
-                    },
-                }
-            };
-            future.await(io);
-        } else {
-            job.run();
-        }
-
-        return try job.result;
+    fn attemptCtx(ctx: AttemptCtx, gave_up: *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled }!HttpExchange {
+        return ctx.state.attempt(ctx.arena, ctx.spec, gave_up);
     }
 
     fn attempt(
@@ -617,7 +517,7 @@ const State = struct {
         arena: Allocator,
         spec: RequestSpec,
         gave_up: *const std.atomic.Value(bool),
-    ) error{ OutOfMemory, Canceled }!Exchange {
+    ) error{ OutOfMemory, Canceled }!HttpExchange {
         if (gave_up.load(.acquire)) return error.Canceled;
 
         if (s.tls) {
@@ -787,13 +687,6 @@ fn sendRequestPayload(request: *http.Client.Request, body: ?[]const u8) Io.Write
     }
 }
 
-fn bodyCutShort(reader: *const http.Reader) bool {
-    return switch (reader.state) {
-        .body_remaining_content_length, .body_remaining_chunk_len => true,
-        else => false,
-    };
-}
-
 const HeadPeekError = error{
     HttpHeadersOversize,
     HttpConnectionClosing,
@@ -830,26 +723,6 @@ fn unknownEncodingStatus(reader: *http.Reader) HeadPeekError!?http.Status {
     return null;
 }
 
-fn effectiveTransportError(err: anyerror, connection: ?*http.Client.Connection) anyerror {
-    const cause: ?anyerror = if (connection) |c| switch (err) {
-        error.ReadFailed => c.stream_reader.err,
-        error.WriteFailed => c.stream_writer.err,
-        else => null,
-    } else null;
-    return cause orelse err;
-}
-
-fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ OutOfMemory, Canceled }!Exchange {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => {},
-    }
-    const effective = effectiveTransportError(err, connection);
-    if (effective == error.Canceled) return error.Canceled;
-    return .{ .transport = effective };
-}
-
 const max_protobuf_group_depth: u32 = 100;
 
 /// Strictly validates top-level protobuf wire framing before `Payload.decode`.
@@ -859,7 +732,6 @@ const max_protobuf_group_depth: u32 = 100;
 fn validateProtobufWire(bytes: []const u8) error{InvalidProtobuf}!void {
     var pos: usize = 0;
     try validateProtobufFields(bytes, &pos, null, 0);
-    if (pos != bytes.len) return error.InvalidProtobuf;
 }
 
 fn validateProtobufFields(
@@ -869,10 +741,12 @@ fn validateProtobufFields(
     depth: u32,
 ) error{InvalidProtobuf}!void {
     while (pos.* < bytes.len) {
-        const raw_tag = try readProtobufTag(bytes, pos);
+        const tag_start = pos.*;
+        const raw_tag = std.math.cast(u32, try readProtobufVarint(bytes, pos)) orelse return error.InvalidProtobuf;
+        if (pos.* - tag_start > 5) return error.InvalidProtobuf;
         const wire_type: u3 = @intCast(raw_tag & 0x7);
         const field_num: u29 = @intCast(raw_tag >> 3);
-        if (field_num == 0 or wire_type > 5) return error.InvalidProtobuf;
+        if (field_num == 0) return error.InvalidProtobuf;
 
         switch (wire_type) {
             0 => _ = try readProtobufVarint(bytes, pos),
@@ -904,19 +778,6 @@ fn validateProtobufFields(
         }
     }
     if (group_field != null) return error.InvalidProtobuf;
-}
-
-fn readProtobufTag(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u32 {
-    var val: u32 = 0;
-    for (0..5) |i| {
-        if (pos.* >= bytes.len) return error.InvalidProtobuf;
-        const b = bytes[pos.*];
-        pos.* += 1;
-        if (i == 4 and b > 0x0f) return error.InvalidProtobuf;
-        val |= @as(u32, b & 0x7f) << @intCast(7 * i);
-        if ((b & 0x80) == 0) return val;
-    }
-    return error.InvalidProtobuf;
 }
 
 fn readProtobufVarint(bytes: []const u8, pos: *usize) error{InvalidProtobuf}!u64 {

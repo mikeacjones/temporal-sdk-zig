@@ -91,75 +91,82 @@ pub const RedactedUrl = struct {
     }
 };
 
-/// Returns true when `tok` is non-empty and contains only visible ASCII characters
-/// (rejecting CR, LF, NUL, spaces, tabs, control chars, and non-ASCII bytes).
-pub fn isValidBearerToken(tok: []const u8) bool {
-    if (tok.len == 0) return false;
-    for (tok) |c| {
+fn isVisibleAscii(s: []const u8) bool {
+    for (s) |c| {
         if (c < 0x21 or c > 0x7e) return false;
     }
     return true;
 }
 
-/// Validates a metadata server URL (`http://` or `https://`, valid host, visible ASCII path
-/// and optional query, no fragment).
-pub fn validateMetadataUrl(url: []const u8) error{InvalidOptions}!std.Uri {
+/// Returns true when `tok` is non-empty and contains only visible ASCII characters
+/// (rejecting CR, LF, NUL, spaces, tabs, control chars, and non-ASCII bytes).
+pub fn isValidBearerToken(tok: []const u8) bool {
+    return tok.len > 0 and isVisibleAscii(tok);
+}
+
+/// Validates an `http://` or `https://` URL (valid host, no credentials, no fragment,
+/// visible ASCII path, and optional visible ASCII query when `allow_query` is true).
+pub fn validateHttpUrl(url: []const u8, label: []const u8, allow_query: bool) error{InvalidOptions}!std.Uri {
     const uri = std.Uri.parse(url) catch |err| {
-        log.warn(
-            "gcsdriver: MetadataServerOptions.url \"{f}\" is not a valid URL ({t})",
-            .{ redactedUrl(url), err },
-        );
+        log.warn("gcsdriver: {s} \"{f}\" is not a valid URL ({t})", .{ label, redactedUrl(url), err });
         return error.InvalidOptions;
     };
     if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
         log.warn(
-            "gcsdriver: MetadataServerOptions.url \"{f}\" has scheme \"{f}\"; use lowercase http:// or https://",
-            .{ redactedUrl(url), std.zig.fmtString(uri.scheme) },
+            "gcsdriver: {s} \"{f}\" has scheme \"{f}\"; use lowercase http:// or https://",
+            .{ label, redactedUrl(url), std.zig.fmtString(uri.scheme) },
         );
         return error.InvalidOptions;
     }
     const has_host = if (uri.host) |h| !h.isEmpty() else false;
     if (!has_host) {
-        log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" has no host", .{redactedUrl(url)});
+        log.warn("gcsdriver: {s} \"{f}\" has no host", .{ label, redactedUrl(url) });
         return error.InvalidOptions;
     }
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
     _ = Io.net.HostName.fromUri(uri, &host_buf) catch |err| {
-        log.warn(
-            "gcsdriver: MetadataServerOptions.url \"{f}\" has an unsupported host ({t})",
-            .{ redactedUrl(url), err },
-        );
+        log.warn("gcsdriver: {s} \"{f}\" has an unsupported host ({t})", .{ label, redactedUrl(url), err });
         return error.InvalidOptions;
     };
     if (uri.user != null or uri.password != null) {
-        log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" must not contain credentials", .{redactedUrl(url)});
+        log.warn("gcsdriver: {s} \"{f}\" must not contain credentials", .{ label, redactedUrl(url) });
+        return error.InvalidOptions;
+    }
+    if (!allow_query and uri.query != null) {
+        log.warn("gcsdriver: {s} \"{f}\" must not have a query", .{ label, redactedUrl(url) });
         return error.InvalidOptions;
     }
     if (uri.fragment != null) {
-        log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" must not have a fragment", .{redactedUrl(url)});
+        log.warn("gcsdriver: {s} \"{f}\" must not have a fragment", .{ label, redactedUrl(url) });
         return error.InvalidOptions;
     }
     const path = switch (uri.path) {
         .raw, .percent_encoded => |p| p,
     };
-    for (path) |c| {
-        if (c < 0x21 or c > 0x7e) {
-            log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" has invalid characters in its path", .{redactedUrl(url)});
-            return error.InvalidOptions;
-        }
+    if (!isVisibleAscii(path)) {
+        log.warn("gcsdriver: {s} \"{f}\" has invalid characters in its path", .{ label, redactedUrl(url) });
+        return error.InvalidOptions;
     }
     if (uri.query) |q| {
         const query = switch (q) {
             .raw, .percent_encoded => |s| s,
         };
-        for (query) |c| {
-            if (c < 0x21 or c > 0x7e) {
-                log.warn("gcsdriver: MetadataServerOptions.url \"{f}\" has invalid characters in its query", .{redactedUrl(url)});
-                return error.InvalidOptions;
-            }
+        if (!isVisibleAscii(query)) {
+            log.warn("gcsdriver: {s} \"{f}\" has invalid characters in its query", .{ label, redactedUrl(url) });
+            return error.InvalidOptions;
         }
     }
     return uri;
+}
+
+/// Validates that an optional timeout is positive and clamps it to `max_timeout`.
+pub fn validateTimeout(timeout: ?Io.Duration, label: []const u8) error{InvalidOptions}!?Io.Duration {
+    const t = timeout orelse return null;
+    if (t.nanoseconds <= 0) {
+        log.warn("gcsdriver: {s} must be positive, not {f}; set it to null for no limit", .{ label, t });
+        return error.InvalidOptions;
+    }
+    return .fromNanoseconds(@min(t.nanoseconds, max_timeout.nanoseconds));
 }
 
 /// Thread-safe Bearer token provider and metadata-server cache.
@@ -224,14 +231,8 @@ pub const TokenCache = struct {
             },
             .custom => |custom| .{ .gpa = gpa, .kind = .{ .custom = custom } },
             .metadata_server => |opts| blk: {
-                _ = try validateMetadataUrl(opts.url);
-                const clamped_timeout: ?Io.Duration = if (opts.timeout) |t| t_blk: {
-                    if (t.nanoseconds <= 0) {
-                        log.warn("gcsdriver: MetadataServerOptions.timeout must be positive, not {f}; set it to null for no limit", .{t});
-                        return error.InvalidOptions;
-                    }
-                    break :t_blk .fromNanoseconds(@min(t.nanoseconds, max_timeout.nanoseconds));
-                } else null;
+                _ = try validateHttpUrl(opts.url, "MetadataServerOptions.url", true);
+                const clamped_timeout = try validateTimeout(opts.timeout, "MetadataServerOptions.timeout");
 
                 const ms = try gpa.create(MetadataState);
                 errdefer gpa.destroy(ms);
@@ -337,99 +338,146 @@ const ParsedMetadataToken = struct {
     expires_in: i64,
 };
 
-const MetadataExchange = union(enum) {
+pub const HttpExchange = union(enum) {
     response: struct {
         status: http.Status,
         body: []const u8,
         body_too_large: bool = false,
-        unsupported_encoding: bool = false,
+        body_error: ?anyerror = null,
     },
     transport: anyerror,
 };
 
-const MetadataJob = struct {
-    ms: *TokenCache.MetadataState,
-    io: Io,
-    arena: Allocator,
-    result: error{ OutOfMemory, Canceled }!MetadataExchange = error.Canceled,
-    done: Io.Event = .unset,
-    gave_up: std.atomic.Value(bool) = .init(false),
-
-    fn run(job: *MetadataJob) void {
-        defer job.done.set(job.io);
-        job.result = job.exchange();
-    }
-
-    fn exchange(job: *MetadataJob) error{ OutOfMemory, Canceled }!MetadataExchange {
-        const first = try attemptMetadata(job.ms, job.arena, &job.gave_up);
-        if (first == .response or job.gave_up.load(.acquire)) return first;
-        closeIdleConnections(&job.ms.client, job.ms.io);
-        return attemptMetadata(job.ms, job.arena, &job.gave_up);
-    }
-};
-
-fn fetchMetadataToken(ms: *TokenCache.MetadataState, arena: Allocator, io: Io) TokenError!ParsedMetadataToken {
-    if (ms.tls) {
-        loadCertificateBundle(&ms.client, ms.io) catch |err| switch (err) {
+/// Executes an idempotent HTTP attempt with optional HTTPS CA bundle preloading, bounded
+/// timeout via `call_io.concurrent`, and a single transport retry after closing idle pooled
+/// connections.
+pub fn executeHttpExchange(
+    client: *http.Client,
+    client_io: Io,
+    call_io: Io,
+    tls: bool,
+    timeout: ?Io.Duration,
+    url: []const u8,
+    op_label: []const u8,
+    ctx: anytype,
+    comptime attempt_fn: fn (@TypeOf(ctx), *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled }!HttpExchange,
+) error{ OutOfMemory, Canceled, ExchangeFailed }!HttpExchange {
+    if (tls) {
+        loadCertificateBundle(client, client_io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 log.warn(
-                    "gcsdriver: metadata token fetch from \"{f}\" failed: could not load system CA bundle ({t})",
-                    .{ redactedUrl(ms.url_buf), err },
+                    "gcsdriver: {s} to \"{f}\" failed: could not load system CA bundle ({t})",
+                    .{ op_label, redactedUrl(url), err },
                 );
-                return error.TokenFailed;
+                return error.ExchangeFailed;
             },
         };
     }
 
-    var job: MetadataJob = .{
-        .ms = ms,
-        .io = io,
-        .arena = arena,
+    const Ctx = @TypeOf(ctx);
+    const Job = struct {
+        client: *http.Client,
+        client_io: Io,
+        call_io: Io,
+        ctx: Ctx,
+        result: error{ OutOfMemory, Canceled }!HttpExchange = error.Canceled,
+        done: Io.Event = .unset,
+        gave_up: std.atomic.Value(bool) = .init(false),
+
+        fn run(job: *@This()) void {
+            defer job.done.set(job.call_io);
+            job.result = job.exchange();
+        }
+
+        fn exchange(job: *@This()) error{ OutOfMemory, Canceled }!HttpExchange {
+            const first = try attempt_fn(job.ctx, &job.gave_up);
+            if (first == .response or job.gave_up.load(.acquire)) return first;
+            // Close idle pooled connections before retrying once on a fresh connection.
+            // Metadata GET, GCS upload (`ifGenerationMatch=0`, 412 treated as success),
+            // and GCS download (GET) are all idempotent, so a single transport retry is safe.
+            closeIdleConnections(job.client, job.client_io);
+            return attempt_fn(job.ctx, &job.gave_up);
+        }
     };
 
-    if (ms.timeout) |timeout| {
-        const prev = io.swapCancelProtection(.blocked);
-        const started = io.concurrent(MetadataJob.run, .{&job});
-        _ = io.swapCancelProtection(prev);
+    var job: Job = .{
+        .client = client,
+        .client_io = client_io,
+        .call_io = call_io,
+        .ctx = ctx,
+    };
+
+    if (timeout) |t| {
+        const prev = call_io.swapCancelProtection(.blocked);
+        const started = call_io.concurrent(Job.run, .{&job});
+        _ = call_io.swapCancelProtection(prev);
 
         var future = started catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
                 log.warn(
-                    "gcsdriver: metadata token fetch from \"{f}\" failed: timeout requires concurrent task support ({t})",
-                    .{ redactedUrl(ms.url_buf), err },
+                    "gcsdriver: {s} to \"{f}\" failed: timeout requires concurrent task support ({t})",
+                    .{ op_label, redactedUrl(url), err },
                 );
-                return error.TokenFailed;
+                return error.ExchangeFailed;
             },
         };
 
-        job.done.waitTimeout(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err| {
+        job.done.waitTimeout(call_io, .{ .duration = .{ .raw = t, .clock = .awake } }) catch |err| {
             job.gave_up.store(true, .release);
-            future.cancel(io);
+            future.cancel(call_io);
             switch (err) {
                 error.Canceled => return error.Canceled,
                 error.Timeout => {
                     if (job.result catch null) |ex| {
-                        if (ex == .response) return parseMetadataExchange(ms.url_buf, arena, ex);
+                        if (ex == .response) return ex;
                     }
                     log.warn(
-                        "gcsdriver: metadata token fetch from \"{f}\" timed out after {f}",
-                        .{ redactedUrl(ms.url_buf), timeout },
+                        "gcsdriver: {s} to \"{f}\" timed out after {f}",
+                        .{ op_label, redactedUrl(url), t },
                     );
-                    return error.TokenFailed;
+                    return error.ExchangeFailed;
                 },
             }
         };
-        future.await(io);
+        future.await(call_io);
     } else {
         job.run();
     }
 
-    const exchange = try job.result;
+    return try job.result;
+}
+
+const MetadataAttemptCtx = struct {
+    ms: *TokenCache.MetadataState,
+    arena: Allocator,
+};
+
+fn fetchMetadataToken(ms: *TokenCache.MetadataState, arena: Allocator, io: Io) TokenError!ParsedMetadataToken {
+    const exchange = executeHttpExchange(
+        &ms.client,
+        ms.io,
+        io,
+        ms.tls,
+        ms.timeout,
+        ms.url_buf,
+        "metadata token fetch",
+        MetadataAttemptCtx{ .ms = ms, .arena = arena },
+        attemptMetadata,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.ExchangeFailed => return error.TokenFailed,
+    };
     return parseMetadataExchange(ms.url_buf, arena, exchange);
 }
 
-fn parseMetadataExchange(url: []const u8, arena: Allocator, exchange: MetadataExchange) TokenError!ParsedMetadataToken {
+fn rejectMetadata(url: []const u8, msg: []const u8) error{TokenFailed} {
+    log.warn("gcsdriver: metadata token response from \"{f}\" {s}", .{ redactedUrl(url), msg });
+    return error.TokenFailed;
+}
+
+fn parseMetadataExchange(url: []const u8, arena: Allocator, exchange: HttpExchange) TokenError!ParsedMetadataToken {
     switch (exchange) {
         .transport => |err| {
             log.warn("gcsdriver: metadata token fetch from \"{f}\" failed: {t}", .{ redactedUrl(url), err });
@@ -450,9 +498,8 @@ fn parseMetadataExchange(url: []const u8, arena: Allocator, exchange: MetadataEx
                 );
                 return error.TokenFailed;
             }
-            if (resp.unsupported_encoding) {
-                log.warn("gcsdriver: metadata token response from \"{f}\" had unsupported content-encoding", .{redactedUrl(url)});
-                return error.TokenFailed;
+            if (resp.body_error != null) {
+                return rejectMetadata(url, "had unsupported content-encoding");
             }
             return parseMetadataTokenJson(url, arena, resp.body);
         },
@@ -462,71 +509,47 @@ fn parseMetadataExchange(url: []const u8, arena: Allocator, exchange: MetadataEx
 fn parseMetadataTokenJson(url: []const u8, arena: Allocator, body: []const u8) TokenError!ParsedMetadataToken {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            log.warn("gcsdriver: metadata token response from \"{f}\" was not valid JSON", .{redactedUrl(url)});
-            return error.TokenFailed;
-        },
+        else => return rejectMetadata(url, "was not valid JSON"),
     };
     const obj = switch (parsed) {
         .object => |o| o,
-        else => {
-            log.warn("gcsdriver: metadata token response from \"{f}\" was not a JSON object", .{redactedUrl(url)});
-            return error.TokenFailed;
-        },
+        else => return rejectMetadata(url, "was not a JSON object"),
     };
 
-    const access_token_val = obj.get("access_token") orelse {
-        log.warn("gcsdriver: metadata token response from \"{f}\" missing access_token", .{redactedUrl(url)});
-        return error.TokenFailed;
-    };
+    const access_token_val = obj.get("access_token") orelse return rejectMetadata(url, "missing access_token");
     const access_token = switch (access_token_val) {
         .string => |s| s,
-        else => {
-            log.warn("gcsdriver: metadata token response from \"{f}\" has non-string access_token", .{redactedUrl(url)});
-            return error.TokenFailed;
-        },
+        else => return rejectMetadata(url, "has non-string access_token"),
     };
     if (!isValidBearerToken(access_token)) {
-        log.warn("gcsdriver: metadata token response from \"{f}\" returned an empty or invalid access_token", .{redactedUrl(url)});
-        return error.TokenFailed;
+        return rejectMetadata(url, "returned an empty or invalid access_token");
     }
 
     if (obj.get("token_type")) |tt| switch (tt) {
         .null => {},
         .string => |s| {
             if (s.len > 0 and !std.ascii.eqlIgnoreCase(s, "Bearer")) {
-                log.warn("gcsdriver: metadata token response from \"{f}\" returned unsupported token_type", .{redactedUrl(url)});
-                return error.TokenFailed;
+                return rejectMetadata(url, "returned unsupported token_type");
             }
         },
-        else => {
-            log.warn("gcsdriver: metadata token response from \"{f}\" has non-string token_type", .{redactedUrl(url)});
-            return error.TokenFailed;
-        },
+        else => return rejectMetadata(url, "has non-string token_type"),
     };
 
     var expires_in: i64 = 0;
     if (obj.get("expires_in")) |ei| switch (ei) {
         .integer => |n| {
-            if (n < 0) {
-                log.warn("gcsdriver: metadata token response from \"{f}\" had negative expires_in", .{redactedUrl(url)});
-                return error.TokenFailed;
-            }
+            if (n < 0) return rejectMetadata(url, "had negative expires_in");
             expires_in = n;
         },
         .float => |f| {
             // `@floatFromInt(maxInt(i64))` rounds up to 2^63 in f64, so `>=` is required to
             // keep `@intFromFloat(f)` strictly within `i64` bounds.
             if (!std.math.isFinite(f) or f < 0 or f >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) {
-                log.warn("gcsdriver: metadata token response from \"{f}\" had invalid expires_in", .{redactedUrl(url)});
-                return error.TokenFailed;
+                return rejectMetadata(url, "had invalid expires_in");
             }
             expires_in = @intFromFloat(f);
         },
-        else => {
-            log.warn("gcsdriver: metadata token response from \"{f}\" had non-numeric expires_in", .{redactedUrl(url)});
-            return error.TokenFailed;
-        },
+        else => return rejectMetadata(url, "had non-numeric expires_in"),
     };
 
     return .{
@@ -536,10 +559,11 @@ fn parseMetadataTokenJson(url: []const u8, arena: Allocator, body: []const u8) T
 }
 
 fn attemptMetadata(
-    ms: *TokenCache.MetadataState,
-    arena: Allocator,
+    ctx: MetadataAttemptCtx,
     gave_up: *const std.atomic.Value(bool),
-) error{ OutOfMemory, Canceled }!MetadataExchange {
+) error{ OutOfMemory, Canceled }!HttpExchange {
+    const ms = ctx.ms;
+    const arena = ctx.arena;
     if (gave_up.load(.acquire)) return error.Canceled;
     if (ms.tls) {
         refreshCertificateClock(&ms.client, &ms.handshake_lock, ms.io);
@@ -585,7 +609,7 @@ fn attemptMetadata(
         return .{ .response = .{ .status = status, .body = "" } };
     }
     if (response.head.content_encoding != .identity) {
-        return .{ .response = .{ .status = status, .body = "", .unsupported_encoding = true } };
+        return .{ .response = .{ .status = status, .body = "", .body_error = error.HttpContentEncodingUnsupported } };
     }
 
     var transfer_buffer: [1024]u8 = undefined;
@@ -606,33 +630,35 @@ fn attemptMetadata(
     return .{ .response = .{ .status = status, .body = body } };
 }
 
-fn bodyCutShort(reader: *const http.Reader) bool {
+pub fn bodyCutShort(reader: *const http.Reader) bool {
     return switch (reader.state) {
         .body_remaining_content_length, .body_remaining_chunk_len => true,
         else => false,
     };
 }
 
-fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ OutOfMemory, Canceled }!MetadataExchange {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => {},
-    }
+pub fn effectiveTransportError(err: anyerror, connection: ?*http.Client.Connection) anyerror {
     const cause: ?anyerror = if (connection) |c| switch (err) {
         error.ReadFailed => c.stream_reader.err,
         error.WriteFailed => c.stream_writer.err,
         else => null,
     } else null;
-    if (cause) |e| {
-        if (e == error.Canceled) return error.Canceled;
-        return .{ .transport = e };
+    return cause orelse err;
+}
+
+pub fn transportFailure(err: anyerror, connection: ?*http.Client.Connection) error{ OutOfMemory, Canceled }!HttpExchange {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
     }
-    return .{ .transport = err };
+    const effective = effectiveTransportError(err, connection);
+    if (effective == error.Canceled) return error.Canceled;
+    return .{ .transport = effective };
 }
 
 /// Preloads the system CA bundle once on the first HTTPS call with cancels blocked.
-pub fn loadCertificateBundle(client: *http.Client, io: Io) std.crypto.Certificate.Bundle.RescanError!void {
+fn loadCertificateBundle(client: *http.Client, io: Io) std.crypto.Certificate.Bundle.RescanError!void {
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
     const ca_lock = &client.ca_bundle_lock;
@@ -663,7 +689,7 @@ pub fn refreshCertificateClock(client: *http.Client, handshake_lock: *Io.RwLock,
 }
 
 /// Closes every idle pooled connection on `client`.
-pub fn closeIdleConnections(client: *http.Client, io: Io) void {
+fn closeIdleConnections(client: *http.Client, io: Io) void {
     const pool = &client.connection_pool;
     pool.mutex.lockUncancelable(io);
     defer pool.mutex.unlock(io);

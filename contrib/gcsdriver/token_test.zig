@@ -152,56 +152,27 @@ pub const MockMetadataServer = struct {
                         .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
                     }) catch return;
                 },
-                .status_500 => {
-                    request.respond("internal error", .{ .status = .internal_server_error }) catch return;
-                    return;
-                },
-                .status_404 => {
-                    request.respond("not found", .{ .status = .not_found }) catch return;
-                    return;
-                },
-                .malformed_json => {
-                    request.respond("{not-json", .{}) catch return;
-                    return;
-                },
-                .non_object_json => {
-                    request.respond("[\"array\"]", .{}) catch return;
-                    return;
-                },
-                .missing_access_token => {
-                    request.respond("{\"expires_in\":60,\"token_type\":\"Bearer\"}", .{}) catch return;
-                    return;
-                },
-                .empty_access_token => {
-                    request.respond("{\"access_token\":\"\",\"expires_in\":60}", .{}) catch return;
-                    return;
-                },
-                .crlf_access_token => {
-                    request.respond("{\"access_token\":\"bad\\r\\ntoken\",\"expires_in\":60}", .{}) catch return;
-                    return;
-                },
-                .negative_expires_in => {
-                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":-5}", .{}) catch return;
-                    return;
-                },
-                .overflow_float_expires_in => {
-                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854775808e18}", .{}) catch return;
-                    return;
-                },
-                .huge_int_expires_in => {
-                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9223372036854775808}", .{}) catch return;
-                    return;
-                },
-                .max_valid_float_expires_in => {
-                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854774784e18}", .{}) catch return;
-                    return;
-                },
-                .wrong_token_type => {
-                    request.respond("{\"access_token\":\"ok-tok\",\"expires_in\":60,\"token_type\":\"Basic\"}", .{}) catch return;
-                    return;
-                },
                 .silent => {
                     try s.release_silent.wait(s.io);
+                    return;
+                },
+                else => {
+                    const resp: struct { []const u8, http.Status } = switch (mode) {
+                        .status_500 => .{ "internal error", .internal_server_error },
+                        .status_404 => .{ "not found", .not_found },
+                        .malformed_json => .{ "{not-json", .ok },
+                        .non_object_json => .{ "[\"array\"]", .ok },
+                        .missing_access_token => .{ "{\"expires_in\":60,\"token_type\":\"Bearer\"}", .ok },
+                        .empty_access_token => .{ "{\"access_token\":\"\",\"expires_in\":60}", .ok },
+                        .crlf_access_token => .{ "{\"access_token\":\"bad\\r\\ntoken\",\"expires_in\":60}", .ok },
+                        .negative_expires_in => .{ "{\"access_token\":\"ok-tok\",\"expires_in\":-5}", .ok },
+                        .overflow_float_expires_in => .{ "{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854775808e18}", .ok },
+                        .huge_int_expires_in => .{ "{\"access_token\":\"ok-tok\",\"expires_in\":9223372036854775808}", .ok },
+                        .max_valid_float_expires_in => .{ "{\"access_token\":\"ok-tok\",\"expires_in\":9.223372036854774784e18}", .ok },
+                        .wrong_token_type => .{ "{\"access_token\":\"ok-tok\",\"expires_in\":60,\"token_type\":\"Basic\"}", .ok },
+                        .sequence, .silent => unreachable,
+                    };
+                    request.respond(resp[0], .{ .status = resp[1] }) catch return;
                     return;
                 },
             }

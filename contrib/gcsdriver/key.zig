@@ -21,7 +21,6 @@ pub const claim_hash_value = "hash_value";
 pub const ParsedClaim = struct {
     bucket: []const u8,
     key: []const u8,
-    hash_algorithm: []const u8,
     hash_value: []const u8,
 };
 
@@ -65,8 +64,7 @@ fn isLowerAlnum(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9');
 }
 
-/// Returns true for RFC 3986 unreserved characters (`[A-Za-z0-9._~-]`).
-pub fn isUnreserved(c: u8) bool {
+fn isUnreserved(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
 }
 
@@ -171,17 +169,6 @@ pub fn encodeKeySegment(arena: Allocator, value: []const u8) error{OutOfMemory}!
     return out;
 }
 
-/// Encodes a GCS JSON API path segment (bucket name after `/b/` or object name after `/o/`),
-/// encoding `/` as `%2F` and `%` as `%25` so the entire key travels as a single path segment.
-pub fn encodePathSegment(arena: Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
-    return percentEncode(arena, value);
-}
-
-/// Encodes a GCS JSON API query parameter value (such as `name=...`).
-pub fn encodeQueryValue(arena: Allocator, value: []const u8) error{OutOfMemory}![]const u8 {
-    return percentEncode(arena, value);
-}
-
 /// Builds the cross-SDK content-addressed object key for `context` and lowercase SHA-256 hex
 /// `hash_hex`:
 /// - Activity target (`activity_type.len > 0 or activity_id.len > 0`):
@@ -261,21 +248,14 @@ pub fn parseClaim(claim: StorageClaim) ClaimError!ParsedClaim {
 
     const hash_val = claim.get(claim_hash_value) orelse return error.MissingHashValue;
     if (hash_val.len == 0) return error.MissingHashValue;
-    if (!isValidSha256Hex(hash_val)) return error.InvalidHashValue;
+    if (hash_val.len != sha256_hex_len) return error.InvalidHashValue;
+    for (hash_val) |c| {
+        if (!std.ascii.isHex(c)) return error.InvalidHashValue;
+    }
 
     return .{
         .bucket = bucket,
         .key = object_key,
-        .hash_algorithm = alg,
         .hash_value = hash_val,
     };
-}
-
-/// Returns true when `value` is a 64-character ASCII hexadecimal SHA-256 digest.
-pub fn isValidSha256Hex(value: []const u8) bool {
-    if (value.len != sha256_hex_len) return false;
-    for (value) |c| {
-        if (!std.ascii.isHex(c)) return false;
-    }
-    return true;
 }
