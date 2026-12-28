@@ -670,22 +670,22 @@ test "Driver supports dynamic Bucket.selector and CredentialsProvider.custom wit
     mock.base_prefix = "/s3prefix";
 
     const SelectorState = struct {
-        calls: usize = 0,
+        calls: std.atomic.Value(usize) = .init(0),
         fn select(ptr: *anyopaque, arena: Allocator, ctx: *const Context, _: Payload) s3.BucketSelectError![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
+            _ = self.calls.fetchAdd(1, .monotonic);
             return arena.print("bucket-{s}", .{ctx.namespace});
         }
     };
     const CredsState = struct {
-        calls: usize = 0,
-        fn get(ptr: *anyopaque, _: Allocator, _: Io) s3.CredentialsError!s3.Credentials {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn get(ptr: *anyopaque, arena: Allocator, _: Io) s3.CredentialsError!s3.Credentials {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.calls += 1;
+            _ = self.calls.fetchAdd(1, .monotonic);
             return .{
-                .access_key_id = test_access_key,
-                .secret_access_key = test_secret_key,
-                .session_token = "dynamic-session-tok-99",
+                .access_key_id = try arena.dupe(u8, test_access_key),
+                .secret_access_key = try arena.dupe(u8, test_secret_key),
+                .session_token = try arena.dupe(u8, "dynamic-session-tok-99"),
             };
         }
     };
@@ -714,8 +714,8 @@ test "Driver supports dynamic Bucket.selector and CredentialsProvider.custom wit
     try testing.expectEqualStrings("bucket-beta", c_beta[0].get("bucket").?);
     try testing.expect(try mock.hasObject("bucket-alpha", c_alpha[0].get("key").?));
     try testing.expect(try mock.hasObject("bucket-beta", c_beta[0].get("key").?));
-    try testing.expectEqual(@as(usize, 2), sel_state.calls);
-    try testing.expectEqual(@as(usize, 2), creds_state.calls);
+    try testing.expectEqual(@as(usize, 2), sel_state.calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 2), creds_state.calls.load(.monotonic));
 
     const retrieved = try iface.retrieve(a, testing.io, &.{ c_alpha[0], c_beta[0] });
     try testing.expectEqualStrings("alpha-data", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
@@ -850,6 +850,9 @@ test "Driver copies bucket returned by Bucket.selector reusing an internal scrat
     try mock.start(testing.allocator, testing.io);
     defer mock.stop();
 
+    // Single-threaded regression test verifying that Driver copies each bucket name before
+    // calling `select` for the next payload in a batch. Real selectors shared across worker
+    // threads must be thread-safe and allocate dynamic names from `arena`.
     const ReusingSelector = struct {
         buf: [32]u8 = @splat(0),
         counter: usize = 0,
@@ -1052,6 +1055,76 @@ test "Driver is thread-safe for concurrent store and retrieve calls" {
     for (&futures) |*f| {
         try f.await(testing.io);
     }
+    try testing.expectEqual(@as(usize, 0), mock.counts().failed);
+}
+
+test "Driver supports concurrent store and retrieve with thread-safe custom callbacks" {
+    var mock: MockS3Server = undefined;
+    try mock.start(testing.allocator, testing.io);
+    defer mock.stop();
+    mock.expected_session_token = "concurrent-session-tok";
+
+    const ConcurrentSelector = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn select(ptr: *anyopaque, arena: Allocator, ctx: *const Context, _: Payload) s3.BucketSelectError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            return arena.print("conc-bucket-{s}", .{ctx.namespace});
+        }
+    };
+    const ConcurrentCreds = struct {
+        mutex: Io.Mutex = .init,
+        calls: usize = 0,
+        fn get(ptr: *anyopaque, arena: Allocator, io: Io) s3.CredentialsError!s3.Credentials {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.calls += 1;
+            return .{
+                .access_key_id = try arena.dupe(u8, test_access_key),
+                .secret_access_key = try arena.dupe(u8, test_secret_key),
+                .session_token = try arena.dupe(u8, "concurrent-session-tok"),
+            };
+        }
+    };
+
+    var sel_state: ConcurrentSelector = .{};
+    var creds_state: ConcurrentCreds = .{};
+    var drv = try s3.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .selector = .{ .ptr = &sel_state, .select = ConcurrentSelector.select } },
+        .region = test_region,
+        .endpoint = mock.endpoint(""),
+        .credentials = .{ .custom = .{ .ptr = &creds_state, .get = ConcurrentCreds.get } },
+    });
+    defer drv.deinit();
+    const iface = drv.driver();
+
+    const Worker = struct {
+        fn run(driver: temporal.converter.StorageDriver, id: usize) anyerror!void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const msg1 = try a.print("conc-cb-{d}-a", .{id});
+            const msg2 = try a.print("conc-cb-{d}-b", .{id});
+            const p1 = try temporal.converter.toPayload(a, msg1);
+            const p2 = try temporal.converter.toPayload(a, msg2);
+            const ctx: Context = .{ .namespace = try a.print("ns{d}", .{id}) };
+            const claims = try driver.store(a, testing.io, &ctx, &.{ p1, p2 });
+            const got = try driver.retrieve(a, testing.io, claims);
+            try testing.expectEqualStrings(msg1, try temporal.converter.fromPayload([]const u8, a, got[0]));
+            try testing.expectEqualStrings(msg2, try temporal.converter.fromPayload([]const u8, a, got[1]));
+        }
+    };
+
+    var futures: [4]Io.Future(anyerror!void) = undefined;
+    for (0..4) |i| {
+        futures[i] = try testing.io.concurrent(Worker.run, .{ iface, i });
+    }
+    for (&futures) |*f| {
+        try f.await(testing.io);
+    }
+    try testing.expectEqual(@as(usize, 8), sel_state.calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 8), creds_state.calls);
     try testing.expectEqual(@as(usize, 0), mock.counts().failed);
 }
 

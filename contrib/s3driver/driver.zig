@@ -91,16 +91,21 @@ fn reject(comptime fmt: []const u8, args: anytype) error{InvalidOptions} {
 
 /// Experimental: may change or be removed without notice.
 ///
-/// Pure-Zig S3-compatible external payload storage driver. Safe to copy or move by value:
-/// `driver()` references heap-allocated immutable state that remains valid until `deinit()`.
+/// Pure-Zig S3-compatible external payload storage driver. Thread-safe for concurrent
+/// `store` and `retrieve` calls across client, workflow-task, activity, and Nexus handler
+/// threads. Safe to copy or move by value: `driver()` references heap-allocated state that
+/// remains valid until `deinit()`. Release with `deinit()`.
 pub const Driver = struct {
     state: *State,
 
     /// Experimental: may change or be removed without notice.
     ///
-    /// Validates and deep-copies `options` without making any network calls. `gpa` must be
-    /// thread-safe and outlive the driver; `io` is used for all HTTP requests and must
-    /// support `io.concurrent` when `options.timeout` is non-null.
+    /// Validates and deep-copies string options (including `Bucket.name` and
+    /// `CredentialsProvider.static`) without making any network calls. Callback `ptr` values
+    /// in `Bucket.selector` and `CredentialsProvider.custom` are borrowed and must outlive
+    /// the driver. `gpa` must be thread-safe and outlive the driver; `io` must outlive the
+    /// driver and support `io.concurrent` when `options.timeout` is non-null. Release the
+    /// returned `Driver` with `deinit()`.
     pub fn init(gpa: Allocator, io: Io, options: root.Options) root.InitError!Driver {
         const state = try gpa.create(State);
         errdefer gpa.destroy(state);
@@ -140,7 +145,8 @@ pub const Driver = struct {
     /// Experimental: may change or be removed without notice.
     ///
     /// Closes pooled HTTP connections, zeroes any static credentials, and frees all driver
-    /// state. Call after every client and worker using this driver has closed.
+    /// state. Call after every client and worker using this driver has closed and no `store`
+    /// or `retrieve` call is in flight.
     pub fn deinit(d: *Driver) void {
         const state = d.state;
         const gpa = state.gpa;
@@ -153,7 +159,7 @@ pub const Driver = struct {
     /// Experimental: may change or be removed without notice.
     ///
     /// Returns the `temporal.converter.StorageDriver` interface backed by this driver's heap
-    /// state. Valid until `deinit()`.
+    /// state. Valid until `deinit()`; `store` and `retrieve` are safe to call concurrently.
     pub fn driver(d: *const Driver) StorageDriver {
         return .{
             .name = d.state.driver_name,
@@ -379,7 +385,7 @@ const State = struct {
         s.max_payload_size = options.max_payload_size;
     }
 
-    fn resolveCredentials(s: *const State, arena: Allocator, call_io: Io) StorageError!root.Credentials {
+    fn resolveCredentials(s: *State, arena: Allocator, call_io: Io) StorageError!ResolvedCredentials {
         if (s.custom_credentials) |custom| {
             const creds = custom.get(custom.ptr, arena, call_io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -393,14 +399,37 @@ const State = struct {
                 log.warn("s3driver \"{s}\": custom credentials provider returned empty or malformed credentials", .{s.driver_name});
                 return error.StorageFailed;
             }
-            return creds;
+            // Copy custom credentials for the duration of the batch and zero them on exit so
+            // credentials remain stable across all HEAD/PUT/GET requests in this call.
+            const alloc = s.allocator.allocator();
+            var resolved: ResolvedCredentials = .{ .creds = .{
+                .access_key_id = "",
+                .secret_access_key = "",
+            } };
+            errdefer resolved.deinit(alloc);
+            const ak = try alloc.dupe(u8, creds.access_key_id);
+            resolved.owned_access_key_id = ak;
+            const sk = try alloc.dupe(u8, creds.secret_access_key);
+            resolved.owned_secret_access_key = sk;
+            const st: ?[]const u8 = if (creds.session_token) |tok| blk: {
+                if (tok.len == 0) break :blk null;
+                const dup = try alloc.dupe(u8, tok);
+                resolved.owned_session_token = dup;
+                break :blk dup;
+            } else null;
+            resolved.creds = .{
+                .access_key_id = ak,
+                .secret_access_key = sk,
+                .session_token = st,
+            };
+            return resolved;
         }
 
-        return .{
+        return .{ .creds = .{
             .access_key_id = s.static_access_key_id orelse return error.StorageFailed,
             .secret_access_key = s.static_secret_access_key orelse return error.StorageFailed,
             .session_token = s.static_session_token,
-        };
+        } };
     }
 
     fn store(
@@ -473,11 +502,12 @@ const State = struct {
             }
         }
 
-        const creds = try s.resolveCredentials(arena, call_io);
+        var resolved_creds = try s.resolveCredentials(arena, call_io);
+        defer resolved_creds.deinit(s.allocator.allocator());
         try s.ensureTlsReady();
 
         for (unique_uploads.items) |item| {
-            try s.uploadIfAbsent(arena, creds, item.bucket, item.object_key, item.hash_hex, item.data);
+            try s.uploadIfAbsent(arena, resolved_creds.creds, item.bucket, item.object_key, item.hash_hex, item.data);
         }
 
         return claims;
@@ -519,7 +549,8 @@ const State = struct {
             }
         }
 
-        const creds = try s.resolveCredentials(arena, call_io);
+        var resolved_creds = try s.resolveCredentials(arena, call_io);
+        defer resolved_creds.deinit(s.allocator.allocator());
         try s.ensureTlsReady();
 
         const out = try arena.alloc(Payload, claims.len);
@@ -527,7 +558,7 @@ const State = struct {
             const resp = try s.executeSigned(
                 arena,
                 .GET,
-                creds,
+                resolved_creds.creds,
                 item.bucket,
                 item.key,
                 sigv4.empty_payload_sha256_hex,
@@ -888,6 +919,31 @@ const State = struct {
             .body = response_body.written(),
             .body_error = answer.body_error,
         } };
+    }
+};
+
+const ResolvedCredentials = struct {
+    creds: root.Credentials,
+    owned_access_key_id: ?[]u8 = null,
+    owned_secret_access_key: ?[]u8 = null,
+    owned_session_token: ?[]u8 = null,
+
+    fn deinit(r: *ResolvedCredentials, allocator: Allocator) void {
+        if (r.owned_access_key_id) |buf| {
+            std.crypto.secureZero(u8, buf);
+            allocator.free(buf);
+            r.owned_access_key_id = null;
+        }
+        if (r.owned_secret_access_key) |buf| {
+            std.crypto.secureZero(u8, buf);
+            allocator.free(buf);
+            r.owned_secret_access_key = null;
+        }
+        if (r.owned_session_token) |buf| {
+            std.crypto.secureZero(u8, buf);
+            allocator.free(buf);
+            r.owned_session_token = null;
+        }
     }
 };
 
