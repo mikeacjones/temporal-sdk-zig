@@ -14,6 +14,7 @@ const proto = @import("proto.zig");
 const testing_mod = @import("testing.zig");
 const worker_mod = @import("worker.zig");
 const workflow = @import("workflow.zig");
+const Instance = @import("workflow/Instance.zig");
 const Io = std.Io;
 const testing = std.testing;
 const EventType = proto.temporal.api.enums.v1.EventType;
@@ -50,19 +51,20 @@ const Latch = struct {
     }
 };
 
-/// Waits for `release`. Canceled first, it still waits for `release` and only then ends
-/// canceled, so a test sees the operation outlive its cancellation.
+/// Waits for `release`. Canceled before or in the same activation as `release`, it still waits
+/// for `release` and only then ends canceled, so a test sees the operation outlive its
+/// cancellation.
 fn holdWorkflow(ctx: *workflow.Context, name: []const u8) ![]const u8 {
     const latch = try ctx.allocator().create(Latch);
     latch.* = .{};
     try ctx.setSignalHandler(Release, latch, Latch.set);
     ctx.await(latch, Latch.isOpen) catch |err| switch (err) {
-        error.Canceled => {
-            try ctx.await(latch, Latch.isOpen);
-            return error.Canceled;
-        },
+        error.Canceled => try ctx.await(latch, Latch.isOpen),
         else => return err,
     };
+    // Covers both cancel before Release (second await returned after Release) and cancel with
+    // Release in the same activation (signal handler opened the latch before await blocked).
+    if (ctx.cancelReason() != null) return error.Canceled;
     return ctx.allocator().print("released {s}", .{name});
 }
 const HoldWorkflow = workflow.Def("NexusTestHold", holdWorkflow);
@@ -3548,4 +3550,69 @@ test "nexus: standalone Nexus completion callback attaches additional callbacks 
         }
     }
     try testing.expect(saw_attached_link);
+}
+
+test "nexus: holdWorkflow cancels when cancel_workflow arrives before or with Release and otherwise completes released" {
+    const act_pb = proto.coresdk.workflow_activation;
+    const cmd_pb = proto.coresdk.workflow_commands;
+    const Job = act_pb.WorkflowActivationJob.variant_union;
+    const release: Job = .{ .signal_workflow = .{ .signal_name = Release.signal_name } };
+
+    const Harness = struct {
+        fn init(a: std.mem.Allocator, name: []const u8) !Job {
+            return .{ .initialize_workflow = .{
+                .workflow_type = HoldWorkflow.workflow_name,
+                .workflow_id = name,
+                .arguments = try converter.toPayloads(a, .{name}),
+                .randomness_seed = 1,
+                .attempt = 1,
+            } };
+        }
+
+        /// Runs `activations` in order, asserting every activation before the last leaves the
+        /// workflow open, then checks the final command is `cancel_workflow_execution` (when
+        /// `expected` is null) or `complete_workflow_execution` with `expected`.
+        fn expectOutcome(a: std.mem.Allocator, activations: []const []const Job, expected: ?[]const u8) !void {
+            const inst = try Instance.create(testing.allocator, HoldWorkflow.registered, .{});
+            defer inst.destroy();
+            var cmds: []const cmd_pb.WorkflowCommand = &.{};
+            for (activations, 0..) |jobs, i| {
+                var act: act_pb.WorkflowActivation = .{ .run_id = "hold-test-run", .timestamp = .{ .seconds = 1_700_000_000 } };
+                for (jobs) |v| try act.jobs.append(a, .{ .variant = v });
+                cmds = (try inst.activate(&act, a)).status.?.successful.commands.items;
+                if (i + 1 < activations.len) try testing.expectEqual(@as(usize, 0), cmds.len);
+            }
+            try testing.expectEqual(@as(usize, 1), cmds.len);
+            if (expected) |want| {
+                try testing.expect(cmds[0].variant.? == .complete_workflow_execution);
+                const payload = cmds[0].variant.?.complete_workflow_execution.result orelse return error.TestUnexpectedResult;
+                try testing.expectEqualStrings(want, try converter.fromPayload([]const u8, a, payload));
+            } else {
+                try testing.expect(cmds[0].variant.? == .cancel_workflow_execution);
+            }
+        }
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Cancel before or with Release (both job orders, first or later activation, empty and
+    // non-empty reason): stays open until Release arrives, then cancels.
+    const init = try Harness.init(a, "hold");
+    for ([_][]const u8{ "", "canceled" }) |reason| {
+        const cancel: Job = .{ .cancel_workflow = .{ .reason = reason } };
+        for ([_][]const []const Job{
+            &.{&.{ init, cancel, release }},
+            &.{&.{ init, release, cancel }},
+            &.{ &.{init}, &.{ cancel, release } },
+            &.{ &.{init}, &.{ release, cancel } },
+            &.{ &.{ init, cancel }, &.{release} },
+            &.{ &.{init}, &.{cancel}, &.{release} },
+        }) |seq| try Harness.expectOutcome(a, seq, null);
+    }
+
+    // Release without cancel (in a later activation or buffered in the first) completes normally.
+    try Harness.expectOutcome(a, &.{ &.{try Harness.init(a, "normal")}, &.{release} }, "released normal");
+    try Harness.expectOutcome(a, &.{&.{ try Harness.init(a, "buffered"), release }}, "released buffered");
 }
