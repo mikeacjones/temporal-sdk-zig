@@ -11,7 +11,6 @@ const Io = std.Io;
 const http = std.http;
 
 const Invocation = options_mod.Invocation;
-const InvocationResult = options_mod.InvocationResult;
 const RuntimeError = options_mod.RuntimeError;
 const Handler = runner_mod.Handler;
 
@@ -121,11 +120,17 @@ pub fn runLoopWithBaseUrl(h: *Handler, base_url: []const u8, max_invocations: ?u
         defer if (canceled_during_invoke) h.io.recancel();
 
         if (invoke_outcome) |result| {
-            try postInvocationResponse(&client, a, base_url, invocation.request_id, result);
+            const url = try std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/invocation/{s}/response", .{ base_url, invocation.request_id });
+            var out: Io.Writer.Allocating = .init(a);
+            var json: std.json.Stringify = .{ .writer = &out.writer };
+            json.write(.{
+                .stop_reason = @tagName(result.stop_reason),
+                .tasks_executed = result.tasks_executed,
+            }) catch return error.OutOfMemory;
+            try postJson(&client, url, out.written(), &.{});
         } else |invoke_err| {
             const url = try std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/invocation/{s}/error", .{ base_url, invocation.request_id });
-            const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
-            try postError(&client, a, uri, invoke_err);
+            try postError(&client, a, url, invoke_err);
         }
 
         if (canceled_during_invoke) return;
@@ -150,8 +155,7 @@ pub fn postInitErrorBestEffort(gpa: Allocator, io: Io, base_url: []const u8, ini
     defer client.deinit();
 
     const url = std.fmt.allocPrint(a, "{s}/2018-06-01/runtime/init/error", .{base_url}) catch return;
-    const uri = std.Uri.parse(url) catch return;
-    postError(&client, a, uri, init_err) catch |post_err| {
+    postError(&client, a, url, init_err) catch |post_err| {
         log.warn("aws.lambdaworker: failed to post /init/error ({t})", .{post_err});
     };
 }
@@ -241,30 +245,10 @@ fn fetchNextInvocation(client: *http.Client, arena: Allocator, next_uri: std.Uri
     };
 }
 
-fn postInvocationResponse(
-    client: *http.Client,
-    arena: Allocator,
-    base_url: []const u8,
-    request_id: []const u8,
-    result: InvocationResult,
-) RuntimeError!void {
-    const url = try std.fmt.allocPrint(arena, "{s}/2018-06-01/runtime/invocation/{s}/response", .{ base_url, request_id });
-    const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
-
-    var out: Io.Writer.Allocating = .init(arena);
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    json.write(.{
-        .stop_reason = @tagName(result.stop_reason),
-        .tasks_executed = result.tasks_executed,
-    }) catch return error.OutOfMemory;
-
-    try postJson(client, uri, out.written(), &.{});
-}
-
 fn postError(
     client: *http.Client,
     arena: Allocator,
-    uri: std.Uri,
+    url: []const u8,
     err: anyerror,
 ) error{ OutOfMemory, RuntimeResponseFailed }!void {
     const err_type = try std.fmt.allocPrint(arena, "TemporalWorker.{s}", .{@errorName(err)});
@@ -275,15 +259,17 @@ fn postError(
         .errorType = err_type,
     }) catch return error.OutOfMemory;
 
-    try postJson(client, uri, out.written(), &.{.{ .name = "Lambda-Runtime-Function-Error-Type", .value = err_type }});
+    try postJson(client, url, out.written(), &.{.{ .name = "Lambda-Runtime-Function-Error-Type", .value = err_type }});
 }
 
 fn postJson(
     client: *http.Client,
-    uri: std.Uri,
+    url: []const u8,
     body: []u8,
     extra_headers: []const http.Header,
 ) error{ OutOfMemory, RuntimeResponseFailed }!void {
+    const uri = std.Uri.parse(url) catch return error.RuntimeResponseFailed;
+
     // Same pre-connect cancellation check as `fetchNextInvocation` (no-op when
     // `runLoopWithBaseUrl` has already acknowledged mid-invocation cancellation).
     client.io.checkCancel() catch {

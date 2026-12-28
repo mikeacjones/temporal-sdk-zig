@@ -459,31 +459,24 @@ test "Handler.invoke saturates extreme remaining = Duration.max without overflow
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    // Default buffer (7s) with remaining = .max.
-    var probe: BudgetHookProbe = .{};
-    const res1 = try root.runInvocation(testing.allocator, testing.io, .{
-        .task_queue = "lambda-max-remaining-tq",
-        .registrar = greet_registrar,
-        .client = &client,
-        .idle_timeout = .fromMilliseconds(200),
-        .shutdown_hooks = &.{probe.hook("probe")},
-    }, .{ .remaining = .max });
-    try testing.expectEqual(root.StopReason.idle, res1.stop_reason);
-    try testing.expect(probe.remaining.nanoseconds > 0);
-
-    // Zero buffer with remaining = .max (both overall_deadline and stop_deadline saturate).
-    probe = .{};
-    const res2 = try root.runInvocation(testing.allocator, testing.io, .{
-        .task_queue = "lambda-max-remaining-zero-buf-tq",
-        .registrar = greet_registrar,
-        .client = &client,
-        .graceful_shutdown_period = .zero,
-        .shutdown_deadline_buffer = .zero,
-        .idle_timeout = .fromMilliseconds(200),
-        .shutdown_hooks = &.{probe.hook("probe")},
-    }, .{ .remaining = .max });
-    try testing.expectEqual(root.StopReason.idle, res2.stop_reason);
-    try testing.expect(probe.remaining.nanoseconds > 0);
+    // Cover both default buffer (7s) and zero buffer (both overall_deadline and stop_deadline saturate).
+    for ([_]struct { tq: []const u8, grace: Io.Duration, buf: Io.Duration }{
+        .{ .tq = "lambda-max-remaining-tq", .grace = root.default_graceful_shutdown_period, .buf = root.default_shutdown_deadline_buffer },
+        .{ .tq = "lambda-max-remaining-zero-buf-tq", .grace = .zero, .buf = .zero },
+    }) |c| {
+        var probe: BudgetHookProbe = .{};
+        const res = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = c.tq,
+            .registrar = greet_registrar,
+            .client = &client,
+            .graceful_shutdown_period = c.grace,
+            .shutdown_deadline_buffer = c.buf,
+            .idle_timeout = .fromMilliseconds(200),
+            .shutdown_hooks = &.{probe.hook("probe")},
+        }, .{ .remaining = .max });
+        try testing.expectEqual(root.StopReason.idle, res.stop_reason);
+        try testing.expect(probe.remaining.nanoseconds > 0);
+    }
 }
 
 const LocalActivityProbe = struct {
@@ -635,43 +628,23 @@ fn alwaysFailingLocalActivity(_: *temporal.activity.Context) error{DependencyDow
 }
 const AlwaysFailingLocalActivity = temporal.activity.Def("LambdaAlwaysFailingLocalActivity", alwaysFailingLocalActivity);
 
-fn retryingLocalDefaultWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
-    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
-        .schedule_to_close_timeout = .fromSeconds(12),
-    }, .{});
-    return fut.get();
-}
-const RetryingLocalDefaultWorkflow = temporal.workflow.Def("LambdaRetryingLocalDefaultWorkflow", retryingLocalDefaultWorkflow);
+const RetryMode = enum { default, long_backoff, fast };
 
-fn retryingLocalLongBackoffWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
-    // Only start_to_close_timeout with a 30s local backoff; without eviction/backoff abort,
-    // worker drain would block far past the Lambda invocation deadline.
-    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
-        .start_to_close_timeout = .fromSeconds(5),
-        .retry_policy = .{
-            .initial_interval = .fromSeconds(30),
-        },
-    }, .{});
+fn retryingLocalWorkflow(ctx: *temporal.workflow.Context, mode: RetryMode) temporal.workflow.ActivityError![]const u8 {
+    const opts: temporal.workflow.LocalActivityOptions = switch (mode) {
+        .default => .{ .schedule_to_close_timeout = .fromSeconds(12) },
+        // Only start_to_close_timeout with a 30s local backoff; without eviction/backoff abort,
+        // worker drain would block far past the Lambda invocation deadline.
+        .long_backoff => .{ .start_to_close_timeout = .fromSeconds(5), .retry_policy = .{ .initial_interval = .fromSeconds(30) } },
+        .fast => .{ .start_to_close_timeout = .fromSeconds(5), .retry_policy = .{ .initial_interval = .fromMilliseconds(20), .backoff_coefficient = 1.0 } },
+    };
+    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, opts, .{});
     return fut.get();
 }
-const RetryingLocalLongBackoffWorkflow = temporal.workflow.Def("LambdaRetryingLocalLongBackoffWorkflow", retryingLocalLongBackoffWorkflow);
-
-fn retryingLocalFastWorkflow(ctx: *temporal.workflow.Context) temporal.workflow.ActivityError![]const u8 {
-    var fut = ctx.executeLocalActivity(AlwaysFailingLocalActivity, .{
-        .start_to_close_timeout = .fromSeconds(5),
-        .retry_policy = .{
-            .initial_interval = .fromMilliseconds(20),
-            .backoff_coefficient = 1.0,
-        },
-    }, .{});
-    return fut.get();
-}
-const RetryingLocalFastWorkflow = temporal.workflow.Def("LambdaRetryingLocalFastWorkflow", retryingLocalFastWorkflow);
+const RetryingLocalWorkflow = temporal.workflow.Def("LambdaRetryingLocalWorkflow", retryingLocalWorkflow);
 
 fn registerRetryingLocalActivities(_: ?*anyopaque, w: *temporal.worker.Worker) root.RegisterError!void {
-    try w.registerWorkflow(RetryingLocalDefaultWorkflow);
-    try w.registerWorkflow(RetryingLocalLongBackoffWorkflow);
-    try w.registerWorkflow(RetryingLocalFastWorkflow);
+    try w.registerWorkflow(RetryingLocalWorkflow);
     try w.registerActivity(AlwaysFailingLocalActivity);
 }
 
@@ -686,47 +659,46 @@ test "Retrying local activity in local backoff drains before deadline with posit
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    const cases = .{
+    const cases = [_]struct { mode: RetryMode, tq: []const u8, wf_id: []const u8, remaining: Io.Duration, grace: Io.Duration, buffer: Io.Duration }{
         // Default retry policy (1s, 2s, 4s backoff, unlimited attempts).
-        .{ RetryingLocalDefaultWorkflow, "lambda-retrying-local-default-tq", "lambda-wf-retrying-local-default", Io.Duration.fromSeconds(4), Io.Duration.fromMilliseconds(250), Io.Duration.fromMilliseconds(1500) },
+        .{ .mode = .default, .tq = "lambda-retrying-local-default-tq", .wf_id = "lambda-wf-retrying-local-default", .remaining = .fromSeconds(4), .grace = .fromMilliseconds(250), .buffer = .fromMilliseconds(1500) },
         // Attempt fails before stop() and sits in a 30s local retry backoff with only start_to_close_timeout.
-        .{ RetryingLocalLongBackoffWorkflow, "lambda-retrying-local-long-backoff-tq", "lambda-wf-retrying-local-long-backoff", Io.Duration.fromSeconds(3), Io.Duration.fromMilliseconds(200), Io.Duration.fromMilliseconds(1000) },
+        .{ .mode = .long_backoff, .tq = "lambda-retrying-local-long-backoff-tq", .wf_id = "lambda-wf-retrying-local-long-backoff", .remaining = .fromSeconds(3), .grace = .fromMilliseconds(200), .buffer = .fromMilliseconds(1000) },
         // Rapidly retrying local activity across zero graceful_shutdown_period.
-        .{ RetryingLocalFastWorkflow, "lambda-retrying-local-fast-zero-grace-tq", "lambda-wf-retrying-local-fast-zero-grace", Io.Duration.fromSeconds(3), Io.Duration.zero, Io.Duration.fromMilliseconds(1000) },
+        .{ .mode = .fast, .tq = "lambda-retrying-local-fast-zero-grace-tq", .wf_id = "lambda-wf-retrying-local-fast-zero-grace", .remaining = .fromSeconds(3), .grace = .zero, .buffer = .fromMilliseconds(1000) },
     };
 
-    inline for (cases) |c| {
-        const Wf, const tq, const wf_id, const invocation_remaining, const grace, const buffer = c;
-        var wf_run = try client.executeWorkflow(Wf, .{
-            .id = wf_id,
-            .task_queue = tq,
-        }, .{});
+    for (cases) |c| {
+        var wf_run = try client.executeWorkflow(RetryingLocalWorkflow, .{
+            .id = c.wf_id,
+            .task_queue = c.tq,
+        }, .{c.mode});
         defer wf_run.deinit();
 
         var hook_probe: BudgetHookProbe = .{};
         const start_time = Io.Clock.awake.now(testing.io);
         const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
+            .task_queue = c.tq,
             .registrar = retrying_local_registrar,
             .client = &client,
-            .graceful_shutdown_period = grace,
-            .shutdown_deadline_buffer = buffer,
-            .shutdown_hooks = &.{hook_probe.hook(wf_id)},
+            .graceful_shutdown_period = c.grace,
+            .shutdown_deadline_buffer = c.buffer,
+            .shutdown_hooks = &.{hook_probe.hook(c.wf_id)},
         }, .{
-            .remaining = invocation_remaining,
+            .remaining = c.remaining,
         });
         const elapsed = start_time.durationTo(Io.Clock.awake.now(testing.io));
 
         try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
         try testing.expect(result.tasks_executed >= 2);
-        try testing.expect(elapsed.nanoseconds < invocation_remaining.nanoseconds);
+        try testing.expect(elapsed.nanoseconds < c.remaining.nanoseconds);
         try testing.expect(hook_probe.ran);
         try testing.expectEqual(@as(?root.StopReason, .deadline), hook_probe.stop_reason);
         try testing.expect(hook_probe.remaining.nanoseconds > 0);
 
         var desc_arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer desc_arena.deinit();
-        const desc = try client.describeWorkflow(desc_arena.allocator(), wf_id, "");
+        const desc = try client.describeWorkflow(desc_arena.allocator(), c.wf_id, "");
         try testing.expectEqual(.running, desc.status);
     }
 }
@@ -841,10 +813,10 @@ test "Handler.runUntilSignal aborts retrying local activity backoff after gracef
     };
 
     const task_queue = "lambda-signal-local-backoff-tq";
-    var wf_run = try client.executeWorkflow(RetryingLocalLongBackoffWorkflow, .{
+    var wf_run = try client.executeWorkflow(RetryingLocalWorkflow, .{
         .id = "lambda-wf-signal-local-backoff",
         .task_queue = task_queue,
-    }, .{});
+    }, .{RetryMode.long_backoff});
     defer wf_run.deinit();
 
     var probe: BackoffProbe = .{ .io = testing.io };
@@ -953,100 +925,41 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
     var client = try temporal.client.Client.connect(testing.allocator, testing.io, server.clientOptions());
     defer client.close();
 
-    // Case 1: Fixed activity supplier (`tuner.activity = .{ .fixed = 1 }`) + sessions counts
-    // both the unwrapped fixed main-queue activity and the session activity exactly once.
-    {
-        const tq = "lambda-session-fixed-mixed-tq";
+    const Mode = enum { fixed_tuner, custom_tuner, legacy_fixed };
+    for ([_]struct { mode: Mode, tq: []const u8, id: []const u8, arg: []const u8, expected: []const u8 }{
+        .{ .mode = .fixed_tuner, .tq = "lambda-session-fixed-mixed-tq", .id = "lambda-wf-session-fixed-mixed", .arg = "fixed", .expected = "session:hello fixed" },
+        .{ .mode = .custom_tuner, .tq = "lambda-session-custom-mixed-tq", .id = "lambda-wf-session-custom-mixed", .arg = "custom", .expected = "session:hello custom" },
+        .{ .mode = .legacy_fixed, .tq = "lambda-session-legacy-fixed-mixed-tq", .id = "lambda-wf-session-legacy-fixed-mixed", .arg = "legacy", .expected = "session:hello legacy" },
+    }) |c| {
         var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
-            .id = "lambda-wf-session-fixed-mixed",
-            .task_queue = tq,
+            .id = c.id,
+            .task_queue = c.tq,
             .execution_timeout = .fromSeconds(10),
-        }, .{"fixed"});
-        defer wf_run.deinit();
-
-        var wf_slots: CountingCustomSlotSupplier = .{};
-        const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
-            .registrar = mixed_session_and_main_registrar,
-            .client = &client,
-            .worker_options = .{
-                .tuner = .{
-                    .workflow = .{ .custom = wf_slots.supplier() },
-                    .activity = .{ .fixed = 1 },
-                },
-                .sessions = .{ .max_concurrent_sessions = 1 },
-            },
-            .graceful_shutdown_period = .fromMilliseconds(200),
-            .shutdown_deadline_buffer = .fromMilliseconds(300),
-            .idle_timeout = null,
-        }, .{ .remaining = .fromMilliseconds(2500) });
-
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const out = try wf_run.get(arena.allocator());
-        try testing.expectEqualStrings("session:hello fixed", out);
-        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
-        // Workflow activations + 1 main-queue activity + 1 session activity.
-        try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed);
-    }
-
-    // Case 2: Caller-provided `.custom` activity supplier + sessions keeps the wrapper and does
-    // not double-count main-queue activity attempts.
-    {
-        const tq = "lambda-session-custom-mixed-tq";
-        var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
-            .id = "lambda-wf-session-custom-mixed",
-            .task_queue = tq,
-            .execution_timeout = .fromSeconds(10),
-        }, .{"custom"});
+        }, .{c.arg});
         defer wf_run.deinit();
 
         var wf_slots: CountingCustomSlotSupplier = .{};
         var act_slots: CountingCustomSlotSupplier = .{};
-        const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
-            .registrar = mixed_session_and_main_registrar,
-            .client = &client,
-            .worker_options = .{
-                .tuner = .{
-                    .workflow = .{ .custom = wf_slots.supplier() },
-                    .activity = .{ .custom = act_slots.supplier() },
-                },
+        const worker_options: temporal.worker.Options = switch (c.mode) {
+            .fixed_tuner => .{
+                .tuner = .{ .workflow = .{ .custom = wf_slots.supplier() }, .activity = .{ .fixed = 1 } },
                 .sessions = .{ .max_concurrent_sessions = 1 },
             },
-            .graceful_shutdown_period = .fromMilliseconds(200),
-            .shutdown_deadline_buffer = .fromMilliseconds(300),
-            .idle_timeout = null,
-        }, .{ .remaining = .fromMilliseconds(2500) });
-
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer arena.deinit();
-        const out = try wf_run.get(arena.allocator());
-        try testing.expectEqualStrings("session:hello custom", out);
-        try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
-        try testing.expectEqual(@as(u64, 1), act_slots.used.load(.acquire));
-        // Workflow activations + 1 main-queue activity (from wrapper only) + 1 session activity.
-        try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed);
-    }
-
-    // Case 3: `max_concurrent_activity_executions = 1` (without tuner) + sessions runs cleanly.
-    {
-        const tq = "lambda-session-legacy-fixed-mixed-tq";
-        var wf_run = try client.executeWorkflow(MixedSessionAndMainWorkflow, .{
-            .id = "lambda-wf-session-legacy-fixed-mixed",
-            .task_queue = tq,
-            .execution_timeout = .fromSeconds(10),
-        }, .{"legacy"});
-        defer wf_run.deinit();
-
-        const result = try root.runInvocation(testing.allocator, testing.io, .{
-            .task_queue = tq,
-            .registrar = mixed_session_and_main_registrar,
-            .client = &client,
-            .worker_options = .{
+            .custom_tuner => .{
+                .tuner = .{ .workflow = .{ .custom = wf_slots.supplier() }, .activity = .{ .custom = act_slots.supplier() } },
+                .sessions = .{ .max_concurrent_sessions = 1 },
+            },
+            .legacy_fixed => .{
                 .max_concurrent_activity_executions = 1,
                 .sessions = .{ .max_concurrent_sessions = 1 },
             },
+        };
+
+        const result = try root.runInvocation(testing.allocator, testing.io, .{
+            .task_queue = c.tq,
+            .registrar = mixed_session_and_main_registrar,
+            .client = &client,
+            .worker_options = worker_options,
             .graceful_shutdown_period = .fromMilliseconds(200),
             .shutdown_deadline_buffer = .fromMilliseconds(300),
             .idle_timeout = null,
@@ -1055,9 +968,17 @@ test "Sessions preserve fixed activity limits and count main-queue and session a
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const out = try wf_run.get(arena.allocator());
-        try testing.expectEqualStrings("session:hello legacy", out);
+        try testing.expectEqualStrings(c.expected, out);
         try testing.expectEqual(root.StopReason.deadline, result.stop_reason);
-        try testing.expect(result.tasks_executed >= 5);
+        switch (c.mode) {
+            // Workflow activations + 1 main-queue activity + 1 session activity.
+            .fixed_tuner => try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed),
+            .custom_tuner => {
+                try testing.expectEqual(@as(u64, 1), act_slots.used.load(.acquire));
+                try testing.expectEqual(wf_slots.used.load(.acquire) + 2, result.tasks_executed);
+            },
+            .legacy_fixed => try testing.expect(result.tasks_executed >= 5),
+        }
     }
 }
 
@@ -1119,47 +1040,26 @@ test "Deadline stop must not fail a running workflow whose local activities are 
     try testing.expectEqual(@as(usize, 0), ended);
 }
 
-const SilentTcpListener = struct {
-    io: Io,
-    listener: Io.net.Server,
-    accepted: Io.Event = .unset,
-    accept_future: Io.Future(void),
-    addr_buf: [64]u8 = undefined,
-
-    fn start(s: *SilentTcpListener) error{ ConcurrencyUnavailable, Unexpected }!void {
-        const address = Io.net.IpAddress.parse("127.0.0.1", 0) catch return error.Unexpected;
-        const listener = address.listen(testing.io, .{ .reuse_address = true }) catch return error.Unexpected;
-        s.* = .{
-            .io = testing.io,
-            .listener = listener,
-            .accept_future = undefined,
-        };
-        errdefer s.listener.deinit(s.io);
-        s.accept_future = try s.io.concurrent(acceptOne, .{s});
-    }
-
-    fn stop(s: *SilentTcpListener) void {
-        s.accept_future.cancel(s.io);
-        s.listener.deinit(s.io);
-    }
-
-    fn hostPort(s: *SilentTcpListener) []const u8 {
-        return std.fmt.bufPrint(&s.addr_buf, "127.0.0.1:{d}", .{s.listener.socket.address.getPort()}) catch unreachable;
-    }
-
-    fn acceptOne(s: *SilentTcpListener) void {
-        const stream = s.listener.accept(s.io) catch return;
-        defer stream.close(s.io);
-        s.accepted.set(s.io);
-        var never: Io.Event = .unset;
-        never.wait(s.io) catch {};
-    }
-};
-
 test "Handler.init preserves task cancellation when canceled during client connect" {
-    var silent: SilentTcpListener = undefined;
-    try silent.start();
-    defer silent.stop();
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(testing.io, .{ .reuse_address = true });
+    defer listener.deinit(testing.io);
+    var accepted: Io.Event = .unset;
+
+    const Accept = struct {
+        fn run(l: *Io.net.Server, ev: *Io.Event) void {
+            const stream = l.accept(testing.io) catch return;
+            defer stream.close(testing.io);
+            ev.set(testing.io);
+            var never: Io.Event = .unset;
+            never.wait(testing.io) catch {};
+        }
+    };
+    var accept_fut = try testing.io.concurrent(Accept.run, .{ &listener, &accepted });
+    defer accept_fut.cancel(testing.io);
+
+    var addr_buf: [64]u8 = undefined;
+    const host_port = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{listener.socket.address.getPort()});
 
     const Outcome = struct {
         init_err: ?root.InitError = null,
@@ -1167,13 +1067,13 @@ test "Handler.init preserves task cancellation when canceled during client conne
     };
 
     const Task = struct {
-        fn run(io: Io, host_port: []const u8) Outcome {
+        fn run(io: Io, target: []const u8) Outcome {
             var outcome: Outcome = .{};
             if (root.Handler.init(testing.allocator, io, .{
                 .task_queue = "lambda-cancel-init-tq",
                 .registrar = greet_registrar,
                 .client_options = .{
-                    .host_port = host_port,
+                    .host_port = target,
                     .core_log_level = null,
                     .rpc_timeout = .fromSeconds(30),
                 },
@@ -1188,9 +1088,9 @@ test "Handler.init preserves task cancellation when canceled during client conne
         }
     };
 
-    var future = try testing.io.concurrent(Task.run, .{ testing.io, silent.hostPort() });
+    var future = try testing.io.concurrent(Task.run, .{ testing.io, host_port });
     errdefer _ = future.cancel(testing.io);
-    try silent.accepted.wait(testing.io);
+    try accepted.wait(testing.io);
 
     const cancel_start = Io.Clock.awake.now(testing.io);
     const outcome = future.cancel(testing.io);

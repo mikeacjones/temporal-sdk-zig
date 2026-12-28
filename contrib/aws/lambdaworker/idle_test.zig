@@ -262,39 +262,25 @@ test "IdleTracker.init preallocates FixedPool pending capacity and handles OOM w
 test "IdleTracker.applyToWorkerOptions preserves fixed activity limit when sessions are enabled" {
     const defaults: temporal.worker.Options = .{};
 
-    // Case 1: max_concurrent_activity_executions with sessions preserves `.fixed = n` in tuner.
-    {
-        const base: temporal.worker.Options = .{
-            .max_concurrent_activity_executions = 1,
-            .sessions = .{ .max_concurrent_sessions = 1 },
-        };
-        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
+    // Fixed activity limits (via max_concurrent_activity_executions or tuner.activity.fixed) pass
+    // through unchanged when sessions are enabled while the other three slot types stay wrapped.
+    for ([_]struct { base: temporal.worker.Options, expected_fixed: usize }{
+        .{
+            .base = .{ .max_concurrent_activity_executions = 1, .sessions = .{ .max_concurrent_sessions = 1 } },
+            .expected_fixed = 1,
+        },
+        .{
+            .base = .{ .tuner = .{ .activity = .{ .fixed = 500 } }, .sessions = .{ .max_concurrent_sessions = 4 } },
+            .expected_fixed = 500,
+        },
+    }) |c| {
+        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, c.base);
         defer tracker.deinit();
 
-        const applied = tracker.applyToWorkerOptions(base);
+        const applied = tracker.applyToWorkerOptions(c.base);
         const tuner = applied.tuner.?;
         try testing.expectEqual(defaults.max_concurrent_activity_executions, applied.max_concurrent_activity_executions);
-        try testing.expectEqual(temporal.worker.SlotSupplier{ .fixed = 1 }, tuner.activity);
-        try testing.expect(tuner.workflow == .custom);
-        try testing.expect(tuner.local_activity == .custom);
-        try testing.expect(tuner.nexus == .custom);
-        try testing.expect(tracker.wrappers[@backingInt(SlotType.activity)].kind == .passthrough);
-    }
-
-    // Case 2: tuner.activity.fixed with sessions preserves `.fixed = n` (including > 100).
-    {
-        const base: temporal.worker.Options = .{
-            .tuner = .{
-                .activity = .{ .fixed = 500 },
-            },
-            .sessions = .{ .max_concurrent_sessions = 4 },
-        };
-        const tracker = try idle.IdleTracker.init(testing.allocator, testing.io, null, base);
-        defer tracker.deinit();
-
-        const applied = tracker.applyToWorkerOptions(base);
-        const tuner = applied.tuner.?;
-        try testing.expectEqual(temporal.worker.SlotSupplier{ .fixed = 500 }, tuner.activity);
+        try testing.expectEqual(temporal.worker.SlotSupplier{ .fixed = c.expected_fixed }, tuner.activity);
         try testing.expect(tuner.workflow == .custom);
         try testing.expect(tuner.local_activity == .custom);
         try testing.expect(tuner.nexus == .custom);

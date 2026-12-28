@@ -348,12 +348,11 @@ pub const Handler = struct {
             const grace_rem = durationToSaturating(now, grace_deadline);
             const prev = h.io.swapCancelProtection(.blocked);
             defer _ = h.io.swapCancelProtection(prev);
-            if (grace_rem.nanoseconds <= 0) {
+            const wait_for: Io.Duration = if (grace_rem.nanoseconds <= 0) blk: {
                 _ = worker.purgeWorkflowCache();
-                tracker.waitForChange(gen, .fromMilliseconds(50)) catch {};
-            } else {
-                tracker.waitForChange(gen, grace_rem) catch {};
-            }
+                break :blk .fromMilliseconds(50);
+            } else grace_rem;
+            tracker.waitForChange(gen, wait_for) catch {};
         }
 
         // Always await worker completion with cancel protection blocked so `worker` and `tracker`

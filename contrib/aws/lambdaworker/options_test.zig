@@ -160,73 +160,60 @@ test "resolveWorkerOptions rejects invalid options with error.InvalidOptions or 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Empty task_queue.
-    {
-        var opts = baseOptions();
-        opts.task_queue = "";
+    const hermetic_load: temporal.client.LoadOptions = .{ .disable_file = true, .disable_env = true };
+    const invalid_cases = [_]root.Options{
+        // Empty task_queue.
+        .{ .task_queue = "", .registrar = dummy_registrar, .load_options = hermetic_load },
+        // Negative graceful_shutdown_period / shutdown_deadline_buffer / idle_timeout.
+        .{ .task_queue = "lambda-tq", .registrar = dummy_registrar, .load_options = hermetic_load, .graceful_shutdown_period = .fromSeconds(-1) },
+        .{ .task_queue = "lambda-tq", .registrar = dummy_registrar, .load_options = hermetic_load, .shutdown_deadline_buffer = .fromSeconds(-1) },
+        .{ .task_queue = "lambda-tq", .registrar = dummy_registrar, .load_options = hermetic_load, .idle_timeout = .fromMilliseconds(-100) },
+        // shutdown_deadline_buffer < graceful_shutdown_period (when graceful > 0).
+        .{ .task_queue = "lambda-tq", .registrar = dummy_registrar, .load_options = hermetic_load, .graceful_shutdown_period = .fromSeconds(5), .shutdown_deadline_buffer = .fromSeconds(4) },
+        // Conflicting deployment_version + worker_options.deployment, or empty deployment_name.
+        .{
+            .task_queue = "lambda-tq",
+            .registrar = dummy_registrar,
+            .load_options = hermetic_load,
+            .deployment_version = .{ .deployment_name = "dep-a", .build_id = "b1" },
+            .worker_options = .{ .deployment = .{ .deployment_name = "dep-b", .build_id = "b2" } },
+        },
+        .{
+            .task_queue = "lambda-tq",
+            .registrar = dummy_registrar,
+            .load_options = hermetic_load,
+            .deployment_version = .{ .deployment_name = "", .build_id = "b1" },
+        },
+        // idle_timeout combined with .resource_based slots or worker_options.sessions.
+        .{
+            .task_queue = "lambda-tq",
+            .registrar = dummy_registrar,
+            .load_options = hermetic_load,
+            .idle_timeout = .fromSeconds(1),
+            .worker_options = .{
+                .tuner = .{
+                    .activity = .{ .resource_based = .{ .maximum_slots = 10 } },
+                    .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.8 },
+                },
+            },
+        },
+        .{
+            .task_queue = "lambda-tq",
+            .registrar = dummy_registrar,
+            .load_options = hermetic_load,
+            .idle_timeout = .fromMilliseconds(500),
+            .worker_options = .{ .sessions = .{} },
+        },
+    };
+    for (invalid_cases) |opts| {
         try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
     }
 
-    // Negative graceful_shutdown_period.
+    // Env-supplied idle_timeout combined with .resource_based slots or worker_options.sessions.
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put(root.idle_timeout_env_var, "500ms");
     {
-        var opts = baseOptions();
-        opts.graceful_shutdown_period = .fromSeconds(-1);
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // Negative shutdown_deadline_buffer.
-    {
-        var opts = baseOptions();
-        opts.shutdown_deadline_buffer = .fromSeconds(-1);
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // shutdown_deadline_buffer < graceful_shutdown_period (when graceful > 0).
-    {
-        var opts = baseOptions();
-        opts.graceful_shutdown_period = .fromSeconds(5);
-        opts.shutdown_deadline_buffer = .fromSeconds(4);
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // Conflicting deployment_version and worker_options.deployment.
-    {
-        var opts = baseOptions();
-        opts.deployment_version = .{ .deployment_name = "dep-a", .build_id = "b1" };
-        opts.worker_options.deployment = .{ .deployment_name = "dep-b", .build_id = "b2" };
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // Empty deployment_name or build_id on deployment_version.
-    {
-        var opts = baseOptions();
-        opts.deployment_version = .{ .deployment_name = "", .build_id = "b1" };
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // Negative idle_timeout option.
-    {
-        var opts = baseOptions();
-        opts.idle_timeout = .fromMilliseconds(-100);
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // idle_timeout combined with .resource_based slots.
-    {
-        var opts = baseOptions();
-        opts.idle_timeout = .fromSeconds(1);
-        opts.worker_options.tuner = .{
-            .activity = .{ .resource_based = .{ .maximum_slots = 10 } },
-            .resource_targets = .{ .target_memory_usage = 0.8, .target_cpu_usage = 0.8 },
-        };
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // idle_timeout from env combined with .resource_based slots.
-    {
-        var env: std.process.Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put(root.idle_timeout_env_var, "500ms");
         var opts = baseOptions();
         opts.worker_options.tuner = .{
             .workflow = .{ .resource_based = .{ .maximum_slots = 10 } },
@@ -234,44 +221,18 @@ test "resolveWorkerOptions rejects invalid options with error.InvalidOptions or 
         };
         try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, &env));
     }
-
-    // idle_timeout combined with worker_options.sessions.
     {
-        var opts = baseOptions();
-        opts.idle_timeout = .fromMilliseconds(500);
-        opts.worker_options.sessions = .{};
-        try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, null));
-    }
-
-    // idle_timeout from env combined with worker_options.sessions.
-    {
-        var env: std.process.Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put(root.idle_timeout_env_var, "500ms");
         var opts = baseOptions();
         opts.worker_options.sessions = .{};
         try testing.expectError(error.InvalidOptions, root.resolveWorkerOptions(arena, opts, &env));
-    }
 
-    // worker_options.sessions is allowed when idle_timeout is disabled (null or zero).
-    {
-        var opts = baseOptions();
-        opts.idle_timeout = null;
-        opts.worker_options.sessions = .{};
-        const resolved = try root.resolveWorkerOptions(arena, opts, null);
-        try testing.expect(resolved.sessions != null);
-
+        // worker_options.sessions is allowed when idle_timeout is disabled (null or zero).
+        try testing.expect((try root.resolveWorkerOptions(arena, opts, null)).sessions != null);
         opts.idle_timeout = .zero;
-        const resolved_zero = try root.resolveWorkerOptions(arena, opts, null);
-        try testing.expect(resolved_zero.sessions != null);
+        try testing.expect((try root.resolveWorkerOptions(arena, opts, null)).sessions != null);
     }
 
     // Malformed TEMPORAL_SERVERLESS_WORKER_IDLE_TIMEOUT propagates error.InvalidDuration.
-    {
-        var env: std.process.Environ.Map = .init(testing.allocator);
-        defer env.deinit();
-        try env.put(root.idle_timeout_env_var, "bad-duration");
-        const opts = baseOptions();
-        try testing.expectError(error.InvalidDuration, root.resolveWorkerOptions(arena, opts, &env));
-    }
+    try env.put(root.idle_timeout_env_var, "bad-duration");
+    try testing.expectError(error.InvalidDuration, root.resolveWorkerOptions(arena, baseOptions(), &env));
 }

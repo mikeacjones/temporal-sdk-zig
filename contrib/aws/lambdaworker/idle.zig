@@ -52,11 +52,10 @@ pub const IdleTracker = struct {
             .wrappers = undefined,
         };
 
-        const slot_types = [_]SlotType{ .workflow, .activity, .local_activity, .nexus };
         var initialized: usize = 0;
         errdefer for (tracker.wrappers[0..initialized]) |*w| w.deinit();
 
-        inline for (slot_types, 0..) |slot_type, i| {
+        inline for (comptime std.enums.values(SlotType), 0..) |slot_type, i| {
             comptime std.debug.assert(@backingInt(slot_type) == i);
             tracker.wrappers[i] = try initWrapper(gpa, tracker, worker_options, slot_type);
             initialized = i + 1;
@@ -168,15 +167,11 @@ pub const IdleTracker = struct {
     /// Experimental: may change or be removed without notice.
     /// Waits until `generation` differs from `expected_gen`, `timeout` elapses, or the task is
     /// canceled.
-    pub fn waitForChange(t: *IdleTracker, expected_gen: u32, timeout: ?Io.Duration) Io.Cancelable!void {
-        if (timeout) |d| {
-            const clamped: Io.Duration = .fromNanoseconds(std.math.clamp(d.nanoseconds, 0, max_wait_slice.nanoseconds));
-            try t.io.futexWaitTimeout(u32, &t.generation.raw, expected_gen, .{
-                .duration = .{ .raw = clamped, .clock = .awake },
-            });
-        } else {
-            try t.io.futexWait(u32, &t.generation.raw, expected_gen);
-        }
+    pub fn waitForChange(t: *IdleTracker, expected_gen: u32, timeout: Io.Duration) Io.Cancelable!void {
+        const clamped: Io.Duration = .fromNanoseconds(std.math.clamp(timeout.nanoseconds, 0, max_wait_slice.nanoseconds));
+        try t.io.futexWaitTimeout(u32, &t.generation.raw, expected_gen, .{
+            .duration = .{ .raw = clamped, .clock = .awake },
+        });
     }
 
     /// Experimental: may change or be removed without notice.
