@@ -1,0 +1,11 @@
+// How samples-test validates this sample: start the worker, run the starter, check that
+// the starter's output contains each `expect` line before `timeout_seconds`, and stop the
+// worker cleanly on SIGTERM.
+.{
+    .expect = .{
+        "Started workflow WorkflowID=gcp-cloud-run-greeting",
+        "Workflow result: Hello from Cloud Run, Temporal!",
+    },
+    .timeout_seconds = 60,
+    .tests = .{"workflow_test.zig"},
+}
