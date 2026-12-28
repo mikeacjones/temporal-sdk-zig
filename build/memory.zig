@@ -117,7 +117,9 @@ pub const listed: []const Listed = &.{
     // Measured 2026-12-26 on aarch64-linux-gnu (`zig build test-gcp-cloudrun --summary all`):
     // MaxRSS ~2 GiB (Debug) and ~4 GiB (ReleaseSafe), rounded up with margin.
     .{ .name = "contrib-gcp-cloudrun-tests", .bound = .{ .debug = 3072, .safe = 5632 } },
-    .{ .name = "contrib-gcsdriver-tests", .bound = .{ .debug = 2560, .safe = 4608 } },
+    // Measured 2026-12-28 on aarch64-linux-gnu: peaks of 2260 MiB (Debug) and 4339 MiB
+    // (ReleaseSafe), times 1.25 rounded up to the next 256 MiB.
+    .{ .name = "contrib-gcsdriver-tests", .bound = .{ .debug = 3072, .safe = 5632 } },
     // Measured 2026-12-27 on aarch64-linux-gnu (1-byte bound measurement):
     // peaks of 849 MiB (Debug) and 1675 MiB (ReleaseSafe), * 1.25 rounded up to 256 MiB.
     .{ .name = "contrib-aws-secrets-manager-tests", .bound = .{ .debug = 1280, .safe = 2304 } },

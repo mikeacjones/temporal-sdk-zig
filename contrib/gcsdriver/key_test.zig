@@ -408,17 +408,57 @@ test "buildClaim and parseClaim validate all required fields" {
     const a = arena.allocator();
 
     const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const claim = try key.buildClaim(a, "my-bucket", "v0/ns/default/d/sha256/" ++ hash, hash);
+    const expected_key = "v0/ns/default/d/sha256/" ++ hash;
+    const claim = try key.buildClaim(a, "my-bucket", expected_key, hash);
+    try testing.expectEqual(@as(usize, 5), claim.data.len);
+    try testing.expectEqualStrings(expected_key, claim.get(key.claim_object_name).?);
+    try testing.expectEqualStrings(expected_key, claim.get(key.claim_key).?);
+
     const parsed = try key.parseClaim(claim);
     try testing.expectEqualStrings("my-bucket", parsed.bucket);
-    try testing.expectEqualStrings("v0/ns/default/d/sha256/" ++ hash, parsed.key);
+    try testing.expectEqualStrings(expected_key, parsed.key);
     try testing.expectEqualStrings("sha256", parsed.hash_algorithm);
     try testing.expectEqualStrings(hash, parsed.hash_value);
 
-    // Arbitrary/cross-SDK object keys remain accepted by parseClaim
-    const cross_claim = try key.buildClaim(a, "legacy-bucket", "custom/prefix with spaces/object%2F1.bin", hash);
-    const parsed_cross = try key.parseClaim(cross_claim);
-    try testing.expectEqualStrings("custom/prefix with spaces/object%2F1.bin", parsed_cross.key);
+    // Go gcsdriver v0.3.0 object_name-only claim (no "key" entry)
+    const object_name_only: temporal.converter.StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "legacy-bucket" },
+        .{ .key = "object_name", .value = "custom/prefix with spaces/object%2F1.bin" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } };
+    const parsed_object_name_only = try key.parseClaim(object_name_only);
+    try testing.expectEqualStrings("legacy-bucket", parsed_object_name_only.bucket);
+    try testing.expectEqualStrings("custom/prefix with spaces/object%2F1.bin", parsed_object_name_only.key);
+
+    // When both object_name and key are present and non-empty, object_name is preferred
+    const parsed_both = try key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "object_name", .value = "preferred/object" },
+        .{ .key = "key", .value = "fallback/key" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } });
+    try testing.expectEqualStrings("preferred/object", parsed_both.key);
+
+    // Fallback to key when object_name is absent
+    const parsed_key_only = try key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "key", .value = "fallback/key-only" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } });
+    try testing.expectEqualStrings("fallback/key-only", parsed_key_only.key);
+
+    // Fallback to key when object_name is empty
+    const parsed_empty_object_name = try key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "object_name", .value = "" },
+        .{ .key = "key", .value = "fallback/after-empty" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } });
+    try testing.expectEqualStrings("fallback/after-empty", parsed_empty_object_name.key);
 
     // Missing bucket
     try testing.expectError(error.MissingBucket, key.parseClaim(.{ .data = &.{
@@ -433,9 +473,28 @@ test "buildClaim and parseClaim validate all required fields" {
         .{ .key = "hash_algorithm", .value = "sha256" },
         .{ .key = "hash_value", .value = hash },
     } }));
-    // Missing key
+    // Missing object_name and key (absent or empty)
     try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
         .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } }));
+    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "object_name", .value = "" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } }));
+    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "key", .value = "" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = hash },
+    } }));
+    try testing.expectError(error.MissingKey, key.parseClaim(.{ .data = &.{
+        .{ .key = "bucket", .value = "my-bucket" },
+        .{ .key = "object_name", .value = "" },
+        .{ .key = "key", .value = "" },
         .{ .key = "hash_algorithm", .value = "sha256" },
         .{ .key = "hash_value", .value = hash },
     } }));

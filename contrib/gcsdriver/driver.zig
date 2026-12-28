@@ -354,7 +354,6 @@ const State = struct {
             };
         }
 
-        const authorization = try s.resolveAuthorization(arena, io, "store");
         const claims = try arena.alloc(StorageClaim, payloads.len);
         var uploaded: std.HashMapUnmanaged(BucketKey, StorageClaim, BucketKeyContext, 80) = .empty;
 
@@ -365,6 +364,7 @@ const State = struct {
                 continue;
             }
 
+            const authorization = try s.resolveAuthorization(arena, io, "store");
             const encoded_bucket = try key.encodePathSegment(arena, item.bucket);
             const encoded_name = try key.encodeQueryValue(arena, item.object_key);
             const upload_url = try arena.print(
@@ -433,11 +433,11 @@ const State = struct {
             };
         }
 
-        const authorization = try s.resolveAuthorization(arena, io, "retrieve");
         const download_limit = @max(s.max_payload_size, root.default_max_payload_size);
         const out = try arena.alloc(Payload, claims.len);
 
         for (parsed_claims, out) |parsed, *payload_out| {
+            const authorization = try s.resolveAuthorization(arena, io, "retrieve");
             const encoded_bucket = try key.encodePathSegment(arena, parsed.bucket);
             const encoded_key = try key.encodePathSegment(arena, parsed.key);
             const download_url = try arena.print(

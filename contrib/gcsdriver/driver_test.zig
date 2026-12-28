@@ -30,6 +30,8 @@ const MockGcsServer = struct {
     last_download_target: ?[]const u8 = null,
     last_upload_content_type: ?[]const u8 = null,
     last_authorization: ?[]const u8 = null,
+    upload_authorizations: std.ArrayList([]const u8) = .empty,
+    download_authorizations: std.ArrayList([]const u8) = .empty,
     saw_unencoded_slash_in_download_key: bool = false,
     force_upload_status: ?http.Status = null,
     force_download_status: ?http.Status = null,
@@ -234,6 +236,7 @@ const MockGcsServer = struct {
         s.last_upload_target = a.dupe(u8, target) catch null;
         s.last_upload_content_type = if (content_type) |ct| a.dupe(u8, ct) catch null else null;
         s.last_authorization = if (auth_header) |ah| a.dupe(u8, ah) catch null else null;
+        if (s.last_authorization) |ah| s.upload_authorizations.append(a, ah) catch {};
         const forced = s.force_upload_status;
 
         if (forced) |status| {
@@ -318,6 +321,7 @@ const MockGcsServer = struct {
         s.download_count += 1;
         s.last_download_target = a.dupe(u8, target) catch null;
         s.last_authorization = if (auth_header) |ah| a.dupe(u8, ah) catch null else null;
+        if (s.last_authorization) |ah| s.download_authorizations.append(a, ah) catch {};
         if (has_unencoded_slash) s.saw_unencoded_slash_in_download_key = true;
         const forced = s.force_download_status;
         const corrupt = s.corrupt_download;
@@ -534,6 +538,8 @@ test "Driver stores and retrieves payloads with cross-SDK keys, GCS JSON API URL
         try testing.expectEqualStrings("my-gcs-bucket", claims[0].get("bucket").?);
         try testing.expectEqualStrings("sha256", claims[0].get("hash_algorithm").?);
         const obj_key = claims[0].get("key").?;
+        const obj_name = claims[0].get("object_name").?;
+        try testing.expectEqualStrings(obj_key, obj_name);
         try testing.expect(std.mem.startsWith(u8, obj_key, tc.prefix));
         const hash_val = claims[0].get("hash_value").?;
         try testing.expectEqual(@as(usize, 64), hash_val.len);
@@ -729,7 +735,9 @@ test "Driver retrieves pre-existing objects with arbitrary cross-SDK keys" {
     const hash_hex = key.sha256Hex(bytes);
 
     const arbitrary_key = "legacy/go-sdk/ns/team a/obj%2Fwith spaces & ?chars=1.pb";
+    const fallback_key = "legacy/zig-key-only/obj.pb";
     try server.seedObject("cross-bucket", arbitrary_key, bytes);
+    try server.seedObject("cross-bucket", fallback_key, bytes);
 
     var d = try gcs.Driver.init(testing.allocator, testing.io, .{
         .bucket = .{ .name = "other-bucket" },
@@ -737,12 +745,129 @@ test "Driver retrieves pre-existing objects with arbitrary cross-SDK keys" {
         .token_provider = .none,
     });
     defer d.deinit();
+    const sd = d.driver();
 
-    const claim = try key.buildClaim(a, "cross-bucket", arbitrary_key, &hash_hex);
-    const retrieved = try d.driver().retrieve(a, testing.io, &.{claim});
+    // Go gcsdriver v0.3.0 object_name-only claim (constructed directly, without "key")
+    const object_name_only_claim: StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "cross-bucket" },
+        .{ .key = "object_name", .value = arbitrary_key },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = &hash_hex },
+    } };
+    const retrieved = try sd.retrieve(a, testing.io, &.{object_name_only_claim});
     try testing.expectEqual(@as(usize, 1), retrieved.len);
     try testing.expectEqualStrings("cross-sdk-value", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
     try testing.expect(!server.stats().saw_unencoded_slash);
+
+    // When both object_name and key are present, object_name is preferred (key points at missing object)
+    const prefer_object_name_claim: StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "cross-bucket" },
+        .{ .key = "object_name", .value = arbitrary_key },
+        .{ .key = "key", .value = "does/not/exist" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = &hash_hex },
+    } };
+    const retrieved_pref = try sd.retrieve(a, testing.io, &.{prefer_object_name_claim});
+    try testing.expectEqualStrings("cross-sdk-value", try temporal.converter.fromPayload([]const u8, a, retrieved_pref[0]));
+
+    // Fallback to key when object_name is absent or empty
+    const key_only_claim: StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "cross-bucket" },
+        .{ .key = "key", .value = fallback_key },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = &hash_hex },
+    } };
+    const empty_object_name_claim: StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "cross-bucket" },
+        .{ .key = "object_name", .value = "" },
+        .{ .key = "key", .value = fallback_key },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = &hash_hex },
+    } };
+    const retrieved_fallbacks = try sd.retrieve(a, testing.io, &.{ key_only_claim, empty_object_name_claim });
+    try testing.expectEqual(@as(usize, 2), retrieved_fallbacks.len);
+    try testing.expectEqualStrings("cross-sdk-value", try temporal.converter.fromPayload([]const u8, a, retrieved_fallbacks[0]));
+    try testing.expectEqualStrings("cross-sdk-value", try temporal.converter.fromPayload([]const u8, a, retrieved_fallbacks[1]));
+
+    // Reject claims where both object_name and key are empty without making HTTP calls
+    const downloads_before = server.stats().downloads;
+    const both_empty_claim: StorageClaim = .{ .data = &.{
+        .{ .key = "bucket", .value = "cross-bucket" },
+        .{ .key = "object_name", .value = "" },
+        .{ .key = "key", .value = "" },
+        .{ .key = "hash_algorithm", .value = "sha256" },
+        .{ .key = "hash_value", .value = &hash_hex },
+    } };
+    try testing.expectError(error.StorageFailed, sd.retrieve(a, testing.io, &.{both_empty_claim}));
+    try testing.expectEqual(downloads_before, server.stats().downloads);
+}
+
+test "Driver resolves authorization before each distinct HTTP request in store and retrieve batches" {
+    var server: MockGcsServer = undefined;
+    try server.start();
+    defer server.stop();
+
+    const RotatingAuth = struct {
+        calls: usize = 0,
+        scratch: [32]u8 = undefined,
+
+        fn token(ptr: *anyopaque, _: Allocator, _: Io) gcs.TokenError![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return std.mem.print(&self.scratch, "rot-tok-{d}", .{self.calls}) catch unreachable;
+        }
+    };
+
+    var auth: RotatingAuth = .{};
+    var d = try gcs.Driver.init(testing.allocator, testing.io, .{
+        .bucket = .{ .name = "auth-batch-bucket" },
+        .endpoint = server.endpoint(),
+        .token_provider = .{ .custom = .{ .ptr = &auth, .token = RotatingAuth.token } },
+    });
+    defer d.deinit();
+    const sd = d.driver();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p1 = try makePayload(a, "batch-item-1");
+    const p2 = try makePayload(a, "batch-item-2");
+    const p3 = try makePayload(a, "batch-item-3");
+
+    // 5 payloads with 3 distinct items: resolves token 3 times (skipping the 2 duplicates).
+    const claims = try sd.store(a, testing.io, &.{ .namespace = "default" }, &.{ p1, p2, p1, p3, p2 });
+    try testing.expectEqual(@as(usize, 5), claims.len);
+    try testing.expectEqual(@as(usize, 3), auth.calls);
+    try testing.expectEqual(@as(usize, 3), server.stats().uploads);
+
+    // Pure duplicate batch [p1, p1, p1]: resolves token once for the single upload (412 -> ok).
+    const dup_claims = try sd.store(a, testing.io, &.{ .namespace = "default" }, &.{ p1, p1, p1 });
+    try testing.expectEqual(@as(usize, 3), dup_claims.len);
+    try testing.expectEqual(@as(usize, 4), auth.calls);
+    try testing.expectEqual(@as(usize, 4), server.stats().uploads);
+
+    // Multi-item retrieve batch [claims[0], claims[1], claims[3]]: resolves token before each GET.
+    const retrieved = try sd.retrieve(a, testing.io, &.{ claims[0], claims[1], claims[3] });
+    try testing.expectEqual(@as(usize, 3), retrieved.len);
+    try testing.expectEqualStrings("batch-item-1", try temporal.converter.fromPayload([]const u8, a, retrieved[0]));
+    try testing.expectEqualStrings("batch-item-2", try temporal.converter.fromPayload([]const u8, a, retrieved[1]));
+    try testing.expectEqualStrings("batch-item-3", try temporal.converter.fromPayload([]const u8, a, retrieved[2]));
+    try testing.expectEqual(@as(usize, 7), auth.calls);
+    try testing.expectEqual(@as(usize, 3), server.stats().downloads);
+
+    server.mutex.lockUncancelable(testing.io);
+    defer server.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 4), server.upload_authorizations.items.len);
+    try testing.expectEqualStrings("Bearer rot-tok-1", server.upload_authorizations.items[0]);
+    try testing.expectEqualStrings("Bearer rot-tok-2", server.upload_authorizations.items[1]);
+    try testing.expectEqualStrings("Bearer rot-tok-3", server.upload_authorizations.items[2]);
+    try testing.expectEqualStrings("Bearer rot-tok-4", server.upload_authorizations.items[3]);
+
+    try testing.expectEqual(@as(usize, 3), server.download_authorizations.items.len);
+    try testing.expectEqualStrings("Bearer rot-tok-5", server.download_authorizations.items[0]);
+    try testing.expectEqualStrings("Bearer rot-tok-6", server.download_authorizations.items[1]);
+    try testing.expectEqualStrings("Bearer rot-tok-7", server.download_authorizations.items[2]);
 }
 
 test "Driver rejects invalid claims, corrupted bodies, malformed protobufs, HTTP errors, and oversized payloads" {

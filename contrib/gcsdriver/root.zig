@@ -71,6 +71,14 @@ pub const TokenProvider = union(enum) {
 
     /// Experimental: may change or be removed without notice.
     /// Callback interface for user-supplied OAuth2 Bearer tokens.
+    ///
+    /// `token` is invoked before each HTTP request (tokens returned by a custom provider are
+    /// not cached by `Driver`). Multiple tasks or threads may invoke `token` concurrently with
+    /// no external locking by `Driver`, so state referenced through `ptr` must be thread-safe.
+    ///
+    /// The returned token slice is copied immediately into the `Authorization` header value
+    /// after `token` returns, so it only needs to remain valid until the callback returns and
+    /// does not need to be allocated from `arena`.
     pub const Custom = struct {
         ptr: *anyopaque,
         token: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, io: std.Io) TokenError![]const u8,
@@ -85,6 +93,14 @@ pub const Bucket = union(enum) {
 
     /// Experimental: may change or be removed without notice.
     /// Callback interface for selecting a GCS bucket per payload during `store`.
+    ///
+    /// `select` is invoked once per payload during `store`. Multiple tasks or threads may
+    /// invoke `select` concurrently with no external locking by `Driver`, so state referenced
+    /// through `ptr` must be thread-safe.
+    ///
+    /// The returned bucket name slice is copied immediately into the claim after `select`
+    /// returns, so it only needs to remain valid until the callback returns and does not need
+    /// to be allocated from `arena`.
     pub const Selector = struct {
         ptr: *anyopaque,
         select: *const fn (

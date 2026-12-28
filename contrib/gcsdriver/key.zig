@@ -13,6 +13,7 @@ pub const sha256_hex_len: usize = 64;
 pub const max_object_name_bytes: usize = 1024;
 
 pub const claim_bucket = "bucket";
+pub const claim_object_name = "object_name";
 pub const claim_key = "key";
 pub const claim_hash_algorithm = "hash_algorithm";
 pub const claim_hash_value = "hash_value";
@@ -228,11 +229,13 @@ pub fn buildClaim(
     object_key: []const u8,
     hash_hex: []const u8,
 ) error{OutOfMemory}!StorageClaim {
-    const entries = try arena.alloc(StorageClaim.Entry, 4);
+    const entries = try arena.alloc(StorageClaim.Entry, 5);
+    const owned_key = try arena.dupe(u8, object_key);
     entries[0] = .{ .key = claim_bucket, .value = try arena.dupe(u8, bucket) };
-    entries[1] = .{ .key = claim_key, .value = try arena.dupe(u8, object_key) };
-    entries[2] = .{ .key = claim_hash_algorithm, .value = hash_algorithm };
-    entries[3] = .{ .key = claim_hash_value, .value = try arena.dupe(u8, hash_hex) };
+    entries[1] = .{ .key = claim_object_name, .value = owned_key };
+    entries[2] = .{ .key = claim_key, .value = owned_key };
+    entries[3] = .{ .key = claim_hash_algorithm, .value = hash_algorithm };
+    entries[4] = .{ .key = claim_hash_value, .value = try arena.dupe(u8, hash_hex) };
     return .{ .data = entries };
 }
 
@@ -242,8 +245,15 @@ pub fn parseClaim(claim: StorageClaim) ClaimError!ParsedClaim {
     if (bucket.len == 0) return error.MissingBucket;
     if (!isValidBucketName(bucket)) return error.InvalidBucket;
 
-    const object_key = claim.get(claim_key) orelse return error.MissingKey;
-    if (object_key.len == 0) return error.MissingKey;
+    const object_key = blk: {
+        if (claim.get(claim_object_name)) |name| {
+            if (name.len > 0) break :blk name;
+        }
+        if (claim.get(claim_key)) |k| {
+            if (k.len > 0) break :blk k;
+        }
+        return error.MissingKey;
+    };
 
     const alg = claim.get(claim_hash_algorithm) orelse return error.MissingHashAlgorithm;
     if (alg.len == 0) return error.MissingHashAlgorithm;
