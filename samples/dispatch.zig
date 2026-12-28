@@ -44,6 +44,8 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, name, "expense:starter")) return @import("expense/starter.zig").main(init);
     if (std.mem.eql(u8, name, "external-env-conf:worker")) return @import("external-env-conf/worker.zig").main(init);
     if (std.mem.eql(u8, name, "external-env-conf:starter")) return @import("external-env-conf/starter.zig").main(init);
+    if (std.mem.eql(u8, name, "external-storage:worker")) return @import("external-storage/worker.zig").main(init);
+    if (std.mem.eql(u8, name, "external-storage:starter")) return @import("external-storage/starter.zig").main(init);
     if (std.mem.eql(u8, name, "fileprocessing:worker")) return @import("fileprocessing/worker.zig").main(init);
     if (std.mem.eql(u8, name, "fileprocessing:starter")) return @import("fileprocessing/starter.zig").main(init);
     if (std.mem.eql(u8, name, "gcp:worker")) return @import("gcp/worker.zig").main(init);
